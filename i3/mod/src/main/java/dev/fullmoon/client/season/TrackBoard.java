@@ -20,6 +20,7 @@ import dev.fullmoon.client.ui.State;
 import dev.fullmoon.client.ui.Voice;
 import dev.fullmoon.client.ui.Widget;
 
+import net.minecraft.client.resources.language.I18n;
 import net.minecraft.world.item.ItemStack;
 
 import com.mojang.blaze3d.platform.InputConstants;
@@ -57,6 +58,7 @@ final class TrackBoard extends Widget {
     private static final float CLAIMED_WASH = 0.55f;
     private static final float LOCKED_WASH = 0.4f;
     private static final int PAGE = 5;
+    private static final SeasonCopy.Words WORDS = I18n::get;
 
     private final Listener listener;
     private final Glide ring = new Glide(Tokens.Spring.GLIDE);
@@ -213,7 +215,7 @@ final class TrackBoard extends Widget {
         if (here >= 0 && layout.caption().h() > 0) {
             Box lit = layout.column(here, at);
             painter.fill(lit.x(), lit.y(), lit.w(), lit.h(), Tokens.Color.SURFACE_RAISED);
-            Typeset.drawCentered(painter, Tokens.Type.STRONG, "NOW", lit.midX(),
+            Typeset.drawCentered(painter, Tokens.Type.STRONG, WORDS.get("fullmoon.season.track.now"), lit.midX(),
                 Typeset.centred(Tokens.Type.STRONG, layout.caption().y(), layout.caption().h()), Tokens.Color.MOON_LIT);
         }
         rail(painter, at, here);
@@ -239,12 +241,12 @@ final class TrackBoard extends Widget {
     /** The names of the two rows, fixed while the columns move under them. */
     private void gutter(Painter painter) {
         int x = layout.free().x();
-        Typeset.draw(painter, Tokens.Type.STRONG, SeasonCopy.track(Track.FREE), x,
+        Typeset.draw(painter, Tokens.Type.STRONG, SeasonCopy.track(WORDS, Track.FREE), x,
             Typeset.centred(Tokens.Type.STRONG, layout.free().y(), layout.free().h()), Tokens.Color.INK_SECONDARY);
-        Typeset.draw(painter, Tokens.Type.STRONG, SeasonCopy.track(Track.PLUS), x,
+        Typeset.draw(painter, Tokens.Type.STRONG, SeasonCopy.track(WORDS, Track.PLUS), x,
             Typeset.centred(Tokens.Type.STRONG, layout.plus().y(), layout.plus().h()), Tokens.Color.ACCENT);
         if (!pass.me().plus()) {
-            Glass.lockMark(painter, x + Typeset.width(Tokens.Type.STRONG, SeasonCopy.track(Track.PLUS))
+            Glass.lockMark(painter, x + Typeset.width(Tokens.Type.STRONG, SeasonCopy.track(WORDS, Track.PLUS))
                 + Tokens.Space.SNUG + Glass.MARK / 2.0f, layout.plus().midY(), Tokens.Color.ACCENT);
         }
     }
@@ -341,7 +343,8 @@ final class TrackBoard extends Widget {
             return;
         }
         int room = b.w() - Tokens.Space.SNUG;
-        String label = Typeset.width(Tokens.Type.BODY, reward.label()) <= room ? reward.label() : SeasonCopy.shortKind(reward);
+        String label = Typeset.width(Tokens.Type.BODY, reward.label()) <= room ? reward.label()
+            : SeasonCopy.shortKind(WORDS, reward);
         Typeset.drawCentered(painter, Tokens.Type.BODY, Typeset.ellipsized(Tokens.Type.BODY, label, room), b.midX(),
             Typeset.centred(Tokens.Type.BODY, labelTop, labelH), labelInk(reward));
     }

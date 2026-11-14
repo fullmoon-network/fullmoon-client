@@ -87,7 +87,8 @@ final class SeasonSampleTest {
         SeasonProtocol.Open pass = SeasonSample.requested().orElseThrow();
 
         assertEquals(SeasonProtocol.Phase.ENDED, pass.season().phase());
-        assertEquals("Season ended", SeasonCopy.context(pass.season()));
+        assertEquals("Season ended", SeasonCopy.context(SeasonLang.table("/assets/fullmoon/lang/en_us.json"),
+            pass.season()));
         // Every unclaimed cell is locked and the claim count is closed, as the producer sends it.
         assertEquals(0, pass.me().claimable());
         for (SeasonProtocol.Level level : pass.levels()) {

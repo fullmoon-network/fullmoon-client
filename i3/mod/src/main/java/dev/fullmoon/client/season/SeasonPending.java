@@ -86,17 +86,15 @@ final class SeasonPending {
         problem = null;
     }
 
-    /** What the pass currently says, if anything. */
+    /** The lang key of what the pass currently says, if anything. */
     Optional<String> problem() {
         return Optional.ofNullable(problem);
     }
 
-    static final String BUSY =
-        "One request at a time; wait for the answer or close and reopen the pass.";
-    static final String UNREACHABLE =
-        "The bridge is not reachable right now; close and reopen the pass to try again.";
-    static final String TIMEOUT =
-        "The server did not answer the last request; close and reopen the pass to try again.";
+    /** The lang keys the pass's foot resolves while it waits; the screen owns the wording. */
+    static final String BUSY = "fullmoon.season.problem.busy";
+    static final String UNREACHABLE = "fullmoon.season.problem.unreachable";
+    static final String TIMEOUT = "fullmoon.season.problem.timeout";
 
     private String problem;
 }

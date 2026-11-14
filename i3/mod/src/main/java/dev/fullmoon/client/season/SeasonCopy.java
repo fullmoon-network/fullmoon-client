@@ -9,20 +9,31 @@ import dev.fullmoon.client.network.SeasonProtocol;
  * The words the season screen puts around the server's own. Amounts, names and times arrive
  * finished; what is said here is only which of the server's states a cell or a row is in, in the
  * same phrases the pass's chest menu uses, so the two read as one pass.
+ *
+ * <p>Every phrase is a lang key resolved through a {@link Words} table — the game's language in
+ * the renderer, the lang resource itself in tests — so the copy never spells a player-facing
+ * word of its own.
  */
 public final class SeasonCopy {
     private SeasonCopy() {}
 
-    public static String tab(SeasonProtocol.Tab tab) {
+    /** A lang table: what a key says, with its placeholders filled. */
+    @FunctionalInterface
+    public interface Words {
+        String get(String key, Object... args);
+    }
+
+    public static String tab(Words tr, SeasonProtocol.Tab tab) {
         return switch (tab) {
-            case TRACK -> "Rewards";
-            case MISSIONS -> "Missions";
-            case PLUS -> "Plus";
+            case TRACK -> tr.get("fullmoon.season.tab.rewards");
+            case MISSIONS -> tr.get("fullmoon.season.tab.missions");
+            case PLUS -> tr.get("fullmoon.season.word.plus");
         };
     }
 
-    public static String track(SeasonProtocol.Track track) {
-        return track == SeasonProtocol.Track.FREE ? "Free" : "Plus";
+    public static String track(Words tr, SeasonProtocol.Track track) {
+        return track == SeasonProtocol.Track.FREE ? tr.get("fullmoon.season.track.free")
+            : tr.get("fullmoon.season.word.plus");
     }
 
     /**
@@ -30,28 +41,28 @@ public final class SeasonCopy {
      * server names the phase and the time together — so it is presented unchanged; the one
      * client-owned line is the closed state that outlives the server's countdown.
      */
-    public static String context(SeasonProtocol.Season season) {
+    public static String context(Words tr, SeasonProtocol.Season season) {
         if (season.phase() == SeasonProtocol.Phase.ENDED) {
-            return "Season ended";
+            return tr.get("fullmoon.season.context.ended");
         }
         return season.endsIn();
     }
 
     /** What a reward is, for the line under the track: a title is said to be one, a cosmetic too. */
-    public static String kind(SeasonProtocol.Reward reward) {
+    public static String kind(Words tr, SeasonProtocol.Reward reward) {
         return switch (reward.kind()) {
-            case WON -> "Currency";
-            case TITLE -> "Season title";
-            case COSMETIC -> "Growing cosmetic";
+            case WON -> tr.get("fullmoon.season.kind.currency");
+            case TITLE -> tr.get("fullmoon.season.kind.title");
+            case COSMETIC -> tr.get("fullmoon.season.kind.cosmetic");
         };
     }
 
     /** The short word a cell shows when the reward's own name is wider than the cell. */
-    public static String shortKind(SeasonProtocol.Reward reward) {
+    public static String shortKind(Words tr, SeasonProtocol.Reward reward) {
         return switch (reward.kind()) {
             case WON -> reward.label();
-            case TITLE -> "Title";
-            case COSMETIC -> "Cosmetic";
+            case TITLE -> tr.get("fullmoon.season.short.title");
+            case COSMETIC -> tr.get("fullmoon.season.short.cosmetic");
         };
     }
 
@@ -61,18 +72,21 @@ public final class SeasonCopy {
      * the claim window has closed, a locked cell is closed by the calendar, not by the level.
      */
     public static String status(
-            SeasonProtocol.Reward reward, int level, long xpLeft, String point,
+            Words tr, SeasonProtocol.Reward reward, int level, long xpLeft, String point,
             SeasonProtocol.Phase phase) {
         boolean claimOpen = phase != SeasonProtocol.Phase.ENDED;
         return switch (reward.status()) {
-            case CLAIMED -> "Claimed";
-            case CLAIMABLE -> !claimOpen ? "Claim window closed" : "Ready to claim";
-            case LOCKED -> !claimOpen ? "Claim window closed"
+            case CLAIMED -> tr.get("fullmoon.season.status.claimed");
+            case CLAIMABLE -> !claimOpen ? tr.get("fullmoon.season.status.window_closed")
+                : tr.get("fullmoon.season.status.ready");
+            case LOCKED -> !claimOpen ? tr.get("fullmoon.season.status.window_closed")
                 : xpLeft > 0
-                    ? "Unlocks at level " + level + " · " + number(xpLeft) + " " + point + " to go"
-                    : "Unlocks at level " + level;
-            case PLUS_LOCKED -> !claimOpen ? "Claim window closed" : "Plus unlocks this reward";
-            case PENDING -> claimOpen ? "Daily limit reached; claimable when it resets" : "Claim window closed";
+                    ? tr.get("fullmoon.season.status.locked", level, number(xpLeft), point)
+                    : tr.get("fullmoon.season.status.locked.level", level);
+            case PLUS_LOCKED -> !claimOpen ? tr.get("fullmoon.season.status.window_closed")
+                : tr.get("fullmoon.season.status.plus_locked");
+            case PENDING -> claimOpen ? tr.get("fullmoon.season.status.pending")
+                : tr.get("fullmoon.season.status.window_closed");
         };
     }
 
@@ -96,21 +110,21 @@ public final class SeasonCopy {
     }
 
     /** A season mission's stage: the one the player is working on, of how many there are. */
-    public static String stage(int tier, int tiers) {
-        return "Stage " + Math.min(tier + 1, tiers) + " / " + tiers;
+    public static String stage(Words tr, int tier, int tiers) {
+        return tr.get("fullmoon.season.mission.stage", Math.min(tier + 1, tiers), tiers);
     }
 
     /** What the missions page says about a mission that cannot be tracked, or empty when it can be or is done. */
-    public static String untrackable(SeasonProtocol.Mission mission, boolean plus) {
+    public static String untrackable(Words tr, SeasonProtocol.Mission mission, boolean plus) {
         if (mission.done() || mission.trackable()) {
             return "";
         }
         if (mission.plusExtra() && !plus) {
-            return "Available with Plus";
+            return tr.get("fullmoon.season.mission.plus_required");
         }
         if (mission.discord()) {
-            return "Runs in Discord · link your Minecraft account";
+            return tr.get("fullmoon.season.mission.discord");
         }
-        return "Progresses in the wild";
+        return tr.get("fullmoon.season.mission.wild");
     }
 }

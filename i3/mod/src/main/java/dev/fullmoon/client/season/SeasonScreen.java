@@ -46,6 +46,7 @@ public final class SeasonScreen extends SurfaceScreen {
     private static final int ICON = 32;
     private static final int BAR_W = 120;
     private static final int PERK_H = 22;
+    private static final SeasonCopy.Words WORDS = I18n::get;
 
     private final Screen parent;
     private final boolean sample;
@@ -76,9 +77,9 @@ public final class SeasonScreen extends SurfaceScreen {
         this.pass = pass;
         this.notice = pass.notice();
         this.tab = pass.tab();
-        this.tabs = surface.add(new TabRail("season", TABS.stream().map(SeasonCopy::tab).toList(),
+        this.tabs = surface.add(new TabRail("season", TABS.stream().map(t -> SeasonCopy.tab(WORDS, t)).toList(),
             TABS.indexOf(tab), index -> switchTo(TABS.get(index))));
-        this.claimAll = surface.add(new PassButton("Claim all", "", this::claimAll));
+        this.claimAll = surface.add(new PassButton(WORDS.get("fullmoon.season.action.claim_all"), "", this::claimAll));
         this.track = surface.add(new TrackBoard(pass, new TrackBoard.Listener() {
             @Override
             public void claim(TrackLayout.Cell cell, SeasonProtocol.Level level) {
@@ -124,7 +125,7 @@ public final class SeasonScreen extends SurfaceScreen {
                 UiSounds.play(UiSounds.Cue.ERROR);
             }
         }));
-        this.buy = surface.add(new PassButton("Buy Plus", "Enter", this::buyPlus));
+        this.buy = surface.add(new PassButton(WORDS.get("fullmoon.season.action.buy_plus"), "Enter", this::buyPlus));
         this.closeButton = surface.add(new IconButton(IconButton.Glyph.CLOSE, "", this::onClose));
         this.fade = Fade.opening();
         UiSounds.play(UiSounds.Cue.OPEN);
@@ -243,7 +244,8 @@ public final class SeasonScreen extends SurfaceScreen {
     private void refreshControls() {
         SeasonProtocol.Plus plus = pass.plus();
         boolean open = SeasonGates.claimsOpen(pass);
-        buy.text(plus.confirming() ? "Confirm purchase" : "Buy Plus");
+        buy.text(plus.confirming() ? WORDS.get("fullmoon.season.action.confirm_buy")
+            : WORDS.get("fullmoon.season.action.buy_plus"));
         claimAll.enabled(tab == Tab.TRACK && open && pass.me().claimable() > 0);
         track.enabled(tab == Tab.TRACK);
         missions.enabled(tab == Tab.MISSIONS);
@@ -406,7 +408,7 @@ public final class SeasonScreen extends SurfaceScreen {
         int capW = Glass.keycapWidth("Esc");
         Glass.keycap(painter, right - capW, header.y() + (header.h() - Tokens.Size.KEYCAP) / 2, "Esc");
         right -= capW + Tokens.Space.COZY;
-        String context = SeasonCopy.context(pass.season());
+        String context = SeasonCopy.context(WORDS, pass.season());
         if (!context.isEmpty()) {
             right -= Typeset.tabularRight(painter, Tokens.Type.BODY, context, right,
                 Typeset.centred(Tokens.Type.BODY, header.y(), header.h()), Tokens.Color.INK_TERTIARY)
@@ -442,28 +444,32 @@ public final class SeasonScreen extends SurfaceScreen {
         int x = s.x();
 
         if (!compact) {
-            Typeset.draw(painter, Tokens.Type.BODY, "Level", x, captionY, Tokens.Color.INK_TERTIARY);
+            Typeset.draw(painter, Tokens.Type.BODY, WORDS.get("fullmoon.season.caption.level"), x, captionY,
+                Tokens.Color.INK_TERTIARY);
         }
         int figureY = Typeset.centred(Tokens.Type.FIGURE, valueTop, valueH);
         int levelW = Typeset.tabular(painter, Tokens.Type.FIGURE, Integer.toString(me.level()), x, figureY,
             Tokens.Color.INK_PRIMARY);
         int maxW = Typeset.draw(painter, Tokens.Type.BODY, " / " + me.maxLevel(), x + levelW,
             Typeset.centred(Tokens.Type.BODY, valueTop, valueH), Tokens.Color.INK_TERTIARY);
-        x += Math.max(compact ? 0 : Typeset.width(Tokens.Type.BODY, "Level"), levelW + maxW) + Tokens.Space.SECTION;
+        x += Math.max(compact ? 0 : Typeset.width(Tokens.Type.BODY, WORDS.get("fullmoon.season.caption.level")),
+            levelW + maxW) + Tokens.Space.SECTION;
 
         if (!compact) {
-            Typeset.draw(painter, Tokens.Type.BODY, "To next level", x, captionY, Tokens.Color.INK_TERTIARY);
+            Typeset.draw(painter, Tokens.Type.BODY, WORDS.get("fullmoon.season.caption.to_next"), x, captionY,
+                Tokens.Color.INK_TERTIARY);
         }
         int lineY = Typeset.centred(Tokens.Type.BODY, valueTop, valueH);
         int blockW;
         if (pass.season().phase() == SeasonProtocol.Phase.UPCOMING) {
-            blockW = Typeset.draw(painter, Tokens.Type.BODY, "Starts when the season opens", x, lineY, Tokens.Color.INK_TERTIARY);
+            blockW = Typeset.draw(painter, Tokens.Type.BODY, WORDS.get("fullmoon.season.caption.upcoming"), x, lineY,
+                Tokens.Color.INK_TERTIARY);
         } else if (pass.season().phase() == SeasonProtocol.Phase.ENDED) {
             blockW = Glass.markedLine(painter, x, Typeset.centred(Tokens.Type.STRONG, valueTop, valueH),
-                "Season ended", Tokens.Color.STATUS_ASH, false);
+                WORDS.get("fullmoon.season.context.ended"), Tokens.Color.STATUS_ASH, false);
         } else if (me.level() >= me.maxLevel()) {
             blockW = Glass.markedLine(painter, x, Typeset.centred(Tokens.Type.STRONG, valueTop, valueH),
-                "Final level", Tokens.Color.STATUS_LIVE, false);
+                WORDS.get("fullmoon.season.caption.final_level"), Tokens.Color.STATUS_LIVE, false);
         } else {
             String toNext = SeasonCopy.toNext(me.into(), me.step(), pass.point());
             int barRoom = claimAll.bounds().x() - Tokens.Space.COZY - x
@@ -477,17 +483,20 @@ public final class SeasonScreen extends SurfaceScreen {
             blockW = Typeset.tabular(painter, Tokens.Type.BODY, toNext, textX, lineY, Tokens.Color.INK_SECONDARY)
                 + (textX - x);
         }
-        x += Math.max(compact ? 0 : Typeset.width(Tokens.Type.BODY, "To next level"), blockW) + Tokens.Space.SECTION;
+        x += Math.max(compact ? 0 : Typeset.width(Tokens.Type.BODY, WORDS.get("fullmoon.season.caption.to_next")),
+            blockW) + Tokens.Space.SECTION;
 
-        int claimCaptionW = compact ? 0 : Typeset.width(Tokens.Type.BODY, "To claim");
+        int claimCaptionW = compact ? 0 : Typeset.width(Tokens.Type.BODY, WORDS.get("fullmoon.season.caption.to_claim"));
         if (x + claimCaptionW < claimAll.bounds().x() - Tokens.Space.COZY) {
             if (!compact) {
-                Typeset.draw(painter, Tokens.Type.BODY, "To claim", x, captionY, Tokens.Color.INK_TERTIARY);
+                Typeset.draw(painter, Tokens.Type.BODY, WORDS.get("fullmoon.season.caption.to_claim"), x, captionY,
+                    Tokens.Color.INK_TERTIARY);
             }
             boolean closed = !SeasonGates.claimsOpen(pass);
             boolean some = me.claimable() > 0;
-            String said = closed ? "Closed"
-                : some ? me.claimable() + " ready" : "None";
+            String said = closed ? WORDS.get("fullmoon.season.caption.closed")
+                : some ? WORDS.get("fullmoon.season.caption.ready", me.claimable())
+                : WORDS.get("fullmoon.season.caption.none");
             Typeset.tabular(painter, Tokens.Type.STRONG, said, x,
                 Typeset.centred(Tokens.Type.STRONG, valueTop, valueH),
                 !closed && some ? Tokens.Color.ACCENT : Tokens.Color.INK_TERTIARY);
@@ -514,14 +523,14 @@ public final class SeasonScreen extends SurfaceScreen {
         right -= statusLine(painter, reward, level, right, strongY);
 
         int x = d.x();
-        String where = "Level " + level.level() + " · " + SeasonCopy.track(cell.track());
+        String where = WORDS.get("fullmoon.season.detail.where", level.level(), SeasonCopy.track(WORDS, cell.track()));
         x += Typeset.draw(painter, Tokens.Type.STRONG, where, x, strongY,
             cell.track() == SeasonProtocol.Track.PLUS ? Tokens.Color.ACCENT : Tokens.Color.INK_TERTIARY);
         x += Tokens.Space.COZY;
         int room = Math.max(0, right - Tokens.Space.GUTTER - x);
         String name = Typeset.ellipsized(Tokens.Type.ROW, reward.label(), room);
         x += Typeset.draw(painter, Tokens.Type.ROW, name, x, rowY, rewardInk(reward));
-        String kind = reward.kind() == SeasonProtocol.Kind.WON ? "" : " · " + SeasonCopy.kind(reward);
+        String kind = reward.kind() == SeasonProtocol.Kind.WON ? "" : " · " + SeasonCopy.kind(WORDS, reward);
         if (!kind.isEmpty() && x + Typeset.width(Tokens.Type.BODY, kind) < right - Tokens.Space.GUTTER) {
             Typeset.draw(painter, Tokens.Type.BODY, kind, x, bodyY, Tokens.Color.INK_TERTIARY);
         }
@@ -530,7 +539,7 @@ public final class SeasonScreen extends SurfaceScreen {
     /** The right end of the detail line: where the cell stands and, if Enter does something, what. Returns its width. */
     private int statusLine(Painter painter, SeasonProtocol.Reward reward, SeasonProtocol.Level level, int right, int y) {
         long left = Math.max(0, level.at() - pass.me().xp());
-        String words = SeasonCopy.status(reward, level.level(), left, pass.point(), pass.season().phase());
+        String words = SeasonCopy.status(WORDS, reward, level.level(), left, pass.point(), pass.season().phase());
         int start = right;
         boolean closed = !SeasonGates.claimsOpen(pass);
         switch (reward.status()) {
@@ -539,7 +548,7 @@ public final class SeasonScreen extends SurfaceScreen {
                     // A stale claimable flag cannot advertise a claim the window cannot honour.
                     right -= Typeset.drawRight(painter, Tokens.Type.STRONG, words, right, y, Tokens.Color.INK_TERTIARY);
                 } else {
-                    right -= action(painter, I18n.get("fullmoon.season.hint.claim"), right, y, Tokens.Color.ACCENT);
+                    right -= action(painter, WORDS.get("fullmoon.season.hint.claim"), right, y, Tokens.Color.ACCENT);
                     right -= Tokens.Space.COZY;
                     right -= Typeset.drawRight(painter, Tokens.Type.STRONG, words, right, y, Tokens.Color.ACCENT);
                 }
@@ -549,7 +558,7 @@ public final class SeasonScreen extends SurfaceScreen {
                 Glass.markedLine(painter, right, y, words, Tokens.Color.STATUS_LIVE, false);
             }
             case PLUS_LOCKED -> {
-                right -= action(painter, "View Plus", right, y, Tokens.Color.ACCENT);
+                right -= action(painter, WORDS.get("fullmoon.season.action.view_plus"), right, y, Tokens.Color.ACCENT);
                 right -= Tokens.Space.COZY;
                 right -= Typeset.drawRight(painter, Tokens.Type.STRONG, words, right, y, Tokens.Color.INK_SECONDARY);
             }
@@ -600,8 +609,10 @@ public final class SeasonScreen extends SurfaceScreen {
         y += ICON + Tokens.Space.LOOSE;
 
         int half = side.w() / 2;
-        Typeset.draw(painter, Tokens.Type.BODY, "Progress", side.x(), y, Tokens.Color.INK_TERTIARY);
-        Typeset.draw(painter, Tokens.Type.BODY, "Reward", side.x() + half, y, Tokens.Color.INK_TERTIARY);
+        Typeset.draw(painter, Tokens.Type.BODY, WORDS.get("fullmoon.season.mission.progress"), side.x(), y,
+            Tokens.Color.INK_TERTIARY);
+        Typeset.draw(painter, Tokens.Type.BODY, WORDS.get("fullmoon.season.mission.reward"), side.x() + half, y,
+            Tokens.Color.INK_TERTIARY);
         y += Tokens.Type.BODY.leading() - Tokens.Space.TIGHT;
         Typeset.tabular(painter, Tokens.Type.FIGURE, SeasonCopy.count(mission.progress(), mission.goal(), mission.unit()),
             side.x(), y, mission.done() ? Tokens.Color.STATUS_LIVE : Tokens.Color.INK_PRIMARY);
@@ -612,31 +623,31 @@ public final class SeasonScreen extends SurfaceScreen {
             mission.done() ? Tokens.Color.STATUS_LIVE : Tokens.Color.MOON_LIT);
         y += Tokens.Space.SNUG + Tokens.Space.LOOSE;
 
-        List<String> notes = new ArrayList<>();
         if (mission.tiers() > 1) {
-            notes.add(SeasonCopy.stage(mission.tier(), mission.tiers()));
+            Typeset.draw(painter, Tokens.Type.BODY, SeasonCopy.stage(WORDS, mission.tier(), mission.tiers()),
+                side.x(), y, Tokens.Color.INK_SECONDARY);
+            y += Tokens.Type.BODY.leading();
         }
         if (mission.plusExtra()) {
-            notes.add("Plus bonus mission");
-        }
-        for (String note : notes) {
-            Typeset.draw(painter, Tokens.Type.BODY, note, side.x(), y,
-                note.startsWith("Plus") ? Tokens.Color.ACCENT : Tokens.Color.INK_SECONDARY);
+            Typeset.draw(painter, Tokens.Type.BODY, WORDS.get("fullmoon.season.mission.plus_bonus"), side.x(), y,
+                Tokens.Color.ACCENT);
             y += Tokens.Type.BODY.leading();
         }
 
         Box row = new Box(side.x(), side.bottom() - Tokens.Size.ACTION_ROW, side.w(), Tokens.Size.ACTION_ROW);
         if (mission.done()) {
-            Glass.markedLine(painter, row.x(), Typeset.centred(Tokens.Type.STRONG, row.y(), row.h()), "Completed",
-                Tokens.Color.STATUS_LIVE, false);
+            Glass.markedLine(painter, row.x(), Typeset.centred(Tokens.Type.STRONG, row.y(), row.h()),
+                WORDS.get("fullmoon.season.mission.completed"), Tokens.Color.STATUS_LIVE, false);
         } else if (mission.trackable()) {
-            Glass.actionRow(painter, row, false, mission.tracked() ? "Untrack" : "Track", 1.0f);
+            Glass.actionRow(painter, row, false,
+                WORDS.get(mission.tracked() ? "fullmoon.season.action.untrack" : "fullmoon.season.action.track"),
+                1.0f);
             if (mission.tracked()) {
-                Typeset.drawWrapped(painter, Tokens.Type.BODY, "Shown in the season HUD", row.x(),
+                Typeset.drawWrapped(painter, Tokens.Type.BODY, WORDS.get("fullmoon.season.mission.hud_note"), row.x(),
                     row.y() - Tokens.Space.COZY - Tokens.Type.BODY.leading(), row.w(), 1, Tokens.Color.MOON_LIT);
             }
         } else {
-            String why = SeasonCopy.untrackable(mission, pass.me().plus());
+            String why = SeasonCopy.untrackable(WORDS, mission, pass.me().plus());
             int lines = Typeset.lines(Tokens.Type.BODY, why, row.w(), 2).size();
             Typeset.drawWrapped(painter, Tokens.Type.BODY, why, row.x(),
                 row.bottom() - lines * Tokens.Type.BODY.leading(), row.w(), 2,
@@ -655,7 +666,7 @@ public final class SeasonScreen extends SurfaceScreen {
         int y = body.y() + Tokens.Space.LOOSE;
         Glass.vhair(painter, layout.divider(), side.y(), side.h());
 
-        Typeset.draw(painter, Tokens.Type.TITLE, "Season Pass Plus", left, y, Tokens.Color.ACCENT);
+        Typeset.draw(painter, Tokens.Type.TITLE, WORDS.get("fullmoon.season.plus.title"), left, y, Tokens.Color.ACCENT);
         y += Tokens.Type.TITLE.leading() + Tokens.Space.COZY;
         for (String perk : plus.perks()) {
             float cy = y + Tokens.Type.BODY.leading() / 2.0f;
@@ -667,27 +678,29 @@ public final class SeasonScreen extends SurfaceScreen {
         }
 
         int sy = side.y();
-        Typeset.draw(painter, Tokens.Type.BODY, "Price", side.x(), sy, Tokens.Color.INK_TERTIARY);
+        Typeset.draw(painter, Tokens.Type.BODY, WORDS.get("fullmoon.season.plus.price"), side.x(), sy,
+            Tokens.Color.INK_TERTIARY);
         sy += Tokens.Type.BODY.leading() - Tokens.Space.TIGHT;
         Typeset.tabular(painter, Tokens.Type.FIGURE, plus.price(), side.x(), sy, Tokens.Color.INK_PRIMARY);
         sy += Tokens.Type.FIGURE.leading() + Tokens.Space.COZY;
-        Typeset.draw(painter, Tokens.Type.BODY, "Balance", side.x(), sy, Tokens.Color.INK_TERTIARY);
+        Typeset.draw(painter, Tokens.Type.BODY, WORDS.get("fullmoon.season.balance"), side.x(), sy,
+            Tokens.Color.INK_TERTIARY);
         sy += Tokens.Type.BODY.leading() - Tokens.Space.TIGHT;
         Optional<String> balance = pass.me().balance();
-        Typeset.tabular(painter, Tokens.Type.STRONG, balance.orElse("Unavailable"), side.x(), sy,
-            balance.isPresent() ? Tokens.Color.INK_PRIMARY : Tokens.Color.INK_TERTIARY);
+        Typeset.tabular(painter, Tokens.Type.STRONG, balance.orElse(WORDS.get("fullmoon.season.plus.unavailable")),
+            side.x(), sy, balance.isPresent() ? Tokens.Color.INK_PRIMARY : Tokens.Color.INK_TERTIARY);
 
         if (plus.owned()) {
             Glass.markedLine(painter, side.x(), side.bottom() - Tokens.Type.STRONG.leading(),
-                "Plus is active this season", Tokens.Color.ACCENT, false);
+                WORDS.get("fullmoon.season.plus.active"), Tokens.Color.ACCENT, false);
             return;
         }
         int above = buy.bounds().y() - Tokens.Space.COZY;
         if (plus.confirming()) {
-            Typeset.draw(painter, Tokens.Type.STRONG, "This purchase cannot be undone", side.x(),
+            Typeset.draw(painter, Tokens.Type.STRONG, WORDS.get("fullmoon.season.plus.confirm_warning"), side.x(),
                 above - Tokens.Type.STRONG.leading(), Tokens.Color.STATUS_DANGER);
         } else if (!plus.canBuy()) {
-            String why = plus.reason().orElse("Purchasing is unavailable");
+            String why = plus.reason().orElse(WORDS.get("fullmoon.season.plus.buy_unavailable"));
             int lines = Typeset.lines(Tokens.Type.BODY, why, side.w() - Glass.MARK - Tokens.Space.COZY, 2).size();
             int top = above - lines * Tokens.Type.BODY.leading();
             Glass.blockedMark(painter, side.x() + Glass.MARK / 2.0f, top + Tokens.Type.BODY.leading() / 2.0f,
@@ -711,7 +724,7 @@ public final class SeasonScreen extends SurfaceScreen {
         int strongY = Typeset.centred(Tokens.Type.STRONG, f.y(), f.h());
         Optional<String> problem = pending.problem();
         if (problem.isPresent()) {
-            String text = Typeset.ellipsized(Tokens.Type.STRONG, problem.orElseThrow(),
+            String text = Typeset.ellipsized(Tokens.Type.STRONG, WORDS.get(problem.orElseThrow()),
                 room - Glass.MARK - Tokens.Space.SNUG);
             Glass.markedLine(painter, x, strongY, text, Tokens.Color.STATUS_DANGER, true);
             return;
@@ -724,13 +737,16 @@ public final class SeasonScreen extends SurfaceScreen {
             return;
         }
         int bodyY = Typeset.centred(Tokens.Type.BODY, f.y(), f.h());
-        x += Typeset.draw(painter, Tokens.Type.BODY, "Balance", x, bodyY, Tokens.Color.INK_TERTIARY) + Tokens.Space.BASE;
+        x += Typeset.draw(painter, Tokens.Type.BODY, WORDS.get("fullmoon.season.balance"), x, bodyY,
+            Tokens.Color.INK_TERTIARY) + Tokens.Space.BASE;
         Optional<String> balance = pass.me().balance();
         x += Typeset.tabular(painter, Tokens.Type.STRONG, balance.orElse("—"), x, strongY, Tokens.Color.INK_SECONDARY)
             + Tokens.Space.GUTTER;
-        x += Typeset.draw(painter, Tokens.Type.BODY, "Plus", x, bodyY, Tokens.Color.INK_TERTIARY) + Tokens.Space.BASE;
+        x += Typeset.draw(painter, Tokens.Type.BODY, WORDS.get("fullmoon.season.word.plus"), x, bodyY,
+            Tokens.Color.INK_TERTIARY) + Tokens.Space.BASE;
         boolean owned = pass.me().plus();
-        Typeset.draw(painter, Tokens.Type.STRONG, owned ? "Active" : "None", x, strongY,
+        Typeset.draw(painter, Tokens.Type.STRONG,
+            owned ? WORDS.get("fullmoon.season.foot.active") : WORDS.get("fullmoon.season.foot.none"), x, strongY,
             owned ? Tokens.Color.ACCENT : Tokens.Color.INK_TERTIARY);
     }
 
@@ -739,26 +755,26 @@ public final class SeasonScreen extends SurfaceScreen {
         boolean open = SeasonGates.claimsOpen(pass);
         switch (tab) {
             case TRACK -> {
-                hints.add(new Glass.Hint("←→↑↓", I18n.get("fullmoon.menu.hint.move")));
+                hints.add(new Glass.Hint("←→↑↓", WORDS.get("fullmoon.menu.hint.move")));
                 if (open) {
-                    hints.add(new Glass.Hint("Enter", I18n.get("fullmoon.season.hint.claim")));
+                    hints.add(new Glass.Hint("Enter", WORDS.get("fullmoon.season.hint.claim")));
                     if (claimAll.bounds().empty()) {
-                        hints.add(new Glass.Hint("C", I18n.get("fullmoon.season.hint.claim_all")));
+                        hints.add(new Glass.Hint("C", WORDS.get("fullmoon.season.hint.claim_all")));
                     }
                 }
             }
             case MISSIONS -> {
-                hints.add(new Glass.Hint("↑↓", I18n.get("fullmoon.menu.hint.move")));
-                hints.add(new Glass.Hint("Enter", I18n.get("fullmoon.season.hint.track")));
+                hints.add(new Glass.Hint("↑↓", WORDS.get("fullmoon.menu.hint.move")));
+                hints.add(new Glass.Hint("Enter", WORDS.get("fullmoon.season.hint.track")));
             }
             case PLUS -> {
                 if (buy.state(surface.focus()).live()) {
-                    hints.add(new Glass.Hint("Enter", I18n.get("fullmoon.season.hint.buy")));
+                    hints.add(new Glass.Hint("Enter", WORDS.get("fullmoon.season.hint.buy")));
                 }
             }
         }
-        hints.add(new Glass.Hint("Ctrl+Tab", I18n.get("fullmoon.hub.hint.turn")));
-        hints.add(new Glass.Hint("Esc", I18n.get("fullmoon.menu.hint.close")));
+        hints.add(new Glass.Hint("Ctrl+Tab", WORDS.get("fullmoon.hub.hint.turn")));
+        hints.add(new Glass.Hint("Esc", WORDS.get("fullmoon.menu.hint.close")));
         // A hint bar is one line; on the narrowest panel the page-turn hint is the one that can
         // clip, and the tabs stay reachable by pointer and keyboard without it.
         if (layout.panel().w() < 400 && hints.size() > 3) {

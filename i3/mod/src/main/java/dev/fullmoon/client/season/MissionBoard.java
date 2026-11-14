@@ -18,6 +18,8 @@ import dev.fullmoon.client.ui.State;
 import dev.fullmoon.client.ui.Voice;
 import dev.fullmoon.client.ui.Widget;
 
+import net.minecraft.client.resources.language.I18n;
+
 import com.mojang.blaze3d.platform.InputConstants;
 
 /**
@@ -42,6 +44,7 @@ final class MissionBoard extends Widget {
     private static final float DIMMED = 0.42f;
     private static final float MOON_R = 3.5f;
     private static final int PAGE = 5;
+    private static final SeasonCopy.Words WORDS = I18n::get;
 
     private final Listener listener;
     private final Glide glide = new Glide(Tokens.Spring.GLIDE);
@@ -126,7 +129,7 @@ final class MissionBoard extends Widget {
         Box list = layout.list();
         if (missions.isEmpty()) {
             String why = pass.season().phase() == SeasonProtocol.Phase.UPCOMING
-                ? "Missions open when the season starts" : "Missions closed when the season ended";
+                ? WORDS.get("fullmoon.season.missions.upcoming") : WORDS.get("fullmoon.season.missions.ended");
             Typeset.drawCentered(painter, Tokens.Type.BODY, why, list.midX(),
                 Typeset.centred(Tokens.Type.BODY, list.y(), list.h()), Tokens.Color.INK_TERTIARY);
             return;
@@ -154,16 +157,18 @@ final class MissionBoard extends Widget {
 
     private void caption(Painter painter, MissionLayout.Section section, Box b) {
         String name = switch (section) {
-            case DAILY -> "Today";
-            case WEEKLY -> "This week";
-            case SEASON -> "Season challenges";
+            case DAILY -> WORDS.get("fullmoon.season.missions.daily");
+            case WEEKLY -> WORDS.get("fullmoon.season.missions.weekly");
+            case SEASON -> WORDS.get("fullmoon.season.missions.season");
         };
         String note = switch (section) {
-            case DAILY -> pass.missions().resets().map(r -> r.daily().isEmpty() ? "" : "Changes in " + r.daily())
+            case DAILY -> pass.missions().resets()
+                .map(r -> r.daily().isEmpty() ? "" : WORDS.get("fullmoon.season.missions.changes", r.daily()))
                 .orElse("");
-            case WEEKLY -> pass.missions().resets().map(r -> r.weekly().isEmpty() ? "" : "Changes in " + r.weekly())
+            case WEEKLY -> pass.missions().resets()
+                .map(r -> r.weekly().isEmpty() ? "" : WORDS.get("fullmoon.season.missions.changes", r.weekly()))
                 .orElse("");
-            case SEASON -> "Runs all season";
+            case SEASON -> WORDS.get("fullmoon.season.missions.all_season");
         };
         int textY = Typeset.centred(Tokens.Type.STRONG, b.y() + Tokens.Space.SNUG, b.h() - Tokens.Space.SNUG);
         Typeset.draw(painter, Tokens.Type.STRONG, name, b.x() + PAD, textY, Tokens.Color.INK_SECONDARY);
@@ -240,18 +245,21 @@ final class MissionBoard extends Widget {
         float cy = Typeset.capTop(Tokens.Type.STRONG, y) + Typeset.capHeight(Tokens.Type.STRONG) / 2.0f;
         if (mission.done()) {
             right -= Tokens.Space.COZY;
-            right -= Typeset.drawRight(painter, Tokens.Type.STRONG, "Done", right, y, Tokens.Color.STATUS_LIVE);
+            right -= Typeset.drawRight(painter, Tokens.Type.STRONG, WORDS.get("fullmoon.season.mission.done"), right,
+                y, Tokens.Color.STATUS_LIVE);
             right -= Tokens.Space.SNUG + Glass.MARK;
             Glass.doneMark(painter, right + Glass.MARK / 2.0f, cy, Tokens.Color.STATUS_LIVE);
         } else if (mission.tracked()) {
             right -= Tokens.Space.COZY;
-            right -= Typeset.drawRight(painter, Tokens.Type.STRONG, "Tracked", right, y, Tokens.Color.MOON_LIT);
+            right -= Typeset.drawRight(painter, Tokens.Type.STRONG, WORDS.get("fullmoon.season.mission.tracked"),
+                right, y, Tokens.Color.MOON_LIT);
             right -= Tokens.Space.SNUG + Math.round(MOON_R * 2);
             painter.moon(right + MOON_R, cy, MOON_R, 1.0f, true, Tokens.Color.MOON_LIT, Tokens.Color.MOON_SHADOW);
         }
         if (mission.plusExtra()) {
             right -= Tokens.Space.COZY;
-            right -= Typeset.drawRight(painter, Tokens.Type.BODY, "Plus", right, y, Tokens.Color.ACCENT);
+            right -= Typeset.drawRight(painter, Tokens.Type.BODY, WORDS.get("fullmoon.season.word.plus"), right, y,
+                Tokens.Color.ACCENT);
             if (!pass.me().plus()) {
                 right -= Tokens.Space.SNUG + Glass.MARK;
                 Glass.lockMark(painter, right + Glass.MARK / 2.0f, cy, Tokens.Color.ACCENT);
@@ -259,7 +267,8 @@ final class MissionBoard extends Widget {
         }
         if (mission.discord()) {
             right -= Tokens.Space.COZY;
-            right -= Typeset.drawRight(painter, Tokens.Type.BODY, "Discord", right, y, Tokens.Color.CHAT_BLUE);
+            right -= Typeset.drawRight(painter, Tokens.Type.BODY, WORDS.get("fullmoon.season.mission.discord_tag"),
+                right, y, Tokens.Color.CHAT_BLUE);
         }
         return right;
     }
