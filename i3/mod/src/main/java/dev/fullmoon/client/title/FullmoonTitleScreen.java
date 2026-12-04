@@ -5,6 +5,7 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Locale;
 
+import dev.fullmoon.client.brand.Brand;
 import dev.fullmoon.client.design.Tokens;
 import dev.fullmoon.client.layout.Box;
 import dev.fullmoon.client.render.Painter;
@@ -71,16 +72,16 @@ public final class FullmoonTitleScreen extends SurfaceScreen {
     private TitleLayout layout;
 
     public FullmoonTitleScreen() {
-        super(Component.translatable("fullmoon.title.screen"));
-        lobby = new ServerData(I18n.get("fullmoon.title.screen"), LOBBY, ServerData.Type.OTHER);
+        super(Component.literal(Brand.text("fullmoon.title.screen")));
+        lobby = new ServerData(Brand.name(), LOBBY, ServerData.Type.OTHER);
         Minecraft client = Minecraft.getInstance();
         menu = surface.add(new TitleMenu(List.of(
-            new TitleMenu.Entry(I18n.get("fullmoon.title.play"), "", this::join),
+            new TitleMenu.Entry(Brand.text("fullmoon.title.play"), "", this::join),
             new TitleMenu.Entry(I18n.get("fullmoon.title.singleplayer"), "",
                 () -> client.setScreen(new SelectWorldScreen(this))),
             new TitleMenu.Entry(I18n.get("fullmoon.title.multiplayer"), "",
                 () -> client.setScreen(new JoinMultiplayerScreen(this))),
-            new TitleMenu.Entry(I18n.get("fullmoon.title.fullmoon_settings"), "F9",
+            new TitleMenu.Entry(Brand.text("fullmoon.title.fullmoon_settings"), "F9",
                 () -> client.setScreen(new SettingsScreen(this))),
             new TitleMenu.Entry(I18n.get("fullmoon.title.options"), "",
                 () -> client.setScreen(new OptionsScreen(this, client.options, false))),

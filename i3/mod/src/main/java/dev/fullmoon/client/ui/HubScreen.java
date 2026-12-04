@@ -3,6 +3,7 @@ package dev.fullmoon.client.ui;
 import java.util.ArrayList;
 import java.util.List;
 
+import dev.fullmoon.client.brand.Brand;
 import dev.fullmoon.client.design.Tokens;
 import dev.fullmoon.client.layout.Box;
 import dev.fullmoon.client.render.Fade;
@@ -74,7 +75,7 @@ public abstract class HubScreen extends SurfaceScreen {
      * @param from the tab the previous page was on, or -1, so the underline glides from it
      */
     protected HubScreen(Screen parent, Tab tab, boolean opening, int from, Pages pages) {
-        super(Component.translatable("fullmoon.hub.title"));
+        super(Component.literal(Brand.text("fullmoon.hub.title")));
         this.parent = parent;
         this.tab = tab;
         this.pages = pages;
@@ -217,7 +218,7 @@ public abstract class HubScreen extends SurfaceScreen {
         int x = header.x() + Tokens.Space.LOOSE;
         int titleY = Typeset.centred(Tokens.Type.TITLE, header.y(), header.h());
         int bodyY = Typeset.centred(Tokens.Type.BODY, header.y(), header.h());
-        x += Typeset.draw(painter, Tokens.Type.TITLE, I18n.get("fullmoon.hub.title"), x, titleY, Tokens.Color.INK_PRIMARY)
+        x += Typeset.draw(painter, Tokens.Type.TITLE, Brand.text("fullmoon.hub.title"), x, titleY, Tokens.Color.INK_PRIMARY)
             + Tokens.Space.COZY;
         Typeset.draw(painter, Tokens.Type.BODY, count(), x, bodyY, Tokens.Color.INK_TERTIARY);
 

@@ -139,6 +139,10 @@ final class ShippedFontsTest {
         return new Definition(json.getFileName().toString(), ttf, providers.get(providers.size() - 1).getAsJsonObject());
     }
 
+    private static JsonArray providers(Path json) throws IOException {
+        return JsonParser.parseString(Files.readString(json)).getAsJsonObject().getAsJsonArray("providers");
+    }
+
     private static List<Path> roleFiles() throws IOException, URISyntaxException {
         try (Stream<Path> files = Files.list(fontDir())) {
             return files.filter(p -> p.getFileName().toString().matches("[a-z]+_x[234]\\.json")).sorted().toList();
@@ -160,14 +164,21 @@ final class ShippedFontsTest {
     }
 
     @Test
-    void theSpaceProviderIsLastAndTheTtfsComeBeforeIt() throws Exception {
+    void theFallbacksComeAfterTheTtfsAndTheServerNameCanBeDrawn() throws Exception {
+        // Order is the whole contract: the shipped faces answer first, the space provider next,
+        // and the unicode page last. That last entry is what lets a name the operator picked in
+        // Discord render at all — "満月 | 만월" has kanji the Korean face does not carry, and
+        // without the fallback the title screen drew two boxes where the server's name is.
         for (Path json : roleFiles()) {
             Definition definition = definition(json);
             assertFalse(definition.ttf().isEmpty(), definition.file());
             assertTrue(definition.ttf().size() <= 2, definition.file());
+            JsonArray providers = providers(json);
             assertEquals("reference", definition.last().get("type").getAsString(), definition.file());
-            assertEquals("minecraft:include/space", definition.last().get("id").getAsString(), definition.file());
+            assertEquals("minecraft:include/unifont", definition.last().get("id").getAsString(), definition.file());
             assertFalse(definition.last().has("filter"), definition.file());
+            JsonObject space = providers.get(providers.size() - 2).getAsJsonObject();
+            assertEquals("minecraft:include/space", space.get("id").getAsString(), definition.file());
         }
     }
 

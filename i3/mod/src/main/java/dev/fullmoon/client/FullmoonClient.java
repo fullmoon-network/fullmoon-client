@@ -74,6 +74,10 @@ public final class FullmoonClient implements ClientModInitializer {
         FullmoonChannel.register();
         GameSounds.install();
         ClientPrefs.load();
+        // The name the operator set in Discord, asked for here rather than baked into the
+        // jar: the site's /api/brand answers it, the cache makes the first frame right, and
+        // a fetch that fails leaves the shipped name alone.
+        dev.fullmoon.client.brand.Brand.load();
         dev.fullmoon.client.hud.HudOverlay.init();
 
         ClientTickEvents.END_CLIENT_TICK.register(client -> {
