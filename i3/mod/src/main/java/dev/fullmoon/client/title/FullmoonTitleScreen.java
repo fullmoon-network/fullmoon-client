@@ -72,7 +72,7 @@ public final class FullmoonTitleScreen extends SurfaceScreen {
     private TitleLayout layout;
 
     public FullmoonTitleScreen() {
-        super(Component.literal(Brand.text("fullmoon.title.screen")));
+        super(null, Component.literal(Brand.text("fullmoon.title.screen")));
         lobby = new ServerData(Brand.name(), LOBBY, ServerData.Type.OTHER);
         Minecraft client = Minecraft.getInstance();
         menu = surface.add(new TitleMenu(List.of(
@@ -108,11 +108,6 @@ public final class FullmoonTitleScreen extends SurfaceScreen {
     private static String version(String mod) {
         return FabricLoader.getInstance().getModContainer(mod)
             .map(container -> container.getMetadata().getVersion().getFriendlyString()).orElse("");
-    }
-
-    @Override
-    public boolean isPauseScreen() {
-        return false;
     }
 
     @Override

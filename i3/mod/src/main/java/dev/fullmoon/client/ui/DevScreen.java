@@ -78,7 +78,7 @@ public abstract class DevScreen extends SurfaceScreen {
     private boolean keyboard;
 
     protected DevScreen(Page page) {
-        super(Typeset.say(Tokens.Type.ROW, page.title()));
+        super(null, Typeset.say(Tokens.Type.ROW, page.title()));
         this.page = page;
         // First on the surface, so Tab reaches the rail before the page under it — and so a step
         // from nowhere lands there, which is what carries the ring across a page change.
@@ -96,12 +96,6 @@ public abstract class DevScreen extends SurfaceScreen {
 
     public final Page page() {
         return page;
-    }
-
-    /** The world keeps running behind the blur: a dev surface is not a pause menu. */
-    @Override
-    public final boolean isPauseScreen() {
-        return false;
     }
 
     /**

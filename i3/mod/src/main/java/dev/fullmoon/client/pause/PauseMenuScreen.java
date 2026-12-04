@@ -3,6 +3,7 @@ package dev.fullmoon.client.pause;
 import java.util.ArrayList;
 import java.util.List;
 
+import dev.fullmoon.client.FullmoonClient;
 import dev.fullmoon.client.brand.Brand;
 import dev.fullmoon.client.design.Tokens;
 import dev.fullmoon.client.hud.HudEditorScreen;
@@ -14,9 +15,9 @@ import dev.fullmoon.client.render.Painter;
 import dev.fullmoon.client.render.Rgb;
 import dev.fullmoon.client.settings.SettingsScreen;
 import dev.fullmoon.client.sound.UiSounds;
-import dev.fullmoon.client.text.Typeset;
 import dev.fullmoon.client.ui.Chord;
 import dev.fullmoon.client.ui.Glass;
+import dev.fullmoon.client.ui.Header;
 import dev.fullmoon.client.ui.IconButton;
 import dev.fullmoon.client.ui.ListRow;
 import dev.fullmoon.client.ui.SurfaceScreen;
@@ -24,11 +25,13 @@ import dev.fullmoon.client.warp.WarpScreen;
 
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
+import net.minecraft.client.gui.screens.PauseScreen;
 import net.minecraft.client.gui.screens.Screen;
+import net.minecraft.client.gui.screens.ShareToLanScreen;
+import net.minecraft.client.gui.screens.achievement.StatsScreen;
 import net.minecraft.client.gui.screens.options.OptionsScreen;
 import net.minecraft.client.input.KeyEvent;
 import net.minecraft.client.multiplayer.ClientLevel;
-import net.minecraft.client.multiplayer.ServerData;
 import net.minecraft.client.resources.language.I18n;
 import net.minecraft.network.chat.Component;
 
@@ -37,14 +40,22 @@ import com.mojang.blaze3d.platform.InputConstants;
 /**
  * The in-game menu: what Esc opens instead of the game's own pause screen. It is the same pane of
  * glass every other surface is, with the same header, rows and hint bar — the way back to the
- * world first, then the client's own surfaces at one remove, and the way out last.
+ * world first, then the client's own surfaces at one remove, then the game's own menu for the
+ * things this client does not own, and the way out last.
  *
  * <p>The rows are the client's own routes, not a copy of the vanilla menu: the hub's pages, the
  * HUD editor, the map and the route book are the conveniences this client is for, and they belong
- * on the screen a player opens without thinking. Two things are deliberately still the game's: the
- * full options tree is one row away, because the client owns a handful of settings and should not
- * pretend to own render distance, resource packs and the rest; and the row that leaves the world
- * is the game's own disconnect, so a single-player save happens where it always did.
+ * on the screen a player opens without thinking. What is deliberately still the game's: statistics
+ * and options are one row away, because the client owns a handful of settings and should not
+ * pretend to own render distance, resource packs, the advancement tree and the rest; a
+ * single-player world gets the game's LAN row while it is not yet published; and the row that
+ * leaves the world is the game's own disconnect, draft bug report and all, so a single-player save
+ * happens where it always did.
+ *
+ * <p>게임 메뉴 opens the game's own pause screen itself, once, for the things only it carries: the
+ * advancement tree, the feedback and bug-report buttons, and the dialogs a server sends to a
+ * paused player. It is a door into the game, not a second in-game menu, so it asks the swap that
+ * stands in for Esc to stand aside for the one screen it built.
  *
  * <p>Nothing here is server data. The menu is the client's alone, so it is drawn without a bridge,
  * on any server, exactly as it is on a server that speaks {@code fullmoon:v1}; the one row that
@@ -59,8 +70,6 @@ import com.mojang.blaze3d.platform.InputConstants;
 public final class PauseMenuScreen extends SurfaceScreen {
     private static final float SCRIM = 0.62f;
     private static final int RISE = Tokens.Space.COZY;
-    private static final float DOT = 2.5f;
-    private static final int DOT_GAP = Tokens.Space.SNUG + 1;
 
     private final List<ListRow> rows = new ArrayList<>();
     private final IconButton closeButton;
@@ -71,7 +80,17 @@ public final class PauseMenuScreen extends SurfaceScreen {
     private boolean keyboard;
 
     public PauseMenuScreen() {
-        super(Component.literal(Brand.text("fullmoon.pause.title")));
+        this(true);
+    }
+
+    /**
+     * @param asked whether the player asked for this menu. The game builds a pause screen of its
+     *     own when the window loses focus; the player comes back to the same screen, but silent,
+     *     because no one was there to open it and a menu should not announce itself to an empty
+     *     room.
+     */
+    public PauseMenuScreen(boolean asked) {
+        super(null, Component.literal(Brand.text("fullmoon.pause.title")));
         Minecraft client = Minecraft.getInstance();
         add(I18n.get("fullmoon.pause.resume"), this::resume);
         add(Brand.text("fullmoon.title.fullmoon_settings"), () -> open(new SettingsScreen(this)));
@@ -80,15 +99,28 @@ public final class PauseMenuScreen extends SurfaceScreen {
         if (!FullmoonChannel.waypoints().isEmpty()) {
             add(I18n.get("fullmoon.warp.title"), () -> open(new WarpScreen(this)));
         }
-        add(I18n.get("fullmoon.title.options"), () -> open(new OptionsScreen(this, client.options, false)));
+        if (client.player != null) {
+            add(I18n.get("gui.stats"), () -> open(new StatsScreen(this, client.player.getStats())));
+        }
+        if (lanAllowed(client)) {
+            add(I18n.get("menu.shareToLan"), () -> open(new ShareToLanScreen(this)));
+        }
+        add(I18n.get("menu.game"), this::gameMenu);
+        add(I18n.get("fullmoon.title.options"), () -> open(new OptionsScreen(this, client.options, true)));
         add(I18n.get(client.isLocalServer() ? "fullmoon.pause.quit.save" : "fullmoon.pause.quit"),
-            () -> client.disconnectFromWorld(ClientLevel.DEFAULT_QUIT_MESSAGE));
+            () -> quit(client));
         this.closeButton = surface.add(new IconButton(IconButton.Glyph.CLOSE, "", this::onClose));
         point(0);
-        UiSounds.play(UiSounds.Cue.OPEN);
+        if (asked) {
+            UiSounds.play(UiSounds.Cue.OPEN);
+        }
     }
 
-    /** It stands where the game's own pause screen stands, so a single-player world holds still. */
+    /**
+     * The base rule follows the parent and this menu's parent is the world, so it answers for
+     * itself: it stands where the game's own pause screen stands, and a single-player world holds
+     * still behind it.
+     */
     @Override
     public boolean isPauseScreen() {
         return true;
@@ -115,6 +147,27 @@ public final class PauseMenuScreen extends SurfaceScreen {
         if (fade.gone()) {
             Minecraft.getInstance().setScreen(null);
         }
+    }
+
+    /** The game's own pause screen, once: the swap that answers Esc is told to stand aside. */
+    private void gameMenu() {
+        FullmoonClient.askForVanillaPause();
+        open(new PauseScreen(true));
+    }
+
+    /**
+     * The way out of the world, in the order the game leaves it: an unsent bug report is put to
+     * the player first, and the disconnect happens from that answer. Leaving without the wrapper
+     * drops the report, which is why the game's own pause screen does not simply disconnect.
+     */
+    private void quit(Minecraft client) {
+        client.getReportingContext().draftReportHandled(client, this,
+            () -> client.disconnectFromWorld(ClientLevel.DEFAULT_QUIT_MESSAGE), true);
+    }
+
+    /** The game's own test for the LAN row: this client's own world, not yet published to it. */
+    private static boolean lanAllowed(Minecraft client) {
+        return client.hasSingleplayerServer() && !client.getSingleplayerServer().isPublished();
     }
 
     @Override
@@ -174,7 +227,7 @@ public final class PauseMenuScreen extends SurfaceScreen {
         gfx.pose().pushMatrix();
         gfx.pose().translate(0.0f, (1.0f - t) * RISE);
         Glass.panel(painter, layout.panel());
-        header(painter);
+        Header.draw(painter, layout.header(), closeButton, Brand.text("fullmoon.pause.title"), "");
         surface.draw(painter);
         gfx.pose().popMatrix();
         Glass.hints(painter, layout.panel().midX(), layout.hintY(), hints(), keyboard);
@@ -184,41 +237,6 @@ public final class PauseMenuScreen extends SurfaceScreen {
         return List.of(new Glass.Hint("↑↓", I18n.get("fullmoon.menu.hint.move")),
             new Glass.Hint("Enter", I18n.get("fullmoon.menu.hint.select")),
             new Glass.Hint("Esc", I18n.get("fullmoon.pause.hint.resume")));
-    }
-
-    /** The menu's name on the left, where the player is on the right, then Esc and ✕. */
-    private void header(Painter painter) {
-        Box header = layout.header();
-        int x = header.x() + Tokens.Space.LOOSE;
-        int bodyY = Typeset.centred(Tokens.Type.BODY, header.y(), header.h());
-        Typeset.draw(painter, Tokens.Type.TITLE, Brand.text("fullmoon.pause.title"), x,
-            Typeset.centred(Tokens.Type.TITLE, header.y(), header.h()), Tokens.Color.INK_PRIMARY);
-
-        int right = closeButton.bounds().x() - Tokens.Space.COZY;
-        right -= Glass.keycapWidth("Esc");
-        Glass.keycap(painter, right, header.y() + (header.h() - Tokens.Size.KEYCAP) / 2, "Esc");
-        right -= Tokens.Space.LOOSE;
-        String where = where();
-        int whereW = Typeset.width(Tokens.Type.BODY, where);
-        Typeset.draw(painter, Tokens.Type.BODY, where, right - whereW, bodyY, Tokens.Color.INK_TERTIARY);
-        painter.dot(right - whereW - DOT_GAP - DOT, header.midY(), DOT,
-            connected() ? Tokens.Color.STATUS_LIVE : Tokens.Color.STATUS_IDLE);
-        Glass.hair(painter, header.x(), header.bottom() - 1, header.w());
-    }
-
-    private static boolean connected() {
-        Minecraft client = Minecraft.getInstance();
-        return client.level != null && client.getCurrentServer() != null;
-    }
-
-    /** The server the player is on, or the single-player world they are in. */
-    private static String where() {
-        Minecraft client = Minecraft.getInstance();
-        ServerData server = client.getCurrentServer();
-        if (server != null) {
-            return I18n.get("fullmoon.settings.server.connected", server.ip);
-        }
-        return client.level == null ? "" : I18n.get("fullmoon.pause.local");
     }
 
     /**

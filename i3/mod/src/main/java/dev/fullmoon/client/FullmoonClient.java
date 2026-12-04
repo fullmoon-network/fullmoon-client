@@ -64,6 +64,8 @@ public final class FullmoonClient implements ClientModInitializer {
 
     private static boolean fixtureShown;
     private static boolean seasonFixtureShown;
+    /** Whether the screen being built is the game's own menu, asked for from the client's menu. */
+    private static boolean vanillaPauseAsked;
 
     @Override
     public void onInitializeClient() {
@@ -109,9 +111,13 @@ public final class FullmoonClient implements ClientModInitializer {
         ScreenEvents.AFTER_INIT.register((client, screen, scaledWidth, scaledHeight) ->
             ScreenKeyboardEvents.afterKeyPress(screen).register((current, key) -> {
                 if (bound(SETTINGS, key)) {
+                    // A surface already showing the hub's pages closes on F9; the HUD editor and
+                    // the in-game menu do not, because settings over them is what the key is for
+                    // and closing the menu would drop the player back into the world instead.
                     if (current instanceof dev.fullmoon.client.ui.SurfaceScreen surfaceScreen
                             && !(current instanceof dev.fullmoon.client.hud.HudEditorScreen)
-                            && !(current instanceof FullmoonTitleScreen)) {
+                            && !(current instanceof FullmoonTitleScreen)
+                            && !(current instanceof PauseMenuScreen)) {
                         surfaceScreen.onClose();
                     } else {
                         client.setScreen(new SettingsScreen(current));
@@ -150,15 +156,25 @@ public final class FullmoonClient implements ClientModInitializer {
             }
         });
 
-        // Esc with nothing else open builds the game's pause screen; the client's own in-game menu
-        // stands in its place, the same swap as the title and by the same rule. A pause the game
-        // made for itself — one that does not show a menu — is left alone, so losing the window's
-        // focus in a single-player world still gives the player the game's own "back to the game".
+        // Esc, F3+Esc on a server, and the pause the game makes for itself when the window loses
+        // focus all end in the same screen, the game's PauseScreen with its menu — in 26.1.2 the
+        // first two come from KeyboardHandler through Minecraft.pauseGame, the third from
+        // Minecraft.pauseIfInactive, half a second after the window stopped being focused. The one
+        // pause that shows no menu at all is F3+Esc in a single-player world, which the game builds
+        // as PauseScreen(false): that one is left alone, because the player asked for a pause and
+        // not for a menu. So the guard is about the menu the game chose to draw, not about who
+        // asked for it.
+        //
+        // The player's own Esc gets the opening cue; a pause the game made because the window lost
+        // focus does not, because the player is not looking at it — the menu is there, silent, when
+        // they come back. And the one PauseScreen the client opens itself, from the 게임 메뉴 row,
+        // is a door into the game's own menu, so the swap stands aside for it once.
         ScreenEvents.AFTER_INIT.register((client, screen, scaledWidth, scaledHeight) -> {
-            if (screen instanceof PauseScreen pause && pause.showsPauseMenu()) {
+            if (screen instanceof PauseScreen pause && pause.showsPauseMenu() && !takeVanillaPause()) {
+                boolean asked = client.isWindowActive();
                 client.execute(() -> {
                     if (client.screen == screen) {
-                        client.setScreen(new PauseMenuScreen());
+                        client.setScreen(new PauseMenuScreen(asked));
                     }
                 });
             }
@@ -198,6 +214,23 @@ public final class FullmoonClient implements ClientModInitializer {
         loader.registerReloadListener(typeset,
             (ResourceManagerReloadListener) manager -> Typeset.invalidate());
         loader.addListenerOrdering(ResourceReloaderKeys.Client.FONTS, typeset);
+    }
+
+    /**
+     * Asks the swap that stands in for Esc to leave the next pause screen alone: the in-game menu's
+     * 게임 메뉴 row opens the game's own menu for the advancement tree, statistics' siblings, the
+     * feedback buttons and the dialogs a server sends, and a swap there would put the player back
+     * on the row they just clicked. One shot, because every later pause is Esc's again.
+     */
+    public static void askForVanillaPause() {
+        vanillaPauseAsked = true;
+    }
+
+    /** Reads and clears the request, so one answer is spent on exactly one screen. */
+    private static boolean takeVanillaPause() {
+        boolean asked = vanillaPauseAsked;
+        vanillaPauseAsked = false;
+        return asked;
     }
 
     private static KeyMapping key(String name, int code) {

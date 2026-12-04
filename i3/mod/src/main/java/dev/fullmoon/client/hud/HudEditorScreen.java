@@ -84,9 +84,13 @@ public final class HudEditorScreen extends Screen {
         enabled.enabled(current != null);
     }
 
+    /**
+     * The pause the menu under this one started: a screen opened from the in-game menu holds the
+     * world still, and the same screen opened from the world itself does not.
+     */
     @Override
     public boolean isPauseScreen() {
-        return false;
+        return parent != null && parent.isPauseScreen();
     }
 
     @Override

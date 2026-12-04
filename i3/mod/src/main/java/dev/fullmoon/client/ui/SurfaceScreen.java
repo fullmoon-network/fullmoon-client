@@ -11,14 +11,39 @@ import com.mojang.blaze3d.platform.InputConstants;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-/** A screen whose pointer, keyboard, text and wheel events all enter through one surface. */
+/**
+ * A screen whose pointer, keyboard, text and wheel events all enter through one surface.
+ *
+ * <p>It is a page laid over another screen, so whether it holds the game still is not its own
+ * decision: it is the decision of the screen it was laid over. The game's {@code isPauseScreen}
+ * is true for any screen that pauses — the pause screen, a dialog, a container — and false for
+ * the ones that do not — the title screen, chat, the death screen. A surface follows what it was
+ * opened from, so a page opened from the in-game menu keeps a single-player world paused, exactly
+ * as the game's own child screens do, while the same page opened from the world itself (a keybind,
+ * no menu behind it) leaves the world running.
+ */
 public abstract class SurfaceScreen extends Screen {
     private static final Logger LOG = LoggerFactory.getLogger("Fullmoon/Screen");
 
     protected final Surface surface = new Surface();
 
-    protected SurfaceScreen(Component title) {
+    /** The screen this one was opened over, or null when the client opened it for itself. */
+    protected final Screen parent;
+
+    protected SurfaceScreen(Screen parent, Component title) {
         super(title);
+        this.parent = parent;
+    }
+
+    /**
+     * The pause state of the page under this one: a surface holds the game still when what it
+     * stands on does, and a surface standing on nothing holds nothing. One rule for every page,
+     * because a page that answered for itself is how a single-player world came back to life
+     * behind the menu.
+     */
+    @Override
+    public boolean isPauseScreen() {
+        return parent != null && parent.isPauseScreen();
     }
 
     /** One line per opening, so a capture can be paired with the screen it shows. */

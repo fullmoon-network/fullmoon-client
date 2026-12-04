@@ -84,9 +84,13 @@ public final class MapScreen extends Screen {
         closeButton = surface.add(new IconButton(IconButton.Glyph.CLOSE, "", this::onClose));
     }
 
+    /**
+     * The pause the menu under this one started: a screen opened from the in-game menu holds the
+     * world still, and the same screen opened from the world itself does not.
+     */
     @Override
     public boolean isPauseScreen() {
-        return false;
+        return parent != null && parent.isPauseScreen();
     }
 
     @Override

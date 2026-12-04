@@ -46,7 +46,6 @@ public final class WarpScreen extends SurfaceScreen {
     /** The destination the server last took the player to, so the screen can say so on return. */
     private static String lastAccepted = "";
 
-    private final Screen parent;
     private final List<BridgeProtocol.Waypoint> routes;
     private final RouteBoard board;
     private final GoButton go;
@@ -60,8 +59,7 @@ public final class WarpScreen extends SurfaceScreen {
     }
 
     private WarpScreen(Screen parent, String selectedId, boolean opening) {
-        super(Component.translatable("fullmoon.warp.title"));
-        this.parent = parent;
+        super(parent, Component.translatable("fullmoon.warp.title"));
         List<BridgeProtocol.Waypoint> live = FullmoonChannel.waypoints();
         this.routes = WarpRoutes.ordered(live.isEmpty() ? ServerMenuSample.waypoints() : live);
         this.board = surface.add(new RouteBoard(routes, selectedIndex(routes, selectedId),
@@ -89,11 +87,6 @@ public final class WarpScreen extends SurfaceScreen {
     public WarpScreen refreshed() {
         BridgeProtocol.Waypoint current = board.current();
         return new WarpScreen(parent, current == null ? "" : current.id(), false);
-    }
-
-    @Override
-    public boolean isPauseScreen() {
-        return false;
     }
 
     @Override

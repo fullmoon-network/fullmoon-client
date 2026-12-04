@@ -41,7 +41,6 @@ public final class ServerMenuScreen extends SurfaceScreen {
     private static final long REQUEST_TIMEOUT_MILLIS = 1_000;
     private static final int RISE = Tokens.Space.COZY;
 
-    private final Screen parent;
     private final MenuProtocol.Open menu;
     private final String parentTitle;
     private final List<ServerMenuEntry> choices;
@@ -67,8 +66,7 @@ public final class ServerMenuScreen extends SurfaceScreen {
 
     private ServerMenuScreen(Screen parent, MenuProtocol.Open menu, String parentTitle, int wantedSlot,
             boolean opening) {
-        super(Component.literal(menu.title()));
-        this.parent = parent;
+        super(parent, Component.literal(menu.title()));
         this.menu = menu;
         this.parentTitle = parentTitle;
         List<ServerMenuEntry> entries = menu.items().stream()
@@ -155,11 +153,6 @@ public final class ServerMenuScreen extends SurfaceScreen {
     public void dismissLocally() {
         closingFromServer = true;
         Minecraft.getInstance().setScreen(null);
-    }
-
-    @Override
-    public boolean isPauseScreen() {
-        return false;
     }
 
     @Override

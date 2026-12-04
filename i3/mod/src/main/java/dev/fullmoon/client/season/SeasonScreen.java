@@ -48,7 +48,6 @@ public final class SeasonScreen extends SurfaceScreen {
     private static final int PERK_H = 22;
     private static final SeasonCopy.Words WORDS = I18n::get;
 
-    private final Screen parent;
     private final boolean sample;
     private final TabRail tabs;
     private final PassButton claimAll;
@@ -71,8 +70,7 @@ public final class SeasonScreen extends SurfaceScreen {
 
     /** {@code sample} is a fixture's screen: nothing it is asked to do goes to a server. */
     SeasonScreen(Screen parent, SeasonProtocol.Open pass, boolean sample) {
-        super(Component.literal(pass.season().name()));
-        this.parent = parent;
+        super(parent, Component.literal(pass.season().name()));
         this.sample = sample;
         this.pass = pass;
         this.notice = pass.notice();
@@ -176,11 +174,6 @@ public final class SeasonScreen extends SurfaceScreen {
         if (layout != null) {
             place();
         }
-    }
-
-    @Override
-    public boolean isPauseScreen() {
-        return false;
     }
 
     @Override

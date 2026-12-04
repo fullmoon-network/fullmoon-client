@@ -23,6 +23,7 @@
     "fullmoon.settings.server.connected": "Connected · %s",
     "fullmoon.settings.server.live": "Connected",
     "fullmoon.settings.server.disconnected": "No server",
+    "fullmoon.settings.server.local": "Singleplayer",
     "fullmoon.settings.source.minecraft": "Minecraft option · saved immediately",
     "fullmoon.settings.footer.keys": "Esc close · Tab move · Enter choose",
     "fullmoon.settings.footer.saved": "Changes save immediately",
@@ -298,6 +299,5 @@
     "fullmoon.pause.map": "Map",
     "fullmoon.pause.quit": "Disconnect",
     "fullmoon.pause.quit.save": "Save and Quit to Title",
-    "fullmoon.pause.local": "Singleplayer",
     "fullmoon.pause.hint.resume": "Resume"
 }

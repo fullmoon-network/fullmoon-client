@@ -23,6 +23,7 @@
     "fullmoon.settings.server.connected": "연결됨 · %s",
     "fullmoon.settings.server.live": "연결됨",
     "fullmoon.settings.server.disconnected": "서버 없음",
+    "fullmoon.settings.server.local": "싱글플레이",
     "fullmoon.settings.source.minecraft": "Minecraft 설정 · 즉시 저장",
     "fullmoon.settings.footer.keys": "Esc 닫기 · Tab 이동 · Enter 선택",
     "fullmoon.settings.footer.saved": "변경 사항 즉시 저장",
@@ -298,6 +299,5 @@
     "fullmoon.pause.map": "지도",
     "fullmoon.pause.quit": "접속 종료",
     "fullmoon.pause.quit.save": "저장 후 타이틀로",
-    "fullmoon.pause.local": "싱글플레이",
     "fullmoon.pause.hint.resume": "계속"
 }
