@@ -45,6 +45,8 @@ public final class ServerMenuScreen extends SurfaceScreen {
     private final MenuProtocol.Open menu;
     private final String parentTitle;
     private final List<ServerMenuEntry> choices;
+    /** What the board draws: the choices, or every cell on a board-layout menu. */
+    private final List<ServerMenuEntry> boardCells;
     private final List<ServerMenuEntry> facts;
     private final ServerMenuEntry back;
     private final ServerMenuEntry closeItem;
@@ -75,9 +77,18 @@ public final class ServerMenuScreen extends SurfaceScreen {
             .toList();
         this.choices = entries.stream().filter(e -> e.kind() == ServerMenuEntry.Kind.CHOICE).toList();
         this.facts = entries.stream().filter(e -> e.kind() == ServerMenuEntry.Kind.FACT).toList();
+        /* A board is the chest's own nine columns, so it draws every cell the chest draws —
+           including the ones with no click of their own, like a slot machine's reels. The
+           count-based surfaces keep facts in the strip, where a list has room for them. */
+        List<ServerMenuEntry> boardCells = menu.layout() == MenuProtocol.Layout.BOARD
+            ? entries.stream()
+                .filter(e -> e.kind() != ServerMenuEntry.Kind.BACK && e.kind() != ServerMenuEntry.Kind.CLOSE)
+                .toList()
+            : choices;
+        this.boardCells = boardCells;
         this.back = entries.stream().filter(e -> e.kind() == ServerMenuEntry.Kind.BACK).findFirst().orElse(null);
         this.closeItem = entries.stream().filter(e -> e.kind() == ServerMenuEntry.Kind.CLOSE).findFirst().orElse(null);
-        this.board = surface.add(new MenuBoard(choices, wantedSlot, new MenuBoard.Listener() {
+        this.board = surface.add(new MenuBoard(boardCells, wantedSlot, new MenuBoard.Listener() {
             @Override
             public void picked(ServerMenuEntry entry) {
                 UiSounds.play(UiSounds.Cue.CONFIRM);
@@ -168,8 +179,8 @@ public final class ServerMenuScreen extends SurfaceScreen {
 
     @Override
     protected void init() {
-        layout = ServerMenuLayout.fit(new Box(0, 0, width, height), choices.size(), !facts.isEmpty(),
-            menu.layout());
+        layout = ServerMenuLayout.fit(new Box(0, 0, width, height), boardCells.size(),
+            showsFacts(), menu.layout());
         board.layout(layout);
         Box header = layout.header();
         int x = header.right() - Tokens.Space.LOOSE - IconButton.SIZE + Tokens.Space.BASE;
@@ -312,8 +323,16 @@ public final class ServerMenuScreen extends SurfaceScreen {
         return null;
     }
 
+    /** Whether the strip has facts to draw: a board already carries them as its own cells. */
+    private boolean showsFacts() {
+        return menu.layout() != MenuProtocol.Layout.BOARD && !facts.isEmpty();
+    }
+
     /** The facts strip along the foot of a list: each fact's name over its first line. */
     private void factsStrip(Painter painter) {
+        if (!showsFacts()) {
+            return;
+        }
         Box strip = layout.facts();
         if (strip.empty()) {
             return;

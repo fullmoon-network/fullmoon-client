@@ -449,9 +449,15 @@ final class MenuBoard extends Widget {
         if (entry == null) {
             return;
         }
-        if (!entry.clickable() || busySlot >= 0) {
+        if (busySlot >= 0) {
             nudge();
             listener.refused(entry);
+            return;
+        }
+        if (!entry.clickable()) {
+            // A board cell the server gave no click — a reel, a readout. Hovering it still
+            // names it, but clicking it is not a mistake, so it gets no error cue.
+            nudge();
             return;
         }
         listener.picked(entry);

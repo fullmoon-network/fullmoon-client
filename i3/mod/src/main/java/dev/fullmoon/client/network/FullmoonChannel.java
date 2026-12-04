@@ -425,7 +425,9 @@ public final class FullmoonChannel {
         if (client.player == null) {
             return;
         }
+        boolean refreshed = false;
         if (client.screen instanceof ServerMenuScreen current && current.menuId().equals(open.id())) {
+            refreshed = true;
             // A redraw the server never sent is a replay or a reorder: the open screen already
             // names a revision, and a click on the older one would be refused for a reason the
             // player cannot see. An equal revision is the server's own no-bump redraw.
@@ -443,10 +445,19 @@ public final class FullmoonChannel {
             client.setScreen(new ServerMenuScreen(client.screen, open));
         }
         lastNativeScreen = client.screen;
-        LOG.info("Opened fullmoon:v1 server menu {} revision {} ({} items, {} layout)",
-            open.id(), open.revision(), open.items().size(), open.layout().wireName());
+        // A refresh is the same screen at a new revision: an animated menu sends one every
+        // other tick, and a line each would be 20 info writes a second on the player's disk.
+        if (refreshed) {
+            LOG.debug("Refreshed fullmoon:v1 server menu {} revision {} ({} items, {} layout)",
+                open.id(), open.revision(), open.items().size(), open.layout().wireName());
+        } else {
+            LOG.info("Opened fullmoon:v1 server menu {} revision {} ({} items, {} layout)",
+                open.id(), open.revision(), open.items().size(), open.layout().wireName());
+        }
         if (MENU_DUMP) {
-            LOG.info("fullmoon:v1 menu snapshot {}", open);
+            // The same switch, at the level the rig reads it: a spin would otherwise write a
+            // full payload to the log every other tick.
+            LOG.debug("fullmoon:v1 menu snapshot {}", open);
         }
     }
 
