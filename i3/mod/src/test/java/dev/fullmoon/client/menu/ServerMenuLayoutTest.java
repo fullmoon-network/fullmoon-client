@@ -54,6 +54,22 @@ final class ServerMenuLayoutTest {
     }
 
     @Test
+    void theWiresBoardLayoutKeepsTheChestColumnsWhateverTheCountIs() {
+        assertEquals(Mode.GRID, ServerMenuLayout.modeFor(6, MenuProtocol.Layout.BOARD),
+            "a slot machine's reels sit in one row, not one per row");
+
+        ServerMenuLayout layout = ServerMenuLayout.fit(DESIGN, 6, true, MenuProtocol.Layout.BOARD);
+        assertEquals(9, layout.columns(), "the board is nine columns");
+        // The reels and the button are four neighbouring cells, so on a nine-column board
+        // they share one row: the spin happens in view instead of past the visible rows.
+        List<Integer> slots = List.of(37, 38, 39, 40);
+        List<GridCursor.Cell> cells = layout.cells(slots);
+        assertEquals(cells.get(0).row(), cells.get(3).row(), "the reels and the button share a row");
+        assertEquals(cells.get(0).column() + 1, cells.get(1).column());
+        assertEquals(cells.get(0).column() + 3, cells.get(3).column());
+    }
+
+    @Test
     void theMockupsPanelAtTheDesignSize() {
         ServerMenuLayout layout = ServerMenuLayout.fit(DESIGN, 6, true, Density.MOCK);
         assertEquals(new Box(64, 30, 512, 300), layout.panel());

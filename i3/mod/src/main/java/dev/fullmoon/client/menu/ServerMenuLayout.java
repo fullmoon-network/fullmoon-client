@@ -68,9 +68,20 @@ public record ServerMenuLayout(
         return choices <= COLUMN_CHOICES_MAX ? Mode.COLUMNS : Mode.GRID;
     }
 
-    /** The wire's {@code layout} wins over the count only where it says something: a list is a list. */
+    /**
+     * The wire's {@code layout} wins over the count where it says something: a list is a list,
+     * and a board is the chest's own nine columns whatever the count is. An absent or unknown
+     * layout keeps the count-based choice, which is what every menu that predates the field
+     * gets.
+     */
     public static Mode modeFor(int choices, MenuProtocol.Layout layout) {
-        return layout == MenuProtocol.Layout.LIST ? Mode.LIST : modeFor(choices);
+        if (layout == MenuProtocol.Layout.LIST) {
+            return Mode.LIST;
+        }
+        if (layout == MenuProtocol.Layout.BOARD) {
+            return Mode.GRID;
+        }
+        return modeFor(choices);
     }
 
     public static ServerMenuLayout fit(Box viewport, int choices, boolean hasFacts) {

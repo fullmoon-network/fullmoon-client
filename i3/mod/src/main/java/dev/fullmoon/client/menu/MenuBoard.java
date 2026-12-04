@@ -449,7 +449,7 @@ final class MenuBoard extends Widget {
         if (entry == null) {
             return;
         }
-        if (!entry.live() || busySlot >= 0) {
+        if (!entry.clickable() || busySlot >= 0) {
             nudge();
             listener.refused(entry);
             return;

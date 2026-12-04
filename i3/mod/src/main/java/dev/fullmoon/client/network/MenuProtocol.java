@@ -88,7 +88,13 @@ public final class MenuProtocol {
      */
     public enum Layout {
         GRID("grid"),
-        LIST("list");
+        LIST("list"),
+        /**
+         * The chest board itself: nine columns, cells where the chest puts them. A menu whose
+         * slot positions are its meaning — a slot machine's reels and its button — asks for
+         * this, because the count-based column/list modes would move cells out of view.
+         */
+        BOARD("board");
 
         private final String wireName;
 

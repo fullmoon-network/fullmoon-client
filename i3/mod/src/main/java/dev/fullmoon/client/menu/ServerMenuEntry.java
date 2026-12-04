@@ -77,6 +77,15 @@ final class ServerMenuEntry {
         return kind == Kind.CHOICE && !blocked();
     }
 
+    /**
+     * Whether a click on it may travel at all. A blocked choice still may: the chest runs
+     * the menu's own handler for these cells and the player reads why it refused, while a
+     * native screen that swallowed the click would answer with a buzz and no reason.
+     */
+    boolean clickable() {
+        return kind == Kind.CHOICE;
+    }
+
     /** The state the slot states by its colour, or null when it states none. */
     MenuProtocol.Tone tone() {
         return item.tone().orElse(null);
