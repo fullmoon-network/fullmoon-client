@@ -6,6 +6,7 @@ import dev.fullmoon.client.map.MapScreen;
 import dev.fullmoon.client.menu.ServerMenuSample;
 import dev.fullmoon.client.menu.ServerMenuScreen;
 import dev.fullmoon.client.network.FullmoonChannel;
+import dev.fullmoon.client.pause.PauseMenuScreen;
 import dev.fullmoon.client.prefs.ClientPrefs;
 import dev.fullmoon.client.season.SeasonSample;
 import dev.fullmoon.client.season.SeasonScreen;
@@ -25,6 +26,7 @@ import net.fabricmc.fabric.api.resource.v1.ResourceLoader;
 import net.fabricmc.fabric.api.resource.v1.reloader.ResourceReloaderKeys;
 
 import net.minecraft.client.KeyMapping;
+import net.minecraft.client.gui.screens.PauseScreen;
 import net.minecraft.client.gui.screens.TitleScreen;
 import net.minecraft.client.input.KeyEvent;
 import net.minecraft.resources.Identifier;
@@ -143,6 +145,20 @@ public final class FullmoonClient implements ClientModInitializer {
                 client.execute(() -> {
                     if (client.screen == screen) {
                         client.setScreen(new FullmoonTitleScreen());
+                    }
+                });
+            }
+        });
+
+        // Esc with nothing else open builds the game's pause screen; the client's own in-game menu
+        // stands in its place, the same swap as the title and by the same rule. A pause the game
+        // made for itself — one that does not show a menu — is left alone, so losing the window's
+        // focus in a single-player world still gives the player the game's own "back to the game".
+        ScreenEvents.AFTER_INIT.register((client, screen, scaledWidth, scaledHeight) -> {
+            if (screen instanceof PauseScreen pause && pause.showsPauseMenu()) {
+                client.execute(() -> {
+                    if (client.screen == screen) {
+                        client.setScreen(new PauseMenuScreen());
                     }
                 });
             }

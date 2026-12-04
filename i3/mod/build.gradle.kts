@@ -109,6 +109,7 @@ fun verifiedCoreClasses() = files(sourceSets.main.get().output.asFileTree.matchi
         "dev/fullmoon/client/map/TerrainSample.class",
         "dev/fullmoon/client/map/WorldNames*",
         "dev/fullmoon/client/map/MapMarkers*",
+        "dev/fullmoon/client/pause/PauseLayout*",
     )
 })
 

@@ -292,5 +292,12 @@
     "fullmoon.hud.editor.hint.drag": "Move",
     "fullmoon.hud.editor.hint.click.key": "Click",
     "fullmoon.hud.editor.hint.click": "Toggle",
-    "fullmoon.hud.editor.hint.done": "Done"
+    "fullmoon.hud.editor.hint.done": "Done",
+    "fullmoon.pause.title": "{brand} Menu",
+    "fullmoon.pause.resume": "Back to Game",
+    "fullmoon.pause.map": "Map",
+    "fullmoon.pause.quit": "Disconnect",
+    "fullmoon.pause.quit.save": "Save and Quit to Title",
+    "fullmoon.pause.local": "Singleplayer",
+    "fullmoon.pause.hint.resume": "Resume"
 }
