@@ -44,8 +44,14 @@ public final class FullmoonChannel {
     private static final boolean MENU_DUMP = Boolean.getBoolean("fullmoon.menuDump");
     /** QA's switch: prints the evidence that a level change did not reset the bridge. */
     private static final boolean LIFECYCLE_PROBE = Boolean.getBoolean("fullmoon.lifecycleProbe");
-    /** The optional surfaces this client actually draws, advertised so the server may send them. */
-    private static final List<String> FEATURES = List.of("season_v1", "season_hud");
+    /**
+     * The optional surfaces this client actually draws, advertised so the server may send them.
+     *
+     * <p>{@code menu_open} is what makes a native menu arrive at all: the server opens no chest for
+     * a player it pushes a menu to, so a client that stays silent here is a client that gets the
+     * chest — and a client that announces it and cannot draw it gets no screen at all.
+     */
+    private static final List<String> FEATURES = List.of("season_v1", "season_hud", "menu_open");
     /** What the server was last told about the season widget; a backend session starts from not shown. */
     private static volatile boolean seasonHudSent;
     /** A play-ready happened; a native screen that reappears with the new level is not its own. */
@@ -105,6 +111,11 @@ public final class FullmoonChannel {
 
     public static BridgeState state() {
         return STATE.get();
+    }
+
+    /** The features the hello announces. The one source, so a test can hold it to the grammar. */
+    static List<String> features() {
+        return FEATURES;
     }
 
     public static Optional<BridgeState.SeasonFeed> season() {
@@ -414,17 +425,26 @@ public final class FullmoonChannel {
         if (client.player == null) {
             return;
         }
-        if (client.screen instanceof ServerMenuScreen current) {
-            client.setScreen(current.menuId().equals(open.id())
-                ? current.refreshed(open) : current.replacedBy(open));
+        if (client.screen instanceof ServerMenuScreen current && current.menuId().equals(open.id())) {
+            // A redraw the server never sent is a replay or a reorder: the open screen already
+            // names a revision, and a click on the older one would be refused for a reason the
+            // player cannot see. An equal revision is the server's own no-bump redraw.
+            if (open.revision() < current.revision()) {
+                LOG.debug("Dropped fullmoon:v1 server menu {} revision {} behind the open {}",
+                    open.id(), open.revision(), current.revision());
+                return;
+            }
+            client.setScreen(current.refreshed(open));
+        } else if (client.screen instanceof ServerMenuScreen current) {
+            client.setScreen(current.replacedBy(open));
         } else if (client.screen instanceof SeasonScreen season) {
             client.setScreen(new ServerMenuScreen(season.parentScreen(), open));
         } else {
             client.setScreen(new ServerMenuScreen(client.screen, open));
         }
         lastNativeScreen = client.screen;
-        LOG.info("Opened fullmoon:v1 server menu {} revision {} ({} items)",
-            open.id(), open.revision(), open.items().size());
+        LOG.info("Opened fullmoon:v1 server menu {} revision {} ({} items, {} layout)",
+            open.id(), open.revision(), open.items().size(), open.layout().wireName());
         if (MENU_DUMP) {
             LOG.info("fullmoon:v1 menu snapshot {}", open);
         }

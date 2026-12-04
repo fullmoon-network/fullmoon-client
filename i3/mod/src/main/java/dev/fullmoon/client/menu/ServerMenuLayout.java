@@ -5,6 +5,7 @@ import java.util.List;
 
 import dev.fullmoon.client.design.Tokens;
 import dev.fullmoon.client.layout.Box;
+import dev.fullmoon.client.network.MenuProtocol;
 
 /**
  * Where a server menu's parts go, from the viewport and what the menu holds.
@@ -17,6 +18,12 @@ import dev.fullmoon.client.layout.Box;
  * of two-line rows with a detail column beside it; up to eighteen are two columns of one-line
  * rows with a detail strip under them; more than that keep the server's own nine-column slot
  * geometry as a grid of cells, with the detail column beside it.
+ *
+ * <p>The server may override all three with {@code layout:"list"}: one slot per row in slot order,
+ * scrolled, however many there are. That is the reading order of a catalogue, an inbox or a
+ * wardrobe, whose slot numbers are bookkeeping rather than geography. A grid menu keeps the
+ * count-based modes above, because a board that ships today must not be re-flowed by a field it
+ * never sent.
  */
 public record ServerMenuLayout(
         Mode mode,
@@ -61,15 +68,29 @@ public record ServerMenuLayout(
         return choices <= COLUMN_CHOICES_MAX ? Mode.COLUMNS : Mode.GRID;
     }
 
+    /** The wire's {@code layout} wins over the count only where it says something: a list is a list. */
+    public static Mode modeFor(int choices, MenuProtocol.Layout layout) {
+        return layout == MenuProtocol.Layout.LIST ? Mode.LIST : modeFor(choices);
+    }
+
     public static ServerMenuLayout fit(Box viewport, int choices, boolean hasFacts) {
-        return fit(viewport, choices, hasFacts, Density.current());
+        return fit(viewport, choices, hasFacts, Density.current(), modeFor(choices));
+    }
+
+    public static ServerMenuLayout fit(
+            Box viewport, int choices, boolean hasFacts, MenuProtocol.Layout layout) {
+        return fit(viewport, choices, hasFacts, Density.current(), modeFor(choices, layout));
     }
 
     public static ServerMenuLayout fit(Box viewport, int choices, boolean hasFacts, Density density) {
+        return fit(viewport, choices, hasFacts, density, modeFor(choices));
+    }
+
+    public static ServerMenuLayout fit(
+            Box viewport, int choices, boolean hasFacts, Density density, Mode mode) {
         if (viewport.w() <= 0 || viewport.h() <= 0) {
             throw new IllegalArgumentException("viewport must have positive dimensions");
         }
-        Mode mode = modeFor(choices);
         int edge = Tokens.Size.EDGE;
         int panelW = Math.min(Tokens.Size.PANEL_W, viewport.w() - edge * 2);
         // Centred alone, as the mockup centres it; the hint bar lives in the margin under it, so

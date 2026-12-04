@@ -33,7 +33,12 @@ import com.mojang.blaze3d.platform.InputConstants;
  * slot and the click the snapshot advertised and draws whatever comes back.
  */
 public final class ServerMenuScreen extends SurfaceScreen {
-    private static final long REQUEST_TIMEOUT_MILLIS = 5_000;
+    /**
+     * How long one action is held. The server answers an accepted action with a fresh snapshot in
+     * the same tick, and that snapshot replaces this screen, so this only ever expires when no
+     * answer is coming at all — and a row that ignores clicks for seconds reads as a broken screen.
+     */
+    private static final long REQUEST_TIMEOUT_MILLIS = 1_000;
     private static final int RISE = Tokens.Space.COZY;
 
     private final Screen parent;
@@ -104,6 +109,11 @@ public final class ServerMenuScreen extends SurfaceScreen {
         return menu.id();
     }
 
+    /** The revision this screen drew: what an action and a dismissal must name. */
+    public long revision() {
+        return menu.revision();
+    }
+
     public String title() {
         return menu.title();
     }
@@ -158,7 +168,8 @@ public final class ServerMenuScreen extends SurfaceScreen {
 
     @Override
     protected void init() {
-        layout = ServerMenuLayout.fit(new Box(0, 0, width, height), choices.size(), !facts.isEmpty());
+        layout = ServerMenuLayout.fit(new Box(0, 0, width, height), choices.size(), !facts.isEmpty(),
+            menu.layout());
         board.layout(layout);
         Box header = layout.header();
         int x = header.right() - Tokens.Space.LOOSE - IconButton.SIZE + Tokens.Space.BASE;

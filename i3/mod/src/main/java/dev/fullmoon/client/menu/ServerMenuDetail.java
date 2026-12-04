@@ -44,7 +44,7 @@ final class ServerMenuDetail {
         Typeset.draw(painter, Tokens.Type.TITLE,
             Typeset.ellipsized(Tokens.Type.TITLE, entry.label(), d.w() - ICON - Tokens.Space.COZY),
             d.x() + ICON + Tokens.Space.COZY, Typeset.centred(Tokens.Type.TITLE, y, ICON),
-            Rgb.alpha(Tokens.Color.INK_PRIMARY, dim));
+            Rgb.alpha(entry.ink(), dim));
         y += ICON + Tokens.Space.LOOSE;
 
         List<MenuLore.Fact> figures = entry.figures();
@@ -200,7 +200,7 @@ final class ServerMenuDetail {
         Typeset.draw(painter, Tokens.Type.TITLE,
             Typeset.ellipsized(Tokens.Type.TITLE, entry.label(), leftW - ICON - Tokens.Space.COZY),
             left + ICON + Tokens.Space.COZY, Typeset.centred(Tokens.Type.TITLE, y, ICON),
-            Rgb.alpha(Tokens.Color.INK_PRIMARY, dim));
+            Rgb.alpha(entry.ink(), dim));
         y += ICON + Tokens.Space.SNUG;
         List<MenuLore.Fact> figures = entry.figures();
         String held = entry.count();

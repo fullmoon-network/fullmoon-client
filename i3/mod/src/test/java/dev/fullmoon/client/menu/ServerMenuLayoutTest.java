@@ -3,12 +3,14 @@ package dev.fullmoon.client.menu;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.util.Collections;
 import java.util.List;
 
 import dev.fullmoon.client.design.Tokens;
 import dev.fullmoon.client.layout.Box;
 import dev.fullmoon.client.menu.ServerMenuLayout.Density;
 import dev.fullmoon.client.menu.ServerMenuLayout.Mode;
+import dev.fullmoon.client.network.MenuProtocol;
 
 import org.junit.jupiter.api.Test;
 
@@ -28,6 +30,27 @@ final class ServerMenuLayoutTest {
         assertEquals(Mode.COLUMNS, ServerMenuLayout.modeFor(14));
         assertEquals(Mode.COLUMNS, ServerMenuLayout.modeFor(18));
         assertEquals(Mode.GRID, ServerMenuLayout.modeFor(19));
+    }
+
+    @Test
+    void theWiresListLayoutIsOneSlotPerRowHoweverManyThereAre() {
+        assertEquals(Mode.LIST, ServerMenuLayout.modeFor(30, MenuProtocol.Layout.LIST));
+        assertEquals(Mode.GRID, ServerMenuLayout.modeFor(30, MenuProtocol.Layout.GRID),
+            "a grid stays the client's own presentation of the board");
+
+        ServerMenuLayout layout = ServerMenuLayout.fit(DESIGN, 30, true, MenuProtocol.Layout.LIST);
+        assertEquals(Mode.LIST, layout.mode());
+        assertEquals(1, layout.columns());
+        List<Integer> slots = List.of(10, 19, 28, 37);
+        List<GridCursor.Cell> cells = layout.cells(slots);
+        assertEquals(new GridCursor.Cell(0, 0), cells.get(0), "slot order, one per row");
+        assertEquals(new GridCursor.Cell(0, 3), cells.get(3));
+        Box row = layout.item(cells.get(1));
+        assertEquals(layout.list().x(), row.x());
+        assertEquals(layout.list().w(), row.w(), "a row spans the list");
+        assertEquals(layout.list().y() + layout.listInset() + layout.pitch(), row.y());
+        assertTrue(layout.maxScroll(layout.cells(Collections.nCopies(54, 1))) > 0,
+            "a full chest scrolls rather than clipping");
     }
 
     @Test

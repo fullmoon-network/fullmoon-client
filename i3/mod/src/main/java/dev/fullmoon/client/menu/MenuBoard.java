@@ -43,6 +43,8 @@ final class MenuBoard extends Widget {
     private static final float DIMMED = 0.42f;
     private static final float MOON = 5.0f;
     private static final int RAIL_W = Tokens.Space.TIGHT;
+    /** The mark in front of a slot the server calls current: the moon's own four-point spark. */
+    private static final float SPARKLE = 4.0f;
 
     private final List<ServerMenuEntry> choices;
     private final Listener listener;
@@ -174,13 +176,14 @@ final class MenuBoard extends Widget {
         ServerMenuEntry entry = choices.get(i);
         boolean atCursor = i == cursor.at();
         hoverLift(painter, i, b, atCursor);
-        float dim = entry.blocked() ? DIMMED : 1.0f;
+        float dim = entry.dimmed() ? DIMMED : 1.0f;
         int shift = atCursor ? Math.round(nudgeOffset()) : 0;
         int x = b.x() + PAD + shift;
         int iconY = b.midY() - ICON / 2;
         drawIcon(painter, entry, x, iconY, ICON, dim);
         int textX = x + ICON + GAP;
         int right = valueColumn(painter, entry, b, state, atCursor);
+        textX += sparkle(painter, entry, textX, b.midY());
         int room = Math.max(0, right - GAP - textX);
         int block = Tokens.Type.ROW.leading() + Tokens.Type.BODY.leading();
         String description = entry.description();
@@ -188,7 +191,7 @@ final class MenuBoard extends Widget {
             ? Typeset.centred(Tokens.Type.ROW, b.y(), b.h())
             : b.y() + (b.h() - block) / 2;
         Typeset.draw(painter, Tokens.Type.ROW, Typeset.ellipsized(Tokens.Type.ROW, entry.label(), room),
-            textX, top, Rgb.alpha(Tokens.Color.INK_PRIMARY, dim));
+            textX, top, Rgb.alpha(entry.ink(), dim));
         if (!description.isEmpty()) {
             Typeset.draw(painter, Tokens.Type.BODY, Typeset.ellipsized(Tokens.Type.BODY, description, room),
                 textX, top + Tokens.Type.ROW.leading(), Rgb.alpha(Tokens.Color.INK_SECONDARY, dim));
@@ -199,15 +202,16 @@ final class MenuBoard extends Widget {
         ServerMenuEntry entry = choices.get(i);
         boolean atCursor = i == cursor.at();
         hoverLift(painter, i, b, atCursor);
-        float dim = entry.blocked() ? DIMMED : 1.0f;
+        float dim = entry.dimmed() ? DIMMED : 1.0f;
         int shift = atCursor ? Math.round(nudgeOffset()) : 0;
         int x = b.x() + PAD + shift;
         drawIcon(painter, entry, x, b.midY() - ICON / 2, ICON, dim);
         int textX = x + ICON + GAP;
         int right = valueColumn(painter, entry, b, state, atCursor);
+        textX += sparkle(painter, entry, textX, b.midY());
         int room = Math.max(0, right - GAP - textX);
         Typeset.draw(painter, Tokens.Type.ROW, Typeset.ellipsized(Tokens.Type.ROW, entry.label(), room),
-            textX, Typeset.centred(Tokens.Type.ROW, b.y(), b.h()), Rgb.alpha(Tokens.Color.INK_PRIMARY, dim));
+            textX, Typeset.centred(Tokens.Type.ROW, b.y(), b.h()), Rgb.alpha(entry.ink(), dim));
     }
 
     private void cell(Painter painter, int i, Box b, State state) {
@@ -218,7 +222,12 @@ final class MenuBoard extends Widget {
         } else if (!atCursor) {
             painter.fill(b.x(), b.y(), b.w(), b.h(), Tokens.Color.SURFACE_SUNKEN);
         }
-        float dim = entry.blocked() ? DIMMED : 1.0f;
+        if (entry.current() && !atCursor) {
+            // A cell has no room for a name, so the stage the player is on is said in the edge.
+            painter.border(b.x(), b.y(), b.w(), b.h(), Tokens.Radius.NONE, Tokens.Stroke.HAIR,
+                Tokens.Color.ACCENT);
+        }
+        float dim = entry.dimmed() ? DIMMED : 1.0f;
         int shift = atCursor ? Math.round(nudgeOffset()) : 0;
         drawIcon(painter, entry, b.x() + (b.w() - ICON) / 2 + shift, b.y() + (b.h() - ICON) / 2, ICON, dim);
         if (entry.slot() == busySlot) {
@@ -227,6 +236,15 @@ final class MenuBoard extends Widget {
             Typeset.tabularRight(painter, Tokens.Type.MICRO, Integer.toString(entry.item().count()),
                 b.right() - 1, b.bottom() - Tokens.Type.MICRO.leading() + 1, Tokens.Color.INK_PRIMARY);
         }
+    }
+
+    /** The spark in front of a current slot's name; returns the room it took out of the row. */
+    private int sparkle(Painter painter, ServerMenuEntry entry, int x, float cy) {
+        if (!entry.current()) {
+            return 0;
+        }
+        painter.diamond(x + SPARKLE / 2.0f, cy, SPARKLE / 2.0f, 0.0f, Tokens.Color.ACCENT);
+        return Math.round(SPARKLE) + Tokens.Space.SNUG;
     }
 
     /** The hover lift: five percent of white on the row the pointer is on, over the wash if it is the cursor's. */

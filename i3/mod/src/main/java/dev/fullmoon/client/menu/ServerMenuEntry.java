@@ -3,6 +3,7 @@ package dev.fullmoon.client.menu;
 import java.util.ArrayList;
 import java.util.List;
 
+import dev.fullmoon.client.design.Tokens;
 import dev.fullmoon.client.network.MenuProtocol;
 import dev.fullmoon.client.render.Painter;
 
@@ -74,6 +75,40 @@ final class ServerMenuEntry {
     /** Whether it can be picked: a choice the server is not refusing. */
     boolean live() {
         return kind == Kind.CHOICE && !blocked();
+    }
+
+    /** The state the slot states by its colour, or null when it states none. */
+    MenuProtocol.Tone tone() {
+        return item.tone().orElse(null);
+    }
+
+    /** The one the player is on: the moon accent and a sparkle, wherever it is drawn. */
+    boolean current() {
+        return tone() == MenuProtocol.Tone.CURRENT;
+    }
+
+    /** Not yet open: dim, but still the server's to refuse or accept. */
+    boolean locked() {
+        return tone() == MenuProtocol.Tone.LOCKED;
+    }
+
+    /** Whether the icon is read through a wash: a locked stage, or a click the server refuses. */
+    boolean dimmed() {
+        return blocked() || locked();
+    }
+
+    /**
+     * The ink its name takes from the slot's own state: the moon accent on the current one, bone
+     * on an open or unstated one, the dim grey of a locked one. Colour only — a click is still
+     * the server's answer.
+     */
+    int ink() {
+        return switch (tone()) {
+            case CURRENT -> Tokens.Color.ACCENT;
+            case LOCKED -> Tokens.Color.INK_TERTIARY;
+            case OPEN -> Tokens.Color.INK_PRIMARY;
+            case null -> Tokens.Color.INK_PRIMARY;
+        };
     }
 
     /** The first line of prose: what the row says under its name. */

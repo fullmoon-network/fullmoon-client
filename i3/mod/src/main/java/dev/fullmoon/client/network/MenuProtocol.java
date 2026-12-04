@@ -40,11 +40,13 @@ public final class MenuProtocol {
             long revision,
             String title,
             int rows,
-            List<Item> items) implements BridgeProtocol.Message {
+            List<Item> items,
+            Layout layout) implements BridgeProtocol.Message {
         public Open {
             Objects.requireNonNull(id, "id");
             Objects.requireNonNull(title, "title");
             items = List.copyOf(Objects.requireNonNull(items, "items"));
+            Objects.requireNonNull(layout, "layout");
         }
     }
 
@@ -62,7 +64,8 @@ public final class MenuProtocol {
             List<String> details,
             List<Click> actions,
             String icon,
-            OptionalDouble chance) {
+            OptionalDouble chance,
+            Optional<Tone> tone) {
         public Item {
             Objects.requireNonNull(label, "label");
             Objects.requireNonNull(material, "material");
@@ -70,6 +73,69 @@ public final class MenuProtocol {
             actions = List.copyOf(Objects.requireNonNull(actions, "actions"));
             Objects.requireNonNull(icon, "icon");
             Objects.requireNonNull(chance, "chance");
+            Objects.requireNonNull(tone, "tone");
+        }
+    }
+
+    /**
+     * How the server wants its slots arranged. Absent from the payload means {@link #GRID}: the
+     * board the menu was built as, which this client draws with the presentation it gives a board
+     * of that size.
+     *
+     * <p>{@link #LIST} means exactly one thing: draw the slots in slot order, one per row,
+     * scrolled. The slot index does not change, so a click still names the chest slot the server
+     * advertises; only the position on screen differs.
+     */
+    public enum Layout {
+        GRID("grid"),
+        LIST("list");
+
+        private final String wireName;
+
+        Layout(String wireName) {
+            this.wireName = wireName;
+        }
+
+        public String wireName() {
+            return wireName;
+        }
+
+        private static Optional<Layout> fromWire(String value) {
+            for (Layout layout : values()) {
+                if (layout.wireName.equals(value)) {
+                    return Optional.of(layout);
+                }
+            }
+            return Optional.empty();
+        }
+    }
+
+    /**
+     * The state a slot states by the colour the server painted it: the stage the player is on,
+     * one they can open now, or one still locked. A cell that states no state carries none.
+     */
+    public enum Tone {
+        CURRENT("current"),
+        OPEN("open"),
+        LOCKED("locked");
+
+        private final String wireName;
+
+        Tone(String wireName) {
+            this.wireName = wireName;
+        }
+
+        public String wireName() {
+            return wireName;
+        }
+
+        private static Optional<Tone> fromWire(String value) {
+            for (Tone tone : values()) {
+                if (tone.wireName.equals(value)) {
+                    return Optional.of(tone);
+                }
+            }
+            return Optional.empty();
         }
     }
 
@@ -153,7 +219,16 @@ public final class MenuProtocol {
         if (rows == null || rows < 1 || rows > 6) {
             return failure("menu_open rows must be between 1 and 6");
         }
-        return decodeItems(json, rows).toResult(proto, id, revision, title, rows);
+        return decodeItems(json, rows).toResult(proto, id, revision, title, rows, layout(json));
+    }
+
+    /**
+     * The optional {@code layout}. Absent is the grid, and so is a name this client does not know:
+     * a board the client cannot arrange still maps every slot to where the server put it, which is
+     * worth more to the player than refusing the whole snapshot over a word.
+     */
+    private static Layout layout(JsonObject json) {
+        return Layout.fromWire(string(json, "layout")).orElse(Layout.GRID);
     }
 
     static BridgeProtocol.DecodeResult decodeClose(JsonObject json) {
@@ -243,8 +318,11 @@ public final class MenuProtocol {
             }
             chance = OptionalDouble.of(value);
         }
+        // A tone this client cannot name is read as no tone at all: losing a colour must never
+        // cost the player the screen that carries it.
+        Optional<Tone> tone = Tone.fromWire(string(json, "tone"));
         return ItemEntry.success(new Item(
-            slot, label, material, count, details.values(), actions.values(), icon, chance));
+            slot, label, material, count, details.values(), actions.values(), icon, chance, tone));
     }
 
     private static TextList decodeTextList(JsonObject json, int index) {
@@ -389,9 +467,10 @@ public final class MenuProtocol {
         }
 
         private BridgeProtocol.DecodeResult toResult(
-                int proto, String id, long revision, String title, int rows) {
+                int proto, String id, long revision, String title, int rows, Layout layout) {
             return error.isEmpty()
-                ? BridgeProtocol.DecodeResult.success(new Open(proto, id, revision, title, rows, items))
+                ? BridgeProtocol.DecodeResult.success(
+                    new Open(proto, id, revision, title, rows, items, layout))
                 : BridgeProtocol.DecodeResult.failure(error);
         }
     }

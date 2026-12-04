@@ -19,7 +19,7 @@ inventory effects, and every other gameplay rule remain server-side.
 
 ```text
 C -> S  {"type":"hello","proto":1,"client":"fullmoon","version":"3.3.0-beta.1",
-         "features":["season_v1","season_hud"],
+         "features":["season_v1","season_hud","menu_open"],
          "packs":[{"id":"fullmoon-gui","sha1":"175de05a740e46b47a2db6533c3d217c1c14cb19"}]}
 S -> C  {"type":"welcome","proto":1,"waypoints":[...]}
 ```
@@ -31,9 +31,12 @@ the first entry for a duplicate id wins. A missing or malformed field is not an 
 server: the player simply has no advertised capability. The client reports only capabilities it
 implements and only a resource pack that is actually selected, hashed from the file on disk.
 
-The beta server uses `season_v1` for the native season screen and `season_hud` for the season HUD
-widget. It compares a reported pack SHA-1 with its current GUI pack and treats an exact match as
-"bundled"; a pack reported while it is not selected would be a false claim and must not be sent.
+The beta server uses `season_v1` for the native season screen, `season_hud` for the season HUD
+widget, and `menu_open` for a native server menu. The last one is not optional: the server opens no
+chest for a player it pushes a menu to, so a client that does not announce it is served the chest,
+and a client that announces it without drawing it is served no screen at all. It compares a
+reported pack SHA-1 with its current GUI pack and treats an exact match as "bundled"; a pack
+reported while it is not selected would be a false claim and must not be sent.
 
 The client waits five seconds for `welcome`, then disables bridge-only presentation for that login
 session. The server never opens a native surface for a player that has only registered the channel
@@ -109,6 +112,19 @@ screen.
 }
 ```
 
+`layout` is optional and defaults to `"grid"`. `"list"` means one slot per row in slot order,
+scrolled: the slot index does not change, so a click still names the chest slot the snapshot
+advertised. `"grid"` — or a name this client does not know — is drawn as a native board, and the
+client keeps its own presentation of a board (rows up to eight choices, two columns up to eighteen,
+the chest's nine columns above that), which is the look every menu had before the field existed. A
+name it cannot arrange still maps every slot to where the server put it, so it is read as `"grid"`
+rather than refused.
+
+`tone` is optional on an item: `"current"` (the stage the player is on), `"open"` (reachable now),
+or `"locked"` (not yet). The client draws the current one in the moon accent with a sparkle, an open
+one in its ordinary ink, and a locked one dimmed. It is colour and a mark, never a click gate: an
+unknown tone is drawn as no tone, and an advertised click is still sent.
+
 `icon` is optional. It names a bespoke client-side mark (the casino lobby ships
 `fullmoon.casino.{coinflip,dice,roulette,slots,moonfall,jackpot}`); an item without one — or a
 client that does not know the name — renders the `material` item instead. Presentation only:
@@ -137,6 +153,11 @@ Rules:
    result.
 6. `rows` is `1..6`, slots are within `rows * 9`, and duplicate slots are invalid.
 7. Supported clicks in protocol 1 are `left` and `shift_left`.
+8. A `menu_open` with the id already on screen refreshes it in place and keeps the cursor. A
+   revision older than the one the screen drew is dropped; an equal revision is a redraw.
+9. The client holds one action in flight at a time and clears it on the next snapshot for that id.
+   It sends exactly one `menu_close`, naming the revision it drew, when the player dismisses the
+   screen — and none at all for a screen it lost to a death, a dimension change, or a disconnect.
 
 Casino, shops, selling, enhancement, potential, guild, mail, titles, raid selection, kit selection,
 tutorial prompts, crafting, and lift selection use this native path. A synchronized player-to-player
