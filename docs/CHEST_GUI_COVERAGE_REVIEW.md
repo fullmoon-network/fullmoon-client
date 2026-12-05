@@ -6,6 +6,22 @@ Server side read only at `/home/person/wt/deploy-1118`. Client side
 
 This review is adversarial by construction: it looks for what the slice got wrong.
 
+## What happened to these findings
+
+This page is the review as delivered; the fixes are tracked here so a later reader is not
+left wondering whether a finding is still open.
+
+| Finding | Fixed in | How |
+| --- | --- | --- |
+| D1 the trade renders as a list, not the board | server `643c46b4` | the trade names `layout:"board"`; `TradeNativeTest` asserts both the snapshot and the payload |
+| D2 columns still drops the facts band | client `864e0eb` | the band sits above the detail strip; `columnsKeepTheirFactsAboveTheStrip` pins it, and the old columns test now records the row the band costs |
+| D3 four cited tests do not exist | client `864e0eb` | the table names the tests the suite runs, and says the earlier names were wrong |
+| D4 the casino capture sold as proof of F1 | client `864e0eb` | the page states what the pictures prove and what they do not |
+| D5 the "only place a chest is shown" claim | client `864e0eb` | corrected, with the three deliberate fallbacks named |
+| D6 `ServerMenuRevisionTest` cannot fail on its own | open | the rule is pinned; the channel's use of it is compile-checked only |
+| D7 evidence provenance | partly | the two log lines are labelled by run; the title capture's later timestamp is disclosed in the coverage page |
+| D8-D10 low | partly | the trade now decodes `board` in a test; slot-blind `CLOSE` and line-number drift are open |
+
 ## Verdict
 
 The matrix half holds: the server does route all 27 enumerated screens through
