@@ -20,7 +20,7 @@ left wondering whether a finding is still open.
 | D5 the "only place a chest is shown" claim | client `864e0eb` | corrected, with the three deliberate fallbacks named |
 | D6 `ServerMenuRevisionTest` cannot fail on its own | open | the rule is pinned; the channel's use of it is compile-checked only |
 | D7 evidence provenance | partly | the two log lines are labelled by run; the title capture's later timestamp is disclosed in the coverage page |
-| D8-D10 low | partly | the trade now decodes `board` in a test; slot-blind `CLOSE` and line-number drift are open |
+| D8-D10 low | partly | D8 closed: `MenuProtocolTest` now decodes `layout:"board"` (`81eb5b7`). Slot-blind `CLOSE` and line-number drift are open |
 
 ## Verdict
 
