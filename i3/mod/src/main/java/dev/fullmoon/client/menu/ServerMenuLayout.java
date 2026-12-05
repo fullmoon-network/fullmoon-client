@@ -19,6 +19,12 @@ import dev.fullmoon.client.network.MenuProtocol;
  * rows with a detail strip under them; more than that keep the server's own nine-column slot
  * geometry as a grid of cells, with the detail column beside it.
  *
+ * <p>The facts — the cells of the menu the server draws in its frame, which carry no click — are
+ * the panel's last band in both the list and the grid. A grid cell is an icon with no room for a
+ * line of text, so without that band a shop's daily limit or a mail box's claim count would be
+ * drawn by the chest and by no part of the native screen. The columns mode keeps its own foot:
+ * its detail strip already carries the focused choice's figures and the clock.
+ *
  * <p>The server may override all three with {@code layout:"list"}: one slot per row in slot order,
  * scrolled, however many there are. That is the reading order of a catalogue, an inbox or a
  * wardrobe, whose slot numbers are bookkeeping rather than geography. A grid menu keeps the
@@ -118,6 +124,8 @@ public record ServerMenuLayout(
         int columns;
         switch (mode) {
             case COLUMNS -> {
+                // The detail strip is this mode's foot, and it already carries the clock and the
+                // focused choice's figures; a second band would cost the list a row it needs.
                 int stripTop = panel.bottom() - STRIP_H;
                 list = Box.between(panel.x(), header.bottom(), panel.right(), stripTop);
                 detail = Box.between(panel.x(), stripTop, panel.right(), panel.bottom());
@@ -125,11 +133,15 @@ public record ServerMenuLayout(
                 columns = 2;
             }
             case GRID -> {
+                // A cell here is a 20 px icon with no room for a line of text, so the cells with
+                // nothing to click have nowhere to go on the grid: they are the panel's foot.
+                int factsH = factsHeight(panel.bottom() - header.bottom(), hasFacts, density);
+                int floor = panel.bottom() - factsH;
                 int listW = panel.w() - Tokens.Size.DETAIL - DETAIL_GAP * 2;
-                list = Box.between(panel.x(), header.bottom(), panel.x() + listW, panel.bottom());
+                list = Box.between(panel.x(), header.bottom(), panel.x() + listW, floor);
                 detail = Box.between(list.right() + DETAIL_GAP, header.bottom() + Tokens.Space.COZY,
-                    panel.right() - DETAIL_GAP, panel.bottom() - DETAIL_GAP);
-                facts = Box.EMPTY;
+                    panel.right() - DETAIL_GAP, floor - DETAIL_GAP);
+                facts = factsBox(panel, factsH);
                 columns = 9;
             }
             default -> {
@@ -138,13 +150,32 @@ public record ServerMenuLayout(
                 list = Box.between(panel.x(), header.bottom(), panel.x() + listW, panel.bottom() - factsH);
                 detail = Box.between(list.right() + DETAIL_GAP, header.bottom() + Tokens.Space.COZY,
                     panel.right() - DETAIL_GAP, panel.bottom() - factsH);
-                facts = hasFacts
-                    ? Box.between(panel.x(), panel.bottom() - factsH, panel.right(), panel.bottom())
-                    : Box.EMPTY;
+                facts = factsBox(panel, factsH);
                 columns = 1;
             }
         }
         return new ServerMenuLayout(mode, density, panel, header, list, detail, facts, hintY, columns);
+    }
+
+    /**
+     * How tall the foot of the panel is for the facts on the grid.
+     *
+     * <p>A list has always drawn the strip there, and a grid now does too, because a grid cell is
+     * an icon with no room for a line of text: the cells with nothing to click have nowhere else
+     * to go. A viewport too short to leave the list a single row drops the strip rather than
+     * squeezing the list out of the panel.
+     */
+    private static int factsHeight(int available, boolean hasFacts, Density density) {
+        if (!hasFacts || density.facts() <= 0 || available - density.facts() <= 0) {
+            return 0;
+        }
+        return density.facts();
+    }
+
+    private static Box factsBox(Box panel, int factsH) {
+        return factsH == 0
+            ? Box.EMPTY
+            : Box.between(panel.x(), panel.bottom() - factsH, panel.right(), panel.bottom());
     }
 
     /** The x of the hairline between the list and the detail column, or -1 in the columns mode. */
