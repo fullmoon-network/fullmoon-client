@@ -6,6 +6,7 @@ import java.util.Optional;
 import java.util.concurrent.atomic.AtomicReference;
 
 import dev.fullmoon.client.FullmoonClient;
+import dev.fullmoon.client.menu.ServerMenuRevision;
 import dev.fullmoon.client.menu.ServerMenuScreen;
 import dev.fullmoon.client.season.SeasonScreen;
 import dev.fullmoon.client.warp.WarpScreen;
@@ -426,19 +427,19 @@ public final class FullmoonChannel {
             return;
         }
         boolean refreshed = false;
-        if (client.screen instanceof ServerMenuScreen current && current.menuId().equals(open.id())) {
-            refreshed = true;
+        if (client.screen instanceof ServerMenuScreen current) {
+            ServerMenuRevision.Decision decision =
+                ServerMenuRevision.decide(open, current.menuId(), current.revision());
             // A redraw the server never sent is a replay or a reorder: the open screen already
             // names a revision, and a click on the older one would be refused for a reason the
             // player cannot see. An equal revision is the server's own no-bump redraw.
-            if (open.revision() < current.revision()) {
+            if (decision == ServerMenuRevision.Decision.STALE) {
                 LOG.debug("Dropped fullmoon:v1 server menu {} revision {} behind the open {}",
                     open.id(), open.revision(), current.revision());
                 return;
             }
-            client.setScreen(current.refreshed(open));
-        } else if (client.screen instanceof ServerMenuScreen current) {
-            client.setScreen(current.replacedBy(open));
+            refreshed = decision == ServerMenuRevision.Decision.REFRESH;
+            client.setScreen(refreshed ? current.refreshed(open) : current.replacedBy(open));
         } else if (client.screen instanceof SeasonScreen season) {
             client.setScreen(new ServerMenuScreen(season.parentScreen(), open));
         } else {

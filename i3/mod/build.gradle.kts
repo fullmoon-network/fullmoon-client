@@ -110,6 +110,11 @@ fun verifiedCoreClasses() = files(sourceSets.main.get().output.asFileTree.matchi
         "dev/fullmoon/client/map/WorldNames*",
         "dev/fullmoon/client/map/MapMarkers*",
         "dev/fullmoon/client/pause/PauseLayout*",
+        // The two places a server menu can be lost: the layout that decides where its cells go
+        // (including the frame cells that carry no click) and the revision rule that decides
+        // whether a snapshot reaches the screen at all.
+        "dev/fullmoon/client/menu/ServerMenuLayout*",
+        "dev/fullmoon/client/menu/ServerMenuRevision*",
     )
 })
 

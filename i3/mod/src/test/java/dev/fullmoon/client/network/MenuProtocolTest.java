@@ -145,6 +145,41 @@ final class MenuProtocolTest {
         assertThrows(IllegalArgumentException.class, () -> MenuProtocol.close("casino", -1));
     }
 
+    @Test
+    void everyCellOfAFullSixRowBoardIsRead() {
+        // The trade window's shape: fifty-four cells, no layout key, and cells that carry a click
+        // beside cells that only state something. Nothing may be dropped on the way in.
+        StringBuilder items = new StringBuilder();
+        for (int slot = 0; slot < 54; slot++) {
+            if (slot > 0) {
+                items.append(',');
+            }
+            items.append(row(String.valueOf(slot), "1", "[\"칸 " + slot + "\"]",
+                slot % 9 == 0 ? "[]" : LEFT, ""));
+        }
+        MenuProtocol.Open open = assertInstanceOf(MenuProtocol.Open.class,
+            decode("{\"type\":\"menu_open\",\"proto\":1,\"id\":\"trade\",\"revision\":7,"
+                + "\"title\":\"거래\",\"rows\":6,\"items\":[" + items + "]}").message().orElseThrow());
+
+        assertEquals(54, open.items().size());
+        assertEquals(6, open.rows());
+        assertEquals(Layout.GRID, open.layout(), "the trade's frame carries no layout key");
+        for (int slot = 0; slot < 54; slot++) {
+            MenuProtocol.Item item = open.items().get(slot);
+            assertEquals(slot, item.slot(), "the cell keeps the chest slot it names");
+            assertEquals(slot % 9 == 0 ? List.of() : List.of(MenuProtocol.Click.LEFT), item.actions(),
+                "a frame column states, the rest are clickable");
+        }
+    }
+
+    @Test
+    void aCellsBlockedLineArrivesUnchanged() {
+        // The client does not filter what the server wrote: the ✖ line is how the screen knows the
+        // cell is refused, and how the player reads why.
+        MenuProtocol.Open open = menu("", row("19", "1", "[\"✖ 잔액이 부족해요\"]", "[]", ""));
+        assertEquals(List.of("✖ 잔액이 부족해요"), open.items().get(0).details());
+    }
+
     // ── fixtures ──────────────────────────────────────────────────
 
     private static String menuJson(String extra, String item) {

@@ -1,8 +1,11 @@
 package dev.fullmoon.client.menu;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 
@@ -131,6 +134,106 @@ final class ServerMenuLayoutTest {
         assertTrue(a.x() >= layout.list().x());
         assertTrue(layout.gridLeft() + 9 * layout.pitch() - Tokens.Size.CELL_GAP <= layout.list().right());
         assertTrue(layout.detail().x() > layout.list().right());
+    }
+
+    @Test
+    void aGridWithNothingToReadKeepsTheGeometryItAlwaysHad() {
+        ServerMenuLayout layout = ServerMenuLayout.fit(DESIGN, 20, false, Density.SHIPPED);
+        assertTrue(layout.facts().empty(), "no facts, no band: the grid reaches the panel's foot");
+        assertEquals(layout.panel().bottom(), layout.list().bottom());
+        assertEquals(layout.panel().bottom() - Tokens.Space.LOOSE, layout.detail().bottom());
+    }
+
+    @Test
+    void aGridWithReadOnlyCellsDrawsThemAlongTheFoot() {
+        // The shop: a catalogue past eighteen entries, plus the daily limit the chest draws in a
+        // frame slot. That cell has no click, so the nine columns cannot hold it — the foot does.
+        ServerMenuLayout withFacts = ServerMenuLayout.fit(DESIGN, 20, true, Density.SHIPPED);
+        assertFalse(withFacts.facts().empty(), "the read-only cell is drawn somewhere");
+        assertEquals(Tokens.Size.FACTS, withFacts.facts().h());
+        assertEquals(withFacts.panel().bottom(), withFacts.facts().bottom(), "the panel's last band");
+        assertEquals(withFacts.facts().x(), withFacts.panel().x());
+        assertEquals(withFacts.facts().w(), withFacts.panel().w());
+        assertEquals(withFacts.facts().y(), withFacts.list().bottom(), "the grid stops above it");
+        assertTrue(withFacts.detail().bottom() < withFacts.facts().y(), "the detail column too");
+
+        ServerMenuLayout without = ServerMenuLayout.fit(DESIGN, 20, false, Density.SHIPPED);
+        assertEquals(Tokens.Size.FACTS, without.list().h() - withFacts.list().h(),
+            "the band is the only thing that moved");
+    }
+
+    @Test
+    void fiftyFourCellsStayOnTheBoardAboveTheFacts() {
+        // A full six-row chest: the widest shape any menu can send (the trade window is one).
+        ServerMenuLayout layout = ServerMenuLayout.fit(DESIGN, 54, true, Density.SHIPPED);
+        assertEquals(Mode.GRID, layout.mode());
+        List<Integer> slots = new ArrayList<>();
+        for (int slot = 0; slot < 54; slot++) {
+            slots.add(slot);
+        }
+        List<GridCursor.Cell> cells = layout.cells(slots);
+        assertEquals(54, cells.size());
+        assertEquals(new GridCursor.Cell(8, 0), cells.get(8), "nine columns, first row");
+        assertEquals(new GridCursor.Cell(8, 5), cells.get(53), "and the sixth is the last row");
+        for (GridCursor.Cell cell : cells) {
+            Box box = layout.item(cell);
+            assertTrue(box.x() >= layout.list().x(), "no cell left of the grid: " + cell);
+            assertTrue(box.right() <= layout.list().right(), "no cell past it: " + cell);
+        }
+        Box last = layout.item(cells.get(53));
+        assertTrue(last.bottom() < layout.facts().y(), "the sixth row clears the band");
+        assertTrue(layout.maxScroll(cells) >= 0);
+        assertTrue(layout.detail().x() > layout.list().right(), "the detail column is still beside it");
+        assertTrue(layout.facts().y() >= layout.list().bottom(), "and the band is under both");
+    }
+
+    @Test
+    void aViewportTooShortForTheBandDropsItInsteadOfSqueezingTheGrid() {
+        Box cramped = new Box(0, 0, 320, 100);
+        ServerMenuLayout layout = ServerMenuLayout.fit(cramped, 20, true, Density.SHIPPED);
+        assertTrue(layout.facts().empty(), "no room for a foot, so the grid keeps the height");
+        assertTrue(layout.list().bottom() <= layout.panel().bottom());
+        assertTrue(layout.list().h() > 0);
+    }
+
+    @Test
+    void aDensityWithNoFootNeverAsksForOne() {
+        Density flat = new Density(Tokens.Size.ROW, Tokens.Size.ROW_ONE, Tokens.Size.PANEL_H, 0);
+        ServerMenuLayout layout = ServerMenuLayout.fit(DESIGN, 20, true, flat, Mode.GRID);
+        assertTrue(layout.facts().empty());
+        assertEquals(layout.panel().bottom(), layout.list().bottom());
+    }
+
+    @Test
+    void theEntryPointsTheScreenCallsAndTheirGuards() {
+        // The three-argument fit is what the screen asks for when it has no opinion to pass on:
+        // the mode comes from the count and the density from the process it runs in.
+        ServerMenuLayout shipped = ServerMenuLayout.fit(DESIGN, 6, false);
+        assertEquals(Mode.LIST, shipped.mode());
+        assertEquals(Density.SHIPPED, shipped.density());
+        assertEquals(shipped.panel().bottom(), shipped.list().bottom(),
+            "a list with no facts keeps its full height");
+        assertThrows(IllegalArgumentException.class,
+            () -> ServerMenuLayout.fit(new Box(0, 0, 0, 360), 6, true));
+        assertThrows(IllegalArgumentException.class,
+            () -> ServerMenuLayout.fit(new Box(0, 0, 640, 0), 6, false));
+
+        // The capture rig starts the client with -Dfullmoon.density=mock, and the mockup's band
+        // is the mockup's height too.
+        String previous = System.getProperty("fullmoon.density");
+        try {
+            System.setProperty("fullmoon.density", "mock");
+            assertEquals(Density.MOCK, Density.current());
+            ServerMenuLayout mock = ServerMenuLayout.fit(DESIGN, 20, true);
+            assertEquals(Mode.GRID, mock.mode());
+            assertEquals(Tokens.Size.FACTS_MOCK, mock.facts().h());
+        } finally {
+            if (previous == null) {
+                System.clearProperty("fullmoon.density");
+            } else {
+                System.setProperty("fullmoon.density", previous);
+            }
+        }
     }
 
     @Test
