@@ -221,9 +221,39 @@ covered by tests that use the shapes the server actually sends:
 
 ## In game
 
-Bench: `~/mc-flagship-games` (Paper 26.1.2, port 25569, RCON 25580), client on `DISPLAY=:99`
-as `ChestAudit`, captures in `~/Pictures/mc-evidence/2.0/chest-native-<screen>.png`. The result
-of that run, including anything the bench could not reach and why, is in the report that
-accompanies this slice; the log line that proves the server chose the native surface for a
-player is `Serving Fullmoon native menus to <name>, starting with '<title>'`
-(`NativeMenuBridge.kt:362`) followed by `Native menu '<title>' served to <name>.` at FINE.
+Bench: `~/mc-flagship-games` (Paper 26.1.2, port 25569, RCON 25580), the client built from
+this tree on `DISPLAY=:99` as `ChestAudit`, captures in
+`~/Pictures/mc-evidence/2.0/chest-native-<screen>.png`.
+
+**The bench needs FullmoonBridge.** `NativeMenuBridge.openNative` asks the bridge plugin
+for a transport first; without it (or without a client that announces `menu_open`) the
+server keeps the chest, which is the safe fallback and is what this bench did until
+`servers-network/plugins-src`'s `FullmoonBridge.jar` was installed. Two log lines prove
+the run below was native and not the fallback:
+
+```
+[FullmoonBridge] handshake ok: ChestAudit (client=fullmoon v3.4.0, proto 1) — 0 waypoint(s)
+[coin-bridge] Serving Fullmoon native menus to ChestAudit, starting with '텔레포트'.
+```
+
+| Capture | Screen | What it shows |
+| --- | --- | --- |
+| `chest-native-wayfinding.png` | `텔레포트` | the list layout: one row per destination, name + hint, no chest grid anywhere |
+| `chest-native-title.png` | `칭호` | list + detail pane, `✖` on every locked title, and the reason the server sent (`✖ 미보유 — 기간 한정`) |
+| `chest-native-casino.png` | `카지노` | the list plus the **facts strip** at the bottom (`오늘의 나`, `하우스 룰`, `내 잔액`), and a blocked cell quoting the server (`✖ 계정 연동이 먼저예요 — /link`) |
+
+What the three captures establish, against this file's own claims: `Menu.open()`'s bridge
+call reaches a real client (no chest in any capture), the `✖` blocked cell round-trips the
+server's reason, and the facts strip is drawn in list mode — which is the F1 defect fixed
+above, seen working rather than asserted. Escape closing the screen was captured in the
+earlier casino run in this directory (`native-casino-*`).
+
+What the bench could not reach, and why: the trade window (row 27) needs two players on
+one screen; `/상점` answered its usage text because this bench player holds no economy
+role, so the grid it would have opened is covered by `ServerMenuLayoutTest#gridKeepsTheFactsStrip`
+and `fiftyFourCellGridFits` rather than by a picture; and `/보관함` and `/길드` answered
+with text ("보관함이 비어 있어요", the guild usage list) instead of opening a menu.
+
+The served-title log line is `Native menu '<title>' served to <name>.` at FINE; the INFO
+line above it prints once per player, which is why only the first screen appears in the
+log while three were captured.
