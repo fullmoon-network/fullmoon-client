@@ -19,11 +19,12 @@ import dev.fullmoon.client.network.MenuProtocol;
  * rows with a detail strip under them; more than that keep the server's own nine-column slot
  * geometry as a grid of cells, with the detail column beside it.
  *
- * <p>The facts — the cells of the menu the server draws in its frame, which carry no click — are
- * the panel's last band in both the list and the grid. A grid cell is an icon with no room for a
- * line of text, so without that band a shop's daily limit or a mail box's claim count would be
- * drawn by the chest and by no part of the native screen. The columns mode keeps its own foot:
- * its detail strip already carries the focused choice's figures and the clock.
+ * <p>The facts — the cells of the menu the server draws in its frame, which carry no click — get
+ * a band of their own in every mode that has them: the panel's last band in the list and the grid,
+ * and the band above the columns mode's detail strip. A grid cell is an icon with no room for a
+ * line of text and a columns strip draws only the focused choice, so without that band a shop's
+ * daily limit or a mail box's claim count would be drawn by the chest and by no part of the native
+ * screen.
  *
  * <p>The server may override all three with {@code layout:"list"}: one slot per row in slot order,
  * scrolled, however many there are. That is the reading order of a catalogue, an inbox or a
@@ -124,12 +125,16 @@ public record ServerMenuLayout(
         int columns;
         switch (mode) {
             case COLUMNS -> {
-                // The detail strip is this mode's foot, and it already carries the clock and the
-                // focused choice's figures; a second band would cost the list a row it needs.
+                // The detail strip is this mode's foot and carries the clock and the focused
+                // choice's figures. A menu that also has cells with nothing to click keeps a band
+                // above that strip: the two are different information, and dropping the band is
+                // the defect this layout was fixed for, not a saving.
                 int stripTop = panel.bottom() - STRIP_H;
-                list = Box.between(panel.x(), header.bottom(), panel.right(), stripTop);
+                int factsH = factsHeight(stripTop - header.bottom(), hasFacts, density);
+                int floor = stripTop - factsH;
+                list = Box.between(panel.x(), header.bottom(), panel.right(), floor);
                 detail = Box.between(panel.x(), stripTop, panel.right(), panel.bottom());
-                facts = Box.EMPTY;
+                facts = factsH == 0 ? Box.EMPTY : Box.between(panel.x(), floor, panel.right(), stripTop);
                 columns = 2;
             }
             case GRID -> {
