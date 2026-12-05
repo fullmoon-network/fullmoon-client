@@ -183,8 +183,15 @@ data with no screen of their own yet and are documented as the next slice, not t
 
 **No screen reachable in production lacks a native path.** The target list "screens the server
 draws as a chest because the client has no screen for them" is empty, and that is a property of
-the framework, not luck: `Menu.open()` is the only place a chest is shown, and it always calls
-`NativeMenuBridge.show` first.
+the framework, not luck: every `Menu` subclass reaches the player through `Menu.open()`, which
+calls `NativeMenuBridge.show` first.
+
+Two corrections to how this paragraph read before the review: `Menu.open()` is not the only
+place an inventory is opened — the trade window opens its own chest (`trade/TradeSession.kt:116`)
+— and three runtime paths deliberately fall back to the chest *after* a native screen is up
+(`ui/native/NativeMenuBridge.kt:222-224` when a real container replaces the screen, `:327-334`
+when the bridge is disabled, `:365-382` when a refresh cannot be delivered). Those are the
+recoverable direction, not a gap: the chest is the fallback the whole design rests on.
 
 Two gaps did fall out of the audit, and both are cases where the native screen *exists* but does
 not yet replace the chest — which is what the slice promises:
@@ -210,14 +217,21 @@ covered by tests that use the shapes the server actually sends:
 
 | Shape | Where the server sends it | Test |
 |-------|---------------------------|------|
-| list, ≤8 choices + facts | rows 1-3 headers, `Tutorial*` menus | `MenuProtocolTest`, `ServerMenuLayoutTest` |
-| columns, 9-18 choices | shop catalogue, title list | `ServerMenuLayoutTest#columnsKeepTheirStrip` |
-| grid, 19-54 cells | `/상점` at 6 rows, `/길드` | `ServerMenuLayoutTest#gridKeepsTheFactsStrip` |
-| board, 54 cells, reels + button | `/카지노` slot machine | `MenuProtocolTest`, `ServerMenuLayoutTest#maxScrollOnABoard` |
-| 54-cell frame | the trade window (row 27) | `ServerMenuLayoutTest#fiftyFourCellGridFits` |
+| list, <= 8 choices + facts | rows 1-3 headers, `Tutorial*` menus | `MenuProtocolTest`, `ServerMenuLayoutTest#theMockupsPanelAtTheDesignSize` |
+| columns, 9-18 choices, no facts | title list | `ServerMenuLayoutTest#columnsSplitThePanelInTwoWithAStripUnderThem` |
+| columns, 9-18 choices **with** facts | any 9-18 choice menu that draws a read-only cell | `ServerMenuLayoutTest#columnsKeepTheirFactsAboveTheStrip` |
+| grid, 19-54 cells with facts | `/상점` at 6 rows, `/길드` | `ServerMenuLayoutTest#aGridWithReadOnlyCellsDrawsThemAlongTheFoot` |
+| 54-cell board above the facts | trade window, slot machine | `ServerMenuLayoutTest#fiftyFourCellsStayOnTheBoardAboveTheFacts`, `#theWiresBoardLayoutKeepsTheChestColumnsWhateverTheCountIs` |
 | tone `current`/`open`/`locked` | wardrobe, season stages | `MenuProtocolTest` |
 | `✖` blocked cell | every menu that refuses a click | `MenuLoreTest`, `ServerMenuEntryKindTest` |
-| stale revision | a refresh and a click racing | `ServerMenuRevisionTest` |
+| stale revision | a refresh and a click racing | `ServerMenuRevisionTest` (the rule) — see the review for what it does not pin |
+
+An earlier version of this table named four tests that do not exist
+(`columnsKeepTheirStrip`, `gridKeepsTheFactsStrip`, `fiftyFourCellGridFits`,
+`maxScrollOnABoard`); the review caught it, and the names above are the ones the suite
+actually runs. `columnsKeepTheirFactsAboveTheStrip` is new: the columns mode used to drop the
+band, so a 9-18 choice menu with a read-only cell lost it on the native screen while the chest
+still drew it.
 
 ## In game
 
@@ -242,10 +256,16 @@ the run below was native and not the fallback:
 | `chest-native-title.png` | `칭호` | list + detail pane, `✖` on every locked title, and the reason the server sent (`✖ 미보유 — 기간 한정`) |
 | `chest-native-casino.png` | `카지노` | the list plus the **facts strip** at the bottom (`오늘의 나`, `하우스 룰`, `내 잔액`), and a blocked cell quoting the server (`✖ 계정 연동이 먼저예요 — /link`) |
 
-What the three captures establish, against this file's own claims: `Menu.open()`'s bridge
-call reaches a real client (no chest in any capture), the `✖` blocked cell round-trips the
-server's reason, and the facts strip is drawn in list mode — which is the F1 defect fixed
-above, seen working rather than asserted. Escape closing the screen was captured in the
+What the three captures establish: the bridge call reaches a real client (no chest in any
+capture), the `✖` blocked cell round-trips the server's reason, and the list mode draws its
+facts band.
+
+What they do **not** establish, and an earlier version of this page claimed otherwise: the
+casino capture does not prove the columns fix. That screen is `LIST` (`casino/CasinoGui.kt:157`)
+and would be list by count anyway, so it exercises the branch that never changed. The columns
+and grid bands are held by `ServerMenuLayoutTest` and by no picture; a capture that would prove
+them needs a 19+ choice menu with a read-only cell and no `layout` key, and no shipped menu
+both asks for that and draws chrome. Escape closing the screen was captured in the
 earlier casino run in this directory (`native-casino-*`).
 
 What the bench could not reach, and why: the trade window (row 27) needs two players on

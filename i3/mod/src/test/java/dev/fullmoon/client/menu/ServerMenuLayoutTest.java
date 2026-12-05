@@ -116,7 +116,32 @@ final class ServerMenuLayoutTest {
         assertEquals(layout.list().x(), seventh.x());
         assertEquals(256, seventh.w());
         assertEquals(24, seventh.h());
-        assertEquals(0, layout.maxScroll(cells), "fourteen one-line rows fit the mockup strip");
+        // This menu has read-only cells, so the list stops a facts band above the strip and
+        // fourteen rows no longer all fit: the band costs a row, which is the trade the layout
+        // makes and the reason the strip is the focused choice's figures rather than the menu's.
+        assertFalse(layout.facts().empty());
+        assertEquals(layout.facts().bottom(), layout.detail().y() + 0, "the band sits on the strip");
+        assertTrue(layout.maxScroll(cells) > 0, "the band costs the list a row, so it scrolls");
+    }
+
+    @Test
+    void columnsKeepTheirFactsAboveTheStrip() {
+        // Eleven choices is the columns mode, and a shop's daily limit is a cell with no click.
+        // The strip draws the focused choice's figures; the facts are the menu's own read-outs,
+        // and both have to be on screen at once.
+        ServerMenuLayout layout = ServerMenuLayout.fit(DESIGN, 11, true);
+        assertEquals(Mode.COLUMNS, layout.mode());
+        assertFalse(layout.facts().empty(), "a columns menu with read-only cells keeps a band");
+        assertEquals(Tokens.Size.FACTS, layout.facts().h());
+        assertEquals(layout.panel().x(), layout.facts().x());
+        assertEquals(layout.panel().w(), layout.facts().w());
+        assertTrue(layout.facts().bottom() <= layout.detail().y(), "the band sits above the strip");
+        assertEquals(layout.facts().y(), layout.list().bottom(), "the list stops above the band");
+
+        ServerMenuLayout without = ServerMenuLayout.fit(DESIGN, 11, false);
+        assertTrue(without.facts().empty(), "no read-only cells, no band: the list keeps the row");
+        assertEquals(without.list().bottom(), without.detail().y(),
+            "the list still reaches the strip when there is nothing to draw");
     }
 
     @Test
