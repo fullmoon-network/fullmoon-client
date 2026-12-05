@@ -53,6 +53,9 @@ final class MenuProtocolTest {
         assertEquals(Layout.GRID, menu("", row()).layout(), "absent is the chest's own board");
         assertEquals(Layout.GRID, menu(",\"layout\":\"grid\"", row()).layout());
         assertEquals(Layout.LIST, menu(",\"layout\":\"list\"", row()).layout());
+        // The trade window's value: its two mirrored halves sit at fixed chest slots, so the
+        // client must not reflow them by count.
+        assertEquals(Layout.BOARD, menu(",\"layout\":\"board\"", row()).layout());
         // A word this client does not know is still a board it can draw every slot of.
         assertEquals(Layout.GRID, menu(",\"layout\":\"columns\"", row()).layout());
     }
