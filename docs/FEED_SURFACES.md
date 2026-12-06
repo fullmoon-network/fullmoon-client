@@ -219,7 +219,12 @@ with a server that speaks `fullmoon:v1`:
 `DarkZoneHudTest` 3, `DiscoveryCardTest` 5, `PresenceWiringTest` 5). The relative `.gradle-home` this repository's other documents show does
 not resolve from `i3/mod` on a clean checkout; the repository's own `.gradle-home` does.
 
-`launcher`: `npm test` — **86 tests, 0 failures**, unchanged: this slice touches no launcher code.
+`launcher`: `npm test` — **86 tests, 0 failures**, the same count as before the slice, and every one
+of them had to be satisfied again: the launcher mirrors the client's HUD list, so `hud-contract`
+parses each element's constructor in the mod and compares it with `src/core/hud.ts`, the shipped
+`catalog.json`, the mock's dev layout, the editor's fixed size and both name tables. Adding the strip
+turned three of those red until all six were updated. A surface that skipped this would be one the
+player can see but cannot move.
 
 ## 8. The nine shapes, and where they came from
 
