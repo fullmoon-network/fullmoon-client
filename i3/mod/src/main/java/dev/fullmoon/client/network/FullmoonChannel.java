@@ -110,6 +110,15 @@ public final class FullmoonChannel {
         return BridgeState.liveCasino(STATE.get(), now);
     }
 
+    /** Whether the player is standing in a dark-zone mark, as the server last said. */
+    public static boolean darkZone() {
+        return STATE.get().darkZone();
+    }
+
+    public static Optional<BridgeState.DiscoveryCard> discovery(long now) {
+        return BridgeState.liveDiscovery(STATE.get(), now);
+    }
+
     public static BridgeState state() {
         return STATE.get();
     }
@@ -334,6 +343,12 @@ public final class FullmoonChannel {
             }
         } else if (message instanceof SeasonProtocol.Open open) {
             openSeason(before, open);
+        } else if (message instanceof BridgeProtocol.DarkZone zone) {
+            if (after != before) {
+                LOG.info("Received fullmoon:v1 dark zone ({})", zone.active() ? "entered" : "left");
+            }
+        } else if (message instanceof BridgeProtocol.Discovery found) {
+            LOG.info("Received fullmoon:v1 discovery {}", found.zone());
         } else if (message instanceof CasinoProtocol.Result result && after != before) {
             LOG.info("Received fullmoon:v1 casino result {} ({})", result.game().wireName(),
                 result.won() ? "won x" + result.payoutMultiplier() : "lost");
