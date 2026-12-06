@@ -138,6 +138,8 @@
     "fullmoon.warp.reason.timeout": "서버가 제때 답하지 않았어요",
     "fullmoon.warp.reason.client_send": "요청을 보내지 못했어요",
     "fullmoon.warp.reason.server": "서버가 요청을 거절했어요",
+    "fullmoon.warp.receipt.denied": "이동하지 못했어요",
+    "fullmoon.warp.receipt.detail": "%s · %s",
     "fullmoon.hud.editor.title": "HUD 편집기",
     "fullmoon.hud.editor.action.close": "완료 (Esc)",
     "fullmoon.hud.editor.action.reset": "위치 초기화",

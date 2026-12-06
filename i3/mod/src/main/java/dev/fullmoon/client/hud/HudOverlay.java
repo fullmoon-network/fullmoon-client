@@ -36,13 +36,18 @@ public final class HudOverlay {
         ScoreboardSidebar.init();
         ClientTickEvents.END_CLIENT_TICK.register(SeasonMissionHud::report);
         // A bet is placed from a casino menu, so the result lands while that screen is still up;
-        // the HUD layer is skipped under any screen and would hold the card until it expired.
+        // the HUD layer is skipped under any screen and would hold the card until it expired. The
+        // same is true of the server's notice and of a refused warp, and those two are worse: both
+        // live for a few seconds and are never queued, so a card drawn only on the world layer is
+        // a message the player in a menu simply never gets.
         ScreenEvents.AFTER_INIT.register((client, screen, scaledWidth, scaledHeight) ->
             ScreenEvents.afterExtract(screen).register((current, gfx, mouseX, mouseY, delta) -> {
                 Painter painter = new Painter(gfx);
                 ScoreboardSidebar.drawFixture(painter);
                 long now = System.currentTimeMillis();
                 CasinoResultOverlay.draw(painter, now);
+                ServerNoticeOverlay.draw(painter, now);
+                WarpOutcomeCard.draw(painter, now);
             }));
     }
 
@@ -75,6 +80,8 @@ public final class HudOverlay {
             }
         }
         long now = System.currentTimeMillis();
+        ServerNoticeOverlay.draw(painter, now);
+        WarpOutcomeCard.draw(painter, now);
         CasinoResultOverlay.draw(painter, now);
     }
 }

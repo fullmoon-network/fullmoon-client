@@ -138,6 +138,8 @@
     "fullmoon.warp.reason.timeout": "server timed out",
     "fullmoon.warp.reason.client_send": "request not sent",
     "fullmoon.warp.reason.server": "server rejected request",
+    "fullmoon.warp.receipt.denied": "Warp refused",
+    "fullmoon.warp.receipt.detail": "%s · %s",
     "fullmoon.hud.editor.title": "HUD editor",
     "fullmoon.hud.editor.action.close": "Done (Esc)",
     "fullmoon.hud.editor.action.reset": "Reset Positions",
