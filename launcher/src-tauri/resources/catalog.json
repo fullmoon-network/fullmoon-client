@@ -303,6 +303,13 @@
         "offsetX": 8,
         "offsetY": 48,
         "scale": 1
+      },
+      "darkzone": {
+        "enabled": true,
+        "anchor": "BOTTOM_CENTER",
+        "offsetX": 0,
+        "offsetY": 86,
+        "scale": 1
       }
     },
     "gridSnap": 4

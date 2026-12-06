@@ -14,7 +14,9 @@ public record BridgeState(
         Optional<PendingWarp> pendingWarp,
         Optional<WarpOutcome> warpOutcome,
         Optional<CasinoReveal> casino,
-        Optional<SeasonFeed> season) {
+        Optional<SeasonFeed> season,
+        boolean darkZone,
+        Optional<DiscoveryCard> discovery) {
     public static final long HANDSHAKE_TIMEOUT_MILLIS = 5_000;
     public static final long METRICS_STALE_MILLIS = 5_000;
     public static final long WARP_TIMEOUT_MILLIS = 5_000;
@@ -22,6 +24,8 @@ public record BridgeState(
     public static final long CASINO_CARD_MILLIS = 4_500;
     public static final long SEASON_RECENT_MILLIS = 3_000;
     public static final long SEASON_FLASH_MILLIS = 2_000;
+    /** The discovery card's life: long enough to read a two-hundred-character line twice. */
+    public static final long DISCOVERY_CARD_MILLIS = 8_000;
 
     public BridgeState {
         Objects.requireNonNull(mode, "mode");
@@ -32,6 +36,7 @@ public record BridgeState(
         Objects.requireNonNull(warpOutcome, "warpOutcome");
         Objects.requireNonNull(casino, "casino");
         Objects.requireNonNull(season, "season");
+        Objects.requireNonNull(discovery, "discovery");
     }
 
     public enum Mode {
@@ -79,6 +84,19 @@ public record BridgeState(
     public record CasinoReveal(CasinoProtocol.Result result, long receivedAt) {
         public CasinoReveal {
             Objects.requireNonNull(result, "result");
+        }
+    }
+
+    /**
+     * The photo zone the player just found, and when the payload landed.
+     *
+     * <p>One card at a time, as the server's own document says: a newer find replaces the one on
+     * screen rather than queueing behind it, because a card that queues is a card that shows a zone
+     * the player left a minute ago.
+     */
+    public record DiscoveryCard(BridgeProtocol.Discovery discovery, long receivedAt) {
+        public DiscoveryCard {
+            Objects.requireNonNull(discovery, "discovery");
         }
     }
 
@@ -144,6 +162,12 @@ public record BridgeState(
         if (message instanceof BridgeProtocol.WaypointSync sync) {
             return waypoints(state, sync.waypoints());
         }
+        if (message instanceof BridgeProtocol.DarkZone zone) {
+            return darkZone(state, zone.active());
+        }
+        if (message instanceof BridgeProtocol.Discovery found) {
+            return discovery(state, new DiscoveryCard(found, now));
+        }
         if (message instanceof BridgeProtocol.TpResult result) {
             return warpResult(state, result, now);
         }
@@ -165,7 +189,7 @@ public record BridgeState(
         return new BridgeState(
             state.mode, state.serverProtocol, state.connectedAt, state.metrics, state.notice,
             state.waypoints, Optional.of(new PendingWarp(waypointId, now)), Optional.empty(),
-            state.casino, state.season);
+            state.casino, state.season, state.darkZone, state.discovery);
     }
 
     public static BridgeState failWarp(
@@ -215,6 +239,11 @@ public record BridgeState(
         return state.casino.filter(value -> now - value.receivedAt < CASINO_CARD_MILLIS);
     }
 
+    public static Optional<DiscoveryCard> liveDiscovery(BridgeState state, long now) {
+        Objects.requireNonNull(state, "state");
+        return state.discovery.filter(value -> now - value.receivedAt() < DISCOVERY_CARD_MILLIS);
+    }
+
     private static BridgeState welcome(BridgeState state, BridgeProtocol.Welcome welcome) {
         if (state.mode != Mode.WAITING) {
             return state;
@@ -227,7 +256,8 @@ public record BridgeState(
         }
         return new BridgeState(
             Mode.ACTIVE, welcome.proto(), state.connectedAt, Optional.empty(), Optional.empty(),
-            welcome.waypoints(), Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty());
+            welcome.waypoints(), Optional.empty(), Optional.empty(), Optional.empty(),
+            Optional.empty(), false, Optional.empty());
     }
 
     private static BridgeState metrics(
@@ -240,7 +270,7 @@ public record BridgeState(
             sync.revision(), sync.ticksPerSecond(), sync.tickMilliseconds(), now);
         return new BridgeState(
             state.mode, state.serverProtocol, state.connectedAt, Optional.of(next), state.notice,
-            state.waypoints, state.pendingWarp, state.warpOutcome, state.casino, state.season);
+            state.waypoints, state.pendingWarp, state.warpOutcome, state.casino, state.season, state.darkZone, state.discovery);
     }
 
     private static BridgeState notice(
@@ -250,14 +280,14 @@ public record BridgeState(
             now, now + incoming.durationMillis());
         return new BridgeState(
             state.mode, state.serverProtocol, state.connectedAt, state.metrics, Optional.of(next),
-            state.waypoints, state.pendingWarp, state.warpOutcome, state.casino, state.season);
+            state.waypoints, state.pendingWarp, state.warpOutcome, state.casino, state.season, state.darkZone, state.discovery);
     }
 
     private static BridgeState waypoints(
             BridgeState state, List<BridgeProtocol.Waypoint> waypoints) {
         return new BridgeState(
             state.mode, state.serverProtocol, state.connectedAt, state.metrics, state.notice,
-            waypoints, state.pendingWarp, state.warpOutcome, state.casino, state.season);
+            waypoints, state.pendingWarp, state.warpOutcome, state.casino, state.season, state.darkZone, state.discovery);
     }
 
     private static BridgeState warpResult(
@@ -273,7 +303,7 @@ public record BridgeState(
     private static BridgeState casino(BridgeState state, CasinoReveal reveal) {
         return new BridgeState(
             state.mode, state.serverProtocol, state.connectedAt, state.metrics, state.notice,
-            state.waypoints, state.pendingWarp, state.warpOutcome, Optional.of(reveal), state.season);
+            state.waypoints, state.pendingWarp, state.warpOutcome, Optional.of(reveal), state.season, state.darkZone, state.discovery);
     }
 
     private static BridgeState season(
@@ -294,18 +324,40 @@ public record BridgeState(
         }
         return new BridgeState(
             state.mode, state.serverProtocol, state.connectedAt, state.metrics, state.notice,
-            state.waypoints, state.pendingWarp, state.warpOutcome, state.casino, next);
+            state.waypoints, state.pendingWarp, state.warpOutcome, state.casino, next, state.darkZone, state.discovery);
+    }
+
+    /**
+     * The mark is a state, not an event: a payload that says nothing changed is not news, and the
+     * same state handed back keeps every surface that compares identity quiet.
+     */
+    private static BridgeState darkZone(BridgeState state, boolean active) {
+        if (state.darkZone == active) {
+            return state;
+        }
+        return new BridgeState(
+            state.mode, state.serverProtocol, state.connectedAt, state.metrics, state.notice,
+            state.waypoints, state.pendingWarp, state.warpOutcome, state.casino, state.season,
+            active, state.discovery);
+    }
+
+    private static BridgeState discovery(BridgeState state, DiscoveryCard card) {
+        return new BridgeState(
+            state.mode, state.serverProtocol, state.connectedAt, state.metrics, state.notice,
+            state.waypoints, state.pendingWarp, state.warpOutcome, state.casino, state.season,
+            state.darkZone, Optional.of(card));
     }
 
     private static BridgeState withWarpOutcome(BridgeState state, WarpOutcome outcome) {
         return new BridgeState(
             state.mode, state.serverProtocol, state.connectedAt, state.metrics, state.notice,
-            state.waypoints, Optional.empty(), Optional.of(outcome), state.casino, state.season);
+            state.waypoints, Optional.empty(), Optional.of(outcome), state.casino, state.season, state.darkZone, state.discovery);
     }
 
     private static BridgeState empty(Mode mode, int serverProtocol, long connectedAt) {
         return new BridgeState(
             mode, serverProtocol, connectedAt, Optional.empty(), Optional.empty(), List.of(),
-            Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty());
+            Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty(), false,
+            Optional.empty());
     }
 }

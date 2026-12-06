@@ -36,6 +36,7 @@ public final class HudElementRegistry {
         register(new ArmorHud());
         register(new StatusEffectsHud());
         register(new SeasonMissionHud());
+        register(new DarkZoneHud());
 
         try {
             configPath = FabricLoader.getInstance().getConfigDir().resolve("fullmoon").resolve("hud.json");

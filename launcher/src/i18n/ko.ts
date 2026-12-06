@@ -431,6 +431,7 @@ const ko = {
       armor: "방어구 상태",
       effects: "상태 효과",
       season: "시즌 미션",
+      darkzone: "다크존",
     },
   },
   console: {

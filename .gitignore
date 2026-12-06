@@ -24,6 +24,8 @@ launcher/src-tauri/gen/schemas/
 
 # gradle (pinion-mod)
 .gradle/
+# the offline dependency cache the docs tell you to build with
+.gradle-home/
 build/
 
 # capture rig output

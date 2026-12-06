@@ -281,6 +281,7 @@ const DEFAULT_HUD: HudConfig = {
     armor: { enabled: false, anchor: "BOTTOM_LEFT", offsetX: 16, offsetY: 56, scale: 1 },
     effects: { enabled: false, anchor: "TOP_RIGHT", offsetX: 16, offsetY: 134, scale: 1 },
     season: { enabled: true, anchor: "TOP_LEFT", offsetX: 8, offsetY: 48, scale: 1 },
+    darkzone: { enabled: true, anchor: "BOTTOM_CENTER", offsetX: 0, offsetY: 86, scale: 1 },
   },
   gridSnap: 4,
 };

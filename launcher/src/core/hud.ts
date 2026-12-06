@@ -178,6 +178,7 @@ export const ELEMENT_ORDER = [
   "armor",
   "effects",
   "season",
+  "darkzone",
 ] as const;
 
 export type ElementId = (typeof ELEMENT_ORDER)[number];

@@ -433,6 +433,7 @@ const en: Dict = {
       armor: "Armor durability",
       effects: "Status effects",
       season: "Season missions",
+      darkzone: "Dark zone",
     },
   },
   console: {

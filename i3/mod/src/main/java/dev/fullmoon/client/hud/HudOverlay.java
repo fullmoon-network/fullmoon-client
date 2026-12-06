@@ -48,6 +48,7 @@ public final class HudOverlay {
                 CasinoResultOverlay.draw(painter, now);
                 ServerNoticeOverlay.draw(painter, now);
                 WarpOutcomeCard.draw(painter, now);
+                DiscoveryCard.draw(painter, now);
             }));
     }
 
@@ -82,6 +83,7 @@ public final class HudOverlay {
         long now = System.currentTimeMillis();
         ServerNoticeOverlay.draw(painter, now);
         WarpOutcomeCard.draw(painter, now);
+        DiscoveryCard.draw(painter, now);
         CasinoResultOverlay.draw(painter, now);
     }
 }

@@ -36,12 +36,23 @@ public final class BridgeProtocol {
     private static final int MAX_WAYPOINT_TEXT_LENGTH = 64;
     private static final int MAX_PERMISSION_LENGTH = 128;
     private static final int MAX_REASON_LENGTH = 64;
+    private static final int MAX_ZONE_TITLE_LENGTH = 64;
+    private static final int MAX_ZONE_LINE_LENGTH = 200;
+    private static final int MAX_DIFFICULTY_LENGTH = 32;
+    private static final int MAX_PLAYER_NAME_LENGTH = 32;
+    private static final int MAX_TITLE_ID_LENGTH = 64;
+    /** Ledger units, not a display figure: 1e9 is far past any payout and keeps the sum in a long. */
+    private static final long MAX_REWARD_UNITS = 1_000_000_000L;
+    /** The server's own tier key for an ordinary zone; an absent one means this. */
+    private static final String DEFAULT_DIFFICULTY = "normal";
     private static final int WORLD_HORIZONTAL_LIMIT = 30_000_000;
     private static final int WORLD_VERTICAL_LIMIT = 2_048;
     private static final Pattern WAYPOINT_ID =
         Pattern.compile("[a-z0-9][a-z0-9._-]{0,63}");
     /** The server's feature grammar: one lowercase word, digits and underscores after the first. */
     private static final Pattern FEATURE = Pattern.compile("[a-z][a-z0-9_]{0,31}");
+    /** The exploration ids: a photo zone and a ruin, as the server writes them. */
+    private static final Pattern ZONE_ID = Pattern.compile("[a-z0-9][a-z0-9_-]{0,63}");
     private static final Pattern PACK_ID = Pattern.compile("[a-z0-9][a-z0-9._-]{0,63}");
     private static final Pattern SHA1 = Pattern.compile("[0-9a-f]{40}");
 
@@ -131,6 +142,44 @@ public final class BridgeProtocol {
     }
 
     public record Unknown(int proto, String type) implements Message {}
+
+    /**
+     * The dark-zone mark: whether the player is standing in one right now.
+     *
+     * <p>The whole message is that one flag — the server sends no coordinates, world or chunk, by
+     * design, because the player is already there and a forged client must not be handed a place it
+     * could not see (`zone/DarkZone.kt:58-66` in coin-bridge). It arrives only when the value
+     * changes, including once on join.
+     */
+    public record DarkZone(int proto, boolean active) implements Message {}
+
+    /**
+     * A photo zone the player has just found, as the server has already settled it.
+     *
+     * <p>{@code line} may be empty and {@code difficulty} may be a tier this client does not know:
+     * both are the server's own copy, shown or omitted but never reinterpreted. {@code titleGranted}
+     * is a titles.yml id, not a name — a client that shows a line about the grant shows no id.
+     */
+    public record Discovery(
+            int proto,
+            String zone,
+            String title,
+            String line,
+            String difficulty,
+            boolean first,
+            Optional<String> firstDiscoverer,
+            long reward,
+            boolean capped,
+            Optional<String> titleGranted) implements Message {
+        public Discovery {
+            Objects.requireNonNull(zone, "zone");
+            Objects.requireNonNull(title, "title");
+            Objects.requireNonNull(line, "line");
+            Objects.requireNonNull(difficulty, "difficulty");
+            Objects.requireNonNull(firstDiscoverer, "firstDiscoverer");
+            Objects.requireNonNull(titleGranted, "titleGranted");
+        }
+    }
 
     public enum Severity {
         INFO,
@@ -291,6 +340,8 @@ public final class BridgeProtocol {
             case "casino_result" -> CasinoProtocol.decodeResult(json);
             case "season_open" -> SeasonProtocol.decodeOpen(json);
             case "season_progress" -> SeasonProtocol.decodeProgress(json);
+            case "dark_zone" -> decodeDarkZone(json);
+            case "discovery" -> decodeDiscovery(json);
             default -> decodeUnknown(json, type);
         };
     }
@@ -472,6 +523,74 @@ public final class BridgeProtocol {
             return DecodeResult.failure("screen_open screen is too long");
         }
         return DecodeResult.success(new ScreenOpen(proto, screen));
+    }
+
+    private static DecodeResult decodeDarkZone(JsonObject json) {
+        Integer proto = operationalProto(json, "dark_zone");
+        if (proto == null) {
+            return DecodeResult.failure("dark_zone proto must be a non-negative integer");
+        }
+        Boolean active = booleanValue(json, "active");
+        if (active == null) {
+            return DecodeResult.failure("dark_zone active must be a boolean");
+        }
+        return DecodeResult.success(new DarkZone(proto, active));
+    }
+
+    private static DecodeResult decodeDiscovery(JsonObject json) {
+        Integer proto = operationalProto(json, "discovery");
+        if (proto == null) {
+            return DecodeResult.failure("discovery proto must be a non-negative integer");
+        }
+        String zone = string(json, "zone");
+        if (!ZONE_ID.matcher(zone).matches()) {
+            return DecodeResult.failure(zone.isEmpty()
+                ? "discovery zone is required" : "discovery zone is invalid");
+        }
+        String title = string(json, "title");
+        if (title.isEmpty()) {
+            return DecodeResult.failure("discovery title is required");
+        }
+        if (title.length() > MAX_ZONE_TITLE_LENGTH) {
+            return DecodeResult.failure("discovery title is too long");
+        }
+        String line = string(json, "line");
+        if (line.length() > MAX_ZONE_LINE_LENGTH) {
+            return DecodeResult.failure("discovery line is too long");
+        }
+        // A tier this client does not know is not a refusal: the card shows the tiers it has words
+        // for and no chip for the others, and an absent key is the server's "normal".
+        String difficulty = string(json, "difficulty");
+        if (difficulty.isEmpty()) {
+            difficulty = DEFAULT_DIFFICULTY;
+        } else if (difficulty.length() > MAX_DIFFICULTY_LENGTH) {
+            return DecodeResult.failure("discovery difficulty is too long");
+        }
+        Boolean first = booleanValue(json, "first");
+        if (first == null) {
+            return DecodeResult.failure("discovery first must be a boolean");
+        }
+        Boolean capped = booleanValue(json, "capped");
+        if (capped == null) {
+            return DecodeResult.failure("discovery capped must be a boolean");
+        }
+        Long reward = longInteger(json, "reward");
+        if (reward == null || reward < 0 || reward > MAX_REWARD_UNITS) {
+            return DecodeResult.failure("discovery reward must be between 0 and 1000000000");
+        }
+        String discoverer = string(json, "first_discoverer");
+        if (discoverer.length() > MAX_PLAYER_NAME_LENGTH) {
+            return DecodeResult.failure("discovery first_discoverer is too long");
+        }
+        String granted = string(json, "title_granted");
+        if (granted.length() > MAX_TITLE_ID_LENGTH) {
+            return DecodeResult.failure("discovery title_granted is too long");
+        }
+        return DecodeResult.success(new Discovery(proto, zone, title, line, difficulty, first,
+            Optional.of(discoverer).filter(value -> !value.isEmpty()),
+            reward,
+            capped,
+            Optional.of(granted).filter(value -> !value.isEmpty())));
     }
 
     private static WaypointSnapshot decodeWaypoints(JsonObject json, boolean required) {
