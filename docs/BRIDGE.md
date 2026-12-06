@@ -63,6 +63,18 @@ Additive fields that old readers can safely ignore do not require a protocol bum
 | C -> S | `season_action` | Claim, claim all, buy Plus, track or untrack a mission, or switch a tab. |
 | C -> S | `season_close` | Notify the server that the native pass was dismissed. |
 | C -> S | `season_hud` | Tell the server whether the season widget is on the HUD. |
+| S -> C | `notice` | One operational line from the server. No emitter exists today; see below. |
+| S -> C | `hud_sync` | Server tick health. No emitter exists today; see below. |
+| S -> C | `dark_zone` | The player stepped into or out of a dark-zone mark. |
+| S -> C | `discovery` | The photo zone the player has just found. |
+| S -> C | `offering_progress` | A ruin's restoration state, after an offering or at the box. |
+| S -> C | `server_caps` | The v2 families and limits this server implements. |
+| S -> C | `wardrobe_state` | The authoritative wardrobe snapshot (v2). |
+| S -> C | `equipment` | What one scope of cosmetics holds, worn or held (v2). |
+| S -> C | `growth_stage` | One stage a skin's counter reached (v2). |
+| S -> C | `unlock` | One cosmetic this server has just granted (v2). |
+| S -> C | `progression` | One skin's counter moved (v2). |
+| C -> S | `wardrobe_action` | Equip, unequip or refresh the native wardrobe (v2). |
 
 ### Waypoints
 
@@ -291,6 +303,265 @@ session page. If the bridge is unreachable, the send fails, or no snapshot answe
 seconds, the foot shows a persistent local problem with the way out (close and reopen the pass);
 the words stay until a fresh authoritative snapshot arrives, and no claim or purchase is ever
 resent by the client on its own.
+
+## Notices and server metrics
+
+Two types this client decodes and draws, and no server message: **neither has an emitter in
+coin-bridge at `ae0221d7`.** `rg -n '"notice"'` over `coin-bridge/src/main` and
+`servers-network/plugins-src` finds only the nested `notice` objects of `season_open`
+(`seasonpass/SeasonPayloads.kt:139`) and `wardrobe_state` (`cosmetic/WardrobePayloads.kt:400`), and
+`rg -n hud_sync` finds nothing but prose in `docs/FUTURE_IMPLEMENTATION_STATUS.md`. They are listed
+here because a client that decodes them needs a written shape, and because the absence is the
+interesting fact: a surface can be built, tested and shipped for a message nobody sends.
+
+The bounds below are the client's decoder (`network/BridgeProtocol.java`), which is the only place
+these two shapes exist. If a server ever sends them, this section is what it should send.
+
+| Field | Type | Rule |
+|---|---|---|
+| `proto` | integer | optional, defaults to 1 |
+| `id` | string | required, at most 64 |
+| `title` | string | required, at most 64 |
+| `body` | string | required, at most 160 |
+| `severity` | string | required: `info`, `success`, `warning` or `error` |
+| `duration_ms` | integer | required, `1000..10000` |
+
+| Field | Type | Rule |
+|---|---|---|
+| `proto` | integer | optional, defaults to 1 |
+| `revision` | integer | required, non-negative; a revision at or below the one held is dropped |
+| `tps` | number | required, `0..20` |
+| `tick_ms` | number | required, `0..1000` |
+
+A `hud_sync` older than five seconds is not drawn at all (`BridgeState.METRICS_STALE_MILLIS`), so a
+backend that stops sending loses its figures rather than freezing them.
+
+## Exploration
+
+`discovery` and `offering_progress` come from coin-bridge's exploration feature and are documented
+on the server side in that repository's `docs/BRIDGE.md`; `dark_zone` comes from the operator's zone
+marks. All three are **presentation only and carry no location** — no coordinates, world, chunk or
+warp point — and chat stays the record for each of them. None of the three needs a handshake
+feature: they are pushed to any client that completed the handshake
+(`exploration/ClientPayloads.kt:72-124` resolves the bridge through Bukkit's service registry).
+
+What matters for a client author: for a handshaken client the server **suppresses its own fallback**
+once the bridge accepts the payload — `ExplorationRuntime.kt:272` and `DarkZonePresence.kt:69-70`
+only fall back to a title or an action-bar line when delivery fails. A client that handshakes and
+then drops these types therefore shows its player less than a vanilla client would.
+
+### `dark_zone`
+
+```json
+{"type":"dark_zone","proto":1,"active":true}
+```
+
+| Field | Type | Emitted at (`SN/zone/DarkZone.kt`) | Rule |
+|---|---|---|---|
+| `type` | string | `:63` | `"dark_zone"` |
+| `proto` | integer | `:64` | literal `1` |
+| `active` | boolean | `:65` | the whole message; `false` on the way out |
+
+Sent from `SN/zone/DarkZonePresence.kt:65-75` on a chunk change (`:32-43`), a join (`:45-48`), a
+world change (`:50-53`) and an operator mark (`:60-63`), and only when the value changed (`:67-68`).
+It says nothing about which zone or where: the guard still decides PvP and block breaking, and the
+message only tells a client to show or hide its mark.
+
+Client status: decoded and drawn as a strip (`hud/DarkZoneHud.java`).
+
+### `discovery`
+
+```json
+{"type":"discovery","zone":"first-bench","title":"첫 번째 풍경",
+ "line":"누군가 매일 이 자리에서 바다를 봤나 봐요. 의자가 아직 따뜻해요.",
+ "difficulty":"normal","first":true,"first_discoverer":"Alpha","reward":300,"capped":false}
+```
+
+| Field | Type | Emitted at (`SN/exploration/ClientPayloads.kt`) | Rule |
+|---|---|---|---|
+| `type` | string | `:24` | `"discovery"` |
+| `proto` | integer | — | **not emitted**; the operational default is 1 |
+| `zone` | string | `:25` | opaque id, `[a-z0-9][a-z0-9_-]{0,63}`; never shown as text |
+| `title` | string | `:26` | at most 64, the card heading |
+| `line` | string | `:27` | at most 200, may be empty |
+| `difficulty` | string | `:28` | the server's own tier key; unknown tiers draw no chip |
+| `first` | boolean | `:29` | true for the first discoverer |
+| `first_discoverer` | string | `:30` | optional; absent when nobody is recorded |
+| `reward` | integer | `:31` | ledger units actually paid, `0..1000000000`; not a display figure |
+| `capped` | boolean | `:32` | true when the day's earn cap cut the payout |
+| `title_granted` | string | `:33` | optional; a titles.yml id, not a name |
+
+One card at a time: a newer `discovery` replaces the one on screen. The emitter never writes `proto`,
+so a client must treat the field as optional — this client's default is 1
+(`network/BridgeProtocol.java`, `operationalProto`).
+
+Client status: decoded and drawn as a card (`hud/DiscoveryCard.java`). Two fields
+are decoded and not drawn, deliberately: `reward`, because the frame carries no display scale or
+unit, and `title_granted`, because it is an id no client-side table can resolve.
+
+### `offering_progress`
+
+```json
+{"type":"offering_progress","ruin":"example-ruin","title":"바람 언덕 길목",
+ "progress":1100.0,"stage":1,
+ "stages":[{"name":"길돌 복구","threshold":1000.0},{"name":"등불 길목","threshold":5000.0}],
+ "next_threshold":5000.0,"lanterns":2,"full_moon":false,
+ "offering":{"donor":"Alpha","wish":"가족 건강","kind":"coin","weight":400.0,"large":false}}
+```
+
+| Field | Type | Emitted at (`SN/exploration/ClientPayloads.kt`) | Rule |
+|---|---|---|---|
+| `type` | string | `:44` | `"offering_progress"` |
+| `proto` | integer | — | **not emitted**; the operational default is 1 |
+| `ruin` | string | `:45` | opaque id, same grammar as `zone` |
+| `title` | string | `:46` | at most 64 |
+| `progress` | number | `:47` | ledger units, a decimal; `1100.0` is 1100 units |
+| `stage` | integer | `:48` | `0..stages.length`, 0 = nothing restored |
+| `stages[]` | array | `:49-51` | ordered; `name` string, `threshold` number in ledger units |
+| `next_threshold` | number | `:52` | absent once the ruin is fully restored |
+| `lanterns` | integer | `:53` | every lantern offered, including ones with no slot left |
+| `full_moon` | boolean | `:54` | true when the offering counted double |
+| `offering` | object | `:56-62` | optional: `donor`, `wish`, `kind` (`coin`/`lantern`/`candle`), `weight`, `large` |
+
+Sent after an offering has been written (`ExplorationRuntime.kt:412`) and when the offering box is
+opened (`:332`). The `offering` object is present only in the first case.
+
+Client status: **not decoded.** The numbers are ledger units with no scale or unit name in the
+frame, so a client that shows them must either receive the display terms or draw a ratio instead of
+an amount. See `docs/FEED_SURFACES.md`.
+
+## Cosmetic extension layer v2
+
+Six server-to-client messages and one client-to-server message carry the native wardrobe, unlock
+notices, equipment and growth. The specification is `docs/BRIDGE_V2_WARDROBE.md` in the server
+repository; the shapes below are read from the emitters in `SN/cosmetic/WardrobePayloads.kt` at
+`ae0221d7`, which is what the server actually writes.
+
+Two rules hold for the whole family:
+
+1. **Its own protocol number.** Every message carries `proto: 2` (`WardrobePayloads.kt:102`); the
+   handshake stays at 1 (`:108`). A client that gates every message on the handshake's protocol —
+   as this one does today — refuses the family outright, and that is the first thing to change
+   before any of it is drawn.
+2. **One feature per message.** `server_caps` needs `caps_v2`, `wardrobe_state` needs
+   `wardrobe_v2`, `equipment` needs `equip_v2`, `growth_stage` needs `growth_v2`, `unlock` needs
+   `unlock_v2` and `progression` needs `prog_v2` (`WardrobeBridge.kt:40-55`, gates at `:189`,
+   `:200`, `:220`, `:433`, `:458`, `:478`). A hello without them is answered in protocol 1 only.
+
+### `server_caps`
+
+| Field | Type | Emitted at (`SN/cosmetic/WardrobePayloads.kt`) |
+|---|---|---|
+| `type` | string | `:177` |
+| `proto` | integer | `:178` (2) |
+| `seq` | integer | `:179`, the family's shared stream, 1 for this message |
+| `protocol.min`, `protocol.max` | integer | `:181`, `:182` (both 1: the handshake generation) |
+| `families[]` | array | `:184-190`: `name` (`:187`), `versions` (`:188`), `max_bytes` (`:189`) |
+| `limits.max_payload_bytes` | integer | `:194` (32767) |
+| `limits.max_features`, `limits.max_packs` | integer | `:195`, `:196` (32, 8) |
+| `assets.pack` | object or null | `:199`, `:439-446`: `id` (`fullmoon-gui`), `sha1` |
+| `assets.catalog_revision` | string | `:200`, half a SHA-256 in 16 lowercase hex digits (`:159`, `:370-380`) |
+| `assets.model_prefix` | string | `:201` (`fullmoon.skin.`) |
+| `assets.equipment_namespace` | string | `:202` (`fullmoon`) |
+
+The family names are **not** the message types: `wardrobe` covers `wardrobe_state`, `growth` covers
+`growth_stage`, and the advertised list is `wardrobe, equipment, growth, unlock, progression`
+(`:145-151`).
+
+### `wardrobe_state`
+
+| Field | Type | Emitted at (`SN/cosmetic/WardrobePayloads.kt`) |
+|---|---|---|
+| `type`, `proto` | string, integer | `:383`, `:384` |
+| `seq`, `id`, `revision` | integer, string (session UUID), integer | `:385`, `:386`, `:387` |
+| `season` | object or null | `:388-392`: `id`, `phase` (`upcoming`/`live`/`claim`/`ended`); **always null today** |
+| `pack` | object | `:394-397`: `id`, `sha1` (nullable), `required` (literal true) |
+| `degraded` | string or null | `:399`: `assets`, `pack` or `partial` |
+| `notice` | object or null | `:400` via `:228-231`: `tone` (`ok`/`error`), `text` |
+| `items[]` | array | `:401`, at most 64 (`:117`); see below |
+
+Each item, `SN/cosmetic/WardrobePayloads.kt:404-437`:
+
+| Field | Type | Emitted at | Rule |
+|---|---|---|---|
+| `id` | string | `:412` | catalogue id |
+| `name` | string | `:413` | at most 64 |
+| `kind` | string | `:414` | `sword`, `pickaxe` or `armor` |
+| `source` | string | `:415` | at most 64, e.g. `seasonpass:<id>` |
+| `stage`, `stages` | integer | `:416`, `:417` | the row's own window, not the catalogue's |
+| `stage_name` | string | `:418` | at most 64, already in the player's language |
+| `progress`, `goal`, `threshold` | integer, integer or null, integer | `:419`, `:420`, `:421` | the counter and its next two stops |
+| `worn` | boolean | `:422` | |
+| `model`, `icon`, `equipment_asset` | string, string, string or null | `:424`, `:425`, `:428` | present **only** when `degraded` is null |
+| `bounds` | null | `:435` | always null today: the read path has no season start to send |
+
+A list that had to be cut says so with `degraded: "partial"` (`:219-224`) rather than sending broken
+JSON.
+
+### `equipment`
+
+| Field | Type | Emitted at (`SN/cosmetic/WardrobePayloads.kt`) |
+|---|---|---|
+| `type`, `proto`, `seq` | string, integer, integer | `:252`, `:253`, `:254` |
+| `item` | string or null | `:255`; null is "nothing in this scope", not an omission |
+| `kind` | string or null | `:256` |
+| `scope` | string | `:257`: `worn` or `held` (`:44-51`) |
+| `stage` | integer or null | `:258` |
+| `model`, `equipment_asset` | string or null | `:260`, `:263-266`; only when the assets resolve |
+
+### `growth_stage`
+
+| Field | Type | Emitted at (`SN/cosmetic/WardrobePayloads.kt`) |
+|---|---|---|
+| `type`, `proto`, `seq` | string, integer, integer | `:291`, `:292`, `:293` |
+| `item` | string | `:294` |
+| `from`, `to` | integer | `:295`, `:296`; a batch may cross several stages (`:279-288`) |
+| `progress`, `threshold` | integer | `:297`, `:298` |
+| `goal` | integer or null | `:299` |
+| `stage_name` | string | `:300`; at most 64, already in the player's language |
+| `at` | string | `:301`; ISO-8601 in Seoul time (`seasonpass/SeasonPayloads.kt:96`) |
+
+### `unlock`
+
+| Field | Type | Emitted at (`SN/cosmetic/WardrobePayloads.kt`) |
+|---|---|---|
+| `type`, `proto`, `seq` | string, integer, integer | `:315`, `:316`, `:317` |
+| `item` | string | `:318`; an id, and the frame carries **no display name** |
+| `source` | string | `:319`; at most 64 |
+| `season` | string or null | `:320`; parsed from a `seasonpass:<id>` source (`:353-358`) |
+| `stage`, `stages` | integer | `:321` (always 1), `:322` |
+| `at` | string | `:323` |
+
+### `progression`
+
+| Field | Type | Emitted at (`SN/cosmetic/WardrobePayloads.kt`) |
+|---|---|---|
+| `type`, `proto`, `seq` | string, integer, integer | `:338`, `:339`, `:340` |
+| `item` | string | `:341`; an id, no display name |
+| `progress`, `delta` | integer | `:342`, `:343`; both non-negative, `delta` > 0 (`WardrobeBridge.kt:479`) |
+| `stage` | integer | `:344` |
+| `goal` | integer or null | `:345` |
+
+### `wardrobe_action` (C -> S)
+
+```text
+C -> S  {"type":"wardrobe_action","proto":2,"id":"<session>","revision":4,"action":"equip","item":"moon_sword"}
+```
+
+| Field | Type | Read at (`SN/cosmetic/WardrobeAction.kt`) | Rule |
+|---|---|---|---|
+| `type` | string | `:32` | `"wardrobe_action"` |
+| `proto` | integer | `WardrobeBridge.kt:247` | must be 2; anything else is dropped once per connection |
+| `id` | string | `:34` | the session `wardrobe_state.id` the action was drawn from |
+| `revision` | integer | `:35` | the revision that snapshot carried; a mismatch is refused with a fresh snapshot |
+| `action` | string | `:36` | `equip`, `unequip` or `refresh` |
+| `item` | string | `:37-39` | required for `equip` and `unequip`, at most 64 |
+
+Every accepted action answers with a fresh `wardrobe_state` at `revision + 1`, and an `equipment`
+message when the equipped scope actually moved. A refusal that can name the session also answers with
+a snapshot, carrying `notice.tone = "error"` (`WardrobeBridge.kt:382-406`, `:525`) — the same
+never-silent rule the season pass follows.
+
 
 ## Vanilla fallback
 
