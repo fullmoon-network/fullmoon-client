@@ -54,6 +54,18 @@ final class ServerMenuEntryKindTest {
     }
 
     @Test
+    void theCloseButtonIsTheCornerAndNotEveryBarrierNamedClose() {
+        // A board may carry a barrier the server routes as content, and the server always puts
+        // its own close button in slot 8. Reading it as chrome anywhere drops a real cell.
+        assertEquals(ServerMenuEntry.Kind.CHOICE,
+            kindOf(item(3, "✖ 닫기", "minecraft:barrier", List.of(MenuProtocol.Click.LEFT))),
+            "the way out is the corner, like the way back");
+        assertEquals(ServerMenuEntry.Kind.CLOSE,
+            kindOf(item(ServerMenuEntry.CLOSE_SLOT, "✖ 닫기", "minecraft:barrier",
+                List.of(MenuProtocol.Click.LEFT))));
+    }
+
+    @Test
     void aCellWithNothingToClickStatesSomething() {
         assertEquals(ServerMenuEntry.Kind.FACT,
             kindOf(item(40, "내 잔액", "minecraft:paper", List.of())));

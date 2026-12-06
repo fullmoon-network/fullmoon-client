@@ -18,9 +18,9 @@ left wondering whether a finding is still open.
 | D3 four cited tests do not exist | client `864e0eb` | the table names the tests the suite runs, and says the earlier names were wrong |
 | D4 the casino capture sold as proof of F1 | client `864e0eb` | the page states what the pictures prove and what they do not |
 | D5 the "only place a chest is shown" claim | client `864e0eb` | corrected, with the three deliberate fallbacks named |
-| D6 `ServerMenuRevisionTest` cannot fail on its own | open | the rule is pinned; the channel's use of it is compile-checked only |
+| D6 `ServerMenuRevisionTest` cannot fail on its own | client `ec871d5` | `MenuWiringTest` reads `FullmoonChannel.openMenu` for the three things that make the rule live: it asks `ServerMenuRevision.decide`, it compares `STALE`, and it returns before any `setScreen`. Mutation-checked: replacing the `decide` call with a constant turns it red |
 | D7 evidence provenance | partly | the two log lines are labelled by run; the title capture's later timestamp is disclosed in the coverage page |
-| D8-D10 low | partly | D8 closed: `MenuProtocolTest` now decodes `layout:"board"` (`81eb5b7`). Slot-blind `CLOSE` and line-number drift are open |
+| D8-D10 low | partly | D8 closed: `MenuProtocolTest` now decodes `layout:"board"` (`81eb5b7`). D9 closed by `ec871d5`: `CLOSE` is slot-bound like `BACK` (server `ui/Ui.kt:453-454`, 0 and 8), and `theCloseButtonIsTheCornerAndNotEveryBarrierNamedClose` is red without it. D10 line-number drift is open and is the price of citing lines at all |
 
 ## Verdict
 

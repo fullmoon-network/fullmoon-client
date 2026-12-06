@@ -19,6 +19,14 @@ final class ServerMenuEntry {
 
     static final String BACK_LABEL = "뒤로";
     static final String CLOSE_LABEL = "닫기";
+    /**
+     * The server's two chrome slots: {@code ui/Ui.kt:453} puts the way back in 0 and the way out in
+     * 8. Both are matched by slot as well as by material and name, because a barrier named
+     * {@code ✖ 닫기} in the middle of a board is a cell the server routes as content, and a client
+     * that reads it as chrome makes it vanish from the board.
+     */
+    static final int BACK_SLOT = 0;
+    static final int CLOSE_SLOT = 8;
     /** The fact whose value the header shows as the menu's context figure. */
     private static final String[] CONTEXT_KEYS = {"내 잔액", "잔액", "오늘 남은 획득 한도", "연습 잔액"};
 
@@ -38,10 +46,10 @@ final class ServerMenuEntry {
 
     static Kind kindOf(MenuProtocol.Item item, String label) {
         boolean barrier = item.material().equals("minecraft:barrier");
-        if (item.slot() == 0 && item.material().equals("minecraft:arrow") && label.equals(BACK_LABEL)) {
+        if (item.slot() == BACK_SLOT && item.material().equals("minecraft:arrow") && label.equals(BACK_LABEL)) {
             return Kind.BACK;
         }
-        if (barrier && label.equals(CLOSE_LABEL)) {
+        if (item.slot() == CLOSE_SLOT && barrier && label.equals(CLOSE_LABEL)) {
             return Kind.CLOSE;
         }
         return item.actions().isEmpty() ? Kind.FACT : Kind.CHOICE;
