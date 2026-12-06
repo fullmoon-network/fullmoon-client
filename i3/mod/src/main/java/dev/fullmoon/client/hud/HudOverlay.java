@@ -5,6 +5,7 @@ import dev.fullmoon.client.layout.Box;
 import dev.fullmoon.client.menu.ServerMenuScreen;
 import dev.fullmoon.client.render.Painter;
 import dev.fullmoon.client.season.SeasonScreen;
+import dev.fullmoon.client.server.ServerStatusScreen;
 import dev.fullmoon.client.warp.WarpScreen;
 
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
@@ -40,7 +41,8 @@ public final class HudOverlay {
             ScreenEvents.afterExtract(screen).register((current, gfx, mouseX, mouseY, delta) -> {
                 Painter painter = new Painter(gfx);
                 ScoreboardSidebar.drawFixture(painter);
-                CasinoResultOverlay.draw(painter, System.currentTimeMillis());
+                long now = System.currentTimeMillis();
+                CasinoResultOverlay.draw(painter, now);
             }));
     }
 
@@ -51,7 +53,8 @@ public final class HudOverlay {
     public static boolean underGlass() {
         return Minecraft.getInstance().screen instanceof ServerMenuScreen
             || Minecraft.getInstance().screen instanceof WarpScreen
-            || Minecraft.getInstance().screen instanceof SeasonScreen;
+            || Minecraft.getInstance().screen instanceof SeasonScreen
+            || Minecraft.getInstance().screen instanceof ServerStatusScreen;
     }
 
     private static void render(GuiGraphicsExtractor gfx, DeltaTracker deltaTracker) {
@@ -72,7 +75,6 @@ public final class HudOverlay {
             }
         }
         long now = System.currentTimeMillis();
-        ServerNoticeOverlay.draw(painter, now);
         CasinoResultOverlay.draw(painter, now);
     }
 }

@@ -14,6 +14,7 @@ import dev.fullmoon.client.render.Fade;
 import dev.fullmoon.client.render.Painter;
 import dev.fullmoon.client.render.Rgb;
 import dev.fullmoon.client.settings.SettingsScreen;
+import dev.fullmoon.client.server.ServerStatusScreen;
 import dev.fullmoon.client.sound.UiSounds;
 import dev.fullmoon.client.ui.Chord;
 import dev.fullmoon.client.ui.Glass;
@@ -99,6 +100,7 @@ public final class PauseMenuScreen extends SurfaceScreen {
         if (!FullmoonChannel.waypoints().isEmpty()) {
             add(I18n.get("fullmoon.warp.title"), () -> open(new WarpScreen(this)));
         }
+        add(I18n.get("fullmoon.pause.server"), () -> open(new ServerStatusScreen(this)));
         if (client.player != null) {
             add(I18n.get("gui.stats"), () -> open(new StatsScreen(this, client.player.getStats())));
         }
