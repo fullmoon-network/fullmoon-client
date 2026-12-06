@@ -16,8 +16,11 @@ import org.junit.jupiter.api.Test;
 final class PauseLayoutTest {
     private static final Box DESIGN = new Box(0, 0, 640, 360);
 
-    /** The rows the menu can show: seven with neither routes nor a world of its own, ten with both. */
-    private static final List<Integer> COUNTS = List.of(7, 10);
+    /**
+     * The rows the menu can show: eight where the server offers no routes and the row set has
+     * neither statistics nor LAN, eleven with all three. The server pane's row is always there.
+     */
+    private static final List<Integer> COUNTS = List.of(8, 11);
 
     /** The shapes a player sees: the design, the truncated GUI, the auto-scaled 720p, a small window. */
     private static final List<Box> VIEWPORTS = List.of(

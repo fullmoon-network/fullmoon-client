@@ -172,12 +172,18 @@ for f in $(find /home/person/wt/deploy-1118/servers-network/plugins-src -name '*
 ```
 
 The other server-to-client message types are not chest GUIs and are out of this slice's scope:
-`rg -n 'addProperty\("type"' SN | sort -u` finds `menu_open`, `menu_close`, `season_open`,
+`rg -n 'addProperty("type"' SN | sort -u` finds `menu_open`, `menu_close`, `season_open`,
 `season_progress`, `casino_result`, `notice`, `hud_sync`, `waypoint_sync`, `tp_result`,
 `welcome`, and the cosmetic/exploration feeds (`wardrobe_state`, `unlock`, `growth_stage`,
-`progression`, `equipment`, `discovery`, `dark_zone`, `offering_progress`, `server_caps`). The
-client decodes the first group (`network/BridgeProtocol.java:281-294`); the feeds are additive
-data with no screen of their own yet and are documented as the next slice, not this one.
+`progression`, `equipment`, `discovery`, `dark_zone`, `offering_progress`, `server_caps`).
+
+The client decodes every type in that list except the nine cosmetic/exploration feeds, which reach
+`network/BridgeProtocol.java`'s unknown-type branch and are dropped with a debug line. This page
+said the decoded ones had "no screen of their own yet"; that was wrong on `main`, and
+[FEED_SURFACES.md](./FEED_SURFACES.md) is the slice that corrects it: five of the seven decoded
+feeds already reached a player (a widget, a reveal card, a banner, a tick chip, the route book), and
+that page holds the audit row by row, the three feeds given a native surface, and why the nine
+undecodable ones cannot be surfaced without the server publishing their fields.
 
 ## What the matrix found
 
