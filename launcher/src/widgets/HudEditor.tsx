@@ -53,6 +53,7 @@ const FIXED: Record<string, { w: number; h: number }> = {
   keystrokes: { w: 76, h: 92 },
   armor: { w: 142, h: 20 },
   season: { w: 168, h: 48 },
+  darkzone: { w: 208, h: 30 },
 };
 
 const NUDGE: Record<string, { dx: number; dy: number }> = {
