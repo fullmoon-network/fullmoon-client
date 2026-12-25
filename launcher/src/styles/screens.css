@@ -2035,3 +2035,19 @@
 .clip-cover-img { transition:transform var(--dur-base); }
 .clip-cover:hover .clip-cover-img { transform:scale(1.035); }
 .clip-kind { position:absolute; left:10px; top:10px; background:rgb(7 11 26 / 78%); color:#fff; font-size:var(--text-caption); border-radius:6px; padding:4px 8px; }
+
+/* Public posts use a separate confirmation step from local edits. */
+.clip-form { display:grid; gap:16px; font-size:var(--text-small); line-height:1.6; }
+.clip-form label { display:grid; gap:6px; font-weight:600; min-width:0; }
+.clip-form .input { width:100%; font-weight:400; }
+.clip-form [role=alert], .clip-job[data-state=failed] [role=status] { color:var(--danger); }
+.clip-places { display:grid; grid-template-columns:1fr 1fr; gap:14px; }
+.clip-queue { margin-top:var(--space-md); padding:0 var(--space-md); }
+.clip-queue h2 { font-size:var(--text-small); padding:14px 0; }
+.clip-job { display:flex; flex-wrap:wrap; gap:8px; align-items:center; padding:12px 0; border-top:1px solid var(--line); }
+.clip-job-info { flex:1 1 160px; display:grid; gap:4px; min-width:0; font-size:var(--text-small); }
+.clip-job-info strong { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.clip-job-info span { color:var(--text-2); font-size:var(--text-caption); }
+.clip-job[data-state=done] [role=status] { color:var(--success); }
+.clip-job progress { width:100%; height:6px; accent-color:var(--accent); }
+.clip-job .clip-url { flex:1 1 290px; min-width:120px; font-size:var(--text-caption); user-select:text; }

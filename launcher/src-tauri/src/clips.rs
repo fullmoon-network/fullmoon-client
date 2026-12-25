@@ -424,7 +424,7 @@ fn parse_ffprobe_duration(stdout: &str) -> Option<f64> {
     (seconds.is_finite() && seconds > 0.0).then_some(seconds)
 }
 
-async fn make_thumbnail(
+pub async fn make_thumbnail(
     settings: &ClipSettings,
     file: &Path,
     id: &str,
@@ -500,6 +500,7 @@ fn mime_for(extension: Option<&str>) -> &'static str {
 
 pub async fn delete(id: &str) -> Result<()> {
     let _guard = INDEX.lock().await;
+    if crate::social::protected(&sanitize_id(id)) { return Err(Error::Invalid("busy".into())); }
     delete_from(&paths::clips_dir(), id).await
 }
 

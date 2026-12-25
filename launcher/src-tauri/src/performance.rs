@@ -16,7 +16,7 @@ pub fn background(program: &Path) -> Command {
         c.creation_flags(0x0800_4000);
         c
     };
-    command.kill_on_drop(true).stdin(Stdio::null());
+    command.env("OPENBLAS_NUM_THREADS", "1").kill_on_drop(true).stdin(Stdio::null());
     command
 }
 

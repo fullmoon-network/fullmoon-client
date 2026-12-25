@@ -30,6 +30,7 @@ mod recorder;
 mod ping;
 mod shaders;
 mod share;
+mod social;
 mod state;
 mod store;
 mod version;
@@ -98,6 +99,9 @@ fn main() {
             commands::game_kill,
             commands::game_status,
             commands::game_log,
+            social::clips_connection,
+            social::clips_publish,
+            social::clips_cancel,
             editor::clips_preview,
             editor::clips_export,
             commands::clips_list,

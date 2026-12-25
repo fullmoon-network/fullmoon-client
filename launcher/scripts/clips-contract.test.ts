@@ -35,7 +35,11 @@ const CLIP_METHODS = [
   "clips_thumbnail",
 ] as const;
 
-function flatten(value: unknown, prefix = "", out: Record<string, string> = {}): Record<string, string> {
+function flatten(
+  value: unknown,
+  prefix = "",
+  out: Record<string, string> = {},
+): Record<string, string> {
   if (typeof value === "string") {
     out[prefix] = value;
     return out;
@@ -49,10 +53,15 @@ function flatten(value: unknown, prefix = "", out: Record<string, string> = {}):
 }
 
 test("all ten clip commands are non-optional on the frozen contract", () => {
-  const section = bindings.slice(bindings.indexOf("// clips —"), bindings.indexOf("// event subscription"));
+  const section = bindings.slice(
+    bindings.indexOf("// clips —"),
+    bindings.indexOf("// event subscription"),
+  );
   assert.ok(section.length > 0, "the clips section of bindings.ts is missing");
   for (const method of CLIP_METHODS) {
-    const declared = section.match(new RegExp(`^\\s*${method}\\([^)]*\\): Promise<[^;]+;`, "m"));
+    const declared = section.match(
+      new RegExp(`^\\s*${method}\\([^)]*\\): Promise<[^;]+;`, "m"),
+    );
     assert.ok(declared, `${method} is not declared as a method on PinionCore`);
     assert.doesNotMatch(declared![0], /\?/, `${method} must not be optional`);
   }
@@ -63,7 +72,11 @@ test("MockCore implements all ten clip commands", () => {
   const section = mock.slice(mock.indexOf("/* ── clips:"));
   assert.ok(section.length > 0, "the clips section of MockCore is missing");
   for (const method of CLIP_METHODS) {
-    assert.match(section, new RegExp(`async ${method}\\(`), `${method} is missing from MockCore`);
+    assert.match(
+      section,
+      new RegExp(`async ${method}\\(`),
+      `${method} is missing from MockCore`,
+    );
   }
 });
 
@@ -82,17 +95,41 @@ test("the clips screen is wired into navigation and the store", () => {
 
 test("the Korean clip copy is polite 해요체, never 합쇼체 or 반말", () => {
   const leaves = flatten(ko.clips, "clips");
-  assert.ok(Object.keys(leaves).length >= 35, "the clips dictionary is unexpectedly small");
+  assert.ok(
+    Object.keys(leaves).length >= 35,
+    "the clips dictionary is unexpectedly small",
+  );
   for (const [path, text] of Object.entries(leaves)) {
-    assert.doesNotMatch(text, /(습니다|합니다|입니다|해라|한다|했다)\.?$/, `clips.${path}`);
+    assert.doesNotMatch(
+      text,
+      /(습니다|합니다|입니다|해라|한다|했다)\.?$/,
+      `clips.${path}`,
+    );
   }
-  for (const key of ["subtitle", "enabledHint", "setupHelp", "passwordNote", "settingsSaved", "savedToast", "deletedToast", "emptyHint"]) {
-    assert.match(leaves[`clips.${key}`] ?? "", /(요\.|세요\.)$/, `clips.${key} needs a 해요체 ending`);
+  for (const key of [
+    "subtitle",
+    "enabledHint",
+    "setupHelp",
+    "passwordNote",
+    "settingsSaved",
+    "savedToast",
+    "deletedToast",
+    "emptyHint",
+  ]) {
+    assert.match(
+      leaves[`clips.${key}`] ?? "",
+      /(요\.|세요\.)$/,
+      `clips.${key} needs a 해요체 ending`,
+    );
   }
   assert.equal(leaves["clips.saveNow"], "지금 클립 저장");
   assert.equal(leaves["clips.emptyTitle"], "아직 클립이 없어요");
   assert.equal(leaves["clips.savedToast"], "클립을 저장했어요.");
-  for (const copy of [ko.clips, en.clips]) assert.doesNotMatch(Object.values(flatten(copy)).join(" "), /OBS|WebSocket|ffmpeg/i);
+  for (const copy of [ko.clips, en.clips])
+    assert.doesNotMatch(
+      Object.values(flatten(copy)).join(" "),
+      /OBS|WebSocket|ffmpeg/i,
+    );
 });
 
 test("neither dictionary misses a leaf key", () => {
@@ -102,4 +139,83 @@ test("neither dictionary misses a leaf key", () => {
   assert.ok(koKeys.includes("nav.clips"));
   assert.ok(koKeys.includes("topbar.sub.clips"));
   assert.ok(koKeys.includes("clips.setupTitle"));
+});
+
+import { createQueue } from "../src/core/uploads.ts";
+const post = {
+  edit: { id: "master", start: 1, end: 4, codec: "h264" as const, cap: 300 },
+  server: "S",
+  world: "W",
+  title: "",
+};
+const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+test("upload attempts are explicit, smaller on 413, and final only with a valid share URL", async () => {
+  const outcomes = ["token", "limit", "network"];
+  const caps: number[] = [];
+  const queue = createQueue({
+    async publish(_, publication, report) {
+      caps.push(publication.edit.cap);
+      report(100);
+      if (outcomes.length) throw outcomes.shift();
+      return "https://fullmoon.ink/clips/clp_0123456789abcdef";
+    },
+    async cancel() {},
+  });
+  queue.add(post);
+  for (const error of ["token", "limit", "network"]) {
+    assert.equal(queue.snapshot()[0].percent, 99);
+    await flush();
+    const j = queue.snapshot()[0];
+    assert.equal(j.error, error);
+    assert.equal(j.url, undefined);
+    queue.retry(j);
+    queue.retry(j);
+  }
+  await flush();
+  assert.equal(queue.snapshot()[0].percent, 100);
+  queue.retry(queue.snapshot()[0]);
+  assert.deepEqual(caps, [300, 300, 25, 25]);
+});
+
+test("queued and in-flight cancellation, late native acknowledgement and restart do not repost", async () => {
+  let saved = "";
+  const store = {
+    getItem: () => saved,
+    setItem: (_: string, s: string) => {
+      saved = s;
+    },
+  };
+  let calls = 0,
+    stop: () => void,
+    ack: (n: number) => void;
+  const transport = {
+    publish(_: string, __: unknown, report: (n: number) => void) {
+      calls++;
+      ack = report;
+      return new Promise<string>((_, reject) => {
+        stop = () => reject("cancelled");
+      });
+    },
+    async cancel() {
+      stop();
+    },
+  };
+  const queue = createQueue(transport, store);
+  queue.add(post);
+  queue.add(post);
+  const restarted = createQueue(transport, store);
+  assert.deepEqual(
+    restarted.snapshot().map((j) => j.error),
+    ["interrupted", "interrupted"],
+  );
+  queue.cancel(queue.snapshot()[1]);
+  queue.cancel(queue.snapshot()[0]);
+  ack!(0);
+  await flush();
+  assert.deepEqual(
+    queue.snapshot().map((j) => j.state),
+    ["cancelled", "cancelled"],
+  );
+  assert.equal(calls, 1);
 });

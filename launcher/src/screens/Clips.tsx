@@ -1,7 +1,15 @@
 import { useCallback, useEffect, useState, type CSSProperties } from "react";
+import { ClipConnection, UploadQueue, useUploads } from "./ClipSocial";
 import { ClipEditor } from "./ClipEditor";
 import { Icon } from "../components/Icon";
-import { Badge, Button, ConfirmModal, Empty, IconButton, Toggle } from "../components/ui";
+import {
+  Badge,
+  Button,
+  ConfirmModal,
+  Empty,
+  IconButton,
+  Toggle,
+} from "../components/ui";
 import { core, errText } from "../core/client";
 import type { Clip, ClipSettings, ClipStatus } from "../core/bindings";
 import { useStore } from "../state/store";
@@ -35,12 +43,14 @@ function ClipCard({
   onOpen,
   onReveal,
   onDelete,
+  locked,
   t,
   lang,
 }: {
   clip: Clip;
   onOpen: (id: string) => void;
   onReveal: (id: string) => void;
+  locked: boolean;
   onDelete: (id: string) => void;
   t: (path: string, vars?: Record<string, string | number>) => string;
   lang: string;
@@ -72,7 +82,12 @@ function ClipCard({
 
   return (
     <article className="clip-card card">
-      <button onClick={() => onOpen(clip.id)} aria-label={t("clips.edit")} className="clip-cover" style={coverStyle(clip.id)}>
+      <button
+        onClick={() => onOpen(clip.id)}
+        aria-label={t("clips.edit")}
+        className="clip-cover"
+        style={coverStyle(clip.id)}
+      >
         {showImage && (
           <img
             className="clip-cover-img"
@@ -81,23 +96,51 @@ function ClipCard({
             onError={() => setImageFailed(true)}
           />
         )}
-        {!showImage && <span className="clip-cover-glyph"><Icon name="play" size={22} /></span>}
-        {clip.events?.[0] && <span className="clip-kind">{t(`clips.kinds.${clip.events[0].kind}`)}</span>}
+        {!showImage && (
+          <span className="clip-cover-glyph">
+            <Icon name="play" size={22} />
+          </span>
+        )}
+        {clip.events?.[0] && (
+          <span className="clip-kind">
+            {t(`clips.kinds.${clip.events[0].kind}`)}
+          </span>
+        )}
         <span className="clip-cover-time num">{time}</span>
       </button>
       <div className="clip-card-body">
         <div className="clip-card-meta">
           <span>{localTime(clip.createdAt, lang)}</span>
-          <span className="num">{t("clips.sizeFmt", { mb: (clip.sizeBytes / 1_048_576).toFixed(1) })}</span>
+          <span className="num">
+            {t("clips.sizeFmt", {
+              mb: (clip.sizeBytes / 1_048_576).toFixed(1),
+            })}
+          </span>
         </div>
         <div className="clip-card-actions">
-          <Button size="sm" variant="ghost" icon="play" onClick={() => onOpen(clip.id)}>
+          <Button
+            size="sm"
+            variant="ghost"
+            icon="play"
+            onClick={() => onOpen(clip.id)}
+          >
             {t("clips.edit")}
           </Button>
-          <Button size="sm" variant="ghost" icon="folder" onClick={() => onReveal(clip.id)}>
+          <Button
+            size="sm"
+            variant="ghost"
+            icon="folder"
+            onClick={() => onReveal(clip.id)}
+          >
             {t("clips.reveal")}
           </Button>
-          <IconButton icon="trash" danger label={t("clips.delete")} onClick={() => onDelete(clip.id)} />
+          <IconButton
+            icon="trash"
+            danger
+            disabled={locked}
+            label={t(locked ? "clips.keep" : "clips.delete")}
+            onClick={() => onDelete(clip.id)}
+          />
         </div>
       </div>
     </article>
@@ -107,7 +150,9 @@ function ClipCard({
 export function ClipsScreen() {
   const { toast } = useStore();
   const { t, lang } = useT();
-  const [editing,setEditing] = useState<Clip|null>(null);
+  const jobs = useUploads();
+  const [connect, setConnect] = useState(false);
+  const [editing, setEditing] = useState<Clip | null>(null);
   const [clips, setClips] = useState<Clip[]>([]);
   const [status, setStatus] = useState<ClipStatus | null>(null);
   const [settings, setSettings] = useState<ClipSettings | null>(null);
@@ -121,7 +166,10 @@ export function ClipsScreen() {
 
   const refresh = useCallback(async () => {
     try {
-      const [list, state] = await Promise.all([core.clips_list(), core.clips_status()]);
+      const [list, state] = await Promise.all([
+        core.clips_list(),
+        core.clips_status(),
+      ]);
       setClips(list);
       setStatus(state);
     } catch (e) {
@@ -151,13 +199,23 @@ export function ClipsScreen() {
   }, [refresh, toast]);
 
   useEffect(() => {
-    const timer = window.setInterval(() => { void core.clips_status().then(setStatus).catch(() => {}); }, 2500);
+    const timer = window.setInterval(() => {
+      void core
+        .clips_status()
+        .then(setStatus)
+        .catch(() => {});
+    }, 2500);
     const offSaved = core.on("clips://saved", (clip) => {
-      setClips((prev) => (prev.some((c) => c.id === clip.id) ? prev : [clip, ...prev]));
+      setClips((prev) =>
+        prev.some((c) => c.id === clip.id) ? prev : [clip, ...prev],
+      );
       void refresh();
     });
     const offError = core.on("clips://error", () => {
-      void core.clips_status().then(setStatus).catch(() => {});
+      void core
+        .clips_status()
+        .then(setStatus)
+        .catch(() => {});
     });
     return () => {
       clearInterval(timer);
@@ -184,7 +242,11 @@ export function ClipsScreen() {
   const toggleReplay = async (start: boolean) => {
     setReplayBusy(true);
     try {
-      setStatus(start ? await core.clips_replay_start() : await core.clips_replay_stop());
+      setStatus(
+        start
+          ? await core.clips_replay_start()
+          : await core.clips_replay_stop(),
+      );
     } catch (e) {
       toast("error", t("clips.retry"));
     } finally {
@@ -198,7 +260,7 @@ export function ClipsScreen() {
     try {
       const next = await core.clips_settings_set({
         enabled: draft.enabled,
-        automatic:draft.automatic,
+        automatic: draft.automatic,
         hotkey: draft.hotkey.trim() || "F8",
       });
       setSettings(next);
@@ -250,6 +312,9 @@ export function ClipsScreen() {
           <p className="clip-sub">{t("clips.subtitle")}</p>
         </div>
         <div className="clip-head-actions">
+          <Button variant="ghost" onClick={() => setConnect(true)}>
+            {t("clips.connectTitle")}
+          </Button>
           <Button
             variant="primary"
             icon="zap"
@@ -262,11 +327,19 @@ export function ClipsScreen() {
           <Button
             variant="outline"
             icon={status?.replayBufferActive ? "stop" : "play"}
-            disabled={!settings?.enabled || status?.message === "idle" || status?.message === "preparing"}
+            disabled={
+              !settings?.enabled ||
+              status?.message === "idle" ||
+              status?.message === "preparing"
+            }
             loading={replayBusy}
             onClick={() => void toggleReplay(!status?.replayBufferActive)}
           >
-            {t(status?.replayBufferActive ? "clips.replayStop" : "clips.replayStart")}
+            {t(
+              status?.replayBufferActive
+                ? "clips.replayStop"
+                : "clips.replayStart",
+            )}
           </Button>
         </div>
       </div>
@@ -281,7 +354,9 @@ export function ClipsScreen() {
           <Icon name="refresh" size={15} />
           <span className="clip-status-label">{t("clips.replayLabel")}</span>
           <Badge tone={status?.replayBufferActive ? "ok" : "dim"}>
-            {t(status?.replayBufferActive ? "clips.replayOn" : "clips.replayOff")}
+            {t(
+              status?.replayBufferActive ? "clips.replayOn" : "clips.replayOff",
+            )}
           </Badge>
         </div>
         <div className="clip-status-item">
@@ -293,9 +368,23 @@ export function ClipsScreen() {
               : t("clips.hotkeyOff")}
           </Badge>
         </div>
-        <IconButton icon="refresh" label={t("clips.refresh")} onClick={() => void refresh()} />
+        <IconButton
+          icon="refresh"
+          label={t("clips.refresh")}
+          onClick={() => void refresh()}
+        />
       </div>
-      {status?.message && <p className="clip-status-message">{t(status.message === "idle" ? "clips.idle" : status.message === "preparing" ? "clips.preparing" : "clips.retry")}</p>}
+      {status?.message && (
+        <p className="clip-status-message">
+          {t(
+            status.message === "idle"
+              ? "clips.idle"
+              : status.message === "preparing"
+                ? "clips.preparing"
+                : "clips.retry",
+          )}
+        </p>
+      )}
 
       <section className={`clip-setup card ${setupOpen ? "open" : ""}`}>
         <button
@@ -317,11 +406,21 @@ export function ClipsScreen() {
                 <strong>{t("clips.enabled")}</strong>
                 <p className="clip-setup-hint">{t("clips.enabledHint")}</p>
               </div>
-              <Toggle checked={draft.enabled} onChange={(v) => patchDraft({ enabled: v })} />
+              <Toggle
+                checked={draft.enabled}
+                onChange={(v) => patchDraft({ enabled: v })}
+              />
             </div>
             <div className="clip-setup-row">
-              <strong>{lang === "ko" ? "하이라이트 자동 저장" : "Save highlights automatically"}</strong>
-              <Toggle checked={draft.automatic} onChange={(automatic) => patchDraft({ automatic })} />
+              <strong>
+                {lang === "ko"
+                  ? "하이라이트 자동 저장"
+                  : "Save highlights automatically"}
+              </strong>
+              <Toggle
+                checked={draft.automatic}
+                onChange={(automatic) => patchDraft({ automatic })}
+              />
             </div>
             <div className="clip-setup-grid">
               <label className="field">
@@ -340,7 +439,12 @@ export function ClipsScreen() {
             </p>
             <p className="clip-setup-note">{t("clips.passwordNote")}</p>
             <div className="clip-setup-actions">
-              <Button variant="soft" icon="check" loading={saving} onClick={() => void saveSettings()}>
+              <Button
+                variant="soft"
+                icon="check"
+                loading={saving}
+                onClick={() => void saveSettings()}
+              >
                 {t("clips.saveSettings")}
               </Button>
             </div>
@@ -348,9 +452,13 @@ export function ClipsScreen() {
         )}
       </section>
 
+      {connect && <ClipConnection close={() => setConnect(false)} />}
+      <UploadQueue jobs={jobs} />
       <div className="clip-gallery-head">
         <h2>{t("clips.galleryTitle")}</h2>
-        <span className="clip-count num">{t("clips.countFmt", { n: clips.length })}</span>
+        <span className="clip-count num">
+          {t("clips.countFmt", { n: clips.length })}
+        </span>
       </div>
 
       {loading ? (
@@ -364,10 +472,17 @@ export function ClipsScreen() {
           icon="clips"
           title={t("clips.emptyTitle")}
           hint={t("clips.emptyHint")}
-          action={status?.replayBufferActive &&
-            <Button variant="primary" icon="zap" loading={saving} onClick={() => void saveNow()}>
-              {t("clips.saveNow")}
-            </Button>
+          action={
+            status?.replayBufferActive && (
+              <Button
+                variant="primary"
+                icon="zap"
+                loading={saving}
+                onClick={() => void saveNow()}
+              >
+                {t("clips.saveNow")}
+              </Button>
+            )
           }
         />
       ) : (
@@ -380,13 +495,22 @@ export function ClipsScreen() {
               lang={lang}
               onOpen={() => setEditing(clip)}
               onReveal={(id) => void openOrReveal(id, true)}
+              locked={jobs.some(
+                (j) => j.publication.edit.id === clip.id && j.state !== "done",
+              )}
               onDelete={setConfirmId}
             />
           ))}
         </div>
       )}
 
-      {editing && <ClipEditor clip={editing} close={()=>setEditing(null)} refresh={()=>void refresh()} />}
+      {editing && (
+        <ClipEditor
+          clip={editing}
+          close={() => setEditing(null)}
+          refresh={() => void refresh()}
+        />
+      )}
       <ConfirmModal
         open={confirmId !== null}
         onClose={() => setConfirmId(null)}
