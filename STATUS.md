@@ -1,0 +1,22 @@
+# fullmoon-clips (Fullmoon Client 클립 기능 100% 완성)
+- 시작: 2026-12-26 00:40 KST
+- 워크스페이스: /mnt/ssd120/lane-fullmoon-clips (symlink: /home/person/lane-workspaces/fullmoon-clips)
+- 브랜치: feat/clips-complete (base: origin/feat/clips-next @ cc4548b)
+- 증거 디렉터리(git 밖): /mnt/ssd120/evidence/fullmoon-clips
+- 빌드 타겟(root / 보호): CARGO_TARGET_DIR=/mnt/ssd120/build/cargo-target, npm_config_cache=/mnt/ssd120/build/npm-cache
+
+## 절대 퀄리티 하한선 (상장사 9/10 기준)
+세팅 → 캡처 → 이벤트 감지 → 수동/자동 클립 제작 → 고효율 압축 → 게임 프레임 영향 극단적 최소화 → 디스코드 & 클립 SNS 연동까지 대형 상장사 제품으로 10명 중 9명 이상이 동의할 완성도.
+- 1순위: 사용의 간편성 (원클릭, 제로 세팅, OBS 등 기술 용어 비노출, 자동 복구)
+- 2순위: 게임 성능 영향 극단적 최소화 (하드웨어 인코더 우선, RAM 리플레이 버퍼, 게임 중 백그라운드 인코딩 유예/저우선순위) + 깔끔하고 아름다운 UI/UX (풀문 디자인 시스템 일관성, 다크/라이트, 한/영 i18n, 인앱 프리뷰·트리밍·공유 플로우)
+
+## 마일스톤 체크리스트
+- [ ] M1. 제로 세팅 & Invisible 녹화 엔진 (portable OBS 자동 프로비저닝·격리·자동 복구·게임 실행/종료 연동·에러 UX)
+- [ ] M2. 게임 성능 영향 극단적 최소화 (GPU 인코더 자동 탐색 NVENC/AMF/QSV/VideoToolbox/VA-API→x264 폴백, RAM 리플레이 버퍼, 게임 활성 시 백그라운드 인코딩 유예/스레드 제한·우선순위 하향)
+- [ ] M3. 마인크래프트 이벤트 감지 & 자동/수동 클립 제작 (i3/mod Fabric 이벤트 브리지: PvP 킬/클러치, 보스 처치, 카지노/희귀 드랍, 도전과제, 사망/하이라이트 + 쿨다운/중복 방지 + 클럭 스큐 안전 타임라인 마커 + 포스트롤 저장 + 인게임 토스트/단축키)
+- [ ] M4. 고효율 압축 & 인앱 트리밍/편집 (구간 트리밍, 타임라인 이벤트 마커, 썸네일 생성, H.264/HEVC/AV1 스마트 프리셋, 디스코드 8/10/25MB & 클립 SNS 용량 자동 맞춤 2-pass/적응 비트레이트, `+faststart`, 업로드 확정 전 마스터 보존)
+- [ ] M5. 디스코드 & 클립 SNS 연동 (원클릭 계정/토큰 연결, 재시도 가능한 업로드 큐·진행률 UI, `game: "minecraft"` 메타/이벤트 전송, 디스코드 공유/링크 복사, 연동 계약 `/mnt/ssd120/lane-fullmoon-clips-sns`와 정합)
+- [ ] M6. 대형 상장사급 UI/UX 마감 & 실측 검증 (cargo test, npm test, npm run build, headless Chromium 전 화면 시각 검증 스크린샷, FFmpeg 실제 인코딩/용량/화질 실측, mock+실제 파이프라인 E2E 테스트)
+
+## 검증 기록 (증거는 위 외부 디렉터리)
+- M1 f705ab1 · Windows x64 ZIP SHA-256 고정, 게임 연동, 격리 프로필·재시작, 한국어/영어 UX. m1-cargo 90 통과/2 명시적 제외, npm 45/45, Vite 2.63초. Debian 30.2.3 Xvfb 창 테스트: 실제 저장 7.402667초 / 4,573,321 B, **검은 화면**으로 프레임 검증 실패. Windows 트레이/설치·macOS 미검증. Linux와 macOS는 기존 설치 사용.
