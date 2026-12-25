@@ -176,6 +176,13 @@ async fn run_share_encode_in(
     duration_s: f64,
     cancel: Option<EncodeCancel>,
 ) -> Result<PathBuf> {
+    run_job(ffmpeg,input,output,clips_dir,cancel,|source,temp|encode_args(source,temp,target,duration_s)).await
+}
+
+pub async fn run_job(
+    ffmpeg:&Path,input:&Path,output:&Path,clips_dir:&Path,cancel:Option<EncodeCancel>,
+    args: impl FnOnce(&Path,&Path)->Vec<OsString>,
+)->Result<PathBuf>{
     if !contained_file(clips_dir, input).await {
         return Err(Error::Invalid(
             "the replay master must be inside the launcher's clip folder".into(),
@@ -226,7 +233,7 @@ async fn run_share_encode_in(
     crate::performance::idle().await;
     let mut command = crate::performance::background(&resolved);
     command
-        .args(encode_args(&master, &temp, target, duration_s))
+        .args(args(&master,&temp))
         .kill_on_drop(true)
         .stdin(Stdio::null())
         .stdout(Stdio::null())

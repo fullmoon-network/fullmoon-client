@@ -8,6 +8,7 @@ mod commands;
 mod cosmetics;
 mod download;
 mod economy;
+mod editor;
 mod error;
 mod fabric;
 mod hud;
@@ -97,6 +98,8 @@ fn main() {
             commands::game_kill,
             commands::game_status,
             commands::game_log,
+            editor::clips_preview,
+            editor::clips_export,
             commands::clips_list,
             commands::clips_status,
             commands::clips_save,

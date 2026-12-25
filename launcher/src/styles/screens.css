@@ -2019,3 +2019,19 @@
   .clip-status { gap: var(--space-xs) var(--space-md); }
   .clip-status > .iconbtn { margin-left: 0; }
 }
+
+/* Clip editor — two independent, keyboard-accessible seek controls. */
+.clip-editor { display: grid; gap: 10px; overflow-y: auto; max-height: calc(100vh - 150px); padding: 3px 6px; }
+.clip-editor video { width: 100%; height: min(38vh, 350px); border-radius: var(--radius-2); background: #050816; }
+.clip-edit-line, .clip-editor label { display: flex; align-items: center; gap: 12px; justify-content: space-between; font-size: var(--text-small); }
+.clip-edit-line { flex-wrap: wrap; }
+.clip-edit-line select { flex: 1; min-width: 150px; }
+.clip-edit-line option { background: var(--surface); color: var(--text); }
+.clip-editor input[type=range] { flex: 1; accent-color: var(--accent); cursor: pointer; }
+.clip-track { position: relative; height: 14px; border-radius: 4px; background: var(--sunken); margin: 3px 6px; }
+.clip-track div { position:absolute; inset-block:0; border-radius:4px; background:var(--accent); opacity: .38; }
+.clip-track button { position:absolute; top:-3px; height:20px; width:10px; border-radius:3px; transform:translateX(-50%); background:var(--accent); box-shadow:0 0 0 1px var(--line); }
+.clip-cover { width:100%; padding:0; overflow:hidden; }
+.clip-cover-img { transition:transform var(--dur-base); }
+.clip-cover:hover .clip-cover-img { transform:scale(1.035); }
+.clip-kind { position:absolute; left:10px; top:10px; background:rgb(7 11 26 / 78%); color:#fff; font-size:var(--text-caption); border-radius:6px; padding:4px 8px; }

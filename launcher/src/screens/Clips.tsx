@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState, type CSSProperties } from "react";
+import { ClipEditor } from "./ClipEditor";
 import { Icon } from "../components/Icon";
 import { Badge, Button, ConfirmModal, Empty, IconButton, Toggle } from "../components/ui";
 import { core, errText } from "../core/client";
@@ -71,7 +72,7 @@ function ClipCard({
 
   return (
     <article className="clip-card card">
-      <div className="clip-cover" style={coverStyle(clip.id)}>
+      <button onClick={() => onOpen(clip.id)} aria-label={t("clips.edit")} className="clip-cover" style={coverStyle(clip.id)}>
         {showImage && (
           <img
             className="clip-cover-img"
@@ -81,8 +82,9 @@ function ClipCard({
           />
         )}
         {!showImage && <span className="clip-cover-glyph"><Icon name="play" size={22} /></span>}
+        {clip.events?.[0] && <span className="clip-kind">{t(`clips.kinds.${clip.events[0].kind}`)}</span>}
         <span className="clip-cover-time num">{time}</span>
-      </div>
+      </button>
       <div className="clip-card-body">
         <div className="clip-card-meta">
           <span>{localTime(clip.createdAt, lang)}</span>
@@ -90,7 +92,7 @@ function ClipCard({
         </div>
         <div className="clip-card-actions">
           <Button size="sm" variant="ghost" icon="play" onClick={() => onOpen(clip.id)}>
-            {t("clips.open")}
+            {t("clips.edit")}
           </Button>
           <Button size="sm" variant="ghost" icon="folder" onClick={() => onReveal(clip.id)}>
             {t("clips.reveal")}
@@ -105,6 +107,7 @@ function ClipCard({
 export function ClipsScreen() {
   const { toast } = useStore();
   const { t, lang } = useT();
+  const [editing,setEditing] = useState<Clip|null>(null);
   const [clips, setClips] = useState<Clip[]>([]);
   const [status, setStatus] = useState<ClipStatus | null>(null);
   const [settings, setSettings] = useState<ClipSettings | null>(null);
@@ -375,7 +378,7 @@ export function ClipsScreen() {
               clip={clip}
               t={t}
               lang={lang}
-              onOpen={(id) => void openOrReveal(id, false)}
+              onOpen={() => setEditing(clip)}
               onReveal={(id) => void openOrReveal(id, true)}
               onDelete={setConfirmId}
             />
@@ -383,6 +386,7 @@ export function ClipsScreen() {
         </div>
       )}
 
+      {editing && <ClipEditor clip={editing} close={()=>setEditing(null)} refresh={()=>void refresh()} />}
       <ConfirmModal
         open={confirmId !== null}
         onClose={() => setConfirmId(null)}

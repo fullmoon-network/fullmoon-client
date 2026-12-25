@@ -254,7 +254,7 @@ fn video_extension(path: &Path) -> Option<String> {
     VIDEO_EXTENSIONS.contains(&ext.as_str()).then_some(ext)
 }
 
-async fn find_clip(id: &str) -> Result<Clip> {
+pub async fn find_clip(id: &str) -> Result<Clip> {
     let id = sanitize_id(id);
     load_index()
         .await
@@ -263,7 +263,7 @@ async fn find_clip(id: &str) -> Result<Clip> {
         .ok_or_else(|| Error::NotFound(format!("clip {id}")))
 }
 
-async fn checked_path(raw: &str) -> Result<PathBuf> {
+pub async fn checked_path(raw: &str) -> Result<PathBuf> {
     let dir = paths::clips_dir();
     let candidate = PathBuf::from(raw);
     if !contained(&dir, &candidate).await {
@@ -327,12 +327,24 @@ async fn import_file(
 
     move_file(source, &destination).await?;
 
+    register(settings, id, destination, Some(end), vec![]).await
+}
+
+pub async fn register(
+    settings: &ClipSettings,
+    id: String,
+    destination: PathBuf,
+    end: Option<std::time::Instant>,
+    events: Vec<crate::model::Marker>,
+) -> Result<Clip> {
     let size = tokio::fs::metadata(&destination).await?.len();
     let duration = probe_duration(settings, &destination).await;
     let thumbnail = make_thumbnail(settings, &destination, &id, duration).await;
 
     let clip = Clip {
-        events: crate::highlights::markers(end, duration.unwrap_or_default()),
+        events: end
+            .map(|at| crate::highlights::markers(at, duration.unwrap_or_default()))
+            .unwrap_or(events),
         id,
         path: destination.to_string_lossy().into_owned(),
         thumbnail_path: thumbnail.map(|p| p.to_string_lossy().into_owned()),
@@ -342,7 +354,7 @@ async fn import_file(
     };
 
     let _guard = INDEX.lock().await;
-    let mut index = load_index_from(&dir).await;
+    let mut index = load_index_from(&paths::clips_dir()).await;
     index.insert(0, clip.clone());
     let index = order_newest_first(index);
     write_index(&index).await?;
@@ -384,7 +396,7 @@ pub fn tool_for(settings: &ClipSettings, name: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
-async fn probe_duration(settings: &ClipSettings, file: &Path) -> Option<f64> {
+pub async fn probe_duration(settings: &ClipSettings, file: &Path) -> Option<f64> {
     let mut command = crate::performance::background(&tool_for(settings, "ffprobe"));
     command
         .args([

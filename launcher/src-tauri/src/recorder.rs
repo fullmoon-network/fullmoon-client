@@ -220,7 +220,7 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         }
         assert_eq!(super::state(), 2);
-        tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+        tokio::time::sleep(std::time::Duration::from_secs(33)).await;
         let clip = crate::clips::save_clip().await.unwrap();
         super::finished().await;
         println!("{clip:?}");
