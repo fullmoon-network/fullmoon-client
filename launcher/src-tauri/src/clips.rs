@@ -12,14 +12,14 @@ use std::{
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::Deserialize;
-use serde_json::json;
+
 use tauri::{AppHandle, Emitter};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 
 use crate::{
     error::{Error, Result},
     model::{Clip, ClipObsState, ClipSettings, ClipStatus},
-    obs, paths,
+    paths, recorder,
 };
 
 const DEFAULT_OBS_URL: &str = "ws://127.0.0.1:4455";
@@ -281,7 +281,7 @@ pub async fn save_clip() -> Result<Clip> {
         ));
     }
 
-    let mut client = obs::Client::connect(&settings.obs_url, &settings.obs_password).await?;
+    let mut client = recorder::client().await?;
     if !client.replay_active().await? {
         return Err(Error::Invalid(
             "the OBS replay buffer is not running — start it first, then save".into(),
@@ -289,6 +289,9 @@ pub async fn save_clip() -> Result<Clip> {
     }
 
     let saved = client.save_replay_file().await?;
+    if !contained(&paths::obs_dir().join("inbox"), Path::new(&saved)).await {
+        return Err(Error::Invalid("unexpected save path".into()));
+    }
     import_file(&settings, Path::new(&saved)).await
 }
 
@@ -361,6 +364,9 @@ fn tool_for(settings: &ClipSettings, name: &str) -> PathBuf {
                 return sibling;
             }
         }
+    }
+    if cfg!(windows) {
+        return crate::portable::tool(name);
     }
     PathBuf::from(name)
 }
@@ -441,7 +447,10 @@ pub async fn thumbnail(id: &str) -> Result<Option<String>> {
         .and_then(|e| e.to_str())
         .map(|e| e.to_ascii_lowercase());
     let mime = mime_for(extension.as_deref());
-    Ok(Some(format!("data:{mime};base64,{}", STANDARD.encode(bytes))))
+    Ok(Some(format!(
+        "data:{mime};base64,{}",
+        STANDARD.encode(bytes)
+    )))
 }
 
 fn mime_for(extension: Option<&str>) -> &'static str {
@@ -500,9 +509,9 @@ fn spawn(mut command: tokio::process::Command) -> Result<()> {
 }
 
 /* One implementation per action, with the platform chosen by `cfg!` rather
-   than by compiling the other branches out: this host can only build the Linux
-   binary, and a Windows branch that has never been type-checked is a branch
-   nobody has read. Both branches compile everywhere. */
+than by compiling the other branches out: this host can only build the Linux
+binary, and a Windows branch that has never been type-checked is a branch
+nobody has read. Both branches compile everywhere. */
 fn reveal_command(path: &Path) -> tokio::process::Command {
     let mut command;
     if cfg!(windows) {
@@ -535,24 +544,6 @@ fn open_command(path: &Path) -> tokio::process::Command {
 
 // ── status / replay buffer ────────────────────────────────────
 
-pub async fn replay_start() -> Result<()> {
-    let settings = load_settings().await;
-    let mut client = obs::Client::connect(&settings.obs_url, &settings.obs_password).await?;
-    if !client.replay_active().await? {
-        client.request("StartReplayBuffer", json!({})).await?;
-    }
-    Ok(())
-}
-
-pub async fn replay_stop() -> Result<()> {
-    let settings = load_settings().await;
-    let mut client = obs::Client::connect(&settings.obs_url, &settings.obs_password).await?;
-    if client.replay_active().await? {
-        client.request("StopReplayBuffer", json!({})).await?;
-    }
-    Ok(())
-}
-
 pub async fn status(app: &AppHandle) -> ClipStatus {
     let settings = load_settings().await;
     let hotkey_registered = settings.enabled
@@ -560,33 +551,24 @@ pub async fn status(app: &AppHandle) -> ClipStatus {
             .map(|shortcut| app.global_shortcut().is_registered(shortcut))
             .unwrap_or(false);
 
-    match obs::Client::connect(&settings.obs_url, &settings.obs_password).await {
-        Ok(mut client) => match client.replay_active().await {
-            Ok(active) => ClipStatus {
-                obs: ClipObsState::Connected,
-                replay_buffer_active: active,
-                hotkey_registered,
-                message: None,
-            },
-            Err(e) => ClipStatus {
-                obs: ClipObsState::Error,
-                replay_buffer_active: false,
-                hotkey_registered,
-                message: Some(e.to_string()),
-            },
+    let state = recorder::state();
+    ClipStatus {
+        obs: match state {
+            2 => ClipObsState::Connected,
+            3 => ClipObsState::Error,
+            _ => ClipObsState::Disconnected,
         },
-        Err(e) => {
-            let state = match e {
-                obs::Error::Auth(_) | obs::Error::Protocol(_) => ClipObsState::Error,
-                obs::Error::Transport(_) => ClipObsState::Disconnected,
-            };
-            ClipStatus {
-                obs: state,
-                replay_buffer_active: false,
-                hotkey_registered,
-                message: Some(e.to_string()),
+        replay_buffer_active: state == 2,
+        hotkey_registered,
+        message: Some(
+            match state {
+                1 => "preparing",
+                3 => "retry",
+                _ if !recorder::playing() => "idle",
+                _ => "",
             }
-        }
+            .into(),
+        ),
     }
 }
 
@@ -651,6 +633,7 @@ fn now_iso() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::obs;
 
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(

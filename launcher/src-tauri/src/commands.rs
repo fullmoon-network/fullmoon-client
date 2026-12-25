@@ -811,13 +811,13 @@ pub async fn clips_save() -> Result<Clip> {
 
 #[tauri::command]
 pub async fn clips_replay_start(app: AppHandle) -> Result<ClipStatus> {
-    clips::replay_start().await?;
+    crate::recorder::start().await?;
     Ok(clips::status(&app).await)
 }
 
 #[tauri::command]
 pub async fn clips_replay_stop(app: AppHandle) -> Result<ClipStatus> {
-    clips::replay_stop().await?;
+    crate::recorder::stop().await;
     Ok(clips::status(&app).await)
 }
 
@@ -854,6 +854,7 @@ pub async fn clips_settings_set(
     patch: clips::ClipSettingsPatch,
 ) -> Result<ClipSettings> {
     let settings = clips::update_settings(patch).await?;
+    if !settings.enabled {crate::recorder::stop().await;} else if crate::recorder::playing(){crate::recorder::start().await?;}
     clips::install_hotkey(&app).await;
     Ok(settings)
 }

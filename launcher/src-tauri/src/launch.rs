@@ -242,6 +242,7 @@ pub fn spawn(
     }
 
     let mut child = cmd.spawn()?;
+    crate::recorder::started();
 
     if let Some(out) = child.stdout.take() {
         pump(app.clone(), Arc::clone(&game), Arc::clone(&log), session_id.clone(), out, false);
@@ -332,6 +333,7 @@ fn watch(
                 child.wait().await
             }
         };
+        crate::recorder::finished().await;
         // a killed process exits non-zero; that is the kill working, not a crash
         let (state, code) = match status {
             Ok(s) if s.success() || asked_to_stop => (GameStateValue::Closed, s.code()),

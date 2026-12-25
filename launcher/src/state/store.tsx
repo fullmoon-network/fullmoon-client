@@ -335,8 +335,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       if (screenRef.current !== "clips") toast("success", t("clips.savedToast"));
     });
 
-    const offClipError = core.on("clips://error", ({ message }) => {
-      toast("error", message);
+    const offClipError = core.on("clips://error", () => {
+      toast("error", t("clips.failed"));
     });
 
     return () => {

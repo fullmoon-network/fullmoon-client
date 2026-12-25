@@ -92,7 +92,7 @@ test("the Korean clip copy is polite 해요체, never 합쇼체 or 반말", () =
   assert.equal(leaves["clips.saveNow"], "지금 클립 저장");
   assert.equal(leaves["clips.emptyTitle"], "아직 클립이 없어요");
   assert.equal(leaves["clips.savedToast"], "클립을 저장했어요.");
-  assert.match(leaves["clips.emptyHint"], /^OBS를 켜고 다시보기 버퍼를 시작한 뒤 저장해 보세요\./);
+  for (const copy of [ko.clips, en.clips]) assert.doesNotMatch(Object.values(flatten(copy)).join(" "), /OBS|WebSocket|ffmpeg/i);
 });
 
 test("neither dictionary misses a leaf key", () => {

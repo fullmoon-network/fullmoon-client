@@ -43,7 +43,7 @@ pub struct LaunchPlan {
 
 fn config_root(obs_root: &Path) -> PathBuf {
     if cfg!(windows) {
-        obs_root.join("appdata")
+        obs_root.join("studio-32.0.4/config")
     } else if cfg!(target_os = "macos") {
         obs_root.join("home")
     } else {
@@ -138,7 +138,6 @@ fn stored_is_valid(stored: &StoredRuntime) -> bool {
     stored.port != 0 && stored.port != OBS_DEFAULT_PORT && !stored.password.is_empty()
 }
 
-#[allow(dead_code)]
 pub async fn provision() -> Result<ObsRuntime> {
     provision_in(&paths::obs_dir(), DEFAULT_PORT).await
 }
@@ -163,7 +162,10 @@ async fn provision_in(obs_root: &Path, preferred_port: u16) -> Result<ObsRuntime
         Err(_) => None,
     };
     let runtime = match reused {
-        Some(existing) => existing,
+        Some(mut existing) => {
+            existing.port = pick_port(existing.port).await?;
+            existing
+        }
         None => ObsRuntime {
             port: pick_port(preferred_port).await?,
             password: generated_password(),
@@ -178,7 +180,7 @@ async fn provision_in(obs_root: &Path, preferred_port: u16) -> Result<ObsRuntime
     write_private_json(
         &websocket_config_path(obs_root),
         &json!({
-            "server_enabled": true,
+            "server_enabled": true, "first_load":false, "alerts_enabled":false,
             "server_port": runtime.port,
             "auth_required": true,
             "server_password": runtime.password,
@@ -196,7 +198,7 @@ pub fn launch_plan(exe: &Path, runtime: &ObsRuntime, obs_root: &Path) -> LaunchP
             "--multi".into(),
             "--disable-shutdown-check".into(),
             "--minimize-to-tray".into(),
-            "--startreplaybuffer".into(),
+            "--disable-updater".into(),
             "--profile".into(),
             PROFILE.into(),
             "--collection".into(),
@@ -209,9 +211,8 @@ pub fn launch_plan(exe: &Path, runtime: &ObsRuntime, obs_root: &Path) -> LaunchP
     }
 }
 
-#[allow(dead_code)]
 pub async fn launch(exe: &Path, runtime: &ObsRuntime) -> Result<tokio::process::Child> {
-    if !exe.is_file() {
+    if exe.is_absolute() && !exe.is_file() {
         return Err(Error::Invalid(format!(
             "the recording engine executable is not a file at {}",
             exe.display()
@@ -219,7 +220,13 @@ pub async fn launch(exe: &Path, runtime: &ObsRuntime) -> Result<tokio::process::
     }
     let plan = launch_plan(exe, runtime, &paths::obs_dir());
     let mut command = tokio::process::Command::new(&plan.program);
-    command.args(&plan.args);
+    if cfg!(windows) {
+        command.arg("--portable");
+    }
+    if exe.is_absolute() {
+        command.current_dir(exe.parent().unwrap());
+    }
+    command.kill_on_drop(true).args(&plan.args);
     for (key, value) in &plan.env {
         command.env(key, value);
     }
@@ -228,6 +235,58 @@ pub async fn launch(exe: &Path, runtime: &ObsRuntime) -> Result<tokio::process::
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
     Ok(command.spawn()?)
+}
+
+impl ObsRuntime {
+    pub async fn connect(&self) -> Result<crate::obs::Client> {
+        Ok(
+            crate::obs::Client::connect(&format!("ws://127.0.0.1:{}", self.port), &self.password)
+                .await?,
+        )
+    }
+}
+
+pub async fn profile(encoder: &str) -> Result<()> {
+    let root = paths::obs_dir();
+    let studio = obs_studio_dir(&root);
+    let profile = studio.join("basic/profiles").join(PROFILE);
+    let inbox = root.join("inbox");
+    paths::ensure_dir(&inbox).await?;
+    let config="[General]\nPre19Defaults=false\nLastVersion=503316480\nEnableAutoUpdates=false\n[Basic]\nProfile=fullmoon\nProfileDir=fullmoon\nSceneCollection=fullmoon\nSceneCollectionFile=fullmoon\nConfigOnNewProfile=false\n[BasicWindow]\nPreviewEnabled=false\nSysTrayEnabled=true\nSysTrayWhenStarted=true\nWarnBeforeStoppingStream=false\n";
+    for name in ["global.ini", "user.ini"] {
+        tokio::fs::write(studio.join(name), config).await?;
+    }
+    let path = inbox.to_string_lossy().replace('\\', "/");
+    tokio::fs::write(
+        profile.join("basic.ini"),
+        format!(
+            "[General]
+Name=fullmoon
+[Video]
+BaseCX=1280
+BaseCY=720
+OutputCX=1280
+OutputCY=720
+FPSCommon=30
+[Output]
+Mode=Advanced
+FilenameFormatting=fullmoon-%CCYY-%MM-%DD-%hh-%mm-%ss
+[AdvOut]
+RecType=Standard
+RecFilePath={path}
+RecFormat2=mp4
+RecEncoder={encoder}
+RecAudioEncoder=ffmpeg_aac
+RecTracks=1
+RecRB=true
+RecRBTime=30
+RecRBSize=128
+"
+        ),
+    )
+    .await?;
+    write_private_json(&profile.join("recordEncoder.json"),&json!({"rate_control":"CBR","bitrate":5000,"keyint_sec":2,"preset":if encoder=="obs_x264" {"ultrafast"} else {""}})).await?;
+    write_private_json(&studio.join("basic/scenes/fullmoon.json"),&json!({"name":COLLECTION,"current_scene":"Game","current_program_scene":"Game","sources":[{"id":"scene","name":"Game","settings":{"items":[]}}],"scene_order":[{"name":"Game"}]})).await
 }
 
 #[cfg(test)]

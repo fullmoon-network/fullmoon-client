@@ -112,7 +112,8 @@ impl Client {
         }
 
         let auth = hello["d"].get("authentication").filter(|a| !a.is_null());
-        let mut identify = json!({ "rpcVersion": 1 });
+        if auth.is_none() && !password.is_empty(){return Err(Error::Auth("missing authentication challenge".into()));}
+        let mut identify = json!({ "rpcVersion": 1, "eventSubscriptions":64 });
         if let Some(a) = auth {
             let salt = a["salt"].as_str().unwrap_or_default();
             let challenge = a["challenge"].as_str().unwrap_or_default();

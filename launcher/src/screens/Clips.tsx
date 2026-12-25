@@ -148,6 +148,7 @@ export function ClipsScreen() {
   }, [refresh, toast]);
 
   useEffect(() => {
+    const timer = window.setInterval(() => { void core.clips_status().then(setStatus).catch(() => {}); }, 2500);
     const offSaved = core.on("clips://saved", (clip) => {
       setClips((prev) => (prev.some((c) => c.id === clip.id) ? prev : [clip, ...prev]));
       void refresh();
@@ -156,6 +157,7 @@ export function ClipsScreen() {
       void core.clips_status().then(setStatus).catch(() => {});
     });
     return () => {
+      clearInterval(timer);
       offSaved();
       offError();
     };
@@ -170,7 +172,7 @@ export function ClipsScreen() {
       const state = await core.clips_status().catch(() => null);
       if (state) setStatus(state);
     } catch (e) {
-      toast("error", errText(e));
+      toast("error", t("clips.failed"));
     } finally {
       setSaving(false);
     }
@@ -181,7 +183,7 @@ export function ClipsScreen() {
     try {
       setStatus(start ? await core.clips_replay_start() : await core.clips_replay_stop());
     } catch (e) {
-      toast("error", errText(e));
+      toast("error", t("clips.retry"));
     } finally {
       setReplayBusy(false);
     }
@@ -193,17 +195,14 @@ export function ClipsScreen() {
     try {
       const next = await core.clips_settings_set({
         enabled: draft.enabled,
-        obsUrl: draft.obsUrl.trim(),
-        obsPassword: draft.obsPassword,
         hotkey: draft.hotkey.trim() || "F8",
-        ffmpegPath: draft.ffmpegPath?.trim() || null,
       });
       setSettings(next);
       setDraft(next);
       setStatus(await core.clips_status());
       toast("success", t("clips.settingsSaved"));
     } catch (e) {
-      toast("error", errText(e));
+      toast("error", t("clips.invalid"));
     } finally {
       setSaving(false);
     }
@@ -250,6 +249,7 @@ export function ClipsScreen() {
           <Button
             variant="primary"
             icon="zap"
+            disabled={!status?.replayBufferActive}
             loading={saving || deleting}
             onClick={() => void saveNow()}
           >
@@ -258,6 +258,7 @@ export function ClipsScreen() {
           <Button
             variant="outline"
             icon={status?.replayBufferActive ? "stop" : "play"}
+            disabled={!settings?.enabled || status?.message === "idle" || status?.message === "preparing"}
             loading={replayBusy}
             onClick={() => void toggleReplay(!status?.replayBufferActive)}
           >
@@ -290,7 +291,7 @@ export function ClipsScreen() {
         </div>
         <IconButton icon="refresh" label={t("clips.refresh")} onClick={() => void refresh()} />
       </div>
-      {status?.message && <p className="clip-status-message">{status.message}</p>}
+      {status?.message && <p className="clip-status-message">{t(status.message === "idle" ? "clips.idle" : status.message === "preparing" ? "clips.preparing" : "clips.retry")}</p>}
 
       <section className={`clip-setup card ${setupOpen ? "open" : ""}`}>
         <button
@@ -316,25 +317,6 @@ export function ClipsScreen() {
             </div>
             <div className="clip-setup-grid">
               <label className="field">
-                <span className="field-label">{t("clips.obsUrl")}</span>
-                <input
-                  className="input"
-                  value={draft.obsUrl}
-                  spellCheck={false}
-                  onChange={(e) => patchDraft({ obsUrl: e.target.value })}
-                />
-              </label>
-              <label className="field">
-                <span className="field-label">{t("clips.obsPassword")}</span>
-                <input
-                  className="input"
-                  type="password"
-                  value={draft.obsPassword}
-                  autoComplete="new-password"
-                  onChange={(e) => patchDraft({ obsPassword: e.target.value })}
-                />
-              </label>
-              <label className="field">
                 <span className="field-label">{t("clips.hotkey")}</span>
                 <input
                   className="input"
@@ -342,16 +324,6 @@ export function ClipsScreen() {
                   placeholder={t("clips.hotkeyPlaceholder")}
                   spellCheck={false}
                   onChange={(e) => patchDraft({ hotkey: e.target.value })}
-                />
-              </label>
-              <label className="field">
-                <span className="field-label">{t("clips.ffmpegPath")}</span>
-                <input
-                  className="input"
-                  value={draft.ffmpegPath ?? ""}
-                  placeholder={t("clips.ffmpegPlaceholder")}
-                  spellCheck={false}
-                  onChange={(e) => patchDraft({ ffmpegPath: e.target.value })}
                 />
               </label>
             </div>
@@ -384,7 +356,7 @@ export function ClipsScreen() {
           icon="clips"
           title={t("clips.emptyTitle")}
           hint={t("clips.emptyHint")}
-          action={
+          action={status?.replayBufferActive &&
             <Button variant="primary" icon="zap" loading={saving} onClick={() => void saveNow()}>
               {t("clips.saveNow")}
             </Button>
