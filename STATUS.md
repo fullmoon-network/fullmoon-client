@@ -23,3 +23,4 @@
 - M2 143de68 · m2-cargo 91 통과/2 제외, npm 45/45, Vite 7.65초. FFmpeg 5개 하드웨어 프로브 모두 불가 → obs_x264, 2 threads/720p30 실제 로그 확인. Minecraft 26.1.2 llvmpipe에서도 7.3초 파일은 검은 영상. GPU 및 플레이 FPS 미측정.
 - M2 보완 f320e82 · m2-x11.log: 실제 Minecraft 26.1.2 시작 화면, X11 창 PID 지정 → RAM → 무재인코딩 MP4 → 썸네일. 7.000초/1,386,113 B, clip-94d474…jpg 육안 확인. Linux CPU 경로는 무음, Wayland 미지원.
 - M3 2d45759 · Gradle test jar 247건/24초, 번들 교체. cargo 92 통과/2 제외(중복·쿨다운·마커 포함), npm 45/45, Vite 4.24초. 사망/회복·번역 이벤트와 승인된 서버 notice ID 기반. 실제 PvP·서버 notice 매핑과 토스트 왕복은 미검증.
+- M4 019faa5 · cargo 93 통과/3 제외, npm 45/45, Vite 4.22초. m4-real: Minecraft 30초/5,838,913 B. m4-trim: 실제 6초 H.264 4개 상한 모두 통과, 원본 byte equality 확인. m4-full: 29초 8/10 MB 2-pass 결과 각각 1,205,546 / 1,205,538 B. 게임 시작 화면 소재이며 격전 장면 아님.
