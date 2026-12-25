@@ -16,6 +16,10 @@ use std::{
 };
 use tokio::{sync::Mutex, time::sleep};
 
+#[cfg(target_os = "linux")]
+#[path = "xreplay.rs"]
+mod xreplay;
+static PID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static GAME: AtomicBool = AtomicBool::new(false);
 static STATE: AtomicU8 = AtomicU8::new(0);
 static TASK: Mutex<Option<tokio::task::JoinHandle<()>>> = Mutex::const_new(None);
@@ -26,7 +30,18 @@ pub fn playing() -> bool {
 pub fn state() -> u8 {
     STATE.load(SeqCst)
 }
-pub async fn client() -> Result<obs::Client> {
+pub async fn save() -> Result<std::path::PathBuf> {
+    #[cfg(target_os = "linux")]
+    if let Some(path) = xreplay::save().await? {
+        return Ok(path);
+    }
+    let mut client = client().await?;
+    if !client.replay_active().await? {
+        return Err(Error::Invalid("capture inactive".into()));
+    }
+    Ok(client.save_replay_file().await?.into())
+}
+async fn client() -> Result<obs::Client> {
     let runtime = ACTIVE
         .lock()
         .await
@@ -34,7 +49,8 @@ pub async fn client() -> Result<obs::Client> {
         .ok_or_else(|| Error::Invalid("capture unavailable".into()))?;
     runtime.connect().await
 }
-pub fn started() {
+pub fn started(pid: u32) {
+    PID.store(pid, SeqCst);
     GAME.store(true, SeqCst);
     tokio::spawn(async {
         let _ = start().await;
@@ -50,6 +66,8 @@ pub async fn stop() {
         handle.abort();
         let _ = handle.await;
     }
+    #[cfg(target_os = "linux")]
+    xreplay::clear().await;
     *ACTIVE.lock().await = None;
     STATE.store(0, SeqCst);
 }
@@ -74,6 +92,8 @@ pub async fn start() -> Result<()> {
             if let Err(e) = session(&mut available).await {
                 eprintln!("[clips] capture: {e}");
             }
+            #[cfg(target_os = "linux")]
+            xreplay::clear().await;
             *ACTIVE.lock().await = None;
             failures = if start.elapsed() > Duration::from_secs(120) {
                 1
@@ -101,6 +121,11 @@ async fn session(available: &mut Vec<&'static str>) -> Result<()> {
     } else {
         "obs_x264"
     };
+    #[cfg(target_os = "linux")]
+    if encoder == "obs_x264" {
+        crate::paths::ensure_dir(&crate::paths::obs_dir().join("inbox")).await?;
+        return xreplay::record(PID.load(SeqCst)).await;
+    }
     obs_runtime::profile(encoder).await?;
     let mut child = obs_runtime::launch(&exe, &runtime).await?;
     let mut rpc = tokio::time::timeout(Duration::from_secs(35), async {
@@ -187,7 +212,7 @@ mod tests {
     #[ignore = "needs an isolated data root, OBS and an open Minecraft window"]
     async fn real_capture() {
         assert!(std::env::var_os("FULLMOON_DATA_ROOT").is_some());
-        super::started();
+        super::started(std::env::var("GAME_PID").unwrap().parse().unwrap());
         for _ in 0..80 {
             if super::state() == 2 {
                 break;

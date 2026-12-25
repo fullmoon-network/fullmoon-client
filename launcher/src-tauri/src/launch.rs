@@ -242,7 +242,7 @@ pub fn spawn(
     }
 
     let mut child = cmd.spawn()?;
-    crate::recorder::started();
+    crate::recorder::started(child.id().unwrap_or_default());
 
     if let Some(out) = child.stdout.take() {
         pump(app.clone(), Arc::clone(&game), Arc::clone(&log), session_id.clone(), out, false);

@@ -281,14 +281,7 @@ pub async fn save_clip() -> Result<Clip> {
         ));
     }
 
-    let mut client = recorder::client().await?;
-    if !client.replay_active().await? {
-        return Err(Error::Invalid(
-            "the OBS replay buffer is not running — start it first, then save".into(),
-        ));
-    }
-
-    let saved = client.save_replay_file().await?;
+    let saved=recorder::save().await?;
     if !contained(&paths::obs_dir().join("inbox"), Path::new(&saved)).await {
         return Err(Error::Invalid("unexpected save path".into()));
     }

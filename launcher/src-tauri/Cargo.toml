@@ -47,3 +47,6 @@ custom-protocol = ["tauri/custom-protocol"]
 codegen-units = 1
 lto = true
 strip = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+x11rb = "0.13"
