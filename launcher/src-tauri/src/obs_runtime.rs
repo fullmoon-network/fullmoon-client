@@ -285,7 +285,12 @@ RecRBSize=128
         ),
     )
     .await?;
-    write_private_json(&profile.join("recordEncoder.json"),&json!({"rate_control":"CBR","bitrate":5000,"keyint_sec":2,"preset":if encoder=="obs_x264" {"ultrafast"} else {""}})).await?;
+    let mut options = json!({"rate_control":"CBR","bitrate":5000,"keyint_sec":2});
+    if encoder == "obs_x264" {
+        options["preset"] = json!("ultrafast");
+        options["x264opts"] = json!("threads=2");
+    }
+    write_private_json(&profile.join("recordEncoder.json"), &options).await?;
     write_private_json(&studio.join("basic/scenes/fullmoon.json"),&json!({"name":COLLECTION,"current_scene":"Game","current_program_scene":"Game","sources":[{"id":"scene","name":"Game","settings":{"items":[]}}],"scene_order":[{"name":"Game"}]})).await
 }
 

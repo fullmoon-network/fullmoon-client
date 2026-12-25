@@ -347,7 +347,7 @@ async fn move_file(from: &Path, to: &Path) -> Result<()> {
     Ok(())
 }
 
-fn tool_for(settings: &ClipSettings, name: &str) -> PathBuf {
+pub fn tool_for(settings: &ClipSettings, name: &str) -> PathBuf {
     if let Some(ffmpeg) = &settings.ffmpeg_path {
         let given = PathBuf::from(ffmpeg);
         if name == "ffmpeg" && given.is_file() {
@@ -372,7 +372,7 @@ fn tool_for(settings: &ClipSettings, name: &str) -> PathBuf {
 }
 
 async fn probe_duration(settings: &ClipSettings, file: &Path) -> Option<f64> {
-    let mut command = tokio::process::Command::new(tool_for(settings, "ffprobe"));
+    let mut command = crate::performance::background(&tool_for(settings, "ffprobe"));
     command
         .args([
             "-v",
@@ -410,9 +410,9 @@ async fn make_thumbnail(
     let out = dir.join(format!("{id}.jpg"));
     let at = duration.map(|d| (d * 0.5).max(0.1)).unwrap_or(0.5);
 
-    let mut command = tokio::process::Command::new(tool_for(settings, "ffmpeg"));
+    let mut command = crate::performance::background(&tool_for(settings, "ffmpeg"));
     command
-        .args(["-hide_banner", "-loglevel", "error", "-y", "-ss"])
+        .args(["-hide_banner", "-loglevel", "error", "-y", "-threads", "1", "-filter_threads", "1", "-ss"])
         .arg(format!("{at:.3}"))
         .arg("-i")
         .arg(file)

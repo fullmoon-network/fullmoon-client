@@ -7,7 +7,7 @@ use std::{
     time::Duration,
 };
 
-use tokio::{io::AsyncReadExt, process::Command, sync::watch};
+use tokio::{io::AsyncReadExt, sync::watch};
 
 use crate::{
     error::{Error, Result},
@@ -223,7 +223,8 @@ async fn run_share_encode_in(
     temp_name.push(uuid::Uuid::new_v4().simple().to_string());
     let temp = output.with_file_name(temp_name);
 
-    let mut command = Command::new(&resolved);
+    crate::performance::idle().await;
+    let mut command = crate::performance::background(&resolved);
     command
         .args(encode_args(&master, &temp, target, duration_s))
         .kill_on_drop(true)
@@ -378,6 +379,8 @@ fn encode_args(input: &Path, output: &Path, target: ShareTarget, duration_s: f64
     if let Some(slot) = args.last_mut() {
         *slot = output.as_os_str().to_os_string();
     }
+    let end=args.len()-3;
+    args.splice(end..end,["-threads","2","-filter_threads","1","-f","mp4"].map(OsString::from));
     args
 }
 

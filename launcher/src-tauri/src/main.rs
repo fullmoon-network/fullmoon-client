@@ -22,6 +22,7 @@ mod obs;
 mod obs_runtime;
 mod offline;
 mod paths;
+mod performance;
 mod portable;
 mod recorder;
 mod ping;
@@ -114,6 +115,9 @@ fn main() {
             commands::clips_settings_set,
             commands::clips_thumbnail,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Pinion");
+        .build(tauri::generate_context!())
+        .expect("error while building Fullmoon")
+        .run(|_,event| if matches!(event, tauri::RunEvent::Exit) {
+            tauri::async_runtime::block_on(recorder::finished());
+        });
 }

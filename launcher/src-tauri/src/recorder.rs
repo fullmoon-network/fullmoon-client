@@ -68,9 +68,10 @@ pub async fn start() -> Result<()> {
     STATE.store(1, SeqCst);
     *task = Some(tokio::spawn(async {
         let mut failures = 0;
+        let mut available = vec![];
         loop {
             let start = std::time::Instant::now();
-            if let Err(e) = session().await {
+            if let Err(e) = session(&mut available).await {
                 eprintln!("[clips] capture: {e}");
             }
             *ACTIVE.lock().await = None;
@@ -86,10 +87,21 @@ pub async fn start() -> Result<()> {
     Ok(())
 }
 
-async fn session() -> Result<()> {
+async fn session(available: &mut Vec<&'static str>) -> Result<()> {
     let exe = portable::prepare().await?;
     let runtime = Arc::new(obs_runtime::provision().await?);
-    obs_runtime::profile("obs_x264").await?;
+    if available.is_empty() {
+        let ffmpeg = clips::tool_for(&clips::load_settings().await, "ffmpeg");
+        *available = crate::performance::candidates(&ffmpeg).await;
+        eprintln!("[clips] usable encoders: {available:?}");
+    }
+    // A driver can pass the probe yet fail inside the recording plugin.
+    let encoder = if available.len() > 1 {
+        available.remove(0)
+    } else {
+        "obs_x264"
+    };
+    obs_runtime::profile(encoder).await?;
     let mut child = obs_runtime::launch(&exe, &runtime).await?;
     let mut rpc = tokio::time::timeout(Duration::from_secs(35), async {
         loop {
@@ -111,6 +123,9 @@ async fn session() -> Result<()> {
     sleep(Duration::from_secs(1)).await;
     while rpc.replay_active().await? {
         if state() != 2 {
+            if encoder != "obs_x264" {
+                available.insert(0, encoder);
+            }
             *ACTIVE.lock().await = Some(runtime.clone());
             STATE.store(2, SeqCst);
         }
