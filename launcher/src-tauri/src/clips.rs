@@ -39,6 +39,7 @@ struct ClipError {
 #[serde(rename_all = "camelCase")]
 pub struct ClipSettingsPatch {
     pub enabled: Option<bool>,
+    pub automatic: Option<bool>,
     pub obs_url: Option<String>,
     pub obs_password: Option<String>,
     pub hotkey: Option<String>,
@@ -115,12 +116,14 @@ async fn write_settings_to(dir: &Path, settings: &ClipSettings) -> Result<()> {
     }
 
     let file = dir.join("settings.json");
-    let _ = tokio::fs::remove_file(&file).await;
     tokio::fs::rename(&tmp, &file).await?;
     Ok(())
 }
 
 fn apply_patch(mut settings: ClipSettings, patch: ClipSettingsPatch) -> Result<ClipSettings> {
+    if let Some(v) = patch.automatic {
+        settings.automatic = v;
+    }
     if let Some(v) = patch.enabled {
         settings.enabled = v;
     }
@@ -154,7 +157,10 @@ pub async fn update_settings(patch: ClipSettingsPatch) -> Result<ClipSettings> {
 
 // ── index ─────────────────────────────────────────────────────
 
+static INDEX: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static SAVE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 pub async fn load_index() -> Vec<Clip> {
+    let _guard = INDEX.lock().await;
     load_index_from(&paths::clips_dir()).await
 }
 
@@ -199,7 +205,6 @@ async fn write_index_to(dir: &Path, clips: &[Clip]) -> Result<()> {
     let tmp = dir.join("index.json.tmp");
     tokio::fs::write(&tmp, &bytes).await?;
     let file = dir.join("index.json");
-    let _ = tokio::fs::remove_file(&file).await;
     tokio::fs::rename(&tmp, &file).await?;
     Ok(())
 }
@@ -274,6 +279,14 @@ async fn checked_path(raw: &str) -> Result<PathBuf> {
 // ── save / import ─────────────────────────────────────────────
 
 pub async fn save_clip() -> Result<Clip> {
+    let _guard = SAVE
+        .try_lock()
+        .map_err(|_| Error::Invalid("save busy".into()))?;
+    let result = capture().await;
+    crate::highlights::notify(result.is_ok());
+    result
+}
+async fn capture() -> Result<Clip> {
     let settings = load_settings().await;
     if !settings.enabled {
         return Err(Error::Invalid(
@@ -281,14 +294,19 @@ pub async fn save_clip() -> Result<Clip> {
         ));
     }
 
-    let saved=recorder::save().await?;
+    let end = std::time::Instant::now();
+    let saved = recorder::save().await?;
     if !contained(&paths::obs_dir().join("inbox"), Path::new(&saved)).await {
         return Err(Error::Invalid("unexpected save path".into()));
     }
-    import_file(&settings, Path::new(&saved)).await
+    import_file(&settings, Path::new(&saved), end).await
 }
 
-async fn import_file(settings: &ClipSettings, source: &Path) -> Result<Clip> {
+async fn import_file(
+    settings: &ClipSettings,
+    source: &Path,
+    end: std::time::Instant,
+) -> Result<Clip> {
     if !tokio::fs::try_exists(source).await.unwrap_or(false) {
         return Err(Error::Invalid(format!(
             "OBS reported a save at {} but there is no file there",
@@ -314,6 +332,7 @@ async fn import_file(settings: &ClipSettings, source: &Path) -> Result<Clip> {
     let thumbnail = make_thumbnail(settings, &destination, &id, duration).await;
 
     let clip = Clip {
+        events: crate::highlights::markers(end, duration.unwrap_or_default()),
         id,
         path: destination.to_string_lossy().into_owned(),
         thumbnail_path: thumbnail.map(|p| p.to_string_lossy().into_owned()),
@@ -322,7 +341,8 @@ async fn import_file(settings: &ClipSettings, source: &Path) -> Result<Clip> {
         size_bytes: size,
     };
 
-    let mut index = load_index().await;
+    let _guard = INDEX.lock().await;
+    let mut index = load_index_from(&dir).await;
     index.insert(0, clip.clone());
     let index = order_newest_first(index);
     write_index(&index).await?;
@@ -405,7 +425,17 @@ async fn make_thumbnail(
 
     let mut command = crate::performance::background(&tool_for(settings, "ffmpeg"));
     command
-        .args(["-hide_banner", "-loglevel", "error", "-y", "-threads", "1", "-filter_threads", "1", "-ss"])
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-threads",
+            "1",
+            "-filter_threads",
+            "1",
+            "-ss",
+        ])
         .arg(format!("{at:.3}"))
         .arg("-i")
         .arg(file)
@@ -457,6 +487,7 @@ fn mime_for(extension: Option<&str>) -> &'static str {
 // ── delete / reveal / open ────────────────────────────────────
 
 pub async fn delete(id: &str) -> Result<()> {
+    let _guard = INDEX.lock().await;
     delete_from(&paths::clips_dir(), id).await
 }
 
@@ -576,7 +607,7 @@ pub async fn install_hotkey(app: &AppHandle) -> bool {
     if let Err(e) = manager.unregister_all() {
         eprintln!("[clips] could not release the old hotkey: {e}");
     }
-    if !settings.enabled {
+    if !settings.enabled || !recorder::playing() {
         return false;
     }
 
@@ -640,6 +671,7 @@ mod tests {
 
     fn clip(id: &str, created: &str, path: PathBuf) -> Clip {
         Clip {
+            events: vec![],
             id: id.into(),
             path: path.to_string_lossy().into_owned(),
             thumbnail_path: None,
@@ -664,6 +696,7 @@ mod tests {
         let patched = apply_patch(
             ClipSettings::default(),
             ClipSettingsPatch {
+                automatic: None,
                 enabled: Some(false),
                 obs_url: Some("wss://obs.example:4455".into()),
                 obs_password: Some("secret".into()),
@@ -685,6 +718,7 @@ mod tests {
         let cleared = apply_patch(
             patched,
             ClipSettingsPatch {
+                automatic: None,
                 enabled: None,
                 obs_url: None,
                 obs_password: None,
@@ -702,6 +736,7 @@ mod tests {
         let bad_url = apply_patch(
             ClipSettings::default(),
             ClipSettingsPatch {
+                automatic: None,
                 enabled: None,
                 obs_url: Some("http://127.0.0.1:4455".into()),
                 obs_password: None,
@@ -714,6 +749,7 @@ mod tests {
         let bad_key = apply_patch(
             ClipSettings::default(),
             ClipSettingsPatch {
+                automatic: None,
                 enabled: None,
                 obs_url: None,
                 obs_password: None,
@@ -735,6 +771,7 @@ mod tests {
     async fn settings_round_trip_and_are_private_on_unix() {
         let dir = scratch("settings");
         let settings = ClipSettings {
+            automatic: true,
             enabled: false,
             obs_url: "ws://10.0.0.5:4455".into(),
             obs_password: "hunter2".into(),

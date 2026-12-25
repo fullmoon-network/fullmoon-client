@@ -258,6 +258,7 @@ export interface ServerStatus {
    generated cover. `createdAt` is RFC 3339 UTC. */
 
 export interface Clip {
+  events?: {kind:string; offsetS:number}[];
   id: string;
   path: string;
   thumbnailPath: string | null;
@@ -269,6 +270,7 @@ export interface Clip {
 /** Launcher-owned clip settings, stored in `<data root>/clips/settings.json` —
  *  deliberately apart from `Settings` so clip work never rewrites the main file. */
 export interface ClipSettings {
+  automatic:boolean;
   enabled: boolean;
   obsUrl: string;
   obsPassword: string;

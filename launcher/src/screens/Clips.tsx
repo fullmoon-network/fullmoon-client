@@ -195,6 +195,7 @@ export function ClipsScreen() {
     try {
       const next = await core.clips_settings_set({
         enabled: draft.enabled,
+        automatic:draft.automatic,
         hotkey: draft.hotkey.trim() || "F8",
       });
       setSettings(next);
@@ -314,6 +315,10 @@ export function ClipsScreen() {
                 <p className="clip-setup-hint">{t("clips.enabledHint")}</p>
               </div>
               <Toggle checked={draft.enabled} onChange={(v) => patchDraft({ enabled: v })} />
+            </div>
+            <div className="clip-setup-row">
+              <strong>{lang === "ko" ? "하이라이트 자동 저장" : "Save highlights automatically"}</strong>
+              <Toggle checked={draft.automatic} onChange={(automatic) => patchDraft({ automatic })} />
             </div>
             <div className="clip-setup-grid">
               <label className="field">

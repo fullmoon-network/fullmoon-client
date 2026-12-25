@@ -290,7 +290,13 @@ pub struct SettingsPatch {
 /// when ffmpeg is absent or the frame grab failed, and the UI draws a cover.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct Marker {pub kind:String,pub offset_s:f64}
+
+#[derive(Debug,Clone,Serialize,Deserialize)]
+#[serde(rename_all="camelCase")]
 pub struct Clip {
+    #[serde(default)]
+    pub events:Vec<Marker>,
     pub id: String,
     pub path: String,
     pub thumbnail_path: Option<String>,
@@ -304,6 +310,8 @@ pub struct Clip {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ClipSettings {
+    #[serde(default="automatic_default")]
+    pub automatic:bool,
     pub enabled: bool,
     pub obs_url: String,
     pub obs_password: String,
@@ -311,10 +319,12 @@ pub struct ClipSettings {
     pub ffmpeg_path: Option<String>,
 }
 
+fn automatic_default()->bool{true}
 impl Default for ClipSettings {
     fn default() -> Self {
         Self {
             enabled: true,
+            automatic:true,
             obs_url: "ws://127.0.0.1:4455".into(),
             obs_password: String::new(),
             hotkey: "F8".into(),

@@ -1,4 +1,6 @@
 {
+    "fullmoon.clip.saved": "Clip saved.",
+    "fullmoon.clip.failed": "Could not save clip.",
     "key.category.fullmoon.client": "Fullmoon",
     "key.fullmoon.kit": "Widget kit",
     "key.fullmoon.list": "List and tooltip",

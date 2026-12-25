@@ -457,7 +457,9 @@ export class MockCore implements PinionCore {
   private hudConfigs: Record<string, HudConfig>;
   private servers: ServerEntry[];
   private clips: Clip[] = [];
+  private capturing=true;
   private clipSettings: ClipSettings = {
+    automatic:true,
     enabled: true,
     obsUrl: "ws://127.0.0.1:4455",
     obsPassword: "",
@@ -1045,7 +1047,7 @@ export class MockCore implements PinionCore {
     await sleep(40);
     return {
       obs: "connected",
-      replayBufferActive: true,
+      replayBufferActive: this.capturing && this.clipSettings.enabled,
       hotkeyRegistered: this.clipSettings.enabled,
       message: null,
     };
@@ -1067,11 +1069,13 @@ export class MockCore implements PinionCore {
   }
 
   async clips_replay_start(): Promise<ClipStatus> {
+    this.capturing=true;
     await sleep(80);
     return this.clips_status();
   }
 
   async clips_replay_stop(): Promise<ClipStatus> {
+    this.capturing=false;
     await sleep(80);
     return this.clips_status();
   }

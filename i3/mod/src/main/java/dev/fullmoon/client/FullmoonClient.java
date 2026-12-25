@@ -44,7 +44,7 @@ public final class FullmoonClient implements ClientModInitializer {
     private static final List<Binding> BINDINGS = List.of(
         new Binding(key("specimen", InputConstants.KEY_F6), DevScreen.Page.SPECIMEN),
         new Binding(key("kit", InputConstants.KEY_F7), DevScreen.Page.KIT),
-        new Binding(key("list", InputConstants.KEY_F8), DevScreen.Page.LIST));
+        new Binding(key("list", InputConstants.KEY_F12), DevScreen.Page.LIST));
 
     private static final KeyMapping SETTINGS = key("settings", InputConstants.KEY_F9);
     private static final KeyMapping HUD_EDITOR = key("hud", InputConstants.KEY_F10);
@@ -59,6 +59,7 @@ public final class FullmoonClient implements ClientModInitializer {
         KeyMappingHelper.registerKeyMapping(HUD_EDITOR);
         KeyMappingHelper.registerKeyMapping(MAP);
         FullmoonChannel.register();
+        ClipEvents.register();
         dev.fullmoon.client.hud.HudOverlay.init();
 
         ClientTickEvents.END_CLIENT_TICK.register(client -> {

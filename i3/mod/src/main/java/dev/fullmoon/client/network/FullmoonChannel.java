@@ -122,6 +122,7 @@ public final class FullmoonChannel {
                 LOG.debug("Applied fullmoon:v1 HUD revision {}", sync.revision());
             }
         } else if (message instanceof BridgeProtocol.Notice notice && after != before) {
+            dev.fullmoon.client.ClipEvents.notice(notice.id());
             LOG.info("Received fullmoon:v1 notice {}", notice.id());
         } else if (message instanceof BridgeProtocol.WaypointSync sync && after != before) {
             LOG.info("Replaced fullmoon:v1 waypoint snapshot ({} routes)", sync.waypoints().size());

@@ -11,6 +11,7 @@ mod economy;
 mod error;
 mod fabric;
 mod hud;
+mod highlights;
 mod install;
 mod java;
 mod launch;
@@ -49,13 +50,6 @@ fn main() {
                 handle.manage(state::AppState::load().await?);
                 Ok::<(), error::Error>(())
             })?;
-            // a failed registration is a status the clip screen reports, not a
-            // reason to refuse to start — and it runs off the setup thread
-            // because registering hops through the main event loop
-            let clip_handle = app.handle().clone();
-            tauri::async_runtime::spawn(async move {
-                clips::install_hotkey(&clip_handle).await;
-            });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
