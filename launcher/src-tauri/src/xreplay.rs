@@ -86,10 +86,15 @@ struct AudioInput {
 
 /// `pactl get-default-sink` prints a sink such as
 /// `alsa_output.pci-0000_00_1f.3.analog-stereo`; PulseAudio and PipeWire both
-/// expose its monitor source as `<sink>.monitor`.
+/// expose its monitor source as `<sink>.monitor`. When no default sink is set
+/// (for example PipeWire without a session manager) it prints the symbolic
+/// token `@DEFAULT_SINK@`, which is not a device name.
 fn monitor_source(sink: &str) -> Option<String> {
     let sink = sink.trim();
-    if sink.is_empty() || sink.chars().any(|c| c.is_whitespace() || c.is_control()) {
+    if sink.is_empty()
+        || sink.starts_with('@')
+        || sink.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
         return None;
     }
     if sink.ends_with(".monitor") {
@@ -374,6 +379,9 @@ mod tests {
         assert_eq!(monitor_source(" \n"), None);
         assert_eq!(monitor_source("sink with spaces"), None);
         assert_eq!(monitor_source("sink\nnext"), None);
+        // PipeWire without a session manager answers with a symbolic token.
+        assert_eq!(monitor_source("@DEFAULT_SINK@"), None);
+        assert_eq!(monitor_source("@DEFAULT_SINK@\n"), None);
     }
 
     #[test]
