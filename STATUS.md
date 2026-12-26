@@ -35,12 +35,13 @@
 - [x] M5. 디스코드 & 클립 SNS 연동
   - [x] 원클릭 토큰 연결, 재시도 가능한 업로드 큐·진행률 UI, `game: "minecraft"` 메타/이벤트, 디스코드 공유/링크 복사, SNS v2 계약 정합 — cargo 96 통과/4 제외, npm 47/47, `m5-post.log` 401→413→503→201 10.74초, `m5-contract.log` `validateMeta`/`sniffVideo`/`sniffImage` (`be1062e`)
   - [x] 413 시 상한 축소 재시도, 재시작 시 자동 재게시 금지, 매 시도 재인코딩 + 마스터 매회 byte equality (`m5-post.log`)
-  - [ ] OS 보안 저장소, 실서비스 인증·게시, Discord 실전송 (로컬 v2 검증 서버·복사 후 사용자 선택 — 테스트 대상 아님)
+  - [x] OS 보안 저장소 (Linux) — `credential_in` 분리·토큰 형식 검증을 blocking keyring 밖으로 이동, gnome-keyring 48.0 비공개 D-Bus·격리 XDG_DATA_HOME에서 store→read→잘못된 토큰 거부→replace→clear→None 왕복 실측. 실제 사용자 키링 sha256 불변, 격리 저장소 평문 토큰 0건, 키링 파일 0600 (`19da64b`, `keyring.log`, `keyring-cargo.log`, `keyring-proof.txt`)
+  - [ ] Windows/macOS OS 보안 저장소, 실서비스 인증·게시, Discord 실전송 (로컬 v2 검증 서버·복사 후 사용자 선택 — 테스트 대상 아님)
 - [x] M6. 대형 상장사급 UI/UX 마감 & 실측 검증 — 아래 "M6 최종 검증" 참조
   - [x] `cargo test` / `npm test` / `npm run build` / i3 mod Gradle 전수 통과 (`m6-final-*.log`, 2026-12-26 16:04 KST)
   - [x] headless Chromium 68장(17상태 × ko/en × dark/light, 1280×820) 자동 검사 68/68 통과 + 육안 최종 확인 (`m6.log`, `m6/`)
   - [x] FFmpeg 실제 인코딩·용량·화질 실측(`m4-*`), mock + 실제 코어 파이프라인 E2E 업로드 16회 (`m6.log`)
-  - [ ] Windows/macOS UI 렌더링·패키징, 실 GPU 인코더, 실서비스/Discord 인증 (호스트·범위 밖)
+  - [ ] Windows/macOS UI 렌더링·패키징·보안 저장소, 실 GPU 인코더, 실서비스/Discord 인증 (호스트·범위 밖)
 
 ## 검증 기록 (증거는 위 외부 디렉터리)
 - M1 f705ab1 · Windows x64 ZIP SHA-256 고정, 게임 연동, 격리 프로필·재시작, 한국어/영어 UX. m1-cargo 90 통과/2 명시적 제외, npm 45/45, Vite 2.63초. Debian 30.2.3 Xvfb 창 테스트: 실제 저장 7.402667초 / 4,573,321 B, **검은 화면**으로 프레임 검증 실패. Windows 트레이/설치·macOS 미검증. Linux와 macOS는 기존 설치 사용.
@@ -69,9 +70,9 @@
 - E2E 업로드 (`m6.log`)
   - ko/en × dark/light 각각 401 → 413 → 503 → 201: 총 **16회**, 매 시도 실제 `real_multipart` ignored cargo 테스트를 로컬 HTTP v2 검증 서버로 실행. 결과 MP4 100,676 B + JPEG 23,126 B, offsetS 1, 413 수신 시 상한 300 → 25 MB 재요청
   - M5에서 확인한 실제 Minecraft 원본 + 테스트 마커 소재, 각 MP4/JPEG·offset·원본 byte equality는 `m5-post.log`/`m5-contract.log`에 보존
-- 커밋: M1 `f705ab1`, M2 `143de68`·보완 `f320e82`, M3 `2d45759`, M4 `019faa5`, M5 `be1062e`, M6 코드 `808070d` + 문서 `e9cab2b`, HEVC/AV1 실측 `6fa1db8` + 문서 `76ed810`, 서버 notice→클립→토스트 왕복 실측 `b0acff8` + 문서 `c73f3cd`, FPS 영향 실측 `5575731` + 이 STATUS.md 문서 커밋 (base cc4548b 이후 총 19 커밋)
-- git 밖 증거: `/mnt/ssd120/evidence/fullmoon-clips/m6/`(PNG 68장), `m6.log`, `m6.mjs`, `m6-initial.log`, `m6-final-cargo.log`, `m6-final-npm-test.log`, `m6-final-build.log`, `m6-final-gradle.log`, `m4-real.log`, `m4-trim.log`, `m4-full.log`, `m4-ssim.log`, `m5-post.log`, `m5-contract.log`, `m2-x11.log`, `codec-real.log`, `codec-measure.log`, `codec-cargo.log`, `codec-master.sha256`, `codec-data/`, `m3-roundtrip.log`, `m3-roundtrip-server.log`, `m3-roundtrip-client.log`, `m3-roundtrip-cargo.log`, `m3-roundtrip-cargo-full.log`, `m3-roundtrip-clip.mp4`, `m3-roundtrip-index.json`, `m3-roundtrip-thumb.jpg`, `m3-roundtrip-toast.png`, `m3-roundtrip-toast-crop.png`, `bridge-fixture/`, `fps-summary.json`, `fps-summary.txt`, `fps-method.txt`, `fps-phases.txt`, `fps-samples.log`, `fps-run.log`, `fps-cargo.log`, `fps-gradle.log`, `fps-harness/`
-- 미검증(정직): Windows/macOS UI 렌더링·패키징, 실 GPU 인코더(NVENC/AMF/QSV/VideoToolbox/VA-API) 가속, 실 GPU·Wayland 환경 게임 FPS 영향, 실제 PvP 킬·프로덕션 보스 플러그인 이벤트 매핑(로컬 Paper fixture notice→토스트 왕복은 실측 완료), 실서비스 SNS 인증·게시·Discord 전송, Wayland, Linux CPU 경로 오디오, 격전 장면 소재
+- 커밋: M1 `f705ab1`, M2 `143de68`·보완 `f320e82`, M3 `2d45759`, M4 `019faa5`, M5 `be1062e`, M6 코드 `808070d` + 문서 `e9cab2b`, HEVC/AV1 실측 `6fa1db8` + 문서 `76ed810`, 서버 notice→클립→토스트 왕복 실측 `b0acff8` + 문서 `c73f3cd`, FPS 영향 실측 `5575731` + 문서 `09fcb58`, OS 보안 저장소 `19da64b` + 이 STATUS.md 문서 커밋 (base cc4548b 이후 총 21 커밋)
+- git 밖 증거: `/mnt/ssd120/evidence/fullmoon-clips/m6/`(PNG 68장), `m6.log`, `m6.mjs`, `m6-initial.log`, `m6-final-cargo.log`, `m6-final-npm-test.log`, `m6-final-build.log`, `m6-final-gradle.log`, `m4-real.log`, `m4-trim.log`, `m4-full.log`, `m4-ssim.log`, `m5-post.log`, `m5-contract.log`, `m2-x11.log`, `codec-real.log`, `codec-measure.log`, `codec-cargo.log`, `codec-master.sha256`, `codec-data/`, `m3-roundtrip.log`, `m3-roundtrip-server.log`, `m3-roundtrip-client.log`, `m3-roundtrip-cargo.log`, `m3-roundtrip-cargo-full.log`, `m3-roundtrip-clip.mp4`, `m3-roundtrip-index.json`, `m3-roundtrip-thumb.jpg`, `m3-roundtrip-toast.png`, `m3-roundtrip-toast-crop.png`, `bridge-fixture/`, `fps-summary.json`, `fps-summary.txt`, `fps-method.txt`, `fps-phases.txt`, `fps-samples.log`, `fps-run.log`, `fps-cargo.log`, `fps-gradle.log`, `fps-harness/`, `keyring.log`, `keyring-cargo.log`, `keyring-proof.txt`, `keyring-harness/`
+- 미검증(정직): Windows/macOS UI 렌더링·패키징, 실 GPU 인코더(NVENC/AMF/QSV/VideoToolbox/VA-API) 가속, 실 GPU·Wayland 환경 게임 FPS 영향, 실제 PvP 킬·프로덕션 보스 플러그인 이벤트 매핑(로컬 Paper fixture notice→토스트 왕복은 실측 완료), Windows/macOS OS 보안 저장소, 실서비스 SNS 인증·게시·Discord 전송, Wayland, Linux CPU 경로 오디오, 격전 장면 소재
 
 ## 후속 실측: HEVC/AV1 실제 인코딩 (2026-12-26 16:47~16:54 KST, commit 6fa1db8)
 - 대상: `/mnt/ssd120/evidence/fullmoon-clips/codec-data/` (actually Minecraft 30초 H.264 시작 화면 클립 `clip-bbe43…`, 0.5~29.5초 = 29초 구간, SHA-256는 `codec-master.sha256`·`sha256sum -c` OK)
@@ -104,3 +105,11 @@
   - 회귀 테스트: `cargo test` **102 passed / 0 failed / 7 ignored**, i3/mod Gradle **247 tests / 0 failures / 0 skipped**, 둘 다 exit 0 (`fps-cargo.log`, `fps-gradle.log`)
 - 방법 수정(첫 시도 폐기): 첫 측정(19:33~19:35)은 Minecraft 기본 `inactivityFpsLimit=afk`가 클라이언트 시작 약 60초 후 30 fps로 제한해 캡처 전부터 기준이 오염됐다. `FramerateLimitTracker` throttle 이유를 로그에 추가하고 테스트 클라이언트에 `inactivityFpsLimit:"minimized"`를 고정해 재측정했다.
 - 한계(정직): 실 GPU 인코더(NVENC/AMF/QSV/VA-API)와 실 GPU·Wayland 환경 FPS 영향, Windows/macOS, 격전 PvP 장면 FPS는 여전히 미검증이다. 이 수치는 640×360 평지·정지 화면·llvmpipe·공유 4코어 호스트의 Linux CPU 폴백 경로에서 얻은 값이며, 오디오는 ALSA/OpenAL 권한 부족으로 꺼진 상태였다.
+
+## 후속 실측: Linux OS 보안 저장소 왕복 (2026-12-26 20:10~20:18 KST, commit 19da64b)
+- 대상: `launcher/src-tauri/src/social.rs`의 OS 볼트 경로. `credential(change)`를 `credential_in(service, account, change)`로 추출해 프로덕션 상수(`dev.fullmoon.launcher.clips` / `upload`)는 그대로 두고 테스트 가능하게 만들었고, `fmc_` 토큰 형식 검증을 blocking keyring 호출 밖으로 옮겨 잘못된 토큰은 OS 서비스에 닿지 않는다
+- 경로: ignored `social::tests::real_os_vault` — `FULLMOON_KEYRING_ISOLATED=1`과 격리된 `XDG_DATA_HOME`이 없으면 즉시 거부. gnome-keyring 48.0 + 비공개 D-Bus 세션 + `/dev/shm/fm-keyring-run.*` 임시 `XDG_DATA_HOME`에서 실행 (`keyring-harness/run.sh`, `keyring.log`)
+- 실측: 랜덤 합성 토큰(`fmc_` + 43자, 실제 비밀값 아님)으로 None → store → read → 잘못된 토큰 거부(기존 값 유지) → replace → read → clear → None 왕복, 1 passed / 0 failed (0.56초). `keyrings/` 생성 확인, `XDG_DATA_HOME` 트리 평문 토큰 검색 0건, `login.keyring` 105 B·`user.keystore` 207 B 모두 0600
+- 격리 검증: 실행 전후 실제 사용자 키링 디렉터리(`~/.local/share/keyrings`, 기존 파일 0개) 해시 `e3b0c442…b855` 동일 (`real_keyring_unchanged=yes`, `keyring-proof.txt`), 임시 `/dev/shm/fm-keyring-run.*` 정리 완료
+- 회귀 테스트: `cargo test` **102 passed / 0 failed / 8 ignored** (`keyring-cargo.log`, exit 0)
+- 한계(정직): Linux gnome-keyring에서만 실측했다. Windows Credential Manager·macOS Keychain 실측, 실서비스 인증/게시·Discord 실전송은 미검증이다.
