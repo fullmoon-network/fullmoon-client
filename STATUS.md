@@ -20,7 +20,8 @@
   - [x] GPU 인코더 자동 탐색 NVENC/AMF/QSV/VideoToolbox/VA-API → x264 폴백 — 5개 프로브 실제 실행, 전부 불가 → `obs_x264` 기록
   - [x] RAM 리플레이 버퍼 — 실제 Minecraft 26.1.2 X11 창 PID 지정 → RAM → 무재인코딩 MP4 7.000초/1,386,113 B + 썸네일 육안 확인 (`m2-x11.log`, `f320e82`)
   - [x] 게임 활성 시 백그라운드 인코딩 유예·스레드 제한 — `obs_x264`, 2 threads/720p30 로그 확인, 지연 처리 UI 문구 (`143de68`)
-  - [ ] 실 GPU 인코더 가속 실측, 게임 FPS 영향 수치 (미측정 — 호스트에 하드웨어 인코더 없음)
+  - [ ] 실 GPU 인코더 가속 실측 (호스트에 하드웨어 인코더 없음 — 미검증)
+  - [x] 게임 FPS 영향 수치 — 실제 Fabric 26.1.2 클라이언트(640×360, 로컬 Paper 평지) + 프로덕션 `xreplay`/`obs_x264` 경로 A/B/A 실측: 기준 64.32 fps → 캡처 64.16 fps(중앙값 67, 직접 −0.25%) → 회복 68.08 fps, 부하 드리프트 보정 앞뒤 기준 평균 66.20 fps 대비 **−3.08%**, 전 구간 `throttle=NONE` (`5575731`, `fps-summary.json`, `fps-method.txt`)
   - [ ] Wayland 지원, Linux CPU 경로 오디오 (무음 — 미지원)
 - [x] M3. 마인크래프트 이벤트 감지 & 자동/수동 클립 제작
   - [x] Fabric i3/mod 이벤트 브리지(킬·클러치·보스·카지노·희귀 드롭·도전과제·사망·하이라이트), 쿨다운/중복 방지, 클럭 스큐 안전 타임라인 마커, 포스트롤 저장, 인게임 토스트/단축키 — Gradle 29 suite 247 테스트, cargo 92 통과/2 제외 (`2d45759`, `m3-gradle.log`, `m3-cargo.log`)
@@ -43,7 +44,7 @@
 
 ## 검증 기록 (증거는 위 외부 디렉터리)
 - M1 f705ab1 · Windows x64 ZIP SHA-256 고정, 게임 연동, 격리 프로필·재시작, 한국어/영어 UX. m1-cargo 90 통과/2 명시적 제외, npm 45/45, Vite 2.63초. Debian 30.2.3 Xvfb 창 테스트: 실제 저장 7.402667초 / 4,573,321 B, **검은 화면**으로 프레임 검증 실패. Windows 트레이/설치·macOS 미검증. Linux와 macOS는 기존 설치 사용.
-- M2 143de68 · m2-cargo 91 통과/2 제외, npm 45/45, Vite 7.65초. FFmpeg 5개 하드웨어 프로브 모두 불가 → obs_x264, 2 threads/720p30 실제 로그 확인. Minecraft 26.1.2 llvmpipe에서도 7.3초 파일은 검은 영상. GPU 및 플레이 FPS 미측정.
+- M2 143de68 · m2-cargo 91 통과/2 제외, npm 45/45, Vite 7.65초. FFmpeg 5개 하드웨어 프로브 모두 불가 → obs_x264, 2 threads/720p30 실제 로그 확인. Minecraft 26.1.2 llvmpipe에서도 7.3초 파일은 검은 영상. 당시 GPU 및 플레이 FPS 미측정(후속 `5575731`에서 Linux CPU 경로 FPS 실측).
 - M2 보완 f320e82 · m2-x11.log: 실제 Minecraft 26.1.2 시작 화면, X11 창 PID 지정 → RAM → 무재인코딩 MP4 → 썸네일. 7.000초/1,386,113 B, clip-94d474…jpg 육안 확인. Linux CPU 경로는 무음, Wayland 미지원.
 - M3 2d45759 · Gradle test jar 247건/24초, 번들 교체. cargo 92 통과/2 제외(중복·쿨다운·마커 포함), npm 45/45, Vite 4.24초. 사망/회복·번역 이벤트와 승인된 서버 notice ID 기반. 실제 PvP·서버 notice 매핑과 토스트 왕복은 미검증.
 - M4 019faa5 · cargo 93 통과/3 제외, npm 45/45, Vite 4.22초. m4-real: Minecraft 30초/5,838,913 B. m4-trim: 실제 6초 H.264 4개 상한 모두 통과, 원본 byte equality 확인. m4-full: 29초 8/10 MB 2-pass 결과 각각 1,205,546 / 1,205,538 B. 게임 시작 화면 소재이며 격전 장면 아님.
@@ -68,9 +69,9 @@
 - E2E 업로드 (`m6.log`)
   - ko/en × dark/light 각각 401 → 413 → 503 → 201: 총 **16회**, 매 시도 실제 `real_multipart` ignored cargo 테스트를 로컬 HTTP v2 검증 서버로 실행. 결과 MP4 100,676 B + JPEG 23,126 B, offsetS 1, 413 수신 시 상한 300 → 25 MB 재요청
   - M5에서 확인한 실제 Minecraft 원본 + 테스트 마커 소재, 각 MP4/JPEG·offset·원본 byte equality는 `m5-post.log`/`m5-contract.log`에 보존
-- 커밋: M1 `f705ab1`, M2 `143de68`·보완 `f320e82`, M3 `2d45759`, M4 `019faa5`, M5 `be1062e`, M6 코드 `808070d` + 문서 `e9cab2b`, HEVC/AV1 실측 `6fa1db8` + 문서 `76ed810`, 서버 notice→클립→토스트 왕복 실측 `b0acff8` + 이 STATUS.md 문서 커밋 (base cc4548b 이후 총 17 커밋)
-- git 밖 증거: `/mnt/ssd120/evidence/fullmoon-clips/m6/`(PNG 68장), `m6.log`, `m6.mjs`, `m6-initial.log`, `m6-final-cargo.log`, `m6-final-npm-test.log`, `m6-final-build.log`, `m6-final-gradle.log`, `m4-real.log`, `m4-trim.log`, `m4-full.log`, `m4-ssim.log`, `m5-post.log`, `m5-contract.log`, `m2-x11.log`, `codec-real.log`, `codec-measure.log`, `codec-cargo.log`, `codec-master.sha256`, `codec-data/`, `m3-roundtrip.log`, `m3-roundtrip-server.log`, `m3-roundtrip-client.log`, `m3-roundtrip-cargo.log`, `m3-roundtrip-cargo-full.log`, `m3-roundtrip-clip.mp4`, `m3-roundtrip-index.json`, `m3-roundtrip-thumb.jpg`, `m3-roundtrip-toast.png`, `m3-roundtrip-toast-crop.png`, `bridge-fixture/`
-- 미검증(정직): Windows/macOS UI 렌더링·패키징, 실 GPU 인코더(NVENC/AMF/QSV/VideoToolbox/VA-API) 가속, 게임 중 FPS 영향 수치, 실제 PvP 킬·프로덕션 보스 플러그인 이벤트 매핑(로컬 Paper fixture notice→토스트 왕복은 실측 완료), 실서비스 SNS 인증·게시·Discord 전송, Wayland, Linux CPU 경로 오디오, 격전 장면 소재
+- 커밋: M1 `f705ab1`, M2 `143de68`·보완 `f320e82`, M3 `2d45759`, M4 `019faa5`, M5 `be1062e`, M6 코드 `808070d` + 문서 `e9cab2b`, HEVC/AV1 실측 `6fa1db8` + 문서 `76ed810`, 서버 notice→클립→토스트 왕복 실측 `b0acff8` + 문서 `c73f3cd`, FPS 영향 실측 `5575731` + 이 STATUS.md 문서 커밋 (base cc4548b 이후 총 19 커밋)
+- git 밖 증거: `/mnt/ssd120/evidence/fullmoon-clips/m6/`(PNG 68장), `m6.log`, `m6.mjs`, `m6-initial.log`, `m6-final-cargo.log`, `m6-final-npm-test.log`, `m6-final-build.log`, `m6-final-gradle.log`, `m4-real.log`, `m4-trim.log`, `m4-full.log`, `m4-ssim.log`, `m5-post.log`, `m5-contract.log`, `m2-x11.log`, `codec-real.log`, `codec-measure.log`, `codec-cargo.log`, `codec-master.sha256`, `codec-data/`, `m3-roundtrip.log`, `m3-roundtrip-server.log`, `m3-roundtrip-client.log`, `m3-roundtrip-cargo.log`, `m3-roundtrip-cargo-full.log`, `m3-roundtrip-clip.mp4`, `m3-roundtrip-index.json`, `m3-roundtrip-thumb.jpg`, `m3-roundtrip-toast.png`, `m3-roundtrip-toast-crop.png`, `bridge-fixture/`, `fps-summary.json`, `fps-summary.txt`, `fps-method.txt`, `fps-phases.txt`, `fps-samples.log`, `fps-run.log`, `fps-cargo.log`, `fps-gradle.log`, `fps-harness/`
+- 미검증(정직): Windows/macOS UI 렌더링·패키징, 실 GPU 인코더(NVENC/AMF/QSV/VideoToolbox/VA-API) 가속, 실 GPU·Wayland 환경 게임 FPS 영향, 실제 PvP 킬·프로덕션 보스 플러그인 이벤트 매핑(로컬 Paper fixture notice→토스트 왕복은 실측 완료), 실서비스 SNS 인증·게시·Discord 전송, Wayland, Linux CPU 경로 오디오, 격전 장면 소재
 
 ## 후속 실측: HEVC/AV1 실제 인코딩 (2026-12-26 16:47~16:54 KST, commit 6fa1db8)
 - 대상: `/mnt/ssd120/evidence/fullmoon-clips/codec-data/` (actually Minecraft 30초 H.264 시작 화면 클립 `clip-bbe43…`, 0.5~29.5초 = 29초 구간, SHA-256는 `codec-master.sha256`·`sha256sum -c` OK)
@@ -92,3 +93,14 @@
   - 토스트: `m3-roundtrip-toast.png`(18:41:36 전체 프레임) 및 `m3-roundtrip-toast-crop.png` 육안 확인 — Fullmoon 토스트에 `클립을 저장했어요.` 표시
 - 회귀 테스트: `cargo test` **102 passed / 0 failed / 6 ignored** (`m3-roundtrip-cargo-full.log`, exit 0), `highlights.rs`에 `listen_with`/`Outcome` 추출 및 ignored `real_event_roundtrip` 추가
 - 한계(정직): notice는 프로덕션 PvP/보스 플러그인이 아니라 로컬 Paper fixture가 보낸 `fullmoon:v1` notice다. 실제 PvP 킬·프로덕션 보스 이벤트 발생원과 실서비스 서버 연동은 여전히 미검증이며, 공유 호스트 부하를 낮추기 위해 클라이언트를 640×360/5 fps로 실행했다. 이 실측은 notice→이벤트→클립 저장→토스트 왕복과 마커 정합성을 검증한다.
+
+## 후속 실측: 실제 게임 클라이언트 캡처 중 FPS 영향 (2026-12-26 19:55~19:57 KST, commit 5575731)
+- 경로: 실제 Fabric 26.1.2 dev client(640×360, 로컬 Paper 26.1.2 평지 사본 127.0.0.1:25567, Xvfb :9 + xfwm4, llvmpipe 소프트웨어 GL) + 프로덕션 Linux CPU 폴백 `recorder::started` → `obs_x264` → `xreplay`(ffmpeg x11grab 30fps → 1280×720 libx264 ultrafast 2 threads nice 12 → `/dev/shm` 1초 GOP RAM 버퍼)
+- 계측: opt-in `FpsProbe`(`-Dfullmoon.perfProbe=true`)가 1초마다 `client.getFps()`·epoch_ms·Minecraft `FramerateLimitTracker` throttle 이유를 로그, ignored `recorder::tests::real_fps_impact`가 기준 30초 → 캡처 30초 → 회복 30초 A/B/A를 실행하고 `/proc/loadavg`·CPU pressure를 phase에 기록
+- 결과 (`fps-summary.json`, `fps-summary.txt`, `fps-method.txt`; 102 samples, 분석 창 25개/phase, 전 구간 `throttle=NONE`):
+  - 기준 **64.32 fps**(중앙값 64, 52~69) → 캡처 **64.16 fps**(중앙값 67, 직접 −0.25%) → 회복 **68.08 fps**(중앙값 69)
+  - 공유 호스트 부하가 내려가는 중(load1 14.90→12.66→8.57)이라 캡처 인접 기준 평균 66.20 fps 대비로는 **−3.08%(−2.04 fps)**. 캡처 창 25표본 중 3개가 58 fps 이하(33/56/58)였고 나머지는 63~70 fps
+  - 캡처 시작 순간 1~33 fps의 일시 히치가 있었고, 분석 창에서도 최대 1초 `frame_ms` 30.303 ms(기준 19.231 ms, 회복 16.393 ms)가 1회 관찰됨
+  - 회귀 테스트: `cargo test` **102 passed / 0 failed / 7 ignored**, i3/mod Gradle **247 tests / 0 failures / 0 skipped**, 둘 다 exit 0 (`fps-cargo.log`, `fps-gradle.log`)
+- 방법 수정(첫 시도 폐기): 첫 측정(19:33~19:35)은 Minecraft 기본 `inactivityFpsLimit=afk`가 클라이언트 시작 약 60초 후 30 fps로 제한해 캡처 전부터 기준이 오염됐다. `FramerateLimitTracker` throttle 이유를 로그에 추가하고 테스트 클라이언트에 `inactivityFpsLimit:"minimized"`를 고정해 재측정했다.
+- 한계(정직): 실 GPU 인코더(NVENC/AMF/QSV/VA-API)와 실 GPU·Wayland 환경 FPS 영향, Windows/macOS, 격전 PvP 장면 FPS는 여전히 미검증이다. 이 수치는 640×360 평지·정지 화면·llvmpipe·공유 4코어 호스트의 Linux CPU 폴백 경로에서 얻은 값이며, 오디오는 ALSA/OpenAL 권한 부족으로 꺼진 상태였다.
