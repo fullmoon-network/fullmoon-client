@@ -51,3 +51,7 @@ strip = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 x11rb = "0.13"
+# Wayland-only screen capture goes through the xdg-desktop-portal ScreenCast
+# interface (session bus) and hands the granted PipeWire remote fd to gst-launch.
+zbus = "5"
+libc = "0.2"

@@ -1,13 +1,21 @@
 //! XComposite needs pixmap import, absent on software EGL. Capture only the
 //! launched JVM's X11 window instead. Store closed one-second GOPs in RAM.
+//! On a Wayland-only session the same GOP ring is fed by an xdg-desktop-portal
+//! ScreenCast (PipeWire) capture, because x11grab has no display to read.
 use crate::{
     clips,
     error::{Error, Result},
     paths, performance,
 };
+use futures::StreamExt;
 use std::{
-    collections::VecDeque, os::unix::fs::DirBuilderExt, path::{Path, PathBuf}, process::Stdio,
-    sync::Arc, time::Duration,
+    collections::{HashMap, VecDeque},
+    os::fd::AsRawFd,
+    os::unix::fs::DirBuilderExt,
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::Arc,
+    time::Duration,
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
@@ -18,6 +26,7 @@ use x11rb::{
     connection::Connection,
     protocol::xproto::{AtomEnum, ConnectionExt},
 };
+use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 
 fn window(pid: u32) -> Option<u32> {
     let (conn, screen) = x11rb::connect(None).ok()?;
@@ -222,29 +231,9 @@ async fn probe_audio(exe: &Path, input: &AudioInput) -> bool {
     }
 }
 
-fn capture_args(id: u32, display: &str, audio: Option<&AudioInput>) -> Vec<String> {
+/// Encoder and one-second TS segmenter shared by the X11 and Wayland inputs.
+fn encode_args(audio: bool) -> Vec<String> {
     let mut args: Vec<String> = vec![
-        "-v".into(),
-        "error".into(),
-        "-y".into(),
-        "-f".into(),
-        "x11grab".into(),
-        "-framerate".into(),
-        "30".into(),
-        "-window_id".into(),
-        id.to_string(),
-        "-i".into(),
-        display.to_owned(),
-    ];
-    if let Some(input) = audio {
-        args.extend([
-            "-f".into(),
-            input.format.into(),
-            "-i".into(),
-            input.device.clone(),
-        ]);
-    }
-    args.extend([
         "-filter_threads".into(),
         "1".into(),
         "-vf".into(),
@@ -267,8 +256,8 @@ fn capture_args(id: u32, display: &str, audio: Option<&AudioInput>) -> Vec<Strin
         "6M".into(),
         "-bufsize".into(),
         "6M".into(),
-    ]);
-    if audio.is_some() {
+    ];
+    if audio {
         args.extend([
             "-map".into(),
             "0:v:0".into(),
@@ -298,6 +287,304 @@ fn capture_args(id: u32, display: &str, audio: Option<&AudioInput>) -> Vec<Strin
         "%d.ts".into(),
     ]);
     args
+}
+
+fn capture_args(id: u32, display: &str, audio: Option<&AudioInput>) -> Vec<String> {
+    let mut args: Vec<String> = vec![
+        "-v".into(),
+        "error".into(),
+        "-y".into(),
+        "-f".into(),
+        "x11grab".into(),
+        "-framerate".into(),
+        "30".into(),
+        "-window_id".into(),
+        id.to_string(),
+        "-i".into(),
+        display.to_owned(),
+    ];
+    if let Some(input) = audio {
+        args.extend([
+            "-f".into(),
+            input.format.into(),
+            "-i".into(),
+            input.device.clone(),
+        ]);
+    }
+    args.extend(encode_args(audio.is_some()));
+    args
+}
+
+/// The GStreamer stage pins the portal stream to this size and frame rate, so
+/// ffmpeg can read the pipe as rawvideo without trusting the compositor.
+const PORTAL_SIZE: &str = "1280x720";
+const PORTAL_FPS: &str = "30";
+
+/// The PipeWire remote fd from the portal is re-numbered to this descriptor
+/// inside the gst-launch-1.0 child only.
+const GST_FD: i32 = 9;
+
+/// `pipewiresrc` connects with the portal's PipeWire remote fd (the permission
+/// grant) and the node id from the ScreenCast `Start` response.
+fn gst_args(node: u32) -> Vec<String> {
+    vec![
+        "-q".into(),
+        "pipewiresrc".into(),
+        format!("fd={GST_FD}"),
+        format!("target-object={node}"),
+        "client-name=fullmoon-capture".into(),
+        "!".into(),
+        "videoconvert".into(),
+        "!".into(),
+        "videoscale".into(),
+        "add-borders=true".into(),
+        "!".into(),
+        "videorate".into(),
+        "!".into(),
+        "video/x-raw,format=I420,width=1280,height=720,framerate=30/1".into(),
+        "!".into(),
+        "fdsink".into(),
+        "fd=1".into(),
+        "sync=false".into(),
+    ]
+}
+
+fn portal_capture_args(audio: Option<&AudioInput>) -> Vec<String> {
+    let mut args: Vec<String> = vec![
+        "-v".into(),
+        "warning".into(),
+        "-y".into(),
+        "-f".into(),
+        "rawvideo".into(),
+        "-pix_fmt".into(),
+        "yuv420p".into(),
+        "-video_size".into(),
+        PORTAL_SIZE.into(),
+        "-framerate".into(),
+        PORTAL_FPS.into(),
+        "-i".into(),
+        "pipe:0".into(),
+    ];
+    if let Some(input) = audio {
+        args.extend([
+            "-f".into(),
+            input.format.into(),
+            "-i".into(),
+            input.device.clone(),
+        ]);
+    }
+    args.extend(encode_args(audio.is_some()));
+    args
+}
+
+// ── Wayland screen capture: xdg-desktop-portal ScreenCast ─────
+
+const PORTAL_DEST: &str = "org.freedesktop.portal.Desktop";
+const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
+const PORTAL_SCREENCAST: &str = "org.freedesktop.portal.ScreenCast";
+
+fn portal_failed(context: &str, error: impl std::fmt::Display) -> Error {
+    Error::Invalid(format!("Wayland screen capture portal: {context}: {error}"))
+}
+
+/// The portal derives the request object path from the caller's unique bus
+/// name (`:1.42` -> `1_42`) and the `handle_token` option, and emits
+/// `org.freedesktop.portal.Request.Response` on that path. The match rule is
+/// registered before the method call so the reply cannot race past it.
+fn request_path(unique: &str, token: &str) -> String {
+    let sender = unique.trim_start_matches(':').replace('.', "_");
+    format!("/org/freedesktop/portal/desktop/request/{sender}/{token}")
+}
+
+/// Call one request-based ScreenCast method and wait for its `Response`
+/// signal. Returns the results vardict of a successful (response 0) answer.
+async fn portal_request<B>(
+    conn: &zbus::Connection,
+    method: &str,
+    token: &str,
+    body: &B,
+    timeout: Duration,
+) -> Result<HashMap<String, OwnedValue>>
+where
+    B: serde::Serialize + zbus::zvariant::DynamicType,
+{
+    let unique = conn
+        .unique_name()
+        .map(|name| name.to_string())
+        .ok_or_else(|| portal_failed(method, "session bus has no unique name"))?;
+    let expected = request_path(&unique, token);
+    let rule = zbus::MatchRule::builder()
+        .msg_type(zbus::message::Type::Signal)
+        .interface("org.freedesktop.portal.Request")
+        .map_err(|e| portal_failed(method, e))?
+        .member("Response")
+        .map_err(|e| portal_failed(method, e))?
+        .path(expected.as_str())
+        .map_err(|e| portal_failed(method, e))?
+        .build();
+    let mut stream = zbus::MessageStream::for_match_rule(rule, conn, Some(8))
+        .await
+        .map_err(|e| portal_failed(method, e))?;
+    let reply = tokio::time::timeout(
+        timeout,
+        conn.call_method(
+            Some(PORTAL_DEST),
+            PORTAL_PATH,
+            Some(PORTAL_SCREENCAST),
+            method,
+            body,
+        ),
+    )
+    .await
+    .map_err(|_| portal_failed(method, "call timed out"))?
+    .map_err(|e| portal_failed(method, e))?;
+    let handle: OwnedObjectPath = reply
+        .body()
+        .deserialize()
+        .map_err(|e| portal_failed(method, e))?;
+    if handle.as_str() != expected {
+        return Err(portal_failed(method, format!("unexpected request handle {handle}")));
+    }
+    let message = tokio::time::timeout(timeout, stream.next())
+        .await
+        .map_err(|_| portal_failed(method, "no response"))?
+        .ok_or_else(|| portal_failed(method, "response stream closed"))?
+        .map_err(|e| portal_failed(method, e))?;
+    let (code, results): (u32, HashMap<String, OwnedValue>) = message
+        .body()
+        .deserialize()
+        .map_err(|e| portal_failed(method, e))?;
+    match code {
+        0 => Ok(results),
+        1 => Err(Error::Invalid(
+            "Wayland screen capture was cancelled in the desktop portal".into(),
+        )),
+        other => Err(portal_failed(method, format!("portal response {other}"))),
+    }
+}
+
+/// `a{sv}` entries are variants; depending on how deep the response was
+/// deserialized, a variant may still be wrapped in `Value::Value`.
+fn unwrap_value<'a, 'b>(mut value: &'a Value<'b>) -> &'a Value<'b> {
+    while let Value::Value(inner) = value {
+        value = inner;
+    }
+    value
+}
+
+/// `CreateSession` returns the session handle as a variant; releases have used
+/// both `s` and `o` for it, so accept either.
+fn session_handle(results: &HashMap<String, OwnedValue>) -> Option<OwnedObjectPath> {
+    match unwrap_value(results.get("session_handle")?) {
+        Value::ObjectPath(path) => Some(OwnedObjectPath::from(path.clone())),
+        Value::Str(text) => OwnedObjectPath::try_from(text.as_str().to_owned()).ok(),
+        _ => None,
+    }
+}
+
+/// `streams` in a ScreenCast `Start` response is `a(ua{sv})`: the `u` is the
+/// PipeWire node id that pipewiresrc connects to.
+fn first_stream_node(results: &HashMap<String, OwnedValue>) -> Option<u32> {
+    let Value::Array(streams) = unwrap_value(results.get("streams")?) else {
+        return None;
+    };
+    streams.inner().iter().find_map(|stream| match unwrap_value(stream) {
+        Value::Structure(entry) => match entry.fields().first() {
+            Some(Value::U32(node)) => Some(*node),
+            _ => None,
+        },
+        _ => None,
+    })
+}
+
+/// A live ScreenCast session. The portal connection must stay open for the
+/// session (and its PipeWire node) to exist, so it is held here.
+struct PortalStream {
+    _conn: zbus::Connection,
+    node: u32,
+    remote: std::os::fd::OwnedFd,
+}
+
+async fn portal_stream() -> Result<PortalStream> {
+    let conn = tokio::time::timeout(Duration::from_secs(10), zbus::Connection::session())
+        .await
+        .map_err(|_| portal_failed("session bus", "connect timed out"))?
+        .map_err(|e| portal_failed("session bus", e))?;
+    let id = uuid::Uuid::new_v4().simple().to_string();
+
+    let token = format!("fullmoon_create_{id}");
+    let session_token = format!("fullmoon_session_{id}");
+    let mut options: HashMap<&str, Value> = HashMap::new();
+    options.insert("handle_token", Value::from(token.as_str()));
+    options.insert("session_handle_token", Value::from(session_token.as_str()));
+    let created = portal_request(
+        &conn,
+        "CreateSession",
+        &token,
+        &(options,),
+        Duration::from_secs(30),
+    )
+    .await?;
+    let session = session_handle(&created)
+        .ok_or_else(|| portal_failed("CreateSession", format!("no session_handle in {created:?}")))?;
+
+    // types 1 = monitors only, cursor_mode 2 = embed the cursor, one stream.
+    // Each request-based method carries its own `handle_token`: without it the
+    // portal invents a handle and the Response arrives on an unexpected path.
+    let token = format!("fullmoon_select_{id}");
+    let mut options: HashMap<&str, Value> = HashMap::new();
+    options.insert("handle_token", Value::from(token.as_str()));
+    options.insert("types", Value::from(1u32));
+    options.insert("multiple", Value::from(false));
+    options.insert("cursor_mode", Value::from(2u32));
+    portal_request(
+        &conn,
+        "SelectSources",
+        &token,
+        &(session.clone(), options),
+        Duration::from_secs(30),
+    )
+    .await?;
+
+    // Start is where a desktop portal may put its consent dialog in front of
+    // the user, so it gets a generous deadline.
+    let token = format!("fullmoon_start_{id}");
+    let mut options: HashMap<&str, Value> = HashMap::new();
+    options.insert("handle_token", Value::from(token.as_str()));
+    let started = portal_request(
+        &conn,
+        "Start",
+        &token,
+        &(session.clone(), "", options),
+        Duration::from_secs(120),
+    )
+    .await?;
+    let node = first_stream_node(&started)
+        .ok_or_else(|| portal_failed("Start", format!("no stream node in {started:?}")))?;
+
+    let reply = tokio::time::timeout(
+        Duration::from_secs(10),
+        conn.call_method(
+            Some(PORTAL_DEST),
+            PORTAL_PATH,
+            Some(PORTAL_SCREENCAST),
+            "OpenPipeWireRemote",
+            &(session.clone(), HashMap::<&str, Value>::new()),
+        ),
+    )
+    .await
+    .map_err(|_| portal_failed("OpenPipeWireRemote", "call timed out"))?
+    .map_err(|e| portal_failed("OpenPipeWireRemote", e))?;
+    let remote: zbus::zvariant::OwnedFd = reply
+        .body()
+        .deserialize()
+        .map_err(|e| portal_failed("OpenPipeWireRemote", e))?;
+
+    Ok(PortalStream {
+        _conn: conn,
+        node,
+        remote: std::os::fd::OwnedFd::from(remote),
+    })
 }
 
 /// `x11grab`/XComposite need an X display. A Wayland-only session exposes
@@ -331,9 +618,13 @@ fn require_display(display: Option<&str>, wayland_display: Option<&str>) -> Resu
 }
 
 pub async fn record(pid: u32) -> Result<()> {
-    // Check the display before looking for the window: on a Wayland-only
-    // session `x11rb::connect` fails and `window(pid)` would return None
-    // forever, so the old order never reached this error.
+    // A Wayland-only session has no X display at all, so x11grab can never
+    // work there: capture the compositor output through the desktop portal.
+    if wayland_only() {
+        return record_portal().await;
+    }
+    // Check the display before looking for the window: without an X display
+    // `x11rb::connect` fails and `window(pid)` would return None forever.
     let display = require_display(
         std::env::var("DISPLAY").ok().as_deref(),
         std::env::var("WAYLAND_DISPLAY").ok().as_deref(),
@@ -361,6 +652,40 @@ pub async fn record(pid: u32) -> Result<()> {
     first
 }
 
+async fn record_portal() -> Result<()> {
+    let dir = PathBuf::from("/dev/shm").join(format!("fullmoon-{}", uuid::Uuid::new_v4()));
+    std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+    let scratch = Scratch(dir);
+    let exe = clips::tool_for(&clips::load_settings().await, "ffmpeg");
+    let audio = audio_input(&exe).await;
+    match &audio {
+        Some(input) => eprintln!("[clips] capture audio: {}:{}", input.format, input.device),
+        None => eprintln!("[clips] capture audio unavailable; video only"),
+    }
+    let stream = portal_stream().await?;
+    eprintln!("[clips] Wayland portal ScreenCast node={}", stream.node);
+    let mut attempt = capture_portal(&exe, &scratch.0, &stream, audio.as_ref()).await;
+    if let Err(error) = &attempt {
+        eprintln!("[clips] Wayland portal capture attempt ended: {error}");
+    }
+    if attempt.is_err() && audio.is_some() && super::state() != 2 {
+        // A screencast can stall before its first frame for reasons that have
+        // nothing to do with audio (the compositor produced no new frame to
+        // copy), so give the same stream one more chance with audio before
+        // falling back to a silent clip.
+        eprintln!("[clips] portal capture stalled before any segment; retrying with audio");
+        attempt = capture_portal(&exe, &scratch.0, &stream, audio.as_ref()).await;
+        if let Err(error) = &attempt {
+            eprintln!("[clips] Wayland portal capture attempt ended: {error}");
+        }
+        if attempt.is_err() && super::state() != 2 {
+            eprintln!("[clips] capture audio failed before any segment; retrying video only");
+            return capture_portal(&exe, &scratch.0, &stream, None).await;
+        }
+    }
+    attempt
+}
+
 async fn capture(
     exe: &Path,
     cwd: &Path,
@@ -373,31 +698,110 @@ async fn capture(
         .args(capture_args(id, display, audio))
         .stdout(Stdio::piped())
         .spawn()?;
+    let outcome = collect_segments(&mut child, cwd).await;
+    stop(&mut child).await;
+    outcome?;
+    Err(Error::Invalid("window capture ended".into()))
+}
+
+/// Wayland: gst-launch-1.0 reads the portal's PipeWire node with the remote
+/// fd the portal granted, pins it to 1280x720 I420 at 30 fps and writes raw
+/// frames to stdout; ffmpeg encodes and segments that pipe exactly like the
+/// x11grab input, so the GOP ring and `save()` are shared.
+async fn capture_portal(
+    exe: &Path,
+    cwd: &Path,
+    stream: &PortalStream,
+    audio: Option<&AudioInput>,
+) -> Result<()> {
+    let raw = stream.remote.as_raw_fd();
+    let mut gst = Command::new("gst-launch-1.0");
+    gst.args(gst_args(stream.node))
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        // recorder::stop() aborts the capture task, and a pipewiresrc blocked
+        // on a silent portal stream never notices its stdout pipe is gone, so
+        // the child has to die with the handle like the ffmpeg child does.
+        .kill_on_drop(true);
+    // Re-number the portal's PipeWire remote fd to a fixed descriptor in the
+    // child only, so pipewiresrc connects with the portal's permission grant.
+    unsafe {
+        gst.pre_exec(move || {
+            if libc::dup2(raw, GST_FD) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut gst_child = gst
+        .spawn()
+        .map_err(|e| portal_failed("gst-launch-1.0", e))?;
+    let gst_out = gst_child
+        .stdout
+        .take()
+        .ok_or_else(|| portal_failed("gst-launch-1.0", "no stdout pipe"))?;
+    let gst_stdio: Stdio = gst_out
+        .try_into()
+        .map_err(|e| portal_failed("gst-launch-1.0", e))?;
+    let errlog = cwd.join("ffmpeg.log");
+    let stderr = std::fs::File::create(&errlog)?;
+    let mut child = match performance::background(exe)
+        .current_dir(cwd)
+        .args(portal_capture_args(audio))
+        .stdin(gst_stdio)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::from(stderr))
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(error) => {
+            stop(&mut gst_child).await;
+            return Err(error.into());
+        }
+    };
+    let outcome = collect_segments(&mut child, cwd).await;
+    stop(&mut child).await;
+    stop(&mut gst_child).await;
+    if let Ok(text) = tokio::fs::read_to_string(&errlog).await {
+        let text = text.trim();
+        if !text.is_empty() {
+            let tail: String = text.chars().rev().take(2000).collect::<String>().chars().rev().collect();
+            eprintln!("[clips] ffmpeg: {tail}");
+        }
+    }
+    if let Some(mut err) = gst_child.stderr.take() {
+        let mut text = String::new();
+        let _ = tokio::time::timeout(
+            Duration::from_secs(2),
+            tokio::io::AsyncReadExt::read_to_string(&mut err, &mut text),
+        )
+        .await;
+        if !text.trim().is_empty() {
+            eprintln!("[clips] gst-launch: {}", text.trim());
+        }
+    }
+    outcome?;
+    Err(Error::Invalid("screen capture ended".into()))
+}
+
+/// Read the one-second TS segment list ffmpeg prints on stdout and keep the
+/// newest 30 GOPs in RAM. Returns when the list ends or stalls.
+async fn collect_segments(child: &mut tokio::process::Child, cwd: &Path) -> Result<()> {
     let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
     loop {
         let next = match tokio::time::timeout(Duration::from_secs(30), lines.next_line()).await {
             Ok(Ok(next)) => next,
-            Ok(Err(error)) => {
-                stop(&mut child).await;
-                return Err(error.into());
-            }
-            Err(_) => {
-                stop(&mut child).await;
-                return Err(Error::Invalid("window capture stalled".into()));
-            }
+            Ok(Err(error)) => return Err(error.into()),
+            Err(_) => return Err(Error::Invalid("window capture stalled".into())),
         };
         match next {
             Some(name) => {
                 if !matches!(name.as_str(), "0.ts" | "1.ts" | "2.ts" | "3.ts") {
                     break;
                 }
-                let data = match tokio::fs::read(cwd.join(name)).await {
-                    Ok(data) => data,
-                    Err(error) => {
-                        stop(&mut child).await;
-                        return Err(error.into());
-                    }
-                };
+                let data = tokio::fs::read(cwd.join(name)).await?;
                 if data.is_empty() {
                     continue;
                 }
@@ -411,8 +815,7 @@ async fn capture(
             None => break,
         }
     }
-    stop(&mut child).await;
-    Err(Error::Invalid("window capture ended".into()))
+    Ok(())
 }
 
 async fn stop(child: &mut tokio::process::Child) {
@@ -477,6 +880,99 @@ mod tests {
         // PipeWire without a session manager answers with a symbolic token.
         assert_eq!(monitor_source("@DEFAULT_SINK@"), None);
         assert_eq!(monitor_source("@DEFAULT_SINK@\n"), None);
+    }
+
+    #[test]
+    fn portal_request_path_derives_from_the_unique_bus_name() {
+        assert_eq!(
+            request_path(":1.42", "fullmoon_create_abc"),
+            "/org/freedesktop/portal/desktop/request/1_42/fullmoon_create_abc"
+        );
+        assert_eq!(
+            request_path(":1.7", "tok"),
+            "/org/freedesktop/portal/desktop/request/1_7/tok"
+        );
+    }
+
+    #[test]
+    fn portal_responses_yield_the_session_and_pipewire_node() {
+        // CreateSession has carried `session_handle` as both `s` and `o`.
+        let mut created = HashMap::new();
+        created.insert(
+            "session_handle".to_owned(),
+            OwnedValue::try_from(Value::from(
+                "/org/freedesktop/portal/desktop/session/1_42/fullmoon",
+            ))
+            .unwrap(),
+        );
+        assert_eq!(
+            session_handle(&created).unwrap().as_str(),
+            "/org/freedesktop/portal/desktop/session/1_42/fullmoon"
+        );
+        let mut created = HashMap::new();
+        created.insert(
+            "session_handle".to_owned(),
+            OwnedValue::try_from(Value::ObjectPath(
+                zbus::zvariant::ObjectPath::try_from(
+                    "/org/freedesktop/portal/desktop/session/1_42/obj",
+                )
+                .unwrap(),
+            ))
+            .unwrap(),
+        );
+        assert_eq!(
+            session_handle(&created).unwrap().as_str(),
+            "/org/freedesktop/portal/desktop/session/1_42/obj"
+        );
+        assert_eq!(session_handle(&HashMap::new()), None);
+
+        // Start: `streams` is a(ua{sv}); the first u is the PipeWire node id.
+        let mut props: HashMap<&str, Value> = HashMap::new();
+        props.insert("position", Value::from((0i32, 0i32)));
+        let entry = zbus::zvariant::Structure::from((42u32, props));
+        let array = zbus::zvariant::Array::from(vec![Value::from(entry)]);
+        let mut started = HashMap::new();
+        started.insert(
+            "streams".to_owned(),
+            OwnedValue::try_from(Value::from(array)).unwrap(),
+        );
+        assert_eq!(first_stream_node(&started), Some(42));
+        assert_eq!(first_stream_node(&HashMap::new()), None);
+        let mut empty = HashMap::new();
+        empty.insert(
+            "streams".to_owned(),
+            OwnedValue::try_from(Value::from(zbus::zvariant::Array::from(
+                Vec::<Value>::new(),
+            )))
+            .unwrap(),
+        );
+        assert_eq!(first_stream_node(&empty), None);
+    }
+
+    #[test]
+    fn gst_and_ffmpeg_args_pin_the_portal_stream() {
+        let gst = gst_args(42);
+        assert!(gst.windows(2).any(|w| w == ["pipewiresrc", "fd=9"]));
+        assert!(gst.contains(&"target-object=42".to_owned()));
+        assert!(gst.contains(&"video/x-raw,format=I420,width=1280,height=720,framerate=30/1".to_owned()));
+        assert_eq!(gst.last().unwrap(), "sync=false");
+
+        let video = portal_capture_args(None);
+        assert!(video.windows(2).any(|w| w == ["-f", "rawvideo"]));
+        assert!(video.windows(2).any(|w| w == ["-video_size", "1280x720"]));
+        assert!(video.windows(2).any(|w| w == ["-framerate", "30"]));
+        assert!(video.windows(2).any(|w| w == ["-i", "pipe:0"]));
+        assert_eq!(video.iter().filter(|a| *a == "-i").count(), 1);
+        assert!(!video.contains(&"-c:a".to_owned()));
+
+        let input = AudioInput {
+            format: "pulse",
+            device: "fullmoon_test.monitor".into(),
+        };
+        let with = portal_capture_args(Some(&input));
+        assert_eq!(with.iter().filter(|a| *a == "-i").count(), 2);
+        assert!(with.windows(2).any(|w| w == ["-c:a", "aac"]));
+        assert_eq!(with.last().unwrap(), "%d.ts");
     }
 
     #[test]
@@ -671,14 +1167,12 @@ mod tests {
         );
         assert!(wayland_only(), "harness must look like a Wayland-only session");
 
-        // X11 capture cannot run here; record() must say so instead of waiting
-        // forever for a window that cannot exist.
-        let err = record(std::process::id())
-            .await
-            .expect_err("Wayland-only session must not start X11 capture")
-            .to_string();
-        assert!(err.contains("Wayland") && err.contains("X11"), "{err}");
-        eprintln!("[wayland] WAYLAND_DISPLAY={wayland} record() rejected: {err}");
+        // A Wayland-only session now dispatches to the portal capture path
+        // (covered by real_wayland_portal_screencast); this harness only has a
+        // bare Weston/PipeWire stack, so assert the dispatch predicate instead
+        // of starting a ScreenCast session here.
+        assert!(wayland_only(), "wayland_only() must route to the portal path");
+        eprintln!("[wayland] WAYLAND_DISPLAY={wayland} wayland_only()=true (portal path)");
 
         let input = audio_input(&PathBuf::from("ffmpeg"))
             .await
@@ -1097,5 +1591,124 @@ mod tests {
             peak > -60.0,
             "captured audio is silent (max_volume {peak} dB)"
         );
+    }
+
+    #[tokio::test]
+    #[ignore = "needs an isolated Wayland session (sway + xdg-desktop-portal + xdg-desktop-portal-wlr) with PipeWire"]
+    async fn real_wayland_portal_screencast() {
+        assert_eq!(
+            std::env::var("FULLMOON_PORTAL_ISOLATED").as_deref(),
+            Ok("1"),
+            "refusing to drive the user's desktop portal outside the isolated harness"
+        );
+        assert!(
+            std::env::var_os("FULLMOON_DATA_ROOT").is_some(),
+            "FULLMOON_DATA_ROOT must point at a throwaway data root"
+        );
+        assert!(wayland_only(), "harness must look like a Wayland-only session");
+        assert_eq!(std::env::var("XDG_SESSION_TYPE").as_deref(), Ok("wayland"));
+        let seconds = std::env::var("FULLMOON_PORTAL_SECS")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(4);
+
+        // Drive the production path: the recorder loop calls xreplay::record(),
+        // which must open a ScreenCast session and fill the GOP ring.
+        super::super::started(std::process::id());
+        let mut state = super::super::state();
+        for _ in 0..480 {
+            state = super::super::state();
+            if state == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        assert_eq!(
+            state, 2,
+            "Wayland portal capture never reached the recording state"
+        );
+        tokio::time::sleep(Duration::from_secs(seconds)).await;
+
+        let clip = crate::clips::save_clip().await.expect("clip save");
+        super::super::finished().await;
+        assert_eq!(super::super::state(), 0, "capture did not stop cleanly");
+        eprintln!(
+            "[portal] clip {} duration={:?} size={} thumbnail={:?}",
+            clip.path, clip.duration_sec, clip.size_bytes, clip.thumbnail_path
+        );
+
+        let probe = Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "stream=index,codec_type,codec_name,width,height,sample_rate,channels",
+                "-of",
+                "default=noprint_wrappers=1",
+                &clip.path,
+            ])
+            .output()
+            .await
+            .expect("ffprobe");
+        let streams = String::from_utf8_lossy(&probe.stdout).trim().to_owned();
+        eprintln!("[portal] streams:\n{streams}");
+        assert!(probe.status.success(), "ffprobe failed");
+        assert!(
+            streams.contains("codec_name=h264"),
+            "no H.264 video stream: {streams}"
+        );
+        assert!(
+            streams.contains("width=1280") && streams.contains("height=720"),
+            "portal capture is not 1280x720: {streams}"
+        );
+        assert!(
+            clip.duration_sec.unwrap_or(0.0) >= 2.0,
+            "clip is too short: {:?}",
+            clip.duration_sec
+        );
+
+        // The compositor background is solid #3366cc, so the mean frame colour
+        // proves the pixels came from the compositor through the portal node.
+        let frame = Command::new("ffmpeg")
+            .args([
+                "-v", "error", "-i", &clip.path, "-frames:v", "1", "-vf", "scale=64:36",
+                "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
+            ])
+            .output()
+            .await
+            .expect("ffmpeg frame");
+        let rgb = frame.stdout;
+        assert_eq!(rgb.len(), 64 * 36 * 3, "unexpected frame size {}", rgb.len());
+        let mean = |channel: usize| -> f64 {
+            rgb.chunks(3)
+                .map(|pixel| pixel[channel] as f64)
+                .sum::<f64>()
+                / (64 * 36) as f64
+        };
+        let (r, g, b) = (mean(0), mean(1), mean(2));
+        eprintln!("[portal] frame mean RGB = ({r:.1}, {g:.1}, {b:.1}) expected (51, 102, 204)");
+        assert!(
+            b > 170.0 && r < 90.0 && (70.0..140.0).contains(&g) && b - r > 90.0,
+            "frame is not the #3366cc compositor background: ({r:.1}, {g:.1}, {b:.1})"
+        );
+
+        if std::env::var("FULLMOON_EXPECT_AUDIO").as_deref() == Ok("1") {
+            assert!(
+                streams.contains("codec_name=aac"),
+                "no AAC audio stream: {streams}"
+            );
+            let volume = Command::new("ffmpeg")
+                .args([
+                    "-hide_banner", "-nostats", "-i", &clip.path, "-map", "0:a:0",
+                    "-af", "volumedetect", "-f", "null", "-",
+                ])
+                .output()
+                .await
+                .expect("ffmpeg volumedetect");
+            let report = String::from_utf8_lossy(&volume.stderr);
+            let peak = volume_db(&report, "max_volume: ");
+            eprintln!("[portal] audio max_volume={peak} dB");
+            assert!(peak > -60.0, "portal audio is silent (max {peak} dB)");
+        }
     }
 }

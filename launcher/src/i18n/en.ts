@@ -339,7 +339,7 @@ const en: Dict = {
     idle: "Capture starts automatically with your game.",
     preparing: "Preparing capture. First launch can take a few minutes.",
     retry: "Retrying capture. Check your network and screen recording permission.",
-    wayland: "This is a Wayland-only session. Screen capture needs an X11 display, so start the game with XWayland or from an X11 session.",
+    wayland: "Wayland screen capture did not start. Approve the screen-sharing prompt from your desktop portal, or run the game from an X11 (XWayland) session.",
     failed: "Couldn’t save the clip. Check capture status and available space.",
     invalid: "Try another shortcut.",
     automatic: "Save highlights automatically",
