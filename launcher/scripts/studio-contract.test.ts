@@ -617,6 +617,8 @@ test("Rust render: filter_complex_script, GPU-first + low priority + 2-pass size
   assert.match(studioRs, /libx265/);
   assert.match(studioRs, /libaom-av1/);
   assert.match(studioRs, /nvenc|qsv|amf|videotoolbox/);
+  assert.match(studioRs, /h264_vaapi/);
+  assert.match(studioRs, /format=nv12,hwupload/);
   assert.match(studioRs, /gpu/);
   assert.match(studioRs, /two_pass|passes|pass_log/);
   assert.match(studioRs, /cap_mb/);

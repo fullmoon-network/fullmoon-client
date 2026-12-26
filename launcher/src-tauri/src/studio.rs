@@ -2706,47 +2706,129 @@ fn gpu_encoder_candidates(codec: StudioCodec) -> Vec<&'static str> {
             "h264_nvenc",
             "h264_qsv",
             "h264_amf",
+            "h264_vaapi",
             "h264_videotoolbox",
         ],
         StudioCodec::Hevc => vec![
             "hevc_nvenc",
             "hevc_qsv",
             "hevc_amf",
+            "hevc_vaapi",
             "hevc_videotoolbox",
         ],
-        StudioCodec::Av1 => vec!["av1_nvenc", "av1_qsv", "av1_amf"],
+        StudioCodec::Av1 => vec!["av1_nvenc", "av1_qsv", "av1_amf", "av1_vaapi"],
     }
+}
+
+/// Linux VA-API render node for hardware encode. `FULLMOON_VAAPI_DEVICE`
+/// overrides discovery (an empty value disables VA-API probing).
+fn vaapi_device() -> Option<String> {
+    if let Ok(explicit) = std::env::var("FULLMOON_VAAPI_DEVICE") {
+        let trimmed = explicit.trim();
+        return if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        };
+    }
+    let mut nodes: Vec<(u32, PathBuf)> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir("/dev/dri") {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            let Some(index) = name
+                .strip_prefix("renderD")
+                .and_then(|rest| rest.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            nodes.push((index, entry.path()));
+        }
+    }
+    nodes.sort_by_key(|(index, _)| *index);
+    // Opening read+write mirrors what FFmpeg needs; an unreadable node (for
+    // example root:render without membership) silently falls back to software.
+    nodes
+        .into_iter()
+        .find(|(_, path)| {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(path)
+                .is_ok()
+        })
+        .map(|(_, path)| path.to_string_lossy().into_owned())
+}
+
+/// VA-API encoders consume hardware frames. Every timeline filter stays in
+/// software and only the final `[vout]` surface is uploaded as NV12.
+fn write_vaapi_filter_script(script: &Path, job_dir: &Path) -> std::io::Result<PathBuf> {
+    let mut body = std::fs::read_to_string(script)?;
+    if !body.ends_with('\n') {
+        body.push('\n');
+    }
+    body.push_str(";[vout]format=nv12,hwupload[vout_vaapi]\n");
+    let target = job_dir.join("filter-vaapi.txt");
+    std::fs::write(&target, body)?;
+    Ok(target)
 }
 
 async fn probe_gpu_encoder(ffmpeg: &Path, encoder: &str) -> bool {
     let mut command = crate::performance::background(ffmpeg);
-    command.args([
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-nostdin",
-        "-f",
-        "lavfi",
-        "-i",
-        "color=c=black:s=128x72:r=30:d=0.12",
-        "-frames:v",
-        "2",
-        "-an",
-    ]);
-    match encoder {
-        "h264_nvenc" | "hevc_nvenc" | "av1_nvenc" => {
-            command.args(["-c:v", encoder, "-preset", "p4"]);
+    if encoder.ends_with("_vaapi") {
+        let Some(device) = vaapi_device() else {
+            return false;
+        };
+        command.args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-nostdin",
+            "-vaapi_device",
+            &device,
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=black:s=128x72:r=30:d=0.12",
+            "-vf",
+            "format=nv12,hwupload",
+            "-frames:v",
+            "2",
+            "-an",
+            "-c:v",
+            encoder,
+            "-b:v",
+            "600k",
+        ]);
+    } else {
+        command.args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-nostdin",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=black:s=128x72:r=30:d=0.12",
+            "-frames:v",
+            "2",
+            "-an",
+        ]);
+        match encoder {
+            "h264_nvenc" | "hevc_nvenc" | "av1_nvenc" => {
+                command.args(["-c:v", encoder, "-preset", "p4"]);
+            }
+            "h264_qsv" | "hevc_qsv" | "av1_qsv" => {
+                command.args(["-c:v", encoder, "-preset", "medium"]);
+            }
+            "h264_amf" | "hevc_amf" | "av1_amf" => {
+                command.args(["-c:v", encoder, "-quality", "speed"]);
+            }
+            "h264_videotoolbox" | "hevc_videotoolbox" => {
+                command.args(["-c:v", encoder, "-allow_sw", "0"]);
+            }
+            _ => return false,
         }
-        "h264_qsv" | "hevc_qsv" | "av1_qsv" => {
-            command.args(["-c:v", encoder, "-preset", "medium"]);
-        }
-        "h264_amf" | "hevc_amf" | "av1_amf" => {
-            command.args(["-c:v", encoder, "-quality", "speed"]);
-        }
-        "h264_videotoolbox" | "hevc_videotoolbox" => {
-            command.args(["-c:v", encoder, "-allow_sw", "0"]);
-        }
-        _ => return false,
     }
     command
         .args(["-f", "null", "-"])
@@ -2857,6 +2939,7 @@ fn codec_args(
             let gpu = other.ends_with("_nvenc")
                 || other.ends_with("_qsv")
                 || other.ends_with("_amf")
+                || other.ends_with("_vaapi")
                 || other.ends_with("_videotoolbox");
             if !gpu {
                 args.extend(["-c:v".into(), codec.software_encoder().into()]);
@@ -2877,6 +2960,8 @@ fn codec_args(
                 args.extend(["-preset".into(), "medium".into()]);
             } else if other.ends_with("_amf") {
                 args.extend(["-quality".into(), "speed".into(), "-rc".into(), "vbr_peak".into()]);
+            } else if other.ends_with("_vaapi") {
+                args.extend(["-rc_mode".into(), "VBR".into()]);
             } else if other.ends_with("_videotoolbox") {
                 args.extend(["-allow_sw".into(), "1".into()]);
             }
@@ -2904,6 +2989,8 @@ struct JobContext<'a> {
 
 fn ffmpeg_pass_args(
     ctx: &JobContext<'_>,
+    filter_script: &Path,
+    video_label: &str,
     encoder: &str,
     codec: StudioCodec,
     rate_kbps: u32,
@@ -2923,12 +3010,17 @@ fn ffmpeg_pass_args(
         "-filter_threads".into(),
         "1".into(),
     ];
+    if encoder.ends_with("_vaapi") {
+        if let Some(device) = vaapi_device() {
+            args.extend([OsString::from("-vaapi_device"), OsString::from(device)]);
+        }
+    }
     args.extend(input_args(ctx.inputs, ctx.fps));
     args.extend([
         "-filter_complex_script".into(),
-        ctx.script.as_os_str().to_os_string(),
+        filter_script.as_os_str().to_os_string(),
         "-map".into(),
-        "[vout]".into(),
+        video_label.into(),
         "-map".into(),
         "[aout]".into(),
     ]);
@@ -2954,8 +3046,11 @@ fn ffmpeg_pass_args(
         format!("{:.4}", ctx.total).into(),
         "-movflags".into(),
         "+faststart".into(),
-        "-pix_fmt".into(),
-        "yuv420p".into(),
+    ]);
+    if !encoder.ends_with("_vaapi") {
+        args.extend(["-pix_fmt".into(), "yuv420p".into()]);
+    }
+    args.extend([
         "-max_muxing_queue_size".into(),
         "2048".into(),
         "-progress".into(),
@@ -3326,8 +3421,18 @@ where
                 continue;
             }
             let passlog = job_dir.join("gpu-pass");
+            let (filter_script, video_label) = if encoder.ends_with("_vaapi") {
+                match write_vaapi_filter_script(ctx.script, ctx.job_dir) {
+                    Ok(script) => (script, "[vout_vaapi]"),
+                    Err(_) => continue,
+                }
+            } else {
+                (ctx.script.to_path_buf(), "[vout]")
+            };
             let args = ffmpeg_pass_args(
                 &ctx,
+                &filter_script,
+                video_label,
                 encoder,
                 req.codec,
                 rate,
@@ -3373,6 +3478,8 @@ where
             if two_pass {
                 let first = ffmpeg_pass_args(
                     &ctx,
+                    ctx.script,
+                    "[vout]",
                     &software,
                     req.codec,
                     rate,
@@ -3398,6 +3505,8 @@ where
             if attempt_ok {
                 let second = ffmpeg_pass_args(
                     &ctx,
+                    ctx.script,
+                    "[vout]",
                     &software,
                     req.codec,
                     rate,
@@ -3818,7 +3927,13 @@ mod tests {
         let av1 = codec_args("libaom-av1", StudioCodec::Av1, 3000, false, 0, log).join(" ");
         assert!(av1.contains("-c:v libaom-av1") && av1.contains("-cpu-used 7"));
         assert_eq!(gpu_encoder_candidates(StudioCodec::H264)[0], "h264_nvenc");
-        assert_eq!(gpu_encoder_candidates(StudioCodec::Av1).len(), 3);
+        assert!(gpu_encoder_candidates(StudioCodec::H264).contains(&"h264_vaapi"));
+        assert!(gpu_encoder_candidates(StudioCodec::Hevc).contains(&"hevc_vaapi"));
+        assert!(gpu_encoder_candidates(StudioCodec::Av1).contains(&"av1_vaapi"));
+        assert_eq!(gpu_encoder_candidates(StudioCodec::Av1).len(), 4);
+        let vaapi = codec_args("h264_vaapi", StudioCodec::H264, 6000, false, 0, log).join(" ");
+        assert!(vaapi.contains("-c:v h264_vaapi"));
+        assert!(vaapi.contains("-rc_mode VBR") && vaapi.contains("-b:v 6000k"));
 
         assert_eq!(parse_progress_seconds("out_time_us=1500000"), Some(1.5));
         assert_eq!(parse_progress_seconds("out_time=00:01:02.500000"), Some(62.5));
@@ -3850,6 +3965,19 @@ mod tests {
         assert_eq!(args[1], "1.5000");
         assert!(args.contains(&"-loop".to_string()));
         assert_eq!(args[args.len() - 1], "/tmp/a.png");
+    }
+
+    #[test]
+    fn vaapi_upload_runs_after_the_software_timeline_graph() {
+        let dir = scratch_dir("vaapi-script");
+        let base = dir.join("base.txt");
+        std::fs::write(&base, "[0:v]scale=1280:720[vout]\n;[0:a]anull[aout]\n").unwrap();
+        let uploaded = write_vaapi_filter_script(&base, &dir).unwrap();
+        let body = std::fs::read_to_string(&uploaded).unwrap();
+        assert!(body.starts_with("[0:v]scale=1280:720[vout]\n;[0:a]anull[aout]\n"));
+        assert!(body.ends_with(";[vout]format=nv12,hwupload[vout_vaapi]\n"));
+        assert_eq!(uploaded.file_name().unwrap(), "filter-vaapi.txt");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -4512,6 +4640,158 @@ mod tests {
         std::fs::write(
             outputs.join("export-presets-summary.json"),
             serde_json::to_vec_pretty(&serde_json::json!({ "cases": log })).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "runs a real VA-API hardware encode and writes evidence"]
+    async fn real_vaapi_gpu_encode_evidence() {
+        if std::env::var("FULLMOON_STUDIO_VAAPI").as_deref() != Ok("1") {
+            eprintln!("skipped: FULLMOON_STUDIO_VAAPI=1 is required for the VA-API boundary");
+            return;
+        }
+        let evidence = evidence_dir();
+        let fixtures = evidence.join("fixtures");
+        ensure_fixtures(&fixtures);
+        let outputs = evidence.join("outputs");
+        std::fs::create_dir_all(&outputs).unwrap();
+        let root = evidence.join("vaapi-render-root");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let assets = imported_assets(&root, &fixtures, &["clip_a.mp4"]).await;
+        let device = vaapi_device().expect("VA-API render node must be readable");
+        let mut log = Vec::new();
+
+        let gpu_destination = outputs.join("vaapi-h264.mp4");
+        let _ = std::fs::remove_file(&gpu_destination);
+        let gpu_req = StudioRenderRequest {
+            project: simple_project(&assets, 1280, 720, 30, 3.0, 1),
+            preset: "youtube-1080p60".into(),
+            codec: StudioCodec::H264,
+            width: 1280,
+            height: 720,
+            fps: 30,
+            cap_mb: None,
+            bitrate_kbps: 6_000,
+            destination: Some(gpu_destination.to_string_lossy().into_owned()),
+        };
+        let gpu = run_evidence_render(&root, &outputs, "vaapi-h264", &gpu_req, &mut log).await;
+        assert_eq!(gpu.encoder, "h264_vaapi", "uncapped H.264 did not pick VA-API");
+        assert!(gpu.gpu, "VA-API encode must report gpu=true");
+        let vaapi_graph = PathBuf::from(&gpu.filter_graph_path)
+            .parent()
+            .map(|dir| dir.join("filter-vaapi.txt"))
+            .unwrap();
+        assert!(vaapi_graph.is_file(), "VA-API upload script was not written");
+        let vaapi_script = std::fs::read_to_string(&vaapi_graph).unwrap();
+        assert!(vaapi_script.contains(";[vout]format=nv12,hwupload[vout_vaapi]"));
+        let _ = std::fs::copy(&vaapi_graph, outputs.join("vaapi-h264.filter-vaapi.txt"));
+        let _ = std::fs::copy(
+            PathBuf::from(&gpu.filter_graph_path),
+            outputs.join("vaapi-h264.filter.txt"),
+        );
+
+        // Same timeline through the capped software two-pass path as a CPU reference.
+        let cpu_destination = outputs.join("vaapi-cpu-reference.mp4");
+        let _ = std::fs::remove_file(&cpu_destination);
+        let cpu_req = StudioRenderRequest {
+            project: simple_project(&assets, 1280, 720, 30, 3.0, 1),
+            preset: "discord-25mb".into(),
+            codec: StudioCodec::H264,
+            width: 1280,
+            height: 720,
+            fps: 30,
+            cap_mb: Some(25),
+            bitrate_kbps: 6_000,
+            destination: Some(cpu_destination.to_string_lossy().into_owned()),
+        };
+        let cpu = run_evidence_render(&root, &outputs, "vaapi-cpu-reference", &cpu_req, &mut log).await;
+        assert_eq!(cpu.encoder, "libx264");
+        assert!(!cpu.gpu);
+        assert_eq!(cpu.passes, 2);
+
+        let ssim = std::process::Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "info", "-i"])
+            .arg(&cpu_destination)
+            .arg("-i")
+            .arg(&gpu_destination)
+            .args(["-lavfi", "[0:v][1:v]ssim", "-f", "null", "-"])
+            .output()
+            .expect("ffmpeg ssim failed to start");
+        let stderr = String::from_utf8_lossy(&ssim.stderr);
+        let ssim_line = stderr
+            .lines()
+            .find(|line| line.contains("SSIM") && line.contains("All:"))
+            .map(|line| line.trim().to_string())
+            .unwrap_or_else(|| panic!("ssim output missing: {stderr}"));
+        let ssim_all: f64 = ssim_line
+            .split("All:")
+            .nth(1)
+            .and_then(|rest| rest.split_whitespace().next())
+            .and_then(|value| value.parse::<f64>().ok())
+            .expect("ssim All value");
+        assert!(
+            ssim_all > 0.90,
+            "VA-API output diverged from the CPU reference: SSIM {ssim_all}"
+        );
+
+        let summary = serde_json::json!({
+            "device": device,
+            "gpuEncoder": gpu.encoder,
+            "cpuEncoder": cpu.encoder,
+            "ssimAll": ssim_all,
+            "ssimLine": ssim_line,
+            "cases": log,
+        });
+        std::fs::write(
+            outputs.join("vaapi-evidence-summary.json"),
+            serde_json::to_vec_pretty(&summary).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "runs a real software-fallback render when VA-API is unavailable"]
+    async fn real_vaapi_fallback_evidence() {
+        if std::env::var("FULLMOON_STUDIO_VAAPI_FALLBACK").as_deref() != Ok("1") {
+            eprintln!("skipped: FULLMOON_STUDIO_VAAPI_FALLBACK=1 is required");
+            return;
+        }
+        // Simulates an unreadable /dev/dri/renderD* node: discovery must decline
+        // instead of failing the export, and the render must land on libx264.
+        std::env::set_var("FULLMOON_VAAPI_DEVICE", "");
+        let evidence = evidence_dir();
+        let fixtures = evidence.join("fixtures");
+        ensure_fixtures(&fixtures);
+        let outputs = evidence.join("outputs");
+        std::fs::create_dir_all(&outputs).unwrap();
+        let root = evidence.join("vaapi-fallback-root");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let assets = imported_assets(&root, &fixtures, &["clip_a.mp4"]).await;
+        let destination = outputs.join("vaapi-fallback-h264.mp4");
+        let _ = std::fs::remove_file(&destination);
+        let req = StudioRenderRequest {
+            project: simple_project(&assets, 1280, 720, 30, 2.0, 1),
+            preset: "youtube-1080p60".into(),
+            codec: StudioCodec::H264,
+            width: 1280,
+            height: 720,
+            fps: 30,
+            cap_mb: None,
+            bitrate_kbps: 6_000,
+            destination: Some(destination.to_string_lossy().into_owned()),
+        };
+        let mut log = Vec::new();
+        let result = run_evidence_render(&root, &outputs, "vaapi-fallback-h264", &req, &mut log).await;
+        std::env::remove_var("FULLMOON_VAAPI_DEVICE");
+        assert!(!result.gpu, "VA-API must not be selected when the render node is unavailable");
+        assert_eq!(result.encoder, "libx264");
+        assert!(ffprobe_info(&destination)["streams"][0]["codec_name"] == "h264");
+        std::fs::write(
+            outputs.join("vaapi-fallback-summary.json"),
+            serde_json::to_vec_pretty(&serde_json::json!({ "cases": log, "vaapiDevice": null })).unwrap(),
         )
         .unwrap();
     }
