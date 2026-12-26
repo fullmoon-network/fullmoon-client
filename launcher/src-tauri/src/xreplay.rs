@@ -997,6 +997,24 @@ mod tests {
         assert_ne!(pid, 0, "the harness never signalled game.ready/game.pid");
         assert_eq!(super::super::state(), 0);
 
+        // When the harness pins the expected input (for example a PipeWire
+        // desktop where the game plays into the default sink), prove the
+        // production discovery picked that sink's monitor and not ALSA's
+        // default capture device (which is the microphone on such a desktop).
+        if let Ok(expected) = std::env::var("FULLMOON_EXPECT_AUDIO") {
+            let chosen = audio_input(&PathBuf::from("ffmpeg"))
+                .await
+                .expect("no audio input discovered");
+            let actual = format!("{}:{}", chosen.format, chosen.device);
+            eprintln!("[audio] discovered {actual}");
+            assert_eq!(actual, expected, "audio discovery picked the wrong input");
+            assert!(
+                chosen.device.ends_with(".monitor"),
+                "expected the default sink's monitor, got {}",
+                chosen.device
+            );
+        }
+
         super::super::started(pid);
         let mut state = super::super::state();
         for _ in 0..480 {
