@@ -29,14 +29,29 @@ fn valid(token: &str) -> bool {
 fn invalid(reason: &str) -> Error {
     Error::Invalid(reason.into())
 }
-async fn credential(change: Option<String>) -> Result<Option<String>> {
+const VAULT_SERVICE: &str = "dev.fullmoon.launcher.clips";
+const VAULT_ACCOUNT: &str = "upload";
+
+/// Read, replace, or clear one OS-vault entry. Validation stays outside the
+/// blocking keyring call so a bad token never reaches the OS service.
+async fn credential_in(
+    service: &str,
+    account: &str,
+    change: Option<String>,
+) -> Result<Option<String>> {
+    let change = match change {
+        Some(s) if s.is_empty() => Some(String::new()),
+        Some(s) if valid(&s) => Some(s),
+        Some(_) => return Err(invalid("token")),
+        None => None,
+    };
+    let service = service.to_owned();
+    let account = account.to_owned();
     tokio::task::spawn_blocking(move || {
-        let entry = keyring::Entry::new("dev.fullmoon.launcher.clips", "upload")
-            .map_err(|_| invalid("vault"))?;
+        let entry = keyring::Entry::new(&service, &account).map_err(|_| invalid("vault"))?;
         let value = match change {
             Some(s) if s.is_empty() => entry.delete_credential().map(|_| None),
-            Some(s) if valid(&s) => entry.set_password(&s).map(|_| Some(s)),
-            Some(_) => return Err(invalid("token")),
+            Some(s) => entry.set_password(&s).map(|_| Some(s)),
             None => entry.get_password().map(Some),
         };
         match value {
@@ -47,6 +62,9 @@ async fn credential(change: Option<String>) -> Result<Option<String>> {
     })
     .await
     .map_err(|_| invalid("vault"))?
+}
+async fn credential(change: Option<String>) -> Result<Option<String>> {
+    credential_in(VAULT_SERVICE, VAULT_ACCOUNT, change).await
 }
 #[tauri::command]
 pub async fn clips_connection(token: Option<String>) -> Result<bool> {
@@ -290,6 +308,111 @@ mod tests {
         assert!(valid(&format!("fmc_{}", "a".repeat(43))));
         assert!(!valid("fmc_bad"));
     }
+    fn synthetic_token() -> String {
+        let raw = format!(
+            "{}{}",
+            uuid::Uuid::new_v4().simple(),
+            uuid::Uuid::new_v4().simple()
+        );
+        format!("fmc_{}", &raw[..43])
+    }
+
+    fn tree_contains(path: &std::path::Path, needle: &[u8]) -> bool {
+        let Ok(entries) = std::fs::read_dir(path) else {
+            return false;
+        };
+        for entry in entries.flatten() {
+            let item = entry.path();
+            if item.is_dir() {
+                if tree_contains(&item, needle) {
+                    return true;
+                }
+            } else if let Ok(meta) = item.metadata() {
+                if meta.len() <= 4 * 1024 * 1024 {
+                    if let Ok(bytes) = std::fs::read(&item) {
+                        if bytes.windows(needle.len()).any(|window| window == needle) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    #[tokio::test]
+    #[ignore = "needs an unlocked OS keyring (run through keyring-harness/run.sh)"]
+    async fn real_os_vault() {
+        assert_eq!(
+            std::env::var("FULLMOON_KEYRING_ISOLATED").as_deref(),
+            Ok("1"),
+            "refusing to exercise the real OS vault outside the isolated harness"
+        );
+        let data_home = std::env::var("XDG_DATA_HOME")
+            .expect("the harness must point XDG_DATA_HOME at an isolated keyring");
+        let root = std::path::PathBuf::from(data_home);
+        let service = format!("dev.fullmoon.clips.test.{}", uuid::Uuid::new_v4());
+        let token = synthetic_token();
+        let replacement = synthetic_token();
+        assert_eq!(token.len(), 47);
+        assert_ne!(token, replacement);
+
+        assert_eq!(credential_in(&service, "upload", None).await.unwrap(), None);
+        assert_eq!(
+            credential_in(&service, "upload", Some(token.clone()))
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(token.as_str())
+        );
+        assert_eq!(
+            credential_in(&service, "upload", None)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(token.as_str())
+        );
+        assert!(root.join("keyrings").is_dir(), "no keyring store under XDG_DATA_HOME");
+        assert!(
+            !tree_contains(&root, token.as_bytes()),
+            "the token was stored in plaintext under XDG_DATA_HOME"
+        );
+
+        assert!(credential_in(&service, "upload", Some("not-a-token".into()))
+            .await
+            .is_err());
+        assert_eq!(
+            credential_in(&service, "upload", None)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(token.as_str())
+        );
+        assert_eq!(
+            credential_in(&service, "upload", Some(replacement.clone()))
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(replacement.as_str())
+        );
+        assert_eq!(
+            credential_in(&service, "upload", None)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(replacement.as_str())
+        );
+        assert!(!tree_contains(&root, replacement.as_bytes()));
+        assert_eq!(
+            credential_in(&service, "upload", Some(String::new()))
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(credential_in(&service, "upload", None).await.unwrap(), None);
+        println!("vault roundtrip ok: store/read/replace/clear, no plaintext under XDG_DATA_HOME");
+    }
+
     #[test]
     fn minecraft_v2() {
         let mut p:Publication=serde_json::from_value(json!({"edit":{"id":"x","start":0,"end":3,"cap":300,"codec":"h264"},"server":" test ","world":"wild","title":"  "})).unwrap();
