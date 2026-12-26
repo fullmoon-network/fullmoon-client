@@ -84,17 +84,43 @@ pub fn notify(saved: bool) {
     }
 }
 
-pub fn bind(cmd: &mut tokio::process::Command) -> std::io::Result<(UdpSocket, String)> {
+fn open() -> std::io::Result<(std::net::UdpSocket, String)> {
     let socket = std::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
     socket.set_nonblocking(true)?;
     let key = uuid::Uuid::new_v4().simple().to_string();
+    Ok((socket, key))
+}
+
+pub fn bind(cmd: &mut tokio::process::Command) -> std::io::Result<(UdpSocket, String)> {
+    let (socket, key) = open()?;
     cmd.env(
         "FULLMOON_CLIP_CHANNEL",
         format!("{}:{key}", socket.local_addr()?.port()),
     );
     Ok((UdpSocket::from_std(socket)?, key))
 }
-pub async fn listen(app: AppHandle, (socket, key): (UdpSocket, String)) {
+
+/// What the listener decided about a coalesced event. The app turns these
+/// into window events; the real-capture test observes them directly.
+pub enum Outcome {
+    Saved(crate::model::Clip),
+    Failed,
+}
+
+pub async fn listen(app: AppHandle, channel: (UdpSocket, String)) {
+    listen_with(channel, move |outcome| match outcome {
+        Outcome::Saved(clip) => {
+            let _ = app.emit("clips://saved", clip);
+        }
+        Outcome::Failed => {
+            let _ = app.emit("clips://error", serde_json::json!({"message":"capture"}));
+        }
+    })
+    .await;
+}
+
+pub async fn listen_with<F: Fn(Outcome) + Send + 'static>(channel: (UdpSocket, String), on: F) {
+    let (socket, key) = channel;
     let socket = Arc::new(socket);
     let prefix = format!("{key}:");
     let mut buf = [0; 80];
@@ -116,8 +142,8 @@ pub async fn listen(app: AppHandle, (socket, key): (UdpSocket, String)) {
                 if TRACK.lock().unwrap().pending.take()!=expected || recorder::state()!=2{continue;}
                 if !clips::load_settings().await.automatic {continue;}
                 match clips::save_clip().await {
-                    Ok(clip)=>{let _=app.emit("clips://saved",clip);}
-                    Err(_)=>{let _=app.emit("clips://error",serde_json::json!({"message":"capture"}));}
+                    Ok(clip)=>on(Outcome::Saved(clip)),
+                    Err(_)=>on(Outcome::Failed),
                 }
             }
         }
@@ -141,5 +167,61 @@ mod tests {
         t.pending = None;
         t.last = Some(now);
         assert!(!t.push(now + Duration::from_secs(10), "boss"));
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a live Minecraft client launched with the channel env, a live capture window and DISPLAY"]
+    async fn real_event_roundtrip() {
+        let dir = std::path::PathBuf::from(std::env::var("BRIDGE_DIR").expect("BRIDGE_DIR"));
+        let (raw, key) = open().expect("bind loopback channel");
+        let port = raw.local_addr().unwrap().port();
+        tokio::fs::write(dir.join("channel.txt"), format!("{port}:{key}"))
+            .await
+            .unwrap();
+        eprintln!("[bridge] listening on 127.0.0.1:{port}");
+        let mut pid = 0_u32;
+        for _ in 0..1200 {
+            if let Ok(text) = tokio::fs::read_to_string(dir.join("game.pid")).await {
+                if let Ok(parsed) = text.trim().parse::<u32>() {
+                    pid = parsed;
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        assert!(pid != 0, "the harness never wrote game.pid");
+        recorder::started(pid);
+        let mut state = recorder::state();
+        for _ in 0..240 {
+            state = recorder::state();
+            if state == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        assert_eq!(state, 2, "Linux capture never reached the recording state");
+        eprintln!("[bridge] capture active for game pid {pid}");
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let listener = tokio::spawn(listen_with(
+            (UdpSocket::from_std(raw).unwrap(), key),
+            move |outcome| {
+                let _ = tx.send(match outcome {
+                    Outcome::Saved(clip) => format!("saved {} {} {:?}", clip.id, clip.path, clip.events),
+                    Outcome::Failed => "failed".into(),
+                });
+            },
+        ));
+        let got = tokio::time::timeout(Duration::from_secs(300), rx.recv())
+            .await
+            .expect("no launcher acknowledgement within 300s")
+            .unwrap();
+        eprintln!("[bridge] outcome {got}");
+        recorder::finished().await;
+        listener.abort();
+        assert!(got.starts_with("saved "), "launcher did not confirm a save: {got}");
+        assert!(
+            got.contains("boss"),
+            "the approved server notice should land as a boss marker: {got}"
+        );
     }
 }
