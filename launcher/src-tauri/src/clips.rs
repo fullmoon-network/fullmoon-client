@@ -587,6 +587,7 @@ fn status_message(state: u8, reason: u8, playing: bool) -> &'static str {
     match state {
         1 => "preparing",
         3 if reason == 1 => "wayland",
+        3 if reason == 2 => "wayland-cancelled",
         3 => "retry",
         _ if !playing => "idle",
         _ => "",
@@ -712,6 +713,7 @@ mod tests {
     fn a_wayland_only_session_gets_its_own_status_message() {
         assert_eq!(status_message(1, 0, true), "preparing");
         assert_eq!(status_message(3, 1, true), "wayland");
+        assert_eq!(status_message(3, 2, true), "wayland-cancelled");
         assert_eq!(status_message(3, 0, true), "retry");
         assert_eq!(status_message(0, 0, false), "idle");
         assert_eq!(status_message(2, 1, true), "");

@@ -14,7 +14,10 @@ use std::{
     os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
     process::Stdio,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering::SeqCst},
+        Arc,
+    },
     time::Duration,
 };
 use tokio::{
@@ -379,6 +382,15 @@ fn portal_capture_args(audio: Option<&AudioInput>) -> Vec<String> {
 
 // ── Wayland screen capture: xdg-desktop-portal ScreenCast ─────
 
+/// Set when the user dismissed the desktop portal's screen-sharing prompt.
+/// The recorder stops retrying then, because every retry re-opens the prompt.
+static PORTAL_CANCELLED: AtomicBool = AtomicBool::new(false);
+
+/// True when the last portal request was cancelled by the user.
+pub fn portal_cancelled() -> bool {
+    PORTAL_CANCELLED.load(SeqCst)
+}
+
 const PORTAL_DEST: &str = "org.freedesktop.portal.Desktop";
 const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
 const PORTAL_SCREENCAST: &str = "org.freedesktop.portal.ScreenCast";
@@ -456,9 +468,12 @@ where
         .map_err(|e| portal_failed(method, e))?;
     match code {
         0 => Ok(results),
-        1 => Err(Error::Invalid(
-            "Wayland screen capture was cancelled in the desktop portal".into(),
-        )),
+        1 => {
+            PORTAL_CANCELLED.store(true, SeqCst);
+            Err(Error::Invalid(
+                "Wayland screen capture was cancelled in the desktop portal".into(),
+            ))
+        }
         other => Err(portal_failed(method, format!("portal response {other}"))),
     }
 }
@@ -653,6 +668,7 @@ pub async fn record(pid: u32) -> Result<()> {
 }
 
 async fn record_portal() -> Result<()> {
+    PORTAL_CANCELLED.store(false, SeqCst);
     let dir = PathBuf::from("/dev/shm").join(format!("fullmoon-{}", uuid::Uuid::new_v4()));
     std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
     let scratch = Scratch(dir);
@@ -1710,5 +1726,48 @@ mod tests {
             eprintln!("[portal] audio max_volume={peak} dB");
             assert!(peak > -60.0, "portal audio is silent (max {peak} dB)");
         }
+    }
+
+    /// `xdg-desktop-portal-wlr` runs `chooser_cmd` for every `Start`; the harness
+    /// points that at a stub which records each call and cancels. Dismissing the
+    /// prompt must not be answered with another prompt: one call, the failed
+    /// state, and a reason the clip status surface explains.
+    #[tokio::test]
+    #[ignore = "needs the isolated Wayland portal harness with a cancelling output chooser"]
+    async fn real_wayland_portal_cancel_stops_retrying() {
+        assert_eq!(
+            std::env::var("FULLMOON_PORTAL_ISOLATED").as_deref(),
+            Ok("1"),
+            "refusing to drive the user's desktop portal outside the isolated harness"
+        );
+        assert!(wayland_only(), "harness must look like a Wayland-only session");
+        let log = std::env::var("FULLMOON_CHOOSER_LOG").expect("FULLMOON_CHOOSER_LOG");
+        let calls = || -> usize {
+            std::fs::read_to_string(&log).unwrap_or_default().lines().count()
+        };
+
+        super::super::started(std::process::id());
+        let mut state = super::super::state();
+        for _ in 0..240 {
+            state = super::super::state();
+            if state == 3 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        assert_eq!(state, 3, "a cancelled prompt did not stop the recorder");
+        assert_eq!(
+            super::super::reason(),
+            2,
+            "a cancelled portal prompt needs its own reason"
+        );
+        assert!(portal_cancelled());
+        assert_eq!(calls(), 1, "the chooser ran more than once for one cancel");
+        // The old loop slept 1s, then 2s, re-opening the prompt on every pass.
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        eprintln!("[portal] cancelled prompt chooser calls after 6s: {}", calls());
+        assert_eq!(calls(), 1, "the cancelled screen-sharing prompt came back");
+        super::super::finished().await;
+        assert_eq!(super::super::state(), 0, "capture did not stop cleanly");
     }
 }

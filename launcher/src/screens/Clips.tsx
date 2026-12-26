@@ -384,7 +384,9 @@ export function ClipsScreen() {
                 ? "clips.preparing"
                 : status.message === "wayland"
                   ? "clips.wayland"
-                  : "clips.retry",
+                  : status.message === "wayland-cancelled"
+                    ? "clips.waylandCancelled"
+                    : "clips.retry",
           )}
         </p>
       )}

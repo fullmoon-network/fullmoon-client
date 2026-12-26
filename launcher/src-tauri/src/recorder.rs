@@ -99,7 +99,17 @@ pub async fn start() -> Result<()> {
             if let Err(e) = session(&mut available).await {
                 eprintln!("[clips] capture: {e}");
                 #[cfg(target_os = "linux")]
-                REASON.store(if xreplay::wayland_only() { 1 } else { 0 }, SeqCst);
+                {
+                    // Dismissing the desktop portal's screen-sharing prompt is a
+                    // decision, not a fault: retrying would just raise the prompt
+                    // again, so wait for the next game start or an explicit restart.
+                    if xreplay::portal_cancelled() {
+                        REASON.store(2, SeqCst);
+                        STATE.store(3, SeqCst);
+                        break;
+                    }
+                    REASON.store(if xreplay::wayland_only() { 1 } else { 0 }, SeqCst);
+                }
             }
             #[cfg(target_os = "linux")]
             xreplay::clear().await;

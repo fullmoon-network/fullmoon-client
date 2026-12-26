@@ -260,3 +260,19 @@ test("a Wayland session points at the portal prompt or X11 instead of blaming th
   assert.match(screen, /status\.message === "wayland"/);
   assert.match(screen, /clips\.wayland/);
 });
+
+test("a cancelled screen-sharing prompt is its own message and points back at the capture button", () => {
+  const english = flatten(en.clips, "clips");
+  const korean = flatten(ko.clips, "clips");
+  assert.match(english["clips.waylandCancelled"] ?? "", /cancelled/i);
+  assert.match(english["clips.waylandCancelled"] ?? "", /resume capture/i);
+  assert.match(korean["clips.waylandCancelled"] ?? "", /취소/);
+  assert.match(korean["clips.waylandCancelled"] ?? "", /캡처 시작/);
+  assert.doesNotMatch(
+    english["clips.waylandCancelled"] ?? "",
+    /permission|network/i,
+    "cancelling the prompt is not a permission or network failure",
+  );
+  assert.match(screen, /status\.message === "wayland-cancelled"/);
+  assert.match(screen, /clips\.waylandCancelled/);
+});
