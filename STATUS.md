@@ -28,7 +28,8 @@
 - [x] M4. 고효율 압축 & 인앱 트리밍/편집
   - [x] 구간 트리밍, 타임라인 이벤트 마커, 썸네일, 8/10/25/300 MB 자동 맞춤 2-pass, `+faststart`, 업로드 확정 전 마스터 보존 — `m4-real` 30초/5,838,913 B, `m4-trim` 4개 상한 byte equality, `m4-full` 8/10 MB 2-pass 각 1,205,546 / 1,205,538 B, `m4-ssim` SSIM All 0.997432 (`019faa5`)
   - [x] H.264/HEVC/AV1 스마트 프리셋 인자 생성 — cargo `codec_quality_and_audio_flags_are_emitted` 통과
-  - [ ] HEVC/AV1 실제 인코딩 용량·화질 실측 (명령 인자 생성만 검증), 격전 장면 소재 (Minecraft 시작 화면만 측정)
+  - [x] HEVC/AV1 실제 인코딩 용량·화질 실측 — `clips_export` 프로덕션 경로로 29초 실클립을 HEVC·AV1 × 8/25/300 MB 6회 인코딩: HEVC `hvc1` All 0.994706 (82.1 kbps/29초 = 297,588~297,628 B), AV1 `av01` All 0.997496 (31.8~31.9 kbps = 115,204~115,506 B), 6개 모두 `+faststart`·썸네일·인덱스 등록·원본 byte equality (`codec-real.log`, `codec-measure.log`, commit `6fa1db8`)
+  - [ ] 격전 장면 소재 (Minecraft 시작 화면만 측정)
 - [x] M5. 디스코드 & 클립 SNS 연동
   - [x] 원클릭 토큰 연결, 재시도 가능한 업로드 큐·진행률 UI, `game: "minecraft"` 메타/이벤트, 디스코드 공유/링크 복사, SNS v2 계약 정합 — cargo 96 통과/4 제외, npm 47/47, `m5-post.log` 401→413→503→201 10.74초, `m5-contract.log` `validateMeta`/`sniffVideo`/`sniffImage` (`be1062e`)
   - [x] 413 시 상한 축소 재시도, 재시작 시 자동 재게시 금지, 매 시도 재인코딩 + 마스터 매회 byte equality (`m5-post.log`)
@@ -66,6 +67,16 @@
 - E2E 업로드 (`m6.log`)
   - ko/en × dark/light 각각 401 → 413 → 503 → 201: 총 **16회**, 매 시도 실제 `real_multipart` ignored cargo 테스트를 로컬 HTTP v2 검증 서버로 실행. 결과 MP4 100,676 B + JPEG 23,126 B, offsetS 1, 413 수신 시 상한 300 → 25 MB 재요청
   - M5에서 확인한 실제 Minecraft 원본 + 테스트 마커 소재, 각 MP4/JPEG·offset·원본 byte equality는 `m5-post.log`/`m5-contract.log`에 보존
-- 커밋: M1 `f705ab1`, M2 `143de68`·보완 `f320e82`, M3 `2d45759`, M4 `019faa5`, M5 `be1062e`, M6 코드 `808070d` + 이 STATUS.md 문서 커밋 (base cc4548b 이후 총 13 커밋)
-- git 밖 증거: `/mnt/ssd120/evidence/fullmoon-clips/m6/`(PNG 68장), `m6.log`, `m6.mjs`, `m6-initial.log`, `m6-final-cargo.log`, `m6-final-npm-test.log`, `m6-final-build.log`, `m6-final-gradle.log`, `m4-real.log`, `m4-trim.log`, `m4-full.log`, `m4-ssim.log`, `m5-post.log`, `m5-contract.log`, `m2-x11.log`
-- 미검증(정직): Windows/macOS UI 렌더링·패키징, 실 GPU 인코더(NVENC/AMF/QSV/VideoToolbox/VA-API) 가속, 게임 중 FPS 영향 수치, 실제 PvP/서버 notice·토스트 왕복, 실서비스 SNS 인증·게시·Discord 전송, Wayland, Linux CPU 경로 오디오, HEVC/AV1 실인코딩 용량·화질, 격전 장면 소재
+- 커밋: M1 `f705ab1`, M2 `143de68`·보완 `f320e82`, M3 `2d45759`, M4 `019faa5`, M5 `be1062e`, M6 코드 `808070d` + 문서 `e9cab2b`, HEVC/AV1 실측 `6fa1db8` + 이 STATUS.md 문서 커밋 (base cc4548b 이후 총 15 커밋)
+- git 밖 증거: `/mnt/ssd120/evidence/fullmoon-clips/m6/`(PNG 68장), `m6.log`, `m6.mjs`, `m6-initial.log`, `m6-final-cargo.log`, `m6-final-npm-test.log`, `m6-final-build.log`, `m6-final-gradle.log`, `m4-real.log`, `m4-trim.log`, `m4-full.log`, `m4-ssim.log`, `m5-post.log`, `m5-contract.log`, `m2-x11.log`, `codec-real.log`, `codec-measure.log`, `codec-cargo.log`, `codec-master.sha256`, `codec-data/`
+- 미검증(정직): Windows/macOS UI 렌더링·패키징, 실 GPU 인코더(NVENC/AMF/QSV/VideoToolbox/VA-API) 가속, 게임 중 FPS 영향 수치, 실제 PvP/서버 notice·토스트 왕복, 실서비스 SNS 인증·게시·Discord 전송, Wayland, Linux CPU 경로 오디오, 격전 장면 소재
+
+## 후속 실측: HEVC/AV1 실제 인코딩 (2026-12-26 16:47~16:54 KST, commit 6fa1db8)
+- 대상: `/mnt/ssd120/evidence/fullmoon-clips/codec-data/` (actually Minecraft 30초 H.264 시작 화면 클립 `clip-bbe43…`, 0.5~29.5초 = 29초 구간, SHA-256는 `codec-master.sha256`·`sha256sum -c` OK)
+- 경로: `editor::tests::real_codecs`(ignored, `CLIP_ID`/`FULLMOON_DATA_ROOT`) → `clips_export` → `editor::render` → `share::run_job` 프로덕션 경로, 호스트 부하 평균 3~6에서 순차 실행
+- 결과 6/6 (`codec-real.log`, 219.71초; 상세 `codec-measure.log`):
+  - HEVC `libx265` fast, `-tag:v hvc1`, CRF 24, pools=2/frame-threads=1 — 1280×720 30fps, 8/25/300 MB 상한 모두 **297,588~297,628 B**, 82.1 kbps, 23.6~31.6초, SSIM All **0.994706**
+  - AV1 `libaom-av1` cpu-used 7 row-mt, CRF 31 — 1280×720 30fps, 8/25/300 MB 상한 모두 **115,204~115,506 B**, 31.8~31.9 kbps, 34.8~54.6초, SSIM All **0.997496**
+  - 6개 모두 `+faststart`(moov<mdat), yuv420p, 29.000초 유지, 썸네일 생성, `index.json` 등록, 원본 마스터 SHA-256 불변
+- 회귀 테스트: `cargo test` **102 passed / 0 failed / 5 ignored** (`codec-cargo.log`), HEVC/AV1 인자·webview 코덱명·2-pass 오디오·해상도 티어·2스레드 상한 단위 테스트 6개 추가, `real_codecs` ignored 테스트 추가
+- 한계(정직): 소재가 Minecraft 시작 화면이라 SSIM이 높게 나옴 — 격전 PvP 장면 화질과 AV1 재생 호환성은 미검증, 29초 H.264 원본의 300 MB 상한은 2-pass 없이도 1 MB 미만이라 상한 압박을 시험하지 못함(8 MB 상한은 기존 `m4-trim` 6초 144 KB로 확인)
