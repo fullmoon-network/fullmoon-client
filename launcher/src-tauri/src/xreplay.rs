@@ -303,12 +303,27 @@ fn capture_args(id: u32, display: &str, audio: Option<&AudioInput>) -> Vec<Strin
 /// `x11grab`/XComposite need an X display. A Wayland-only session exposes
 /// `WAYLAND_DISPLAY` and no `DISPLAY`; report that plainly instead of waiting
 /// forever for an X11 window that can never appear.
+fn wayland_only_display(display: Option<&str>, wayland_display: Option<&str>) -> bool {
+    let no_x11 = display.map(str::trim).map_or(true, |d| d.is_empty());
+    let has_wayland = wayland_display.is_some_and(|w| !w.trim().is_empty());
+    no_x11 && has_wayland
+}
+
+/// True when the current session is Wayland-only (no X11 display). The clip
+/// status surface uses this to explain the situation instead of suggesting a
+/// network or permission problem.
+pub fn wayland_only() -> bool {
+    wayland_only_display(
+        std::env::var("DISPLAY").ok().as_deref(),
+        std::env::var("WAYLAND_DISPLAY").ok().as_deref(),
+    )
+}
+
 fn require_display(display: Option<&str>, wayland_display: Option<&str>) -> Result<String> {
     if let Some(display) = display.map(str::trim).filter(|d| !d.is_empty()) {
         return Ok(display.to_owned());
     }
-    let wayland = wayland_display.is_some_and(|w| !w.trim().is_empty());
-    Err(Error::Invalid(if wayland {
+    Err(Error::Invalid(if wayland_only_display(display, wayland_display) {
         "Wayland screen capture is not supported; X11 (XWayland) display required".into()
     } else {
         "X11 required".into()
@@ -593,6 +608,11 @@ mod tests {
         assert!(err.contains("Wayland"), "{err}");
         assert_eq!(require_display(None, Some(" ")).unwrap_err().to_string(), "X11 required");
         assert_eq!(require_display(None, None).unwrap_err().to_string(), "X11 required");
+        assert!(wayland_only_display(None, Some("wayland-0")));
+        assert!(wayland_only_display(Some("  "), Some("wayland-0")));
+        assert!(!wayland_only_display(Some(":0"), Some("wayland-0")));
+        assert!(!wayland_only_display(None, Some(" ")));
+        assert!(!wayland_only_display(None, None));
     }
 
     #[test]
@@ -649,6 +669,7 @@ mod tests {
             Ok("wayland"),
             "expected a Wayland session"
         );
+        assert!(wayland_only(), "harness must look like a Wayland-only session");
 
         // X11 capture cannot run here; record() must say so instead of waiting
         // forever for a window that cannot exist.

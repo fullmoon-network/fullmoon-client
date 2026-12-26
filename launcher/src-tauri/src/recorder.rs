@@ -22,6 +22,9 @@ mod xreplay;
 static PID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static GAME: AtomicBool = AtomicBool::new(false);
 static STATE: AtomicU8 = AtomicU8::new(0);
+/// Why the last capture attempt failed: 0 = none/generic, 1 = Wayland-only
+/// session without an X11 display (x11grab cannot capture there).
+static REASON: AtomicU8 = AtomicU8::new(0);
 static TASK: Mutex<Option<tokio::task::JoinHandle<()>>> = Mutex::const_new(None);
 static ACTIVE: Mutex<Option<Arc<ObsRuntime>>> = Mutex::const_new(None);
 pub fn playing() -> bool {
@@ -29,6 +32,9 @@ pub fn playing() -> bool {
 }
 pub fn state() -> u8 {
     STATE.load(SeqCst)
+}
+pub fn reason() -> u8 {
+    REASON.load(SeqCst)
 }
 pub async fn save() -> Result<std::path::PathBuf> {
     #[cfg(target_os = "linux")]
@@ -69,6 +75,7 @@ pub async fn stop() {
     #[cfg(target_os = "linux")]
     xreplay::clear().await;
     *ACTIVE.lock().await = None;
+    REASON.store(0, SeqCst);
     STATE.store(0, SeqCst);
 }
 pub async fn start() -> Result<()> {
@@ -91,6 +98,8 @@ pub async fn start() -> Result<()> {
             let start = std::time::Instant::now();
             if let Err(e) = session(&mut available).await {
                 eprintln!("[clips] capture: {e}");
+                #[cfg(target_os = "linux")]
+                REASON.store(if xreplay::wayland_only() { 1 } else { 0 }, SeqCst);
             }
             #[cfg(target_os = "linux")]
             xreplay::clear().await;

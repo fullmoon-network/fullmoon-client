@@ -581,6 +581,18 @@ fn open_command(path: &Path) -> tokio::process::Command {
 
 // ── status / replay buffer ────────────────────────────────────
 
+/// Copy key for the clip status line. `wayland` is its own message because a
+/// Wayland-only session cannot be fixed by checking the network or permissions.
+fn status_message(state: u8, reason: u8, playing: bool) -> &'static str {
+    match state {
+        1 => "preparing",
+        3 if reason == 1 => "wayland",
+        3 => "retry",
+        _ if !playing => "idle",
+        _ => "",
+    }
+}
+
 pub async fn status(app: &AppHandle) -> ClipStatus {
     let settings = load_settings().await;
     let hotkey_registered = settings.enabled
@@ -597,15 +609,7 @@ pub async fn status(app: &AppHandle) -> ClipStatus {
         },
         replay_buffer_active: state == 2,
         hotkey_registered,
-        message: Some(
-            match state {
-                1 => "preparing",
-                3 => "retry",
-                _ if !recorder::playing() => "idle",
-                _ => "",
-            }
-            .into(),
-        ),
+        message: Some(status_message(state, recorder::reason(), recorder::playing()).into()),
     }
 }
 
@@ -702,6 +706,16 @@ mod tests {
         assert_eq!(settings.obs_password, "");
         assert_eq!(settings.hotkey, "F8");
         assert!(settings.ffmpeg_path.is_none());
+    }
+
+    #[test]
+    fn a_wayland_only_session_gets_its_own_status_message() {
+        assert_eq!(status_message(1, 0, true), "preparing");
+        assert_eq!(status_message(3, 1, true), "wayland");
+        assert_eq!(status_message(3, 0, true), "retry");
+        assert_eq!(status_message(0, 0, false), "idle");
+        assert_eq!(status_message(2, 1, true), "");
+        assert_eq!(status_message(2, 0, true), "");
     }
 
     #[test]

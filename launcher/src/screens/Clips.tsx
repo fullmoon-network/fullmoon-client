@@ -330,7 +330,8 @@ export function ClipsScreen() {
             disabled={
               !settings?.enabled ||
               status?.message === "idle" ||
-              status?.message === "preparing"
+              status?.message === "preparing" ||
+              status?.message === "wayland"
             }
             loading={replayBusy}
             onClick={() => void toggleReplay(!status?.replayBufferActive)}
@@ -381,7 +382,9 @@ export function ClipsScreen() {
               ? "clips.idle"
               : status.message === "preparing"
                 ? "clips.preparing"
-                : "clips.retry",
+                : status.message === "wayland"
+                  ? "clips.wayland"
+                  : "clips.retry",
           )}
         </p>
       )}

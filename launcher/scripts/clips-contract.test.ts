@@ -242,3 +242,19 @@ test("queued and in-flight cancellation, late native acknowledgement and restart
   );
   assert.equal(calls, 1);
 });
+
+test("a Wayland-only session explains itself instead of blaming permissions", () => {
+  const english = flatten(en.clips, "clips");
+  const korean = flatten(ko.clips, "clips");
+  assert.match(english["clips.wayland"] ?? "", /Wayland/);
+  assert.match(english["clips.wayland"] ?? "", /X11/);
+  assert.match(korean["clips.wayland"] ?? "", /Wayland/);
+  assert.match(korean["clips.wayland"] ?? "", /X11/);
+  assert.doesNotMatch(
+    english["clips.wayland"] ?? "",
+    /permission|network/i,
+    "the Wayland message must not repeat the permission/network advice",
+  );
+  assert.match(screen, /status\.message === "wayland"/);
+  assert.match(screen, /clips\.wayland/);
+});
