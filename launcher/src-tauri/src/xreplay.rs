@@ -104,9 +104,13 @@ fn monitor_source(sink: &str) -> Option<String> {
 }
 
 async fn audio_input(exe: &Path) -> Option<AudioInput> {
-    let mut candidates = Vec::new();
-    // `pactl` talks to the daemon over the socket, so a wedged or unreachable
-    // server must not stall the start of capture.
+    // PulseAudio and PipeWire (pipewire-pulse) both answer `pactl`, and on a
+    // desktop their default *source* is normally the microphone. The only game
+    // audio they expose is the default sink's monitor source. So once a
+    // Pulse-compatible server answers, a monitor that cannot be opened must
+    // leave the replay video-only: falling back to ALSA's `default` device on
+    // such a desktop routes straight back to the default source (the mic).
+    // `pactl` talks over a socket, so a wedged server must not stall capture.
     let query = tokio::time::timeout(
         Duration::from_secs(2),
         Command::new("pactl").arg("get-default-sink").output(),
@@ -114,18 +118,14 @@ async fn audio_input(exe: &Path) -> Option<AudioInput> {
     .await;
     if let Ok(Ok(output)) = query {
         if output.status.success() {
-            if let Some(device) = monitor_source(&String::from_utf8_lossy(&output.stdout)) {
-                candidates.push(AudioInput { format: "pulse", device });
-            }
+            let device = monitor_source(&String::from_utf8_lossy(&output.stdout))?;
+            let candidate = AudioInput { format: "pulse", device };
+            return probe_audio(exe, &candidate).await.then_some(candidate);
         }
     }
-    candidates.push(AudioInput { format: "alsa", device: "default".into() });
-    for candidate in candidates {
-        if probe_audio(exe, &candidate).await {
-            return Some(candidate);
-        }
-    }
-    None
+    // No Pulse-compatible server: a bare ALSA device is all that is left.
+    let candidate = AudioInput { format: "alsa", device: "default".into() };
+    probe_audio(exe, &candidate).await.then_some(candidate)
 }
 
 /// Open the device briefly with the same ffmpeg build so a missing, busy or
@@ -492,6 +492,144 @@ mod tests {
             .expect("volumedetect did not report mean_volume");
         eprintln!("[pulse] mean_volume={mean} dB max_volume={peak} dB");
         assert!(peak > -60.0, "pulse monitor capture is silent (max {peak} dB)");
+    }
+
+    fn volume_db(report: &str, key: &str) -> f64 {
+        report
+            .lines()
+            .filter_map(|line| line.split(key).nth(1))
+            .filter_map(|rest| rest.trim().trim_end_matches(" dB").parse::<f64>().ok())
+            .next_back()
+            .unwrap_or_else(|| panic!("volumedetect did not report {key}"))
+    }
+
+    #[tokio::test]
+    #[ignore = "needs an isolated PulseAudio server whose default source is a microphone stand-in"]
+    async fn real_pulse_mic_default_source() {
+        assert_eq!(
+            std::env::var("FULLMOON_PULSE_ISOLATED").as_deref(),
+            Ok("1"),
+            "refusing to exercise the user's PulseAudio server outside the isolated harness"
+        );
+        let mic = std::env::var("FULLMOON_PULSE_MIC_SOURCE").expect("FULLMOON_PULSE_MIC_SOURCE");
+        let exe = PathBuf::from("ffmpeg");
+        if std::env::var("FULLMOON_PULSE_FAULT").as_deref() == Ok("1") {
+            // `pactl` (stubbed) names a sink whose monitor cannot be opened. A
+            // Pulse-compatible server is still answering, so the launcher must
+            // stay video-only instead of falling back to ALSA default, which
+            // on a Pulse desktop is the default source (the microphone).
+            assert!(
+                audio_input(&exe).await.is_none(),
+                "a failing monitor must stay video-only, not capture the default source"
+            );
+            eprintln!("[mic] fault injection: monitor probe failed, audio_input stayed video-only");
+            return;
+        }
+        let answer = Command::new("pactl")
+            .arg("get-default-source")
+            .output()
+            .await
+            .expect("pactl get-default-source");
+        let default_source = String::from_utf8_lossy(&answer.stdout).trim().to_owned();
+        assert_eq!(
+            default_source, mic,
+            "the desktop default source must be the microphone stand-in"
+        );
+
+        let input = audio_input(&exe).await.expect("no audio input discovered");
+        assert_eq!(input.format, "pulse", "expected pulse, got {}", input.format);
+        assert!(
+            input.device.ends_with(".monitor") && !input.device.starts_with(&mic),
+            "expected the sink monitor, got {}",
+            input.device
+        );
+        eprintln!(
+            "[mic] default source={} discovered {}:{}",
+            default_source, input.format, input.device
+        );
+
+        let source = std::env::var("FULLMOON_PULSE_SOURCE").expect("FULLMOON_PULSE_SOURCE");
+        let mut player = Command::new(&exe)
+            .args([
+                "-hide_banner",
+                "-v",
+                "error",
+                "-stream_loop",
+                "2",
+                "-i",
+                &source,
+                "-map",
+                "0:a:0",
+                "-f",
+                "pulse",
+                "default",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("pulse playback");
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        let captured = Command::new(&exe)
+            .args([
+                "-hide_banner",
+                "-nostats",
+                "-f",
+                "pulse",
+                "-i",
+                &input.device,
+                "-t",
+                "1.5",
+                "-af",
+                "volumedetect",
+                "-f",
+                "null",
+                "-",
+            ])
+            .output()
+            .await
+            .expect("monitor capture");
+        let _ = player.kill().await;
+        let _ = player.wait().await;
+        let report = String::from_utf8_lossy(&captured.stderr);
+        let peak = volume_db(&report, "max_volume: ");
+        let mean = volume_db(&report, "mean_volume: ");
+        eprintln!("[mic] monitor mean={mean} dB max={peak} dB");
+        assert!(peak > -60.0, "monitor capture is silent (max {peak} dB)");
+
+        // On a PulseAudio desktop the ALSA default routes to the default
+        // source. Prove that path is silence here, so it would never have
+        // carried game audio.
+        let mic_capture = Command::new(&exe)
+            .args([
+                "-hide_banner",
+                "-nostats",
+                "-f",
+                "alsa",
+                "-i",
+                "default",
+                "-t",
+                "0.8",
+                "-af",
+                "volumedetect",
+                "-f",
+                "null",
+                "-",
+            ])
+            .output()
+            .await
+            .expect("alsa default capture");
+        assert!(
+            mic_capture.status.success(),
+            "ALSA default should route to the PulseAudio default source: {}",
+            String::from_utf8_lossy(&mic_capture.stderr)
+        );
+        let mic_peak = volume_db(&String::from_utf8_lossy(&mic_capture.stderr), "max_volume: ");
+        eprintln!("[mic] ALSA default (pulse default source) max_volume={mic_peak} dB");
+        assert!(
+            mic_peak < -60.0,
+            "the microphone stand-in should be silent, got {mic_peak} dB"
+        );
     }
 
     #[tokio::test]
