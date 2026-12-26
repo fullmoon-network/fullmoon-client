@@ -103,13 +103,46 @@ fn monitor_source(sink: &str) -> Option<String> {
     Some(format!("{sink}.monitor"))
 }
 
-async fn audio_input(exe: &Path) -> Option<AudioInput> {
-    // PulseAudio and PipeWire (pipewire-pulse) both answer `pactl`, and on a
-    // desktop their default *source* is normally the microphone. The only game
-    // audio they expose is the default sink's monitor source. So once a
-    // Pulse-compatible server answers, a monitor that cannot be opened must
-    // leave the replay video-only: falling back to ALSA's `default` device on
-    // such a desktop routes straight back to the default source (the mic).
+/// WirePlumber records the default sink in PipeWire's `default` metadata as
+/// `default.audio.sink` with a JSON value such as `{"name":"<sink>"}`.
+/// `pw-dump` prints that value either as an object or as a JSON string,
+/// depending on the pw-dump version, so both shapes are accepted.
+fn wireplumber_default_sink(dump: &[u8]) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_slice(dump).ok()?;
+    for object in value.as_array()? {
+        if object.get("type").and_then(|t| t.as_str()) != Some("PipeWire:Interface:Metadata") {
+            continue;
+        }
+        if object.pointer("/props/metadata.name").and_then(|n| n.as_str()) != Some("default") {
+            continue;
+        }
+        let Some(entries) = object.get("metadata").and_then(|m| m.as_array()) else {
+            continue;
+        };
+        for entry in entries {
+            if entry.get("key").and_then(|k| k.as_str()) != Some("default.audio.sink") {
+                continue;
+            }
+            let Some(raw) = entry.get("value") else { continue };
+            let parsed: serde_json::Value = match raw {
+                serde_json::Value::String(text) => match serde_json::from_str(text) {
+                    Ok(value) => value,
+                    Err(_) => continue,
+                },
+                other => other.clone(),
+            };
+            if let Some(sink) = parsed.get("name").and_then(|n| n.as_str()) {
+                return Some(sink.to_owned());
+            }
+        }
+    }
+    None
+}
+
+/// Ask for the default sink of a PulseAudio-compatible server. `None` means no
+/// such server is running (bare ALSA); `Some(...)` carries the default sink's
+/// monitor source when one can be named.
+async fn pulse_monitor() -> Option<Option<String>> {
     // `pactl` talks over a socket, so a wedged server must not stall capture.
     let query = tokio::time::timeout(
         Duration::from_secs(2),
@@ -118,10 +151,36 @@ async fn audio_input(exe: &Path) -> Option<AudioInput> {
     .await;
     if let Ok(Ok(output)) = query {
         if output.status.success() {
-            let device = monitor_source(&String::from_utf8_lossy(&output.stdout))?;
-            let candidate = AudioInput { format: "pulse", device };
-            return probe_audio(exe, &candidate).await.then_some(candidate);
+            return Some(monitor_source(&String::from_utf8_lossy(&output.stdout)));
         }
+    }
+    // `pactl` belongs to pulseaudio-utils, which pipewire-pulse only suggests;
+    // pure PipeWire desktops usually have WirePlumber and pw-dump instead.
+    let dump = tokio::time::timeout(
+        Duration::from_secs(2),
+        Command::new("pw-dump").output(),
+    )
+    .await;
+    if let Ok(Ok(output)) = dump {
+        if output.status.success() {
+            let sink = wireplumber_default_sink(&output.stdout);
+            return Some(sink.as_deref().and_then(monitor_source));
+        }
+    }
+    None
+}
+
+async fn audio_input(exe: &Path) -> Option<AudioInput> {
+    // PulseAudio and PipeWire (pipewire-pulse) both answer this lookup, and on
+    // a desktop their default *source* is normally the microphone. The only
+    // game audio they expose is the default sink's monitor source. So once a
+    // Pulse-compatible server answers, a monitor that cannot be opened must
+    // leave the replay video-only: falling back to ALSA's `default` device on
+    // such a desktop routes straight back to the default source (the mic).
+    if let Some(monitor) = pulse_monitor().await {
+        let device = monitor?;
+        let candidate = AudioInput { format: "pulse", device };
+        return probe_audio(exe, &candidate).await.then_some(candidate);
     }
     // No Pulse-compatible server: a bare ALSA device is all that is left.
     let candidate = AudioInput { format: "alsa", device: "default".into() };
@@ -501,6 +560,115 @@ mod tests {
             .filter_map(|rest| rest.trim().trim_end_matches(" dB").parse::<f64>().ok())
             .next_back()
             .unwrap_or_else(|| panic!("volumedetect did not report {key}"))
+    }
+
+    #[test]
+    fn wireplumber_default_sink_reads_the_default_audio_sink() {
+        // Shape printed by pw-dump 1.4.2 on this host: the metadata value is a
+        // JSON object, and an unrelated metadata store must be ignored.
+        let dump = br#"[
+          {"type":"PipeWire:Interface:Node","props":{"metadata.name":"default","node.name":"wrong"}},
+          {"type":"PipeWire:Interface:Metadata","props":{"metadata.name":"default"},
+           "metadata":[
+             {"subject":0,"key":"default.audio.source","value":{"name":"fullmoon_mic"}},
+             {"subject":0,"key":"default.audio.sink","value":{"name":"fullmoon_test"}}
+           ]},
+          {"type":"PipeWire:Interface:Metadata","props":{"metadata.name":"other"},
+           "metadata":[{"subject":0,"key":"default.audio.sink","value":{"name":"wrong"}}]}
+        ]"#;
+        assert_eq!(
+            wireplumber_default_sink(dump).as_deref(),
+            Some("fullmoon_test")
+        );
+        let string_form = br#"[{"type":"PipeWire:Interface:Metadata",
+          "props":{"metadata.name":"default"},
+          "metadata":[{"key":"default.audio.sink","value":"{\"name\":\"alsa_output.pci\"}"}]}]"#;
+        assert_eq!(
+            wireplumber_default_sink(string_form).as_deref(),
+            Some("alsa_output.pci")
+        );
+        assert_eq!(wireplumber_default_sink(b"not json"), None);
+        assert_eq!(wireplumber_default_sink(b"[]"), None);
+        assert_eq!(
+            wireplumber_default_sink(
+                br#"[{"type":"PipeWire:Interface:Metadata","props":{"metadata.name":"default"},"metadata":[]}]"#
+            ),
+            None
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "needs an isolated PipeWire server plus WirePlumber and pw-dump (no pactl)"]
+    async fn real_wireplumber_without_pactl() {
+        assert_eq!(
+            std::env::var("FULLMOON_PULSE_ISOLATED").as_deref(),
+            Ok("1"),
+            "refusing to exercise the user's PipeWire server outside the isolated harness"
+        );
+        assert!(
+            Command::new("pactl").arg("--version").output().await.is_err(),
+            "this test must run with pactl absent from PATH"
+        );
+        let input = audio_input(&PathBuf::from("ffmpeg"))
+            .await
+            .expect("pw-dump discovery found no audio input");
+        assert_eq!(input.format, "pulse", "expected pulse, got {}", input.format);
+        assert!(
+            input.device.ends_with(".monitor"),
+            "expected a monitor source, got {}",
+            input.device
+        );
+        eprintln!("[wp] discovered {}:{} without pactl", input.format, input.device);
+
+        let source = std::env::var("FULLMOON_PULSE_SOURCE").expect("FULLMOON_PULSE_SOURCE");
+        let exe = PathBuf::from("ffmpeg");
+        let mut player = Command::new(&exe)
+            .args([
+                "-hide_banner",
+                "-v",
+                "error",
+                "-stream_loop",
+                "2",
+                "-i",
+                &source,
+                "-map",
+                "0:a:0",
+                "-f",
+                "pulse",
+                "default",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("pulse playback");
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        let captured = Command::new(&exe)
+            .args([
+                "-hide_banner",
+                "-nostats",
+                "-f",
+                "pulse",
+                "-i",
+                &input.device,
+                "-t",
+                "1.5",
+                "-af",
+                "volumedetect",
+                "-f",
+                "null",
+                "-",
+            ])
+            .output()
+            .await
+            .expect("monitor capture");
+        let _ = player.kill().await;
+        let _ = player.wait().await;
+        let report = String::from_utf8_lossy(&captured.stderr);
+        let peak = volume_db(&report, "max_volume: ");
+        let mean = volume_db(&report, "mean_volume: ");
+        eprintln!("[wp] monitor mean={mean} dB max={peak} dB");
+        assert!(peak > -60.0, "monitor capture is silent (max {peak} dB)");
     }
 
     #[tokio::test]
