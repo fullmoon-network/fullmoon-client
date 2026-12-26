@@ -116,12 +116,45 @@ pub async fn start() -> Result<()> {
     Ok(())
 }
 
+/// GPU encoder ids (`ffmpeg_vaapi`, `obs_qsv11_v2`, `obs_nvenc_h264_tex`, …)
+/// are OBS outputs. On Linux the engine is the system `obs` executable; when
+/// it is not installed, probing an iGPU only buys one failed launch per game
+/// start (a raw "No such file or directory" before the built-in xreplay path
+/// takes over), so drop those ids up front and keep the software fallback.
+fn keep_engine_encoders(
+    available: Vec<&'static str>,
+    engine_available: bool,
+) -> Vec<&'static str> {
+    if engine_available {
+        return available;
+    }
+    available
+        .into_iter()
+        .filter(|id| *id == "obs_x264")
+        .collect()
+}
+
+fn obs_engine_available() -> bool {
+    if cfg!(target_os = "linux") {
+        std::env::var_os("PATH")
+            .map(|paths| {
+                std::env::split_paths(&paths).any(|dir| dir.join("obs").is_file())
+            })
+            .unwrap_or(false)
+    } else {
+        true
+    }
+}
+
 async fn session(available: &mut Vec<&'static str>) -> Result<()> {
     let exe = portable::prepare().await?;
     let runtime = Arc::new(obs_runtime::provision().await?);
     if available.is_empty() {
         let ffmpeg = clips::tool_for(&clips::load_settings().await, "ffmpeg");
-        *available = crate::performance::candidates(&ffmpeg).await;
+        *available = keep_engine_encoders(
+            crate::performance::candidates(&ffmpeg).await,
+            obs_engine_available(),
+        );
         eprintln!("[clips] usable encoders: {available:?}");
     }
     // A driver can pass the probe yet fail inside the recording plugin.
@@ -217,6 +250,36 @@ async fn attach(rpc: &mut obs::Client) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn gpu_encoders_are_dropped_when_the_obs_engine_is_missing() {
+        let probed = vec!["ffmpeg_vaapi", "obs_x264"];
+        assert_eq!(super::keep_engine_encoders(probed.clone(), true), probed);
+        assert_eq!(super::keep_engine_encoders(probed, false), vec!["obs_x264"]);
+    }
+
+    #[tokio::test]
+    #[ignore = "needs an accessible VA-API render node and a real ffmpeg"]
+    async fn real_vaapi_candidates_respect_the_engine() {
+        assert_eq!(
+            std::env::var("FULLMOON_VAAPI_ISOLATED").as_deref(),
+            Ok("1"),
+            "refusing to touch the host GPU outside the harness"
+        );
+        let probed = crate::performance::candidates(std::path::Path::new("ffmpeg")).await;
+        let engine = super::obs_engine_available();
+        eprintln!("[vaapi] probed={probed:?} engine_available={engine}");
+        assert!(
+            probed.contains(&"ffmpeg_vaapi"),
+            "the iGPU VA-API probe did not pass: {probed:?}"
+        );
+        assert_eq!(probed.last().copied(), Some("obs_x264"));
+        let usable = super::keep_engine_encoders(probed, engine);
+        eprintln!("[vaapi] usable={usable:?}");
+        if !engine {
+            assert_eq!(usable, vec!["obs_x264"]);
+        }
+    }
+
     #[tokio::test]
     #[ignore = "needs an isolated data root, OBS and an open Minecraft window"]
     async fn real_capture() {
