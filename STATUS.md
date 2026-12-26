@@ -24,7 +24,8 @@
   - [ ] Wayland 지원, Linux CPU 경로 오디오 (무음 — 미지원)
 - [x] M3. 마인크래프트 이벤트 감지 & 자동/수동 클립 제작
   - [x] Fabric i3/mod 이벤트 브리지(킬·클러치·보스·카지노·희귀 드롭·도전과제·사망·하이라이트), 쿨다운/중복 방지, 클럭 스큐 안전 타임라인 마커, 포스트롤 저장, 인게임 토스트/단축키 — Gradle 29 suite 247 테스트, cargo 92 통과/2 제외 (`2d45759`, `m3-gradle.log`, `m3-cargo.log`)
-  - [ ] 실제 PvP·서버 notice 매핑과 인게임 토스트 왕복 (테스트·합성 스트림 기준 — 미검증)
+  - [x] 서버 notice → 클립 저장 → 인게임 토스트 왕복 — 로컬 실제 Paper 26.1.2 `fullmoon:v1` fixture(`boss_kill:fullmoon-clips-e2e`) → 실제 Fabric 26.1.2 dev client → Launcher `real_event_roundtrip`(ignored) → 실제 X11 캡처·자동 저장·`boss` 마커(offset 27.081s, end-3.002s)·`saved` 회신 → 클라이언트 `SystemToast` "클립을 저장했어요." 육안 확인 (`b0acff8`, `m3-roundtrip.log`, `m3-roundtrip-cargo.log`, `m3-roundtrip-toast.png`, `m3-roundtrip-clip.mp4`)
+  - [ ] 실제 PvP 킬·프로덕션 보스 플러그인 이벤트 매핑 (로컬 Paper fixture notice 왕복만 실측 — 미검증)
 - [x] M4. 고효율 압축 & 인앱 트리밍/편집
   - [x] 구간 트리밍, 타임라인 이벤트 마커, 썸네일, 8/10/25/300 MB 자동 맞춤 2-pass, `+faststart`, 업로드 확정 전 마스터 보존 — `m4-real` 30초/5,838,913 B, `m4-trim` 4개 상한 byte equality, `m4-full` 8/10 MB 2-pass 각 1,205,546 / 1,205,538 B, `m4-ssim` SSIM All 0.997432 (`019faa5`)
   - [x] H.264/HEVC/AV1 스마트 프리셋 인자 생성 — cargo `codec_quality_and_audio_flags_are_emitted` 통과
@@ -67,9 +68,9 @@
 - E2E 업로드 (`m6.log`)
   - ko/en × dark/light 각각 401 → 413 → 503 → 201: 총 **16회**, 매 시도 실제 `real_multipart` ignored cargo 테스트를 로컬 HTTP v2 검증 서버로 실행. 결과 MP4 100,676 B + JPEG 23,126 B, offsetS 1, 413 수신 시 상한 300 → 25 MB 재요청
   - M5에서 확인한 실제 Minecraft 원본 + 테스트 마커 소재, 각 MP4/JPEG·offset·원본 byte equality는 `m5-post.log`/`m5-contract.log`에 보존
-- 커밋: M1 `f705ab1`, M2 `143de68`·보완 `f320e82`, M3 `2d45759`, M4 `019faa5`, M5 `be1062e`, M6 코드 `808070d` + 문서 `e9cab2b`, HEVC/AV1 실측 `6fa1db8` + 이 STATUS.md 문서 커밋 (base cc4548b 이후 총 15 커밋)
-- git 밖 증거: `/mnt/ssd120/evidence/fullmoon-clips/m6/`(PNG 68장), `m6.log`, `m6.mjs`, `m6-initial.log`, `m6-final-cargo.log`, `m6-final-npm-test.log`, `m6-final-build.log`, `m6-final-gradle.log`, `m4-real.log`, `m4-trim.log`, `m4-full.log`, `m4-ssim.log`, `m5-post.log`, `m5-contract.log`, `m2-x11.log`, `codec-real.log`, `codec-measure.log`, `codec-cargo.log`, `codec-master.sha256`, `codec-data/`
-- 미검증(정직): Windows/macOS UI 렌더링·패키징, 실 GPU 인코더(NVENC/AMF/QSV/VideoToolbox/VA-API) 가속, 게임 중 FPS 영향 수치, 실제 PvP/서버 notice·토스트 왕복, 실서비스 SNS 인증·게시·Discord 전송, Wayland, Linux CPU 경로 오디오, 격전 장면 소재
+- 커밋: M1 `f705ab1`, M2 `143de68`·보완 `f320e82`, M3 `2d45759`, M4 `019faa5`, M5 `be1062e`, M6 코드 `808070d` + 문서 `e9cab2b`, HEVC/AV1 실측 `6fa1db8` + 문서 `76ed810`, 서버 notice→클립→토스트 왕복 실측 `b0acff8` + 이 STATUS.md 문서 커밋 (base cc4548b 이후 총 17 커밋)
+- git 밖 증거: `/mnt/ssd120/evidence/fullmoon-clips/m6/`(PNG 68장), `m6.log`, `m6.mjs`, `m6-initial.log`, `m6-final-cargo.log`, `m6-final-npm-test.log`, `m6-final-build.log`, `m6-final-gradle.log`, `m4-real.log`, `m4-trim.log`, `m4-full.log`, `m4-ssim.log`, `m5-post.log`, `m5-contract.log`, `m2-x11.log`, `codec-real.log`, `codec-measure.log`, `codec-cargo.log`, `codec-master.sha256`, `codec-data/`, `m3-roundtrip.log`, `m3-roundtrip-server.log`, `m3-roundtrip-client.log`, `m3-roundtrip-cargo.log`, `m3-roundtrip-cargo-full.log`, `m3-roundtrip-clip.mp4`, `m3-roundtrip-index.json`, `m3-roundtrip-thumb.jpg`, `m3-roundtrip-toast.png`, `m3-roundtrip-toast-crop.png`, `bridge-fixture/`
+- 미검증(정직): Windows/macOS UI 렌더링·패키징, 실 GPU 인코더(NVENC/AMF/QSV/VideoToolbox/VA-API) 가속, 게임 중 FPS 영향 수치, 실제 PvP 킬·프로덕션 보스 플러그인 이벤트 매핑(로컬 Paper fixture notice→토스트 왕복은 실측 완료), 실서비스 SNS 인증·게시·Discord 전송, Wayland, Linux CPU 경로 오디오, 격전 장면 소재
 
 ## 후속 실측: HEVC/AV1 실제 인코딩 (2026-12-26 16:47~16:54 KST, commit 6fa1db8)
 - 대상: `/mnt/ssd120/evidence/fullmoon-clips/codec-data/` (actually Minecraft 30초 H.264 시작 화면 클립 `clip-bbe43…`, 0.5~29.5초 = 29초 구간, SHA-256는 `codec-master.sha256`·`sha256sum -c` OK)
@@ -80,3 +81,14 @@
   - 6개 모두 `+faststart`(moov<mdat), yuv420p, 29.000초 유지, 썸네일 생성, `index.json` 등록, 원본 마스터 SHA-256 불변
 - 회귀 테스트: `cargo test` **102 passed / 0 failed / 5 ignored** (`codec-cargo.log`), HEVC/AV1 인자·webview 코덱명·2-pass 오디오·해상도 티어·2스레드 상한 단위 테스트 6개 추가, `real_codecs` ignored 테스트 추가
 - 한계(정직): 소재가 Minecraft 시작 화면이라 SSIM이 높게 나옴 — 격전 PvP 장면 화질과 AV1 재생 호환성은 미검증, 29초 H.264 원본의 300 MB 상한은 2-pass 없이도 1 MB 미만이라 상한 압박을 시험하지 못함(8 MB 상한은 기존 `m4-trim` 6초 144 KB로 확인)
+
+## 후속 실측: 서버 notice → 클립 → 인게임 토스트 왕복 (2026-12-26 18:39~18:41 KST, commit b0acff8)
+- 경로: 로컬 Paper 26.1.2 사본(127.0.0.1:25566, 프로덕션 서버 미변경) + 임시 `FullmoonClipBridge` fixture(`fullmoon:v1`, hello 후 클라이언트 채널 등록을 기다려 welcome, 승인된 `boss_kill:fullmoon-clips-e2e` notice 전송) → 실제 Fabric 26.1.2 dev client(`runClient`, 640×360, Xvfb :9 + xfwm4) → `highlights::tests::real_event_roundtrip`(ignored)가 실제 Minecraft PID로 X11 캡처 시작 후 notice 수신 → 3초 포스트롤 저장 → `highlights::notify(true)` → 클라이언트 `SystemToast`
+- 실측 (`m3-roundtrip.log`, `m3-roundtrip-server.log`, `m3-roundtrip-client.log`, `m3-roundtrip-cargo.log`):
+  - Paper: `Player824 joined the game`(18:41:21) → hello `{"type":"hello","proto":1,"client":"fullmoon","version":"3.0.0"}`(18:41:25) → `registered fullmoon:v1` → welcome → notice 3회 전송(18:41:30/34/38)
+  - Client: `Sent fullmoon:v1 hello` → `Received fullmoon:v1 welcome (server proto 1, mode ACTIVE)` → `Received fullmoon:v1 notice boss_kill:fullmoon-clips-e2e`
+  - Launcher: `outcome saved clip-eac1df9c19b2447aaf6eca3b9023ed7a ... [Marker { kind: "boss", offset_s: 27.081407645 }]`, test 1 passed (74.57초, 107 filtered out)
+  - 저장 클립: 30.083567초 / 1280×720 H.264 / 3,609,124 B / decode OK / `+faststart`(moov 36 < mdat 9731), `index.json`에 `boss` 마커 등록, SHA-256 `4db16c351157ee252296a4c2b85ec61c97264be5a05da5d91076311d1bd678db`
+  - 토스트: `m3-roundtrip-toast.png`(18:41:36 전체 프레임) 및 `m3-roundtrip-toast-crop.png` 육안 확인 — Fullmoon 토스트에 `클립을 저장했어요.` 표시
+- 회귀 테스트: `cargo test` **102 passed / 0 failed / 6 ignored** (`m3-roundtrip-cargo-full.log`, exit 0), `highlights.rs`에 `listen_with`/`Outcome` 추출 및 ignored `real_event_roundtrip` 추가
+- 한계(정직): notice는 프로덕션 PvP/보스 플러그인이 아니라 로컬 Paper fixture가 보낸 `fullmoon:v1` notice다. 실제 PvP 킬·프로덕션 보스 이벤트 발생원과 실서비스 서버 연동은 여전히 미검증이며, 공유 호스트 부하를 낮추기 위해 클라이언트를 640×360/5 fps로 실행했다. 이 실측은 notice→이벤트→클립 저장→토스트 왕복과 마커 정합성을 검증한다.
