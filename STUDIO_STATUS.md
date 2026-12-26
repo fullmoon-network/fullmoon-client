@@ -4,7 +4,7 @@
 - 브랜치: `feat/clips-studio` (base: `e8a6996`)
 - 증거(레포 밖): `/mnt/ssd120/evidence/fullmoon-studio/`
 - 빌드/스크래치(레포 밖): `CARGO_TARGET_DIR=/mnt/ssd240/build/cargo-target/fullmoon-studio`(직전 워밍 캐시를 시드해 전체 `cargo test` 실행), `FULLMOON_STUDIO_SCRATCH=/mnt/ssd120/build/fullmoon-studio/test-tmp`
-- 최종 실측: 2026-12-27 05:53~06:37 KST (Linux, FFmpeg 7.1.5, Node v22.16.0, Chrome headless shell 159.0.8154.112, Intel Haswell iGPU VA-API)
+- 최종 실측: 2026-12-27 05:53~07:35 KST (Linux, FFmpeg 7.1.5, Node v22.16.0, Chrome headless shell 159.0.8154.112, Intel Haswell iGPU VA-API)
 
 ## 요구사항 체크리스트 (모두 실측 통과 항목만 체크)
 
@@ -17,16 +17,17 @@
 - [x] **i18n/테마/접근성** — Studio 키 ko/en 동일 트리(>120키), dark/light 토큰 세트, headless 실측 WCAG AA 위반 0 — 계약 테스트 2개 + 대비 감사 8회 통과
 - [x] **Rust 백엔드** — 13개 studio 커맨드 등록(bindings·mock·tauriCore·main.rs 정합), `filter_complex_script`·GPU 우선/저우선순위·2-pass·효과 필터 경로, 경로 이탈/확장자/용량 검증 — 계약 테스트 3개 + cargo 통과
 - [x] **Linux VA-API 하드웨어 인코딩 실측** — Intel Haswell iGPU(`/dev/dri/renderD128`)에서 uncapped H.264 `h264_vaapi` 실제 렌더(`gpu=true`, passes=1), 같은 타임라인 CPU 2-pass(libx264) 대비 SSIM 0.996168, 5,636ms vs 39,181ms
+- [x] **용량 상한 GPU 우선 경로 실측** — Discord 8MB 계열 요청에 2MB 상한(6.0s 1280×720@30)으로 VA-API 단일 패스 VBR(`h264_vaapi`, `gpu=true`, passes=1) **1,773,882 B**·18.9s, 같은 요청 소프트웨어 2-pass(libx264) 1,891,152 B·29.5s, SSIM **0.988005**; 1MB 케이스도 555,062 B로 상한 충족
 - [ ] Windows/macOS 패키징·실측, NVENC/AMF/QSV/VideoToolbox·VA-API HEVC/AV1 가속 실측 (미검증)
 
-## 최종 테스트 · 빌드 (2026-12-27 06:37 KST)
+## 최종 테스트 · 빌드 (2026-12-27 07:35 KST)
 
 | 항목 | 결과 | 로그 |
 |---|---|---|
 | `npm test` | **79 passed / 0 failed** (studio 계약 23개 포함) | `npm-test.log` |
 | `npm run build` | 통과 (`tsc --noEmit` + vite build, index 452.42 kB / gzip 142.67 kB) | `npm-build.log` |
-| `cargo test` (전체) | **111 passed / 0 failed / 12 ignored** | `cargo-test-full.log` |
-| `cargo test studio::tests` | 9 passed / 0 failed / 4 ignored(FFmpeg/VA-API 실측) | `vaapi-cargo.log` |
+| `cargo test` (전체) | **111 passed / 0 failed / 13 ignored** | `cargo-test-full.log` |
+| `cargo test studio::tests` | 9 passed / 0 failed / 5 ignored(FFmpeg/VA-API 실측) | `capped-cargo-unit.log` |
 
 실행 예:
 ```bash
@@ -37,7 +38,7 @@ cd launcher/src-tauri && CARGO_TARGET_DIR=/mnt/ssd240/build/cargo-target/fullmoo
 
 ## FFmpeg 실제 렌더 실측 (프로덕션 `studio_render` 경로, `outputs/export-presets-summary.json`)
 
-E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 전부 소프트웨어 폴백(`gpu=false`, libx264/libx265/libaom-av1)으로 실행됐다. 이후 VA-API 경계를 추가해 uncapped H.264 경로의 실측을 확보했다(바로 아래 절). 2-pass 상한 경로는 지금도 소프트웨어(libx264)다.
+E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 전부 소프트웨어 폴백(`gpu=false`, libx264/libx265/libaom-av1)으로 실행됐다. 이후 VA-API 경계를 추가해 uncapped H.264 경로의 실측을 확보했고, 이어서 용량 상한 프리셋도 GPU 우선(단일 패스 VBR + 상한 검증)으로 시도하도록 확장했다(아래 두 절). 상한 초과 또는 GPU 부재 시에는 기존 소프트웨어 2-pass(libx264)가 보장 경로다.
 
 | 케이스 | 출력 | 해상도@fps | 인코더 | 패스 | 재생시간 | 실제 크기 | 소요 |
 |---|---|---|---|---|---|---|---|
@@ -56,7 +57,7 @@ E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 �
 
 ## Linux VA-API 하드웨어 인코딩 실측 (2026-12-27 06:16~06:37 KST)
 
-- **수정(fix-first)**: `gpu_encoder_candidates()`에 `h264_vaapi`/`hevc_vaapi`/`av1_vaapi` 추가 — 이전에는 NVENC/QSV/AMF/VideoToolbox만 있어 Linux에서 GPU를 전혀 시도하지 않았다. `vaapi_device()`(`FULLMOON_VAAPI_DEVICE` 우선·빈 값이면 비활성, 미지정 시 `/dev/dri/renderD*` 중 RW open 가능한 최저 index), `write_vaapi_filter_script()`(소프트웨어 타임라인 그래프 뒤에 `;[vout]format=nv12,hwupload[vout_vaapi]`만 append), VA-API 전용 probe(`-vaapi_device … -vf format=nv12,hwupload -c:v <enc> -b:v 600k -f null -`), `codec_args()`의 `-rc_mode VBR`·HEVC `hvc1`/AV1 `av01` 태그, `ffmpeg_pass_args()`의 스크립트/라벨/pix_fmt 분기, GPU 실패 시 기존 소프트웨어 폴백 유지. capped 2-pass 경로는 기존 libx264 유지.
+- **수정(fix-first)**: `gpu_encoder_candidates()`에 `h264_vaapi`/`hevc_vaapi`/`av1_vaapi` 추가 — 이전에는 NVENC/QSV/AMF/VideoToolbox만 있어 Linux에서 GPU를 전혀 시도하지 않았다. `vaapi_device()`(`FULLMOON_VAAPI_DEVICE` 우선·빈 값이면 비활성, 미지정 시 `/dev/dri/renderD*` 중 RW open 가능한 최저 index), `write_vaapi_filter_script()`(소프트웨어 타임라인 그래프 뒤에 `;[vout]format=nv12,hwupload[vout_vaapi]`만 append), VA-API 전용 probe(`-vaapi_device … -vf format=nv12,hwupload -c:v <enc> -b:v 600k -f null -`), `codec_args()`의 `-rc_mode VBR`·HEVC `hvc1`/AV1 `av01` 태그, `ffmpeg_pass_args()`의 스크립트/라벨/pix_fmt 분기, GPU 실패 시 기존 소프트웨어 폴백 유지. (capped 경로는 다음 절에서 GPU 우선으로 확장)
 - **호스트**: Intel Haswell iGPU(i915, PCI `8086:0412`), `/dev/dri/renderD128`(root:render 660). 하네스가 실행 중 `sudo chmod 666` 후 종료 트랩으로 660 복원. 프로덕션에서는 사용자 RW 권한이 없으면 자동으로 소프트웨어 폴백한다.
 
 | 케이스 | 소재 | 해상도@fps | 인코더 | gpu | 패스 | 크기 | 소요 | 출력 |
@@ -70,7 +71,23 @@ E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 �
 - 필터 그래프: `outputs/vaapi-h264.filter.txt`(소프트웨어 타임라인 원본) / `outputs/vaapi-h264.filter-vaapi.txt`(hwupload 추가본). 모든 타임라인 효과는 소프트웨어 유지, 최종 출력만 NV12 업로드.
 - 실행/로그: `vaapi-harness/run.sh` → `vaapi-run.log`(unit 9 passed/4 ignored, GPU 1 passed 47.68s, fallback 1 passed 131.44s), 빌드 `vaapi-cargo.log`, `vaapi-fallback-cargo.log`
 - 테스트: `studio::tests` 9 passed / 4 ignored — 신규 비ignored `vaapi_upload_runs_after_the_software_timeline_graph`, ignored `real_vaapi_gpu_encode_evidence`·`real_vaapi_fallback_evidence`; npm 계약에 `h264_vaapi`·`format=nv12,hwupload` assert 추가
-- 한계(정직): 이 Haswell에서 VA-API는 H.264만 실측했다(`hevc_vaapi` probe rc=218 실패 → 후보 실패 시 소프트웨어 폴백, AV1 VA-API도 미검증). NVENC/AMF/QSV/VideoToolbox는 이 호스트에 없어 미검증. 입력 fixture는 lavfi 합성 `clip_a.mp4`지만 렌더는 프로덕션 `render_core`를 통과한 실제 GPU 인코딩이다. 소요 시간은 공유 호스트 부하 상태 측정치이며 2-pass capped 경로는 GPU를 쓰지 않는다.
+- 한계(정직): 이 Haswell에서 VA-API는 H.264만 실측했다(`hevc_vaapi` probe rc=218 실패 → 후보 실패 시 소프트웨어 폴백, AV1 VA-API도 미검증). NVENC/AMF/QSV/VideoToolbox는 이 호스트에 없어 미검증. 입력 fixture는 lavfi 합성 `clip_a.mp4`지만 렌더는 프로덕션 `render_core`를 통과한 실제 GPU 인코딩이다. 소요 시간은 공유 호스트 부하 상태 측정치다. 용량 상한 경로는 다음 절 참고.
+
+## 용량 상한 GPU 우선 경로 실측 (2026-12-27 07:15~07:35 KST)
+
+- **수정(fix-first)**: GPU 루프가 `if !capped` 뒤에 있어 Discord 8MB/25MB·Clip SNS 300MB 같은 용량 상한 프리셋은 하드웨어 인코더를 아예 시도하지 않았다(항상 소프트웨어 2-pass). 상한 유무와 무관하게 GPU 후보를 먼저 probe·시도하고, GPU는 단일 패스 VBR(`-b:v/-maxrate/-bufsize`, VA-API `-rc_mode VBR`)로 인코딩한 뒤 결과 바이트를 검사한다. 상한 초과 시 `shrink_rate_for_cap()`(0.88 안전계수)으로 감속해 1회 재시도, 그래도 초과하거나 GPU가 없으면 다음 후보 → 소프트웨어 2-pass 폴백(기존 4회 감속 루프)으로 상한을 보장한다.
+- **회귀 방지**: `shrink_rate_for_cap` 단위 테스트(4885kbps·8.4MB/8MB → 4094kbps, 64/80000 clamp), 상한 VA-API 인자 assert(`-b:v/-maxrate/-bufsize`, `-crf` 없음), npm 계약에 `if !capped` 금지·`shrink_rate_for_cap` assert 추가. 기존 E4 실측 테스트의 "이 호스트에 HW 인코더 없음" 가정을 HW 인코더 허용(HEVC/AV1 VA-API·capped 단일 패스 포함)으로 일반화.
+- **실행**: `vaapi-capped-harness/run.sh` → `vaapi-capped-run.log` (1 passed, 60.77s; `FULLMOON_STUDIO_VAAPI_CAP=1`, 렌더 노드 chmod 666 후 종료 시 660 복원)
+
+| 케이스 | 요청 | 해상도@fps | 인코더 | gpu | 패스 | 크기 | 소요 | 출력 |
+|---|---|---|---|---|---|---|---|---|
+| vaapi-capped-gpu | 6.0s, cap 2MB | 1280×720@30 | **h264_vaapi** | **true** | 1 | **1,773,882 B** | 18,927 ms | `outputs/vaapi-capped-gpu.mp4` |
+| vaapi-capped-software | 6.0s, cap 2MB (`FULLMOON_VAAPI_DEVICE=""`) | 1280×720@30 | libx264 | false | 2 | 1,891,152 B | 29,503 ms | `outputs/vaapi-capped-software.mp4` |
+| vaapi-capped-tight | 1.0s, cap 1MB | 1280×720@30 | h264_vaapi | true | 1 | 555,062 B | 3,912 ms | `outputs/vaapi-capped-tight.mp4` |
+
+- GPU(단일 패스 VBR) vs 같은 요청 소프트웨어 2-pass SSIM: **All 0.988005** (Y 0.990182 / U 0.983277 / V 0.984027). 세 출력 모두 상한 이하(≤2,000,000 B / ≤1,000,000 B), `h264 1280×720 yuv420p` — `outputs/vaapi-capped-summary.json`
+- 1.5s 프레임(`outputs/vaapi-capped-{gpu,software}-1.5s.png`) 육안 대조: 색상바·타임코드·이동 요소 위치 일치, GPU 출력이 약간 부드러움(낮은 비트레이트 단일 패스)
+- 한계(정직): 측정 3케이스 모두 VA-API 첫 시도에서 상한 이내에 들어와 감속 재시도는 발동하지 않았다(재시도 분기는 단위 테스트로만 검증, 실기 발동 미관측). 상한 GPU 경로는 2-pass가 아닌 단일 패스 VBR이므로 소프트웨어 2-pass 대비 SSIM 0.988로 화질 차이가 0은 아니다. 1280×720@30·2MB/1MB 상한의 합성 소재만 실측했고, 1080p·25MB·장시간 수렴은 미검증이다. 이 공유 호스트 측정에서 GPU 18.9s vs 소프트웨어 29.5s로 속도 이득은 부하에 따라 달라질 수 있다.
 
 ## Headless Chromium 시각 · 성능 검증
 
@@ -107,7 +124,7 @@ E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 �
 
 ## 알려진 한계 (정직)
 
-- **GPU 인코더**: Linux Intel VA-API H.264만 실측했다(uncapped, `h264_vaapi`, SSIM 0.996168, 5,636ms vs CPU 2-pass 39,181ms). NVENC/AMF/QSV/VideoToolbox와 VA-API HEVC/AV1는 미검증이며, 2-pass 상한 경로는 소프트웨어 폴백이다.
+- **GPU 인코더**: Linux Intel VA-API H.264만 실측했다(uncapped: SSIM 0.996168·5,636ms vs CPU 2-pass 39,181ms / capped 2MB: SSIM 0.988005·18.9s vs 소프트웨어 2-pass 29.5s). NVENC/AMF/QSV/VideoToolbox와 VA-API HEVC/AV1는 미검증이며, 상한 GPU 경로는 단일 패스 VBR(재시도 1회)이고 초과 시에만 소프트웨어 2-pass로 폴백한다.
 - **브라우저 프리뷰 소재**: mock 코어는 파일시스템·OS 키링 대신 SVG/placeholder를 반환하므로 headless 프리뷰는 실제 비디오 디코딩이 아닌 placeholder 레이어로 측정됐다. 실제 대용량 미디어의 프리뷰 디코딩/스크럽 성능은 미검증이며, FFmpeg 렌더 경로만 실클립으로 검증했다.
 - **재생 fps**: 64트랙·256클립 스트레스에서 play 51.9fps(idle/scroll/zoom 60fps). 정적 레이어 memo 이후에도 48개 동시 레이어와 리프 텍스트/미터 갱신이 남아 p99 스파이크(1회 150ms)가 있다. 일반 규모 프로젝트에서는 더 여유로울 것으로 보지만 별도 실측은 하지 않았다.
 - **FFmpeg 실측 소재**: 4K60 0.75s, 2-pass 12s 등 짧은 합성 클립 기준이다. 긴 실사 영상의 소요 시간·용량 수렴은 미검증.
@@ -118,7 +135,7 @@ E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 �
 ## 증거 경로 (`/mnt/ssd120/evidence/fullmoon-studio/`, 레포 밖)
 
 - 테스트/빌드: `npm-test.log`, `npm-build.log`, `cargo-test-full.log`, `cargo-studio-unit.log`, `cargo-test-no-run.log`
-- VA-API 실측: `vaapi-harness/run.sh`, `vaapi-run.log`, `vaapi-cargo.log`, `vaapi-fallback-cargo.log`, `outputs/vaapi-*`
+- VA-API 실측: `vaapi-harness/run.sh`, `vaapi-run.log`, `vaapi-cargo.log`, `vaapi-fallback-cargo.log`, `vaapi-capped-harness/run.sh`, `vaapi-capped-run.log`, `capped-cargo-unit.log`, `outputs/vaapi-*`
 - FFmpeg 실측: `cargo-render-multitrack.log`, `cargo-render-presets.log`, `outputs/`(mp4·ffprobe.json·filter.txt·png), `fixtures/`, `preset-render-root/`, `render-root/`
 - 시각/성능: `studio-evidence-summary.json`, `studio-evidence-prod.log`, `screenshots/*.png`(10장), `bench/studio-timeline-bench.json`, `bench/studio-contrast.json`
 - 실험/디버그: `experiments/` (증거 전용, 저장소에 포함하지 않음)

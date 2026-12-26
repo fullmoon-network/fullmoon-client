@@ -2841,6 +2841,14 @@ async fn probe_gpu_encoder(ffmpeg: &Path, encoder: &str) -> bool {
     )
 }
 
+/// Shrink a target bitrate by the measured byte overshoot (0.88 safety factor)
+/// so the next attempt lands under the cap.
+fn shrink_rate_for_cap(rate_kbps: u32, limit_bytes: u64, bytes: u64) -> u32 {
+    ((rate_kbps as f64) * 0.88 * (limit_bytes as f64 / bytes as f64))
+        .floor()
+        .clamp(64.0, 80_000.0) as u32
+}
+
 fn codec_args(
     encoder: &str,
     codec: StudioCodec,
@@ -3413,30 +3421,34 @@ where
     let mut chosen_passes = 1u8;
     let mut success = false;
 
-    // GPU-first for uncapped exports. Every candidate is actually probed before
-    // it is selected, and an encode failure cleanly falls back to software.
-    if !capped {
-        for encoder in gpu_encoder_candidates(req.codec) {
-            if !probe_gpu_encoder(&ffmpeg, encoder).await {
-                continue;
+    // GPU-first for every export, including size-capped presets. Every candidate
+    // is actually probed before it is selected. A capped hardware encode is
+    // single-pass VBR: if it overshoots the byte cap we retry once with the
+    // rate shrunk by the measured overshoot, then fall back to the software
+    // loop below (capped H.264 still has its 2-pass size-cap guarantee there).
+    for encoder in gpu_encoder_candidates(req.codec) {
+        if !probe_gpu_encoder(&ffmpeg, encoder).await {
+            continue;
+        }
+        let passlog = job_dir.join("gpu-pass");
+        let (filter_script, video_label) = if encoder.ends_with("_vaapi") {
+            match write_vaapi_filter_script(ctx.script, ctx.job_dir) {
+                Ok(script) => (script, "[vout_vaapi]"),
+                Err(_) => continue,
             }
-            let passlog = job_dir.join("gpu-pass");
-            let (filter_script, video_label) = if encoder.ends_with("_vaapi") {
-                match write_vaapi_filter_script(ctx.script, ctx.job_dir) {
-                    Ok(script) => (script, "[vout_vaapi]"),
-                    Err(_) => continue,
-                }
-            } else {
-                (ctx.script.to_path_buf(), "[vout]")
-            };
+        } else {
+            (ctx.script.to_path_buf(), "[vout]")
+        };
+        let mut gpu_rate = rate;
+        for gpu_attempt in 0..2 {
             let args = ffmpeg_pass_args(
                 &ctx,
                 &filter_script,
                 video_label,
                 encoder,
                 req.codec,
-                rate,
-                false,
+                gpu_rate,
+                capped,
                 0,
                 &passlog,
                 Some(&temp_output),
@@ -3452,18 +3464,40 @@ where
             .await
             {
                 Ok(()) => {
-                    chosen_encoder = encoder.to_string();
-                    chosen_gpu = true;
-                    chosen_passes = 1;
-                    success = true;
-                    break;
+                    let bytes = tokio::fs::metadata(&temp_output)
+                        .await
+                        .map(|m| m.len())
+                        .unwrap_or(0);
+                    if bytes > 0 && cap_bytes.map_or(true, |limit| bytes <= limit) {
+                        chosen_encoder = encoder.to_string();
+                        chosen_gpu = true;
+                        chosen_passes = 1;
+                        success = true;
+                        break;
+                    }
+                    let _ = tokio::fs::remove_file(&temp_output).await;
+                    match cap_bytes {
+                        Some(limit) if bytes > limit => {
+                            let next = shrink_rate_for_cap(gpu_rate, limit, bytes);
+                            if gpu_attempt == 0 && next < gpu_rate {
+                                gpu_rate = next;
+                                continue;
+                            }
+                            break;
+                        }
+                        _ => break,
+                    }
                 }
                 Err(_) => {
                     let _ = tokio::fs::remove_file(&temp_output).await;
                     let _ = tokio::fs::remove_file(&passlog).await;
                     // Try the next hardware candidate, then software.
+                    break;
                 }
             }
+        }
+        if success {
+            break;
         }
     }
 
@@ -3544,9 +3578,7 @@ where
             }
             if let Some(limit) = cap_bytes {
                 if bytes > limit && attempt < 3 {
-                    rate = ((rate as f64) * 0.88 * (limit as f64 / bytes as f64))
-                        .floor()
-                        .clamp(64.0, 80_000.0) as u32;
+                    rate = shrink_rate_for_cap(rate, limit, bytes);
                     let _ = tokio::fs::remove_file(&temp_output).await;
                     continue;
                 }
@@ -3934,6 +3966,14 @@ mod tests {
         let vaapi = codec_args("h264_vaapi", StudioCodec::H264, 6000, false, 0, log).join(" ");
         assert!(vaapi.contains("-c:v h264_vaapi"));
         assert!(vaapi.contains("-rc_mode VBR") && vaapi.contains("-b:v 6000k"));
+        // Capped GPU exports use the same single-pass VBR rate control (never -crf).
+        let capped_vaapi = codec_args("h264_vaapi", StudioCodec::H264, 4885, true, 0, log).join(" ");
+        assert!(capped_vaapi.contains("-b:v 4885k") && capped_vaapi.contains("-maxrate 4885k"));
+        assert!(capped_vaapi.contains("-bufsize 9770k") && !capped_vaapi.contains("-crf"));
+        // Overshoot feedback: 8.4MB against an 8MB cap shrinks 4885kbps to ~4094kbps.
+        assert_eq!(shrink_rate_for_cap(4885, 8_000_000, 8_400_000), 4094);
+        assert_eq!(shrink_rate_for_cap(80, 1_000_000, 2_000_000), 64);
+        assert_eq!(shrink_rate_for_cap(100_000, 1_000_000, 1_000_001), 80_000);
 
         assert_eq!(parse_progress_seconds("out_time_us=1500000"), Some(1.5));
         assert_eq!(parse_progress_seconds("out_time=00:01:02.500000"), Some(62.5));
@@ -4551,8 +4591,17 @@ mod tests {
         assert_eq!(result.width, 640);
         assert_eq!(result.height, 360);
         assert_eq!(result.fps, 30);
-        assert!(!result.gpu, "this host has no hardware encoder; expected software fallback");
-        assert!(result.encoder == "libx264" || result.encoder == "h264_nvenc" || result.encoder == "h264_qsv" || result.encoder == "h264_amf" || result.encoder == "h264_videotoolbox");
+        if result.gpu {
+            assert!(
+                ["_nvenc", "_qsv", "_amf", "_vaapi", "_videotoolbox"]
+                    .iter()
+                    .any(|suffix| result.encoder.ends_with(suffix)),
+                "gpu=true requires a hardware encoder, got {}",
+                result.encoder
+            );
+        } else {
+            assert_eq!(result.encoder, "libx264");
+        }
         assert_eq!(result.passes, 1);
         let source_hashes_after: Vec<String> = names
             .iter()
@@ -4628,13 +4677,25 @@ mod tests {
             };
             let result = run_evidence_render(&root, &outputs, &format!("export-{name}"), &req, &mut log).await;
             if cap_mb.is_some() {
-                assert_eq!(result.passes, 2, "{name} must use H.264 two-pass");
+                if result.gpu {
+                    assert_eq!(result.passes, 1, "{name} capped GPU export is single-pass VBR");
+                } else {
+                    assert_eq!(result.passes, 2, "{name} must use H.264 two-pass");
+                }
             }
             if name == "codec-hevc" {
-                assert_eq!(result.encoder, "libx265");
+                assert!(
+                    result.encoder == "libx265" || result.encoder.ends_with("_vaapi"),
+                    "unexpected hevc encoder {}",
+                    result.encoder
+                );
             }
             if name == "codec-av1" {
-                assert_eq!(result.encoder, "libaom-av1");
+                assert!(
+                    result.encoder == "libaom-av1" || result.encoder.ends_with("_vaapi"),
+                    "unexpected av1 encoder {}",
+                    result.encoder
+                );
             }
         }
         std::fs::write(
@@ -4747,6 +4808,121 @@ mod tests {
         std::fs::write(
             outputs.join("vaapi-evidence-summary.json"),
             serde_json::to_vec_pretty(&summary).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "runs a real capped GPU-first VA-API encode plus a software 2-pass reference"]
+    async fn real_vaapi_capped_gpu_evidence() {
+        if std::env::var("FULLMOON_STUDIO_VAAPI_CAP").as_deref() != Ok("1") {
+            eprintln!("skipped: FULLMOON_STUDIO_VAAPI_CAP=1 is required");
+            return;
+        }
+        let evidence = evidence_dir();
+        let fixtures = evidence.join("fixtures");
+        ensure_fixtures(&fixtures);
+        let outputs = evidence.join("outputs");
+        std::fs::create_dir_all(&outputs).unwrap();
+        let root = evidence.join("vaapi-capped-root");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let assets = imported_assets(&root, &fixtures, &["clip_a.mp4"]).await;
+        let mut log = Vec::new();
+        let cap_mb = 2u32;
+
+        let gpu_destination = outputs.join("vaapi-capped-gpu.mp4");
+        let _ = std::fs::remove_file(&gpu_destination);
+        let gpu_req = StudioRenderRequest {
+            project: simple_project(&assets, 1280, 720, 30, 6.0, 2),
+            preset: "discord-8mb".into(),
+            codec: StudioCodec::H264,
+            width: 1280,
+            height: 720,
+            fps: 30,
+            cap_mb: Some(cap_mb),
+            bitrate_kbps: 30_000,
+            destination: Some(gpu_destination.to_string_lossy().into_owned()),
+        };
+        let gpu = run_evidence_render(&root, &outputs, "vaapi-capped-gpu", &gpu_req, &mut log).await;
+        assert_eq!(gpu.encoder, "h264_vaapi", "capped H.264 did not try VA-API first");
+        assert!(gpu.gpu, "capped VA-API encode must report gpu=true");
+        assert_eq!(gpu.passes, 1);
+        assert!(gpu.size_bytes <= u64::from(cap_mb) * 1_000_000);
+
+        // Same request with VA-API disabled: software two-pass must still honor the cap.
+        std::env::set_var("FULLMOON_VAAPI_DEVICE", "");
+        let software_destination = outputs.join("vaapi-capped-software.mp4");
+        let _ = std::fs::remove_file(&software_destination);
+        let software_req = StudioRenderRequest {
+            destination: Some(software_destination.to_string_lossy().into_owned()),
+            ..gpu_req
+        };
+        let software =
+            run_evidence_render(&root, &outputs, "vaapi-capped-software", &software_req, &mut log).await;
+        std::env::remove_var("FULLMOON_VAAPI_DEVICE");
+        assert_eq!(software.encoder, "libx264");
+        assert!(!software.gpu);
+        assert_eq!(software.passes, 2);
+        assert!(software.size_bytes <= u64::from(cap_mb) * 1_000_000);
+
+        let ssim = std::process::Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "info", "-i"])
+            .arg(&software_destination)
+            .arg("-i")
+            .arg(&gpu_destination)
+            .args(["-lavfi", "[0:v][1:v]ssim", "-f", "null", "-"])
+            .output()
+            .expect("ffmpeg ssim failed to start");
+        let stderr = String::from_utf8_lossy(&ssim.stderr);
+        let ssim_line = stderr
+            .lines()
+            .find(|line| line.contains("SSIM") && line.contains("All:"))
+            .map(|line| line.trim().to_string())
+            .unwrap_or_else(|| panic!("ssim output missing: {stderr}"));
+        let ssim_all: f64 = ssim_line
+            .split("All:")
+            .nth(1)
+            .and_then(|rest| rest.split_whitespace().next())
+            .and_then(|value| value.parse::<f64>().ok())
+            .expect("ssim All value");
+        assert!(
+            ssim_all > 0.90,
+            "capped VA-API output diverged from the software 2-pass reference: SSIM {ssim_all}"
+        );
+
+        // Tight short cap: the hardware VBR burst can overshoot a 1MB budget, which
+        // exercises the shrink retry (and the software 2-pass fallback if needed).
+        let tight_destination = outputs.join("vaapi-capped-tight.mp4");
+        let _ = std::fs::remove_file(&tight_destination);
+        let tight_req = StudioRenderRequest {
+            project: simple_project(&assets, 1280, 720, 30, 1.0, 1),
+            preset: "discord-8mb".into(),
+            codec: StudioCodec::H264,
+            width: 1280,
+            height: 720,
+            fps: 30,
+            cap_mb: Some(1),
+            bitrate_kbps: 30_000,
+            destination: Some(tight_destination.to_string_lossy().into_owned()),
+        };
+        let tight =
+            run_evidence_render(&root, &outputs, "vaapi-capped-tight", &tight_req, &mut log).await;
+        assert!(tight.size_bytes <= 1_000_000, "tight cap was not enforced");
+        assert!(
+            tight.gpu || (tight.encoder == "libx264" && tight.passes == 2),
+            "tight capped export must be a GPU single pass or the software 2-pass fallback"
+        );
+
+        std::fs::write(
+            outputs.join("vaapi-capped-summary.json"),
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "capMb": cap_mb,
+                "ssimAll": ssim_all,
+                "ssimLine": ssim_line,
+                "cases": log,
+            }))
+            .unwrap(),
         )
         .unwrap();
     }
