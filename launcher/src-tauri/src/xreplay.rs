@@ -100,7 +100,14 @@ fn monitor_source(sink: &str) -> Option<String> {
 
 async fn audio_input(exe: &Path) -> Option<AudioInput> {
     let mut candidates = Vec::new();
-    if let Ok(output) = Command::new("pactl").arg("get-default-sink").output().await {
+    // `pactl` talks to the daemon over the socket, so a wedged or unreachable
+    // server must not stall the start of capture.
+    let query = tokio::time::timeout(
+        Duration::from_secs(2),
+        Command::new("pactl").arg("get-default-sink").output(),
+    )
+    .await;
+    if let Ok(Ok(output)) = query {
         if output.status.success() {
             if let Some(device) = monitor_source(&String::from_utf8_lossy(&output.stdout)) {
                 candidates.push(AudioInput { format: "pulse", device });
@@ -393,6 +400,90 @@ mod tests {
         assert!(with.windows(2).any(|w| w == ["-ar", "48000"]));
         assert!(with.windows(2).any(|w| w == ["-ac", "2"]));
         assert_eq!(with.last().unwrap(), "%d.ts");
+    }
+
+    #[tokio::test]
+    #[ignore = "needs an isolated PulseAudio server with a monitor source"]
+    async fn real_pulse_monitor() {
+        assert_eq!(
+            std::env::var("FULLMOON_PULSE_ISOLATED").as_deref(),
+            Ok("1"),
+            "refusing to exercise the user's PulseAudio server outside the isolated harness"
+        );
+        let source = std::env::var("FULLMOON_PULSE_SOURCE").expect("FULLMOON_PULSE_SOURCE");
+        let exe = PathBuf::from("ffmpeg");
+        let input = audio_input(&exe).await.expect("no audio input discovered");
+        assert_eq!(
+            input.format, "pulse",
+            "expected the pactl monitor source, got {}:{}",
+            input.format, input.device
+        );
+        assert!(
+            input.device.ends_with(".monitor"),
+            "discovered source is not a monitor: {}",
+            input.device
+        );
+        eprintln!("[pulse] discovered {}:{}", input.format, input.device);
+
+        let mut player = Command::new(&exe)
+            .args([
+                "-hide_banner",
+                "-v",
+                "error",
+                "-stream_loop",
+                "2",
+                "-i",
+                &source,
+                "-map",
+                "0:a:0",
+                "-f",
+                "pulse",
+                "default",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("pulse playback");
+        tokio::time::sleep(Duration::from_millis(700)).await;
+
+        let captured = Command::new(&exe)
+            .args([
+                "-hide_banner",
+                "-nostats",
+                "-f",
+                "pulse",
+                "-i",
+                &input.device,
+                "-t",
+                "1.5",
+                "-af",
+                "volumedetect",
+                "-f",
+                "null",
+                "-",
+            ])
+            .output()
+            .await
+            .expect("pulse capture");
+        let _ = player.kill().await;
+        let _ = player.wait().await;
+        let report = String::from_utf8_lossy(&captured.stderr);
+        eprintln!("[pulse] capture report:\n{report}");
+        let peak = report
+            .lines()
+            .filter_map(|line| line.split("max_volume: ").nth(1))
+            .filter_map(|rest| rest.trim().trim_end_matches(" dB").parse::<f64>().ok())
+            .next_back()
+            .expect("volumedetect did not report max_volume");
+        let mean = report
+            .lines()
+            .filter_map(|line| line.split("mean_volume: ").nth(1))
+            .filter_map(|rest| rest.trim().trim_end_matches(" dB").parse::<f64>().ok())
+            .next_back()
+            .expect("volumedetect did not report mean_volume");
+        eprintln!("[pulse] mean_volume={mean} dB max_volume={peak} dB");
+        assert!(peak > -60.0, "pulse monitor capture is silent (max {peak} dB)");
     }
 
     #[tokio::test]
