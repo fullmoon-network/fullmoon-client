@@ -300,14 +300,35 @@ fn capture_args(id: u32, display: &str, audio: Option<&AudioInput>) -> Vec<Strin
     args
 }
 
+/// `x11grab`/XComposite need an X display. A Wayland-only session exposes
+/// `WAYLAND_DISPLAY` and no `DISPLAY`; report that plainly instead of waiting
+/// forever for an X11 window that can never appear.
+fn require_display(display: Option<&str>, wayland_display: Option<&str>) -> Result<String> {
+    if let Some(display) = display.map(str::trim).filter(|d| !d.is_empty()) {
+        return Ok(display.to_owned());
+    }
+    let wayland = wayland_display.is_some_and(|w| !w.trim().is_empty());
+    Err(Error::Invalid(if wayland {
+        "Wayland screen capture is not supported; X11 (XWayland) display required".into()
+    } else {
+        "X11 required".into()
+    }))
+}
+
 pub async fn record(pid: u32) -> Result<()> {
+    // Check the display before looking for the window: on a Wayland-only
+    // session `x11rb::connect` fails and `window(pid)` would return None
+    // forever, so the old order never reached this error.
+    let display = require_display(
+        std::env::var("DISPLAY").ok().as_deref(),
+        std::env::var("WAYLAND_DISPLAY").ok().as_deref(),
+    )?;
     let id = loop {
         if let Ok(Some(id)) = tokio::task::spawn_blocking(move || window(pid)).await {
             break id;
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
     };
-    let display = std::env::var("DISPLAY").map_err(|_| Error::Invalid("X11 required".into()))?;
     let dir = PathBuf::from("/dev/shm").join(format!("fullmoon-{}", uuid::Uuid::new_v4()));
     std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
     let scratch = Scratch(dir);
@@ -563,6 +584,18 @@ mod tests {
     }
 
     #[test]
+    fn wayland_only_session_reports_x11_required() {
+        assert_eq!(require_display(Some(":0"), Some("wayland-0")).unwrap(), ":0");
+        assert_eq!(require_display(Some(" :1 "), None).unwrap(), ":1");
+        let err = require_display(None, Some("wayland-0")).unwrap_err().to_string();
+        assert!(err.contains("Wayland") && err.contains("X11"), "{err}");
+        let err = require_display(Some("   "), Some("wayland-0")).unwrap_err().to_string();
+        assert!(err.contains("Wayland"), "{err}");
+        assert_eq!(require_display(None, Some(" ")).unwrap_err().to_string(), "X11 required");
+        assert_eq!(require_display(None, None).unwrap_err().to_string(), "X11 required");
+    }
+
+    #[test]
     fn wireplumber_default_sink_reads_the_default_audio_sink() {
         // Shape printed by pw-dump 1.4.2 on this host: the metadata value is a
         // JSON object, and an unrelated metadata store must be ignored.
@@ -594,6 +627,126 @@ mod tests {
                 br#"[{"type":"PipeWire:Interface:Metadata","props":{"metadata.name":"default"},"metadata":[]}]"#
             ),
             None
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "needs an isolated Wayland session with PipeWire + WirePlumber (default source = mic stand-in)"]
+    async fn real_wayland_session_pipewire_monitor() {
+        assert_eq!(
+            std::env::var("FULLMOON_PULSE_ISOLATED").as_deref(),
+            Ok("1"),
+            "refusing to exercise the user's session outside the isolated harness"
+        );
+        let wayland = std::env::var("WAYLAND_DISPLAY").expect("WAYLAND_DISPLAY");
+        assert!(!wayland.is_empty(), "run inside an isolated Wayland session");
+        assert!(
+            std::env::var("DISPLAY").is_err(),
+            "a Wayland-only session must not expose DISPLAY"
+        );
+        assert_eq!(
+            std::env::var("XDG_SESSION_TYPE").as_deref(),
+            Ok("wayland"),
+            "expected a Wayland session"
+        );
+
+        // X11 capture cannot run here; record() must say so instead of waiting
+        // forever for a window that cannot exist.
+        let err = record(std::process::id())
+            .await
+            .expect_err("Wayland-only session must not start X11 capture")
+            .to_string();
+        assert!(err.contains("Wayland") && err.contains("X11"), "{err}");
+        eprintln!("[wayland] WAYLAND_DISPLAY={wayland} record() rejected: {err}");
+
+        let input = audio_input(&PathBuf::from("ffmpeg"))
+            .await
+            .expect("Wayland session audio discovery found no input");
+        assert_eq!(input.format, "pulse", "expected pulse, got {}", input.format);
+        assert!(
+            input.device.ends_with(".monitor"),
+            "expected a sink monitor, got {}",
+            input.device
+        );
+        eprintln!("[wayland] discovered {}:{}", input.format, input.device);
+
+        let source = std::env::var("FULLMOON_PULSE_SOURCE").expect("FULLMOON_PULSE_SOURCE");
+        let exe = PathBuf::from("ffmpeg");
+        let mut player = Command::new(&exe)
+            .args([
+                "-hide_banner",
+                "-v",
+                "error",
+                "-stream_loop",
+                "2",
+                "-i",
+                &source,
+                "-map",
+                "0:a:0",
+                "-f",
+                "pulse",
+                "default",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("pulse playback");
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        let captured = Command::new(&exe)
+            .args([
+                "-hide_banner",
+                "-nostats",
+                "-f",
+                "pulse",
+                "-i",
+                &input.device,
+                "-t",
+                "1.5",
+                "-af",
+                "volumedetect",
+                "-f",
+                "null",
+                "-",
+            ])
+            .output()
+            .await
+            .expect("monitor capture");
+        // The default source in this session is the microphone stand-in; the
+        // production path must not have fallen back to it.
+        let default_source = Command::new(&exe)
+            .args([
+                "-hide_banner",
+                "-nostats",
+                "-f",
+                "pulse",
+                "-i",
+                "default",
+                "-t",
+                "1.0",
+                "-af",
+                "volumedetect",
+                "-f",
+                "null",
+                "-",
+            ])
+            .output()
+            .await
+            .expect("default source capture");
+        let _ = player.kill().await;
+        let _ = player.wait().await;
+        let report = String::from_utf8_lossy(&captured.stderr);
+        let peak = volume_db(&report, "max_volume: ");
+        let mean = volume_db(&report, "mean_volume: ");
+        let mic = String::from_utf8_lossy(&default_source.stderr);
+        let mic_peak = volume_db(&mic, "max_volume: ");
+        let mic_mean = volume_db(&mic, "mean_volume: ");
+        eprintln!("[wayland] monitor mean={mean} dB max={peak} dB");
+        eprintln!("[wayland] pulse default source (mic stand-in) mean={mic_mean} dB max={mic_peak} dB");
+        assert!(peak > -60.0, "monitor capture is silent (max {peak} dB)");
+        assert!(
+            mic_peak <= -80.0,
+            "default pulse source is not the silent mic stand-in (max {mic_peak} dB)"
         );
     }
 
