@@ -2841,6 +2841,24 @@ async fn probe_gpu_encoder(ffmpeg: &Path, encoder: &str) -> bool {
     )
 }
 
+/// Audio bitrate reserved for capped exports (matches `ffmpeg_pass_args`).
+const CAPPED_AUDIO_KBPS: f64 = 128.0;
+
+/// Video bitrate budget (kbps) for a byte cap after the 6% container margin and
+/// the audio track. `None` means the cap cannot even afford the 80 kbps floor
+/// that `codec_args` clamps to, so no encode attempt could ever fit.
+fn cap_video_budget_kbps(limit_bytes: u64, duration_sec: f64) -> Option<f64> {
+    if limit_bytes == 0 || duration_sec <= 0.0 {
+        return None;
+    }
+    let budget = (limit_bytes as f64 * 0.94 * 8.0) / (duration_sec * 1000.0) - CAPPED_AUDIO_KBPS;
+    if budget < 80.0 {
+        None
+    } else {
+        Some(budget)
+    }
+}
+
 /// Shrink a target bitrate by the measured byte overshoot (0.88 safety factor)
 /// so the next attempt lands under the cap.
 fn shrink_rate_for_cap(rate_kbps: u32, limit_bytes: u64, bytes: u64) -> u32 {
@@ -3308,6 +3326,14 @@ where
             "a single render can contain at most 2000 clips".into(),
         ));
     }
+    if let Some(cap) = req.cap_mb {
+        if cap_video_budget_kbps(u64::from(cap) * 1_000_000, duration).is_none() {
+            return Err(Error::Invalid(format!(
+                "a {} MB cap cannot fit a {:.0}s timeline (it would need less than the 80 kbps minimum video bitrate); shorten the timeline or raise the cap",
+                cap, duration
+            )));
+        }
+    }
 
     let settings = clips::load_settings().await;
     let ffmpeg = clips::tool_for(&settings, "ffmpeg");
@@ -3378,9 +3404,8 @@ where
 
     let cap_bytes = req.cap_mb.map(|mb| u64::from(mb) * 1_000_000);
     let capped = cap_bytes.is_some();
-    let audio_kbps = 128.0;
     let mut rate = if let Some(limit) = cap_bytes {
-        let budget = ((limit as f64 * 0.94 * 8.0) / (duration * 1000.0) - audio_kbps).max(80.0);
+        let budget = cap_video_budget_kbps(limit, duration).unwrap_or(80.0);
         budget
             .min(req.bitrate_kbps.max(80) as f64)
             .clamp(80.0, 80_000.0)
@@ -3479,7 +3504,7 @@ where
                     match cap_bytes {
                         Some(limit) if bytes > limit => {
                             let next = shrink_rate_for_cap(gpu_rate, limit, bytes);
-                            if gpu_attempt == 0 && next < gpu_rate {
+                            if gpu_attempt == 0 && next.max(80) < gpu_rate.max(80) {
                                 gpu_rate = next;
                                 continue;
                             }
@@ -3970,6 +3995,11 @@ mod tests {
         let capped_vaapi = codec_args("h264_vaapi", StudioCodec::H264, 4885, true, 0, log).join(" ");
         assert!(capped_vaapi.contains("-b:v 4885k") && capped_vaapi.contains("-maxrate 4885k"));
         assert!(capped_vaapi.contains("-bufsize 9770k") && !capped_vaapi.contains("-crf"));
+        // Cap feasibility: an 8MB cap supports ~289s of timeline at the 80 kbps floor.
+        assert!(cap_video_budget_kbps(8_000_000, 12.0).unwrap() > 4800.0);
+        assert!(cap_video_budget_kbps(8_000_000, 280.0).is_some());
+        assert!(cap_video_budget_kbps(8_000_000, 300.0).is_none());
+        assert!(cap_video_budget_kbps(8_000_000, 0.0).is_none());
         // Overshoot feedback: 8.4MB against an 8MB cap shrinks 4885kbps to ~4094kbps.
         assert_eq!(shrink_rate_for_cap(4885, 8_000_000, 8_400_000), 4094);
         assert_eq!(shrink_rate_for_cap(80, 1_000_000, 2_000_000), 64);
@@ -4018,6 +4048,47 @@ mod tests {
         assert!(body.ends_with(";[vout]format=nv12,hwupload[vout_vaapi]\n"));
         assert_eq!(uploaded.file_name().unwrap(), "filter-vaapi.txt");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn cap_that_cannot_fit_the_timeline_fails_fast() {
+        let root = scratch_dir("cap-infeasible");
+        let mut project = base_project("cap-infeasible", 1280, 720, 30);
+        let mut track = StudioTrack {
+            id: "t-video".into(),
+            kind: StudioTrackKind::Video,
+            name: "Video".into(),
+            ..StudioTrack::default()
+        };
+        for index in 0..60 {
+            let mut clip = video_clip(&format!("seg-{index}"), None, index as f64 * 5.0, 5.0);
+            clip.source_span = 5.0;
+            track.clips.push(clip);
+        }
+        project.tracks.push(track);
+        normalize_project(&mut project);
+        let req = StudioRenderRequest {
+            project,
+            preset: "discord-8mb".into(),
+            codec: StudioCodec::H264,
+            width: 1280,
+            height: 720,
+            fps: 30,
+            cap_mb: Some(8),
+            bitrate_kbps: 4_000,
+            destination: None,
+        };
+        let started = Instant::now();
+        let error = render_core(&req, &root, |_| {})
+            .await
+            .expect_err("a 300s timeline cannot fit an 8MB cap");
+        let message = error.to_string();
+        assert!(message.contains("8 MB") && message.contains("300s"), "unexpected error: {message}");
+        assert!(
+            started.elapsed().as_secs_f64() < 2.0,
+            "infeasible cap must fail before any encode starts"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test]
@@ -4918,6 +4989,143 @@ mod tests {
             outputs.join("vaapi-capped-summary.json"),
             serde_json::to_vec_pretty(&serde_json::json!({
                 "capMb": cap_mb,
+                "ssimAll": ssim_all,
+                "ssimLine": ssim_line,
+                "cases": log,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "runs real 1080p/25MB and 30s UI-shaped capped exports with GPU and software references"]
+    async fn real_vaapi_capped_hd_long_evidence() {
+        if std::env::var("FULLMOON_STUDIO_VAAPI_HD").as_deref() != Ok("1") {
+            eprintln!("skipped: FULLMOON_STUDIO_VAAPI_HD=1 is required");
+            return;
+        }
+        let evidence = evidence_dir();
+        let fixtures = evidence.join("fixtures");
+        ensure_fixtures(&fixtures);
+        let outputs = evidence.join("outputs");
+        std::fs::create_dir_all(&outputs).unwrap();
+        let root = evidence.join("vaapi-hd-root");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let assets = imported_assets(&root, &fixtures, &["clip_a.mp4"]).await;
+        let mut log = Vec::new();
+
+        // 1) The exact UI `discord-25mb` request: 1080p30, 12s, 25MB cap, 10 Mbps.
+        let hd_gpu_dest = outputs.join("vaapi-hd25-gpu.mp4");
+        let _ = std::fs::remove_file(&hd_gpu_dest);
+        let hd_gpu_req = StudioRenderRequest {
+            project: simple_project(&assets, 1920, 1080, 30, 12.0, 3),
+            preset: "discord-25mb".into(),
+            codec: StudioCodec::H264,
+            width: 1920,
+            height: 1080,
+            fps: 30,
+            cap_mb: Some(25),
+            bitrate_kbps: 10_000,
+            destination: Some(hd_gpu_dest.to_string_lossy().into_owned()),
+        };
+        let hd_gpu =
+            run_evidence_render(&root, &outputs, "vaapi-hd25-gpu", &hd_gpu_req, &mut log).await;
+        assert_eq!(hd_gpu.encoder, "h264_vaapi", "1080p capped export must try VA-API first");
+        assert!(hd_gpu.gpu && hd_gpu.passes == 1);
+        assert!(hd_gpu.size_bytes <= 25_000_000);
+
+        // 2) Same UI request with VA-API disabled: software 2-pass reference.
+        std::env::set_var("FULLMOON_VAAPI_DEVICE", "");
+        let hd_sw_dest = outputs.join("vaapi-hd25-software.mp4");
+        let _ = std::fs::remove_file(&hd_sw_dest);
+        let hd_sw_req = StudioRenderRequest {
+            destination: Some(hd_sw_dest.to_string_lossy().into_owned()),
+            ..hd_gpu_req
+        };
+        let hd_sw =
+            run_evidence_render(&root, &outputs, "vaapi-hd25-software", &hd_sw_req, &mut log).await;
+        std::env::remove_var("FULLMOON_VAAPI_DEVICE");
+        assert_eq!(hd_sw.encoder, "libx264");
+        assert!(!hd_sw.gpu && hd_sw.passes == 2);
+        assert!(hd_sw.size_bytes <= 25_000_000);
+
+        let ssim = std::process::Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "info", "-i"])
+            .arg(&hd_sw_dest)
+            .arg("-i")
+            .arg(&hd_gpu_dest)
+            .args(["-lavfi", "[0:v][1:v]ssim", "-f", "null", "-"])
+            .output()
+            .expect("ffmpeg ssim failed to start");
+        let stderr = String::from_utf8_lossy(&ssim.stderr);
+        let ssim_line = stderr
+            .lines()
+            .find(|line| line.contains("SSIM") && line.contains("All:"))
+            .map(|line| line.trim().to_string())
+            .unwrap_or_else(|| panic!("ssim output missing: {stderr}"));
+        let ssim_all: f64 = ssim_line
+            .split("All:")
+            .nth(1)
+            .and_then(|rest| rest.split_whitespace().next())
+            .and_then(|value| value.parse::<f64>().ok())
+            .expect("ssim All value");
+        assert!(ssim_all > 0.90, "1080p capped VA-API diverged: SSIM {ssim_all}");
+
+        // 3) Long 30s timeline with the UI `discord-8mb` request (4 Mbps request,
+        //    8MB cap -> the cap budget binds to ~1877 kbps).
+        let long_dest = outputs.join("vaapi-long30-gpu.mp4");
+        let _ = std::fs::remove_file(&long_dest);
+        let long_req = StudioRenderRequest {
+            project: simple_project(&assets, 1280, 720, 30, 30.0, 6),
+            preset: "discord-8mb".into(),
+            codec: StudioCodec::H264,
+            width: 1280,
+            height: 720,
+            fps: 30,
+            cap_mb: Some(8),
+            bitrate_kbps: 4_000,
+            destination: Some(long_dest.to_string_lossy().into_owned()),
+        };
+        let long = run_evidence_render(&root, &outputs, "vaapi-long30-gpu", &long_req, &mut log).await;
+        assert!(long.size_bytes <= 8_000_000, "30s export exceeded the 8MB cap");
+        assert!(
+            long.gpu || (long.encoder == "libx264" && long.passes == 2),
+            "30s capped export must be a GPU single pass or the software 2-pass fallback"
+        );
+
+        // 4) 1080p30 30s with the same 25MB cap: the cap budget binds to ~6.1 Mbps.
+        let hd_long_dest = outputs.join("vaapi-hd25-long30-gpu.mp4");
+        let _ = std::fs::remove_file(&hd_long_dest);
+        let hd_long_req = StudioRenderRequest {
+            project: simple_project(&assets, 1920, 1080, 30, 30.0, 6),
+            preset: "discord-25mb".into(),
+            codec: StudioCodec::H264,
+            width: 1920,
+            height: 1080,
+            fps: 30,
+            cap_mb: Some(25),
+            bitrate_kbps: 10_000,
+            destination: Some(hd_long_dest.to_string_lossy().into_owned()),
+        };
+        let hd_long = run_evidence_render(
+            &root,
+            &outputs,
+            "vaapi-hd25-long30-gpu",
+            &hd_long_req,
+            &mut log,
+        )
+        .await;
+        assert!(hd_long.size_bytes <= 25_000_000, "1080p 30s export exceeded the 25MB cap");
+        assert!(
+            hd_long.gpu || (hd_long.encoder == "libx264" && hd_long.passes == 2),
+            "1080p 30s capped export must be a GPU single pass or the software 2-pass fallback"
+        );
+
+        std::fs::write(
+            outputs.join("vaapi-hd-long-summary.json"),
+            serde_json::to_vec_pretty(&serde_json::json!({
                 "ssimAll": ssim_all,
                 "ssimLine": ssim_line,
                 "cases": log,

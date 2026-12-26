@@ -4,7 +4,7 @@
 - 브랜치: `feat/clips-studio` (base: `e8a6996`)
 - 증거(레포 밖): `/mnt/ssd120/evidence/fullmoon-studio/`
 - 빌드/스크래치(레포 밖): `CARGO_TARGET_DIR=/mnt/ssd240/build/cargo-target/fullmoon-studio`(직전 워밍 캐시를 시드해 전체 `cargo test` 실행), `FULLMOON_STUDIO_SCRATCH=/mnt/ssd120/build/fullmoon-studio/test-tmp`
-- 최종 실측: 2026-12-27 05:53~07:35 KST (Linux, FFmpeg 7.1.5, Node v22.16.0, Chrome headless shell 159.0.8154.112, Intel Haswell iGPU VA-API)
+- 최종 실측: 2026-12-27 05:53~08:11 KST (Linux, FFmpeg 7.1.5, Node v22.16.0, Chrome headless shell 159.0.8154.112, Intel Haswell iGPU VA-API)
 
 ## 요구사항 체크리스트 (모두 실측 통과 항목만 체크)
 
@@ -18,16 +18,17 @@
 - [x] **Rust 백엔드** — 13개 studio 커맨드 등록(bindings·mock·tauriCore·main.rs 정합), `filter_complex_script`·GPU 우선/저우선순위·2-pass·효과 필터 경로, 경로 이탈/확장자/용량 검증 — 계약 테스트 3개 + cargo 통과
 - [x] **Linux VA-API 하드웨어 인코딩 실측** — Intel Haswell iGPU(`/dev/dri/renderD128`)에서 uncapped H.264 `h264_vaapi` 실제 렌더(`gpu=true`, passes=1), 같은 타임라인 CPU 2-pass(libx264) 대비 SSIM 0.996168, 5,636ms vs 39,181ms
 - [x] **용량 상한 GPU 우선 경로 실측** — Discord 8MB 계열 요청에 2MB 상한(6.0s 1280×720@30)으로 VA-API 단일 패스 VBR(`h264_vaapi`, `gpu=true`, passes=1) **1,773,882 B**·18.9s, 같은 요청 소프트웨어 2-pass(libx264) 1,891,152 B·29.5s, SSIM **0.988005**; 1MB 케이스도 555,062 B로 상한 충족
+- [x] **1080p·25MB·장시간 상한 실측 + 불가능 상한 즉시 거부** — UI `discord-25mb` 요청(1080p30·12s·25MB·10Mbps) GPU **15,458,170 B**·15.9s(소프트웨어 2-pass 15,134,669 B·40.2s, SSIM **0.996800**), 1080p·30s·25MB **24,301,641 B**, 720p·30s·8MB **7,692,569 B** — 모두 `h264_vaapi` 단일 패스; 300s 타임라인에 8MB 상한처럼 80kbps 바닥으로도 못 맞추는 요청은 인코딩 전 즉시 오류(`cap_video_budget_kbps`)
 - [ ] Windows/macOS 패키징·실측, NVENC/AMF/QSV/VideoToolbox·VA-API HEVC/AV1 가속 실측 (미검증)
 
-## 최종 테스트 · 빌드 (2026-12-27 07:35 KST)
+## 최종 테스트 · 빌드 (2026-12-27 08:11 KST)
 
 | 항목 | 결과 | 로그 |
 |---|---|---|
 | `npm test` | **79 passed / 0 failed** (studio 계약 23개 포함) | `npm-test.log` |
 | `npm run build` | 통과 (`tsc --noEmit` + vite build, index 452.42 kB / gzip 142.67 kB) | `npm-build.log` |
-| `cargo test` (전체) | **111 passed / 0 failed / 13 ignored** | `cargo-test-full.log` |
-| `cargo test studio::tests` | 9 passed / 0 failed / 5 ignored(FFmpeg/VA-API 실측) | `capped-cargo-unit.log` |
+| `cargo test` (전체) | **112 passed / 0 failed / 14 ignored** | `cargo-test-full.log` |
+| `cargo test studio::tests` | 10 passed / 0 failed / 6 ignored(FFmpeg/VA-API 실측) | `hd-cargo-unit.log` |
 
 실행 예:
 ```bash
@@ -87,7 +88,25 @@ E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 �
 
 - GPU(단일 패스 VBR) vs 같은 요청 소프트웨어 2-pass SSIM: **All 0.988005** (Y 0.990182 / U 0.983277 / V 0.984027). 세 출력 모두 상한 이하(≤2,000,000 B / ≤1,000,000 B), `h264 1280×720 yuv420p` — `outputs/vaapi-capped-summary.json`
 - 1.5s 프레임(`outputs/vaapi-capped-{gpu,software}-1.5s.png`) 육안 대조: 색상바·타임코드·이동 요소 위치 일치, GPU 출력이 약간 부드러움(낮은 비트레이트 단일 패스)
-- 한계(정직): 측정 3케이스 모두 VA-API 첫 시도에서 상한 이내에 들어와 감속 재시도는 발동하지 않았다(재시도 분기는 단위 테스트로만 검증, 실기 발동 미관측). 상한 GPU 경로는 2-pass가 아닌 단일 패스 VBR이므로 소프트웨어 2-pass 대비 SSIM 0.988로 화질 차이가 0은 아니다. 1280×720@30·2MB/1MB 상한의 합성 소재만 실측했고, 1080p·25MB·장시간 수렴은 미검증이다. 이 공유 호스트 측정에서 GPU 18.9s vs 소프트웨어 29.5s로 속도 이득은 부하에 따라 달라질 수 있다.
+- 한계(정직): 측정 3케이스 모두 VA-API 첫 시도에서 상한 이내에 들어와 감속 재시도는 발동하지 않았다(재시도 분기는 단위 테스트로만 검증, 실기 발동 미관측). 상한 GPU 경로는 2-pass가 아닌 단일 패스 VBR이므로 소프트웨어 2-pass 대비 SSIM 0.988로 화질 차이가 0은 아니다. 1280×720@30·2MB/1MB 상한의 합성 소재 실측이며, 1080p·25MB·장시간은 다음 절에서 실측했다. 이 공유 호스트 측정에서 GPU 18.9s vs 소프트웨어 29.5s로 속도 이득은 부하에 따라 달라질 수 있다.
+
+## 1080p · 25MB · 장시간 용량 상한 실측 (2026-12-27 07:46~08:11 KST)
+
+- **수정(fix-first)**: 장시간 타임라인 + 작은 상한은 `(cap × 0.94 × 8)/(duration × 1000) − 128kbps` 예산이 80 kbps 바닥(코덱 인자 clamp) 미만이 되어 어떤 시도도 상한을 맞출 수 없는데도, 기존에는 GPU 2회 시도 + 소프트웨어 2-pass 4회(최대 8회 인코딩)를 모두 돌린 뒤에야 실패했다. `cap_video_budget_kbps()`로 같은 예산을 계산해 80 kbps 미만이면 **인코딩·미디어 probe 전에 즉시 오류**(`a {cap} MB cap cannot fit a {duration}s timeline … shorten the timeline or raise the cap`)로 거부한다. GPU 감속 재시도도 유효 비트레이트(`max(80)`)가 그대로면 중복 시도를 건너뛴다. 예산 계산은 기존과 동일(가능한 경우 반올림 포함 동일 값)하며 `audio_kbps` 상수는 `CAPPED_AUDIO_KBPS`로 통합.
+- **회귀 방지**: `cap_that_cannot_fit_the_timeline_fails_fast`(300s·8MB → 2초 내 오류, 메시지 확인), `cap_video_budget_kbps` 경계(280s 가능/300s 불가/0초 불가), npm 계약에 `cap_video_budget_kbps` assert 추가.
+- **실행**: `vaapi-hd-harness/run.sh` → `vaapi-hd-run.log` (1 passed, 120.27s; `FULLMOON_STUDIO_VAAPI_HD=1`, 렌더 노드 chmod 666 후 종료 시 660 복원)
+
+| 케이스 | 요청(UI 프리셋 형태) | 해상도@fps | 인코더 | gpu | 패스 | 크기 | 소요 | 출력 |
+|---|---|---|---|---|---|---|---|---|
+| vaapi-hd25-gpu | 12.0s, 25MB cap, 10 Mbps (`discord-25mb`) | 1920×1080@30 | **h264_vaapi** | **true** | 1 | 15,458,170 B | 15,898 ms | `outputs/vaapi-hd25-gpu.mp4` |
+| vaapi-hd25-software | 같은 요청, VA-API 비활성 | 1920×1080@30 | libx264 | false | 2 | 15,134,669 B | 40,204 ms | `outputs/vaapi-hd25-software.mp4` |
+| vaapi-long30-gpu | 30.0s, 8MB cap, 4 Mbps (`discord-8mb`, 예산 1877kbps) | 1280×720@30 | h264_vaapi | true | 1 | **7,692,569 B (<8MB)** | 18,841 ms | `outputs/vaapi-long30-gpu.mp4` |
+| vaapi-hd25-long30-gpu | 30.0s, 25MB cap, 10 Mbps (예산 6138kbps) | 1920×1080@30 | h264_vaapi | true | 1 | **24,301,641 B (<25MB)** | 38,054 ms | `outputs/vaapi-hd25-long30-gpu.mp4` |
+
+- 1080p GPU(단일 패스 VBR) vs 소프트웨어 2-pass SSIM: **All 0.996800** (Y 0.997433 / U 0.995364 / V 0.995703) — `outputs/vaapi-hd-long-summary.json`
+- 1080p 12s GPU 15.9s vs 소프트웨어 2-pass 40.2s(약 2.5×); 1080p 30s·720p 30s도 첫 GPU 시도에서 상한 이내(감속 재시도 미발동)
+- 1.5s 프레임(`outputs/vaapi-hd25-{gpu,software}-1.5s.png`) 육안 대조: 색상바·타임코드·이동 요소 일치, GPU 출력이 약간 부드러움
+- 한계(정직): 입력은 5.0s 합성 `clip_a.mp4`를 3~6회 이어 붙인 12~30s 타임라인이며 실사 영상이 아니다. 1080p 30s는 상한의 97.2%(24.30/25MB)로 여유가 2.8%뿐이라 더 긴 타임라인·고비트레이트에서 VBR 변동이 커지면 감속 재시도나 소프트웨어 2-pass 폴백이 발동할 수 있다(실기 미관측). '장시간'은 30s까지이고 수 분~수십 분 영상의 수렴은 미검증이다. 80 kbps 바닥은 앱이 정의한 최소 비트레이트이며, 그 이하에서도 맞출 수 있는 초저화질 인코딩은 시도하지 않는다.
 
 ## Headless Chromium 시각 · 성능 검증
 
@@ -124,10 +143,10 @@ E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 �
 
 ## 알려진 한계 (정직)
 
-- **GPU 인코더**: Linux Intel VA-API H.264만 실측했다(uncapped: SSIM 0.996168·5,636ms vs CPU 2-pass 39,181ms / capped 2MB: SSIM 0.988005·18.9s vs 소프트웨어 2-pass 29.5s). NVENC/AMF/QSV/VideoToolbox와 VA-API HEVC/AV1는 미검증이며, 상한 GPU 경로는 단일 패스 VBR(재시도 1회)이고 초과 시에만 소프트웨어 2-pass로 폴백한다.
+- **GPU 인코더**: Linux Intel VA-API H.264만 실측했다(uncapped: SSIM 0.996168·5.6s vs CPU 2-pass 39.2s / capped 720p: SSIM 0.988005 / capped 1080p 25MB: SSIM 0.996800·15.9s vs 소프트웨어 2-pass 40.2s). NVENC/AMF/QSV/VideoToolbox와 VA-API HEVC/AV1는 미검증이며, 상한 GPU 경로는 단일 패스 VBR(재시도 1회)이고 초과 시에만 소프트웨어 2-pass로 폴백한다.
 - **브라우저 프리뷰 소재**: mock 코어는 파일시스템·OS 키링 대신 SVG/placeholder를 반환하므로 headless 프리뷰는 실제 비디오 디코딩이 아닌 placeholder 레이어로 측정됐다. 실제 대용량 미디어의 프리뷰 디코딩/스크럽 성능은 미검증이며, FFmpeg 렌더 경로만 실클립으로 검증했다.
 - **재생 fps**: 64트랙·256클립 스트레스에서 play 51.9fps(idle/scroll/zoom 60fps). 정적 레이어 memo 이후에도 48개 동시 레이어와 리프 텍스트/미터 갱신이 남아 p99 스파이크(1회 150ms)가 있다. 일반 규모 프로젝트에서는 더 여유로울 것으로 보지만 별도 실측은 하지 않았다.
-- **FFmpeg 실측 소재**: 4K60 0.75s, 2-pass 12s 등 짧은 합성 클립 기준이다. 긴 실사 영상의 소요 시간·용량 수렴은 미검증.
+- **FFmpeg 실측 소재**: 4K60 0.75s~최장 30s(5s 합성 클립 반복)까지 합성 클립 기준이다. 실사 영상·수 분 이상 타임라인의 소요 시간·용량 수렴은 미검증.
 - **플랫폼**: Linux만 실측했다. Windows/macOS 패키징·실행·OS 보안 저장소 연동은 미검증.
 - **프로젝트 저장/복구**: 브라우저 실측은 mock localStorage 기반이며, Rust 프로젝트/복구 저장소는 단위 테스트(`project_recovery_list_delete_roundtrip`)로만 검증했다.
 - **포트**: 타 레인이 5921을 점유 중이어서 이 레인은 dev 5931 / preview 5932를 사용했다. 측정 종료 후 프리뷰 서버는 정리했다.
@@ -135,7 +154,7 @@ E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 �
 ## 증거 경로 (`/mnt/ssd120/evidence/fullmoon-studio/`, 레포 밖)
 
 - 테스트/빌드: `npm-test.log`, `npm-build.log`, `cargo-test-full.log`, `cargo-studio-unit.log`, `cargo-test-no-run.log`
-- VA-API 실측: `vaapi-harness/run.sh`, `vaapi-run.log`, `vaapi-cargo.log`, `vaapi-fallback-cargo.log`, `vaapi-capped-harness/run.sh`, `vaapi-capped-run.log`, `capped-cargo-unit.log`, `outputs/vaapi-*`
+- VA-API 실측: `vaapi-harness/run.sh`, `vaapi-run.log`, `vaapi-cargo.log`, `vaapi-fallback-cargo.log`, `vaapi-capped-harness/run.sh`, `vaapi-capped-run.log`, `capped-cargo-unit.log`, `vaapi-hd-harness/run.sh`, `vaapi-hd-run.log`, `hd-cargo-unit.log`, `outputs/vaapi-*`
 - FFmpeg 실측: `cargo-render-multitrack.log`, `cargo-render-presets.log`, `outputs/`(mp4·ffprobe.json·filter.txt·png), `fixtures/`, `preset-render-root/`, `render-root/`
 - 시각/성능: `studio-evidence-summary.json`, `studio-evidence-prod.log`, `screenshots/*.png`(10장), `bench/studio-timeline-bench.json`, `bench/studio-contrast.json`
 - 실험/디버그: `experiments/` (증거 전용, 저장소에 포함하지 않음)

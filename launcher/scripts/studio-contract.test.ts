@@ -622,6 +622,8 @@ test("Rust render: filter_complex_script, GPU-first + low priority + 2-pass size
   // GPU-first also applies to size-capped exports (single-pass VBR + cap feedback).
   assert.doesNotMatch(studioRs, /if !capped/);
   assert.match(studioRs, /shrink_rate_for_cap/);
+  // Caps that cannot fit the timeline at the 80 kbps floor fail before encoding.
+  assert.match(studioRs, /cap_video_budget_kbps/);
   assert.match(studioRs, /gpu/);
   assert.match(studioRs, /two_pass|passes|pass_log/);
   assert.match(studioRs, /cap_mb/);
