@@ -10,13 +10,34 @@
 - 1순위: 사용의 간편성 (원클릭, 제로 세팅, OBS 등 기술 용어 비노출, 자동 복구)
 - 2순위: 게임 성능 영향 극단적 최소화 (하드웨어 인코더 우선, RAM 리플레이 버퍼, 게임 중 백그라운드 인코딩 유예/저우선순위) + 깔끔하고 아름다운 UI/UX (풀문 디자인 시스템 일관성, 다크/라이트, 한/영 i18n, 인앱 프리뷰·트리밍·공유 플로우)
 
-## 마일스톤 체크리스트
-- [ ] M1. 제로 세팅 & Invisible 녹화 엔진 (portable OBS 자동 프로비저닝·격리·자동 복구·게임 실행/종료 연동·에러 UX)
-- [ ] M2. 게임 성능 영향 극단적 최소화 (GPU 인코더 자동 탐색 NVENC/AMF/QSV/VideoToolbox/VA-API→x264 폴백, RAM 리플레이 버퍼, 게임 활성 시 백그라운드 인코딩 유예/스레드 제한·우선순위 하향)
-- [ ] M3. 마인크래프트 이벤트 감지 & 자동/수동 클립 제작 (i3/mod Fabric 이벤트 브리지: PvP 킬/클러치, 보스 처치, 카지노/희귀 드랍, 도전과제, 사망/하이라이트 + 쿨다운/중복 방지 + 클럭 스큐 안전 타임라인 마커 + 포스트롤 저장 + 인게임 토스트/단축키)
-- [ ] M4. 고효율 압축 & 인앱 트리밍/편집 (구간 트리밍, 타임라인 이벤트 마커, 썸네일 생성, H.264/HEVC/AV1 스마트 프리셋, 디스코드 8/10/25MB & 클립 SNS 용량 자동 맞춤 2-pass/적응 비트레이트, `+faststart`, 업로드 확정 전 마스터 보존)
-- [x] M5. 디스코드 & 클립 SNS 연동 (원클릭 계정/토큰 연결, 재시도 가능한 업로드 큐·진행률 UI, `game: "minecraft"` 메타/이벤트 전송, 디스코드 공유/링크 복사, 연동 계약 `/mnt/ssd120/lane-fullmoon-clips-sns`와 정합)
-- [ ] M6. 대형 상장사급 UI/UX 마감 & 실측 검증 (cargo test, npm test, npm run build, headless Chromium 전 화면 시각 검증 스크린샷, FFmpeg 실제 인코딩/용량/화질 실측, mock+실제 파이프라인 E2E 테스트)
+## 마일스톤 체크리스트 (체크는 실측 통과 항목만, 미검증은 명시)
+- [x] M1. 제로 세팅 & Invisible 녹화 엔진
+  - [x] portable OBS 프로비저닝·격리·자동 복구·게임 실행/종료 연동·에러 UX — Linux Xvfb 실측, cargo 90 통과/2 제외, Windows x64 ZIP SHA-256 고정 (`f705ab1`)
+  - [x] 첫 프레임 검증 — M1 Xvfb 경로는 검은 화면이었고 M2 보완(`f320e82`)에서 실제 Minecraft X11 창 프레임 캡처로 통과
+  - [x] Windows/macOS: 기존 설치 사용 경로 컴파일 통과 (`cargo test`, `tsc`)
+  - [ ] Windows 트레이·설치본/NSIS 및 macOS 런타임 실측 (미검증)
+- [x] M2. 게임 성능 영향 극단적 최소화
+  - [x] GPU 인코더 자동 탐색 NVENC/AMF/QSV/VideoToolbox/VA-API → x264 폴백 — 5개 프로브 실제 실행, 전부 불가 → `obs_x264` 기록
+  - [x] RAM 리플레이 버퍼 — 실제 Minecraft 26.1.2 X11 창 PID 지정 → RAM → 무재인코딩 MP4 7.000초/1,386,113 B + 썸네일 육안 확인 (`m2-x11.log`, `f320e82`)
+  - [x] 게임 활성 시 백그라운드 인코딩 유예·스레드 제한 — `obs_x264`, 2 threads/720p30 로그 확인, 지연 처리 UI 문구 (`143de68`)
+  - [ ] 실 GPU 인코더 가속 실측, 게임 FPS 영향 수치 (미측정 — 호스트에 하드웨어 인코더 없음)
+  - [ ] Wayland 지원, Linux CPU 경로 오디오 (무음 — 미지원)
+- [x] M3. 마인크래프트 이벤트 감지 & 자동/수동 클립 제작
+  - [x] Fabric i3/mod 이벤트 브리지(킬·클러치·보스·카지노·희귀 드롭·도전과제·사망·하이라이트), 쿨다운/중복 방지, 클럭 스큐 안전 타임라인 마커, 포스트롤 저장, 인게임 토스트/단축키 — Gradle 29 suite 247 테스트, cargo 92 통과/2 제외 (`2d45759`, `m3-gradle.log`, `m3-cargo.log`)
+  - [ ] 실제 PvP·서버 notice 매핑과 인게임 토스트 왕복 (테스트·합성 스트림 기준 — 미검증)
+- [x] M4. 고효율 압축 & 인앱 트리밍/편집
+  - [x] 구간 트리밍, 타임라인 이벤트 마커, 썸네일, 8/10/25/300 MB 자동 맞춤 2-pass, `+faststart`, 업로드 확정 전 마스터 보존 — `m4-real` 30초/5,838,913 B, `m4-trim` 4개 상한 byte equality, `m4-full` 8/10 MB 2-pass 각 1,205,546 / 1,205,538 B, `m4-ssim` SSIM All 0.997432 (`019faa5`)
+  - [x] H.264/HEVC/AV1 스마트 프리셋 인자 생성 — cargo `codec_quality_and_audio_flags_are_emitted` 통과
+  - [ ] HEVC/AV1 실제 인코딩 용량·화질 실측 (명령 인자 생성만 검증), 격전 장면 소재 (Minecraft 시작 화면만 측정)
+- [x] M5. 디스코드 & 클립 SNS 연동
+  - [x] 원클릭 토큰 연결, 재시도 가능한 업로드 큐·진행률 UI, `game: "minecraft"` 메타/이벤트, 디스코드 공유/링크 복사, SNS v2 계약 정합 — cargo 96 통과/4 제외, npm 47/47, `m5-post.log` 401→413→503→201 10.74초, `m5-contract.log` `validateMeta`/`sniffVideo`/`sniffImage` (`be1062e`)
+  - [x] 413 시 상한 축소 재시도, 재시작 시 자동 재게시 금지, 매 시도 재인코딩 + 마스터 매회 byte equality (`m5-post.log`)
+  - [ ] OS 보안 저장소, 실서비스 인증·게시, Discord 실전송 (로컬 v2 검증 서버·복사 후 사용자 선택 — 테스트 대상 아님)
+- [x] M6. 대형 상장사급 UI/UX 마감 & 실측 검증 — 아래 "M6 최종 검증" 참조
+  - [x] `cargo test` / `npm test` / `npm run build` / i3 mod Gradle 전수 통과 (`m6-final-*.log`, 2026-12-26 16:04 KST)
+  - [x] headless Chromium 68장(17상태 × ko/en × dark/light, 1280×820) 자동 검사 68/68 통과 + 육안 최종 확인 (`m6.log`, `m6/`)
+  - [x] FFmpeg 실제 인코딩·용량·화질 실측(`m4-*`), mock + 실제 코어 파이프라인 E2E 업로드 16회 (`m6.log`)
+  - [ ] Windows/macOS UI 렌더링·패키징, 실 GPU 인코더, 실서비스/Discord 인증 (호스트·범위 밖)
 
 ## 검증 기록 (증거는 위 외부 디렉터리)
 - M1 f705ab1 · Windows x64 ZIP SHA-256 고정, 게임 연동, 격리 프로필·재시작, 한국어/영어 UX. m1-cargo 90 통과/2 명시적 제외, npm 45/45, Vite 2.63초. Debian 30.2.3 Xvfb 창 테스트: 실제 저장 7.402667초 / 4,573,321 B, **검은 화면**으로 프레임 검증 실패. Windows 트레이/설치·macOS 미검증. Linux와 macOS는 기존 설치 사용.
@@ -25,4 +46,26 @@
 - M3 2d45759 · Gradle test jar 247건/24초, 번들 교체. cargo 92 통과/2 제외(중복·쿨다운·마커 포함), npm 45/45, Vite 4.24초. 사망/회복·번역 이벤트와 승인된 서버 notice ID 기반. 실제 PvP·서버 notice 매핑과 토스트 왕복은 미검증.
 - M4 019faa5 · cargo 93 통과/3 제외, npm 45/45, Vite 4.22초. m4-real: Minecraft 30초/5,838,913 B. m4-trim: 실제 6초 H.264 4개 상한 모두 통과, 원본 byte equality 확인. m4-full: 29초 8/10 MB 2-pass 결과 각각 1,205,546 / 1,205,538 B. 게임 시작 화면 소재이며 격전 장면 아님.
 - M4 화질 추가: m4-ssim.log · 29초 25 MB 상한(509,764 B)과 같은 구간 원본 비교 SSIM All 0.997432. 시작 화면 한정.
-- M5 `feat(clips): queue ...` · m5-cargo 96 통과/4 제외, npm 47/47, Vite 1.39초. m5-post.log + m5-contract.log: 실제 Minecraft 원본 복사본과 테스트 마커, 1~4초 선택 → 매 시도 재인코딩 → 로컬 HTTP → SNS v2 clipsCore.ts validateMeta/sniffVideo/sniffImage. 401→413→503→201 총 10.74초, 각 MP4 100,676 B + JPEG 23,126 B, offsetS 2→1, 원본 매회 byte equality. UI 큐는 명시적 재시도(413 시 상한 축소), 재시작 시 자동 재게시 금지. OS 보안 저장소·실서비스 인증/게시 및 Discord 실전송은 테스트 대상 아님. Discord 버튼은 복사 후 채팅을 열며 전송은 사용자 선택.
+- M5 `be1062e` · m5-cargo 96 통과/4 제외, npm 47/47, Vite 1.39초. m5-post.log + m5-contract.log: 실제 Minecraft 원본 복사본과 테스트 마커, 1~4초 선택 → 매 시도 재인코딩 → 로컬 HTTP → SNS v2 clipsCore.ts validateMeta/sniffVideo/sniffImage. 401→413→503→201 총 10.74초, 각 MP4 100,676 B + JPEG 23,126 B, offsetS 2→1, 원본 매회 byte equality. UI 큐는 명시적 재시도(413 시 상한 축소), 재시작 시 자동 재게시 금지. OS 보안 저장소·실서비스 인증/게시 및 Discord 실전송은 테스트 대상 아님. Discord 버튼은 복사 후 채팅을 열며 전송은 사용자 선택.
+
+## M6 최종 검증 (2026-12-26 16:04 KST, commit 808070d 기준)
+- 코드 마감 `808070d` · `fix(clips): finish M6 polish with accessible contrast, dock layering and friendly copy`
+  - 라이트/다크 대비 하한: `--text-3`, 상태 배지(`--success`/`--warning`/`--danger`/`--info`), `--accent-fill-hover`, `--danger-fill(-hover)`, dock warn/busy/running 잉크 — WCAG AA 4.5:1 이상으로 조정
+  - 레이아웃: 콘텐츠 화면은 dock을 flex 흐름에 두어 마지막 카드·큐·다이얼로그를 가리지 않고, Play 화면만 floating 유지. 모달이 열리면 dock 숨김. `.modal`은 뷰포트 안에 제한하고 `.modal-body`만 내부 스크롤
+  - 카피: 원시 코어 에러(`errText`) 노출 제거 → `clips.loadError/settingsError/openError/revealError/deleteError` 현지화 문구. 코덱 라벨·자동 저장 라벨을 사전으로 이동, 영어 사전에 남아 있던 한글(`클라이언트 연결`) 제거
+  - 회귀 테스트 9개 추가: npm test 47 → 56 (대비 5, 레이어링 3, 카피 1)
+- 전수 테스트 (모두 exit 0, 로그는 `/mnt/ssd120/evidence/fullmoon-clips/`)
+  - `cargo test` (`CARGO_TARGET_DIR=/mnt/ssd120/build/cargo-target`) — **96 passed, 0 failed, 4 ignored** (`m6-final-cargo.log`)
+  - `npm test` — **56 tests, 56 pass, 0 fail** (`m6-final-npm-test.log`)
+  - `npm run build` (`tsc --noEmit && vite build`) — 81 modules, **1.87초**, 경고 없음 (`m6-final-build.log`)
+  - i3/mod `./gradlew cleanTest test jacocoTestReport` — **29 suites, 247 tests, 0 failures, 0 errors, 0 skipped**, BUILD SUCCESSFUL 17초 (`m6-final-gradle.log`)
+- UI/UX 실측 (`m6.mjs`, `m6.log`, `m6/`)
+  - 17상태(01-empty, 02-preparing, 03-active, 04-settings, 05-gallery, 06-small, 07-player, 08-trim, 09-connect, 10-public, 11-queue, 12-progress, 13-401, 14-413, 14-503, 15-done, 16-discord) × ko/en × dark/light = **68장** 1280×820 PNG (`m6/`), 재촬영 15:25~15:29 KST
+  - 자동 검사 68/68, `STATS {"screenshots":68,"checks":68,...}` `ISSUES []`: 텍스트 오프스크린/클리핑, 컨테이너 수평 오버플로, dock↔모달/콘텐츠 겹침, 금지 백엔드 용어, 영어 화면 한글 누출, 모든 가시 텍스트 WCAG AA 대비 — 발견 0건
+  - 육안 최종 확인 3장(잔여 핵심 화면): `ko-dark-08-trim`(편집 모달 — dock 숨김, 구간/코덱/용량 UI 정상), `en-dark-14-413`(영어 413 큐 — 친절 문구 + Retry smaller), `ko-light-05-gallery`(라이트 갤러리 — 대비/카드/액션 정상). 결함 없음
+- E2E 업로드 (`m6.log`)
+  - ko/en × dark/light 각각 401 → 413 → 503 → 201: 총 **16회**, 매 시도 실제 `real_multipart` ignored cargo 테스트를 로컬 HTTP v2 검증 서버로 실행. 결과 MP4 100,676 B + JPEG 23,126 B, offsetS 1, 413 수신 시 상한 300 → 25 MB 재요청
+  - M5에서 확인한 실제 Minecraft 원본 + 테스트 마커 소재, 각 MP4/JPEG·offset·원본 byte equality는 `m5-post.log`/`m5-contract.log`에 보존
+- 커밋: M1 `f705ab1`, M2 `143de68`·보완 `f320e82`, M3 `2d45759`, M4 `019faa5`, M5 `be1062e`, M6 코드 `808070d` + 이 STATUS.md 문서 커밋 (base cc4548b 이후 총 13 커밋)
+- git 밖 증거: `/mnt/ssd120/evidence/fullmoon-clips/m6/`(PNG 68장), `m6.log`, `m6.mjs`, `m6-initial.log`, `m6-final-cargo.log`, `m6-final-npm-test.log`, `m6-final-build.log`, `m6-final-gradle.log`, `m4-real.log`, `m4-trim.log`, `m4-full.log`, `m4-ssim.log`, `m5-post.log`, `m5-contract.log`, `m2-x11.log`
+- 미검증(정직): Windows/macOS UI 렌더링·패키징, 실 GPU 인코더(NVENC/AMF/QSV/VideoToolbox/VA-API) 가속, 게임 중 FPS 영향 수치, 실제 PvP/서버 notice·토스트 왕복, 실서비스 SNS 인증·게시·Discord 전송, Wayland, Linux CPU 경로 오디오, HEVC/AV1 실인코딩 용량·화질, 격전 장면 소재
