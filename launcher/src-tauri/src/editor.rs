@@ -13,7 +13,7 @@ use std::{
 };
 use tauri::Manager;
 
-#[derive(Clone, Copy, Deserialize, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub enum Codec {
     H264,
@@ -222,6 +222,33 @@ pub async fn clips_export(edit: Edit) -> Result<Clip> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn args_for(codec: Codec, rate: u32, pass: u8) -> Vec<String> {
+        Edit {
+            id: "clip".into(),
+            start: 1.,
+            end: 30.,
+            cap: 25,
+            codec,
+        }
+        .args(
+            Path::new("/tmp/in.mp4"),
+            Path::new("/tmp/out.mp4"),
+            rate,
+            pass,
+            Path::new("/tmp/stats"),
+        )
+        .into_iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect()
+    }
+
+    fn value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+        args.iter()
+            .position(|a| a == flag)
+            .map(|i| args[i + 1].as_str())
+    }
+
     #[test]
     fn validates() {
         let mut edit = Edit {
@@ -236,6 +263,97 @@ mod tests {
         edit.start = f64::NAN;
         assert!(edit.validate(5.).is_err());
     }
+
+    #[test]
+    fn webview_codec_names_deserialize() {
+        for (wire, codec) in [
+            ("\"h264\"", Codec::H264),
+            ("\"hevc\"", Codec::Hevc),
+            ("\"av1\"", Codec::Av1),
+        ] {
+            assert_eq!(serde_json::from_str::<Codec>(wire).unwrap(), codec);
+        }
+    }
+
+    #[test]
+    fn hevc_export_uses_hvc1_tagged_libx265_with_bounded_vbv() {
+        let args = args_for(Codec::Hevc, 2000, 0);
+        assert_eq!(value(&args, "-c:v"), Some("libx265"));
+        assert_eq!(value(&args, "-preset"), Some("fast"));
+        assert_eq!(value(&args, "-tag:v"), Some("hvc1"));
+        assert_eq!(value(&args, "-x265-params"), Some("pools=2:frame-threads=1"));
+        assert_eq!(value(&args, "-crf"), Some("24"));
+        assert_eq!(value(&args, "-maxrate"), Some("2000k"));
+        assert_eq!(value(&args, "-bufsize"), Some("2000k"));
+        assert_eq!(value(&args, "-c:a"), Some("aac"));
+        assert_eq!(value(&args, "-movflags"), Some("+faststart"));
+        assert_eq!(value(&args, "-b:v"), None, "HEVC CQ does not need an ABR target");
+        assert_eq!(args.last().map(String::as_str), Some("/tmp/out.mp4"));
+    }
+
+    #[test]
+    fn av1_export_uses_bounded_libaom_quality() {
+        let args = args_for(Codec::Av1, 2000, 0);
+        assert_eq!(value(&args, "-c:v"), Some("libaom-av1"));
+        assert_eq!(value(&args, "-cpu-used"), Some("7"));
+        assert_eq!(value(&args, "-row-mt"), Some("1"));
+        assert_eq!(value(&args, "-crf"), Some("31"));
+        assert_eq!(value(&args, "-b:v"), Some("2000k"));
+        assert_eq!(value(&args, "-maxrate"), Some("2000k"));
+        assert_eq!(value(&args, "-bufsize"), Some("2000k"));
+        assert_eq!(value(&args, "-c:a"), Some("aac"));
+        assert_eq!(value(&args, "-movflags"), Some("+faststart"));
+        assert_eq!(value(&args, "-tag:v"), None, "MP4 tags AV1 as av01 by itself");
+        assert_eq!(args.last().map(String::as_str), Some("/tmp/out.mp4"));
+    }
+
+    #[test]
+    fn first_pass_drops_audio_and_later_passes_keep_it() {
+        let first = args_for(Codec::H264, 2000, 1);
+        assert_eq!(value(&first, "-pass"), Some("1"));
+        assert!(first.iter().any(|a| a == "-an"));
+        assert_eq!(value(&first, "-c:a"), None);
+
+        let second = args_for(Codec::H264, 2000, 2);
+        assert_eq!(value(&second, "-pass"), Some("2"));
+        assert_eq!(value(&second, "-c:a"), Some("aac"));
+        assert!(!second.iter().any(|a| a == "-an"));
+
+        let single = args_for(Codec::Av1, 2000, 0);
+        assert_eq!(value(&single, "-pass"), None);
+        assert_eq!(value(&single, "-c:a"), Some("aac"));
+    }
+
+    #[test]
+    fn export_height_follows_the_bitrate_budget() {
+        for (rate, height) in [
+            (799, "min(ih,360)"),
+            (800, "min(ih,540)"),
+            (1599, "min(ih,540)"),
+            (1600, "min(ih,720)"),
+            (3499, "min(ih,720)"),
+            (3500, "min(ih,1080)"),
+            (10000, "min(ih,1080)"),
+        ] {
+            let args = args_for(Codec::H264, rate, 0);
+            let scale = value(&args, "-vf").unwrap();
+            assert!(scale.contains(height), "rate {rate} should pick {height}, got {scale}");
+        }
+    }
+
+    #[test]
+    fn exports_stay_within_two_threads() {
+        for codec in [Codec::H264, Codec::Hevc, Codec::Av1] {
+            let args = args_for(codec, 3000, 0);
+            assert_eq!(
+                args.iter().filter(|a| *a == "-threads").count(),
+                2,
+                "one input and one encoder thread cap for {codec:?}"
+            );
+            assert_eq!(value(&args, "-filter_threads"), Some("1"));
+        }
+    }
+
     #[tokio::test]
     #[ignore = "needs real recording in isolated FULLMOON_DATA_ROOT"]
     async fn real_trim() {
@@ -258,5 +376,60 @@ mod tests {
             println!("cap {cap}: {out:?}");
         }
         assert_eq!(original, tokio::fs::read(path).await.unwrap());
+    }
+
+    #[tokio::test]
+    #[ignore = "needs real recording in isolated FULLMOON_DATA_ROOT"]
+    async fn real_codecs() {
+        let id = std::env::var("CLIP_ID").unwrap();
+        let (_, path) = master(&id).await.unwrap();
+        let original = tokio::fs::read(&path).await.unwrap();
+        let length = crate::clips::find_clip(&id)
+            .await
+            .unwrap()
+            .duration_sec
+            .unwrap();
+        let caps: Vec<u32> = std::env::var("CODEC_CAPS")
+            .unwrap_or_else(|_| "8,25,300".into())
+            .split(',')
+            .map(|s| s.trim().parse().unwrap())
+            .collect();
+        for codec in [Codec::Hevc, Codec::Av1] {
+            for &cap in &caps {
+                let started = std::time::Instant::now();
+                let out = clips_export(Edit {
+                    id: id.clone(),
+                    start: 0.5,
+                    end: length - 0.5,
+                    cap,
+                    codec,
+                })
+                .await
+                .unwrap();
+                assert!(
+                    out.size_bytes <= u64::from(cap) * 1_000_000,
+                    "{codec:?} {cap} MB overflowed: {} bytes",
+                    out.size_bytes
+                );
+                assert!(
+                    (out.duration_sec.unwrap() - (length - 1.0)).abs() < 0.1,
+                    "{codec:?} {cap} MB kept the wrong range: {:?}",
+                    out.duration_sec
+                );
+                assert!(out.thumbnail_path.is_some(), "{codec:?} {cap} MB has no cover");
+                println!(
+                    "codec={codec:?} cap={cap} bytes={} duration={:?} elapsed_ms={} path={}",
+                    out.size_bytes,
+                    out.duration_sec,
+                    started.elapsed().as_millis(),
+                    out.path
+                );
+            }
+        }
+        assert_eq!(
+            original,
+            tokio::fs::read(path).await.unwrap(),
+            "the master must stay untouched"
+        );
     }
 }
