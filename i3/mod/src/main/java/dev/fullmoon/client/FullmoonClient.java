@@ -60,6 +60,7 @@ public final class FullmoonClient implements ClientModInitializer {
         KeyMappingHelper.registerKeyMapping(MAP);
         FullmoonChannel.register();
         ClipEvents.register();
+        FpsProbe.register();
         dev.fullmoon.client.hud.HudOverlay.init();
 
         ClientTickEvents.END_CLIENT_TICK.register(client -> {

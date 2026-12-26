@@ -226,4 +226,91 @@ mod tests {
         println!("{clip:?}");
         assert!(clip.duration_sec.unwrap() > 4.0 && clip.thumbnail_path.is_some());
     }
+
+    fn epoch_ms() -> u128 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis()
+    }
+
+    fn host_load() -> String {
+        let load = std::fs::read_to_string("/proc/loadavg")
+            .ok()
+            .and_then(|s| s.split_whitespace().next().map(str::to_owned))
+            .unwrap_or_else(|| "?".into());
+        let pressure = std::fs::read_to_string("/proc/pressure/cpu")
+            .ok()
+            .and_then(|s| {
+                s.lines()
+                    .next()
+                    .and_then(|l| l.split("avg10=").nth(1))
+                    .and_then(|r| r.split_whitespace().next().map(str::to_owned))
+            })
+            .unwrap_or_else(|| "?".into());
+        format!("load1={load} cpu_some10={pressure}")
+    }
+
+    async fn stamp(dir: &std::path::Path, phase: &str, state: u8) {
+        use tokio::io::AsyncWriteExt;
+        let line = format!("{phase} {} {} {}\n", epoch_ms(), state, host_load());
+        if let Ok(mut file) = tokio::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join("phases.txt"))
+            .await
+        {
+            let _ = file.write_all(line.as_bytes()).await;
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a live Minecraft client in a world and DISPLAY"]
+    async fn real_fps_impact() {
+        let dir = std::path::PathBuf::from(std::env::var("FPS_RUN_DIR").expect("FPS_RUN_DIR"));
+        let seconds = std::env::var("FPS_PHASE_SECS")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(20);
+        let mut pid = 0_u32;
+        for _ in 0..2400 {
+            if tokio::fs::metadata(dir.join("game.ready")).await.is_ok() {
+                if let Ok(text) = tokio::fs::read_to_string(dir.join("game.pid")).await {
+                    if let Ok(parsed) = text.trim().parse() {
+                        pid = parsed;
+                        break;
+                    }
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+        assert_ne!(pid, 0, "the harness never signalled game.ready/game.pid");
+
+        assert_eq!(super::state(), 0);
+        stamp(&dir, "baseline", 0).await;
+        tokio::time::sleep(std::time::Duration::from_secs(seconds)).await;
+
+        stamp(&dir, "capture_request", super::state()).await;
+        super::started(pid);
+        let mut state = super::state();
+        for _ in 0..480 {
+            state = super::state();
+            if state == 2 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+        assert_eq!(state, 2, "Linux capture never reached the recording state");
+        stamp(&dir, "capture", state).await;
+        tokio::time::sleep(std::time::Duration::from_secs(seconds)).await;
+
+        stamp(&dir, "capture_stop", state).await;
+        let stopped = std::time::Instant::now();
+        super::finished().await;
+        assert_eq!(super::state(), 0, "capture did not stop cleanly");
+        eprintln!("[fps] capture stopped in {:?}", stopped.elapsed());
+        stamp(&dir, "recovery", 0).await;
+        tokio::time::sleep(std::time::Duration::from_secs(seconds)).await;
+        stamp(&dir, "done", 0).await;
+    }
 }
