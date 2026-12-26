@@ -219,9 +219,10 @@ mod tests {
         recorder::finished().await;
         listener.abort();
         assert!(got.starts_with("saved "), "launcher did not confirm a save: {got}");
+        let expected = std::env::var("BRIDGE_EXPECT_KIND").unwrap_or_else(|_| "boss".into());
         assert!(
-            got.contains("boss"),
-            "the approved server notice should land as a boss marker: {got}"
+            got.contains(&format!("kind: \"{expected}\"")),
+            "the event should land as a {expected} marker: {got}"
         );
     }
 }

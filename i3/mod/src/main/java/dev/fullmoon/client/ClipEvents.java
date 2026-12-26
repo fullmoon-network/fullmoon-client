@@ -43,31 +43,15 @@ public final class ClipEvents {
         ClientReceiveMessageEvents.GAME.register((message, overlay) -> {
             var player = Minecraft.getInstance().player;
             if (player == null || !(message.getContents() instanceof TranslatableContents tr)) return;
-            Object[] args = tr.getArgs();
-            String me = player.getName().getString();
-            if (tr.getKey().startsWith("chat.type.advancement.") && matches(args, 0, me)) {
-                OUT.offer("advancement");
-            } else if (tr.getKey().startsWith("death.attack.") && matches(args, 1, me)) {
-                OUT.offer(player.getHealth() <= 4 ? "clutch" : "kill");
-            }
+            String kind = ClipEventRules.fromMessage(
+                tr.getKey(), tr.getArgs(), player.getName().getString(), player.getHealth());
+            if (kind != null) OUT.offer(kind);
         });
-    }
-
-    private static boolean matches(Object[] args, int slot, String name) {
-        if (args.length <= slot) return false;
-        return name.equals(args[slot] instanceof Component c ? c.getString() : args[slot]);
     }
 
     /** Only accepted server notices; never inspect players' free-form chat. */
     public static void notice(String id) {
-        String kind = switch (id.split("[.:/]", 2)[0]) {
-            case "boss", "boss_kill" -> "boss";
-            case "casino_win", "jackpot" -> "casino";
-            case "rare_drop" -> "rare_drop";
-            case "pvp_kill" -> "kill";
-            case "highlight" -> "highlight";
-            default -> null;
-        };
+        String kind = ClipEventRules.fromNotice(id);
         if (kind != null) OUT.offer(kind);
     }
 
