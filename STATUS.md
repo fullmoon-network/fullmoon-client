@@ -22,7 +22,8 @@
   - [x] 게임 활성 시 백그라운드 인코딩 유예·스레드 제한 — `obs_x264`, 2 threads/720p30 로그 확인, 지연 처리 UI 문구 (`143de68`)
   - [ ] 실 GPU 인코더 가속 실측 (호스트에 하드웨어 인코더 없음 — 미검증)
   - [x] 게임 FPS 영향 수치 — 실제 Fabric 26.1.2 클라이언트(640×360, 로컬 Paper 평지) + 프로덕션 `xreplay`/`obs_x264` 경로 A/B/A 실측: 기준 64.32 fps → 캡처 64.16 fps(중앙값 67, 직접 −0.25%) → 회복 68.08 fps, 부하 드리프트 보정 앞뒤 기준 평균 66.20 fps 대비 **−3.08%**, 전 구간 `throttle=NONE` (`5575731`, `fps-summary.json`, `fps-method.txt`)
-  - [ ] Wayland 지원, Linux CPU 경로 오디오 (무음 — 미지원)
+  - [x] Linux CPU 경로(xreplay) 오디오 — `pactl get-default-sink` 모니터 소스 → ALSA `default` 순 0.25초 ffmpeg 프로브 후 1초 TS 세그먼트에 AAC 48 kHz 스테레오 128k 동시 기록, 장치가 없으면 무음(비디오 전용) 자동 폴백. 실제 Fabric 26.1.2 클라이언트 + 로컬 Paper 사본을 격리 ALSA loopback(`snd-aloop`)으로 연결해 15.000초 1280×720 H.264 + AAC 48 kHz 스테레오 15.041초 클립 실측(max −28.3 dB, mean −45.6 dB, −60 dB 무음 구간 없음) (`58f4275`, `audio-summary.txt`, `audio-clip.mp4`)
+  - [ ] Wayland 지원 (미지원 — 미검증)
 - [x] M3. 마인크래프트 이벤트 감지 & 자동/수동 클립 제작
   - [x] Fabric i3/mod 이벤트 브리지(킬·클러치·보스·카지노·희귀 드롭·도전과제·사망·하이라이트), 쿨다운/중복 방지, 클럭 스큐 안전 타임라인 마커, 포스트롤 저장, 인게임 토스트/단축키 — Gradle 29 suite 247 테스트, cargo 92 통과/2 제외 (`2d45759`, `m3-gradle.log`, `m3-cargo.log`)
   - [x] 서버 notice → 클립 저장 → 인게임 토스트 왕복 — 로컬 실제 Paper 26.1.2 `fullmoon:v1` fixture(`boss_kill:fullmoon-clips-e2e`) → 실제 Fabric 26.1.2 dev client → Launcher `real_event_roundtrip`(ignored) → 실제 X11 캡처·자동 저장·`boss` 마커(offset 27.081s, end-3.002s)·`saved` 회신 → 클라이언트 `SystemToast` "클립을 저장했어요." 육안 확인 (`b0acff8`, `m3-roundtrip.log`, `m3-roundtrip-cargo.log`, `m3-roundtrip-toast.png`, `m3-roundtrip-clip.mp4`)
@@ -41,7 +42,7 @@
   - [x] `cargo test` / `npm test` / `npm run build` / i3 mod Gradle 전수 통과 (`m6-final-*.log`, 2026-12-26 16:04 KST)
   - [x] headless Chromium 68장(17상태 × ko/en × dark/light, 1280×820) 자동 검사 68/68 통과 + 육안 최종 확인 (`m6.log`, `m6/`)
   - [x] FFmpeg 실제 인코딩·용량·화질 실측(`m4-*`), mock + 실제 코어 파이프라인 E2E 업로드 16회 (`m6.log`)
-  - [ ] Windows/macOS UI 렌더링·패키징·보안 저장소, 실 GPU 인코더, 실서비스/Discord 인증 (호스트·범위 밖)
+  - [ ] Windows/macOS UI 렌더링·패키징·보안 저장소, 실 GPU 인코더, 실서비스/Discord 인증, PulseAudio/PipeWire 모니터 소스 실측 (호스트·범위 밖)
 
 ## 검증 기록 (증거는 위 외부 디렉터리)
 - M1 f705ab1 · Windows x64 ZIP SHA-256 고정, 게임 연동, 격리 프로필·재시작, 한국어/영어 UX. m1-cargo 90 통과/2 명시적 제외, npm 45/45, Vite 2.63초. Debian 30.2.3 Xvfb 창 테스트: 실제 저장 7.402667초 / 4,573,321 B, **검은 화면**으로 프레임 검증 실패. Windows 트레이/설치·macOS 미검증. Linux와 macOS는 기존 설치 사용.
@@ -70,9 +71,9 @@
 - E2E 업로드 (`m6.log`)
   - ko/en × dark/light 각각 401 → 413 → 503 → 201: 총 **16회**, 매 시도 실제 `real_multipart` ignored cargo 테스트를 로컬 HTTP v2 검증 서버로 실행. 결과 MP4 100,676 B + JPEG 23,126 B, offsetS 1, 413 수신 시 상한 300 → 25 MB 재요청
   - M5에서 확인한 실제 Minecraft 원본 + 테스트 마커 소재, 각 MP4/JPEG·offset·원본 byte equality는 `m5-post.log`/`m5-contract.log`에 보존
-- 커밋: M1 `f705ab1`, M2 `143de68`·보완 `f320e82`, M3 `2d45759`, M4 `019faa5`, M5 `be1062e`, M6 코드 `808070d` + 문서 `e9cab2b`, HEVC/AV1 실측 `6fa1db8` + 문서 `76ed810`, 서버 notice→클립→토스트 왕복 실측 `b0acff8` + 문서 `c73f3cd`, FPS 영향 실측 `5575731` + 문서 `09fcb58`, OS 보안 저장소 `19da64b` + 이 STATUS.md 문서 커밋 (base cc4548b 이후 총 21 커밋)
-- git 밖 증거: `/mnt/ssd120/evidence/fullmoon-clips/m6/`(PNG 68장), `m6.log`, `m6.mjs`, `m6-initial.log`, `m6-final-cargo.log`, `m6-final-npm-test.log`, `m6-final-build.log`, `m6-final-gradle.log`, `m4-real.log`, `m4-trim.log`, `m4-full.log`, `m4-ssim.log`, `m5-post.log`, `m5-contract.log`, `m2-x11.log`, `codec-real.log`, `codec-measure.log`, `codec-cargo.log`, `codec-master.sha256`, `codec-data/`, `m3-roundtrip.log`, `m3-roundtrip-server.log`, `m3-roundtrip-client.log`, `m3-roundtrip-cargo.log`, `m3-roundtrip-cargo-full.log`, `m3-roundtrip-clip.mp4`, `m3-roundtrip-index.json`, `m3-roundtrip-thumb.jpg`, `m3-roundtrip-toast.png`, `m3-roundtrip-toast-crop.png`, `bridge-fixture/`, `fps-summary.json`, `fps-summary.txt`, `fps-method.txt`, `fps-phases.txt`, `fps-samples.log`, `fps-run.log`, `fps-cargo.log`, `fps-gradle.log`, `fps-harness/`, `keyring.log`, `keyring-cargo.log`, `keyring-proof.txt`, `keyring-harness/`
-- 미검증(정직): Windows/macOS UI 렌더링·패키징, 실 GPU 인코더(NVENC/AMF/QSV/VideoToolbox/VA-API) 가속, 실 GPU·Wayland 환경 게임 FPS 영향, 실제 PvP 킬·프로덕션 보스 플러그인 이벤트 매핑(로컬 Paper fixture notice→토스트 왕복은 실측 완료), Windows/macOS OS 보안 저장소, 실서비스 SNS 인증·게시·Discord 전송, Wayland, Linux CPU 경로 오디오, 격전 장면 소재
+- 커밋: M1 `f705ab1`, M2 `143de68`·보완 `f320e82`, M3 `2d45759`, M4 `019faa5`, M5 `be1062e`, M6 코드 `808070d` + 문서 `e9cab2b`, HEVC/AV1 실측 `6fa1db8` + 문서 `76ed810`, 서버 notice→클립→토스트 왕복 실측 `b0acff8` + 문서 `c73f3cd`, FPS 영향 실측 `5575731` + 문서 `09fcb58`, OS 보안 저장소 `19da64b` + 문서 `e8a6996`, Linux CPU 경로 오디오 `58f4275` + 이 STATUS.md 문서 커밋 (base cc4548b 이후 총 23 커밋)
+- git 밖 증거: `/mnt/ssd120/evidence/fullmoon-clips/m6/`(PNG 68장), `m6.log`, `m6.mjs`, `m6-initial.log`, `m6-final-cargo.log`, `m6-final-npm-test.log`, `m6-final-build.log`, `m6-final-gradle.log`, `m4-real.log`, `m4-trim.log`, `m4-full.log`, `m4-ssim.log`, `m5-post.log`, `m5-contract.log`, `m2-x11.log`, `codec-real.log`, `codec-measure.log`, `codec-cargo.log`, `codec-master.sha256`, `codec-data/`, `m3-roundtrip.log`, `m3-roundtrip-server.log`, `m3-roundtrip-client.log`, `m3-roundtrip-cargo.log`, `m3-roundtrip-cargo-full.log`, `m3-roundtrip-clip.mp4`, `m3-roundtrip-index.json`, `m3-roundtrip-thumb.jpg`, `m3-roundtrip-toast.png`, `m3-roundtrip-toast-crop.png`, `bridge-fixture/`, `fps-summary.json`, `fps-summary.txt`, `fps-method.txt`, `fps-phases.txt`, `fps-samples.log`, `fps-run.log`, `fps-cargo.log`, `fps-gradle.log`, `fps-harness/`, `keyring.log`, `keyring-cargo.log`, `keyring-proof.txt`, `keyring-harness/`, `audio-summary.txt`, `audio-clip.mp4`, `audio-run.log`, `audio-cargo.log`, `audio-cargo-ignored.log`, `audio-server-markers.log`, `audio-client-markers.log`, `audio-rcon.log`, `audio-harness/`
+- 미검증(정직): Windows/macOS UI 렌더링·패키징, 실 GPU 인코더(NVENC/AMF/QSV/VideoToolbox/VA-API) 가속, 실 GPU·Wayland 환경 게임 FPS 영향, 실제 PvP 킬·프로덕션 보스 플러그인 이벤트 매핑(로컬 Paper fixture notice→토스트 왕복은 실측 완료), Windows/macOS OS 보안 저장소, 실서비스 SNS 인증·게시·Discord 전송, Wayland, 데스크톱 PulseAudio/PipeWire 모니터 소스 실측(이번 오디오는 격리 ALSA loopback), 격전 장면 소재
 
 ## 후속 실측: HEVC/AV1 실제 인코딩 (2026-12-26 16:47~16:54 KST, commit 6fa1db8)
 - 대상: `/mnt/ssd120/evidence/fullmoon-clips/codec-data/` (actually Minecraft 30초 H.264 시작 화면 클립 `clip-bbe43…`, 0.5~29.5초 = 29초 구간, SHA-256는 `codec-master.sha256`·`sha256sum -c` OK)
@@ -113,3 +114,11 @@
 - 격리 검증: 실행 전후 실제 사용자 키링 디렉터리(`~/.local/share/keyrings`, 기존 파일 0개) 해시 `e3b0c442…b855` 동일 (`real_keyring_unchanged=yes`, `keyring-proof.txt`), 임시 `/dev/shm/fm-keyring-run.*` 정리 완료
 - 회귀 테스트: `cargo test` **102 passed / 0 failed / 8 ignored** (`keyring-cargo.log`, exit 0)
 - 한계(정직): Linux gnome-keyring에서만 실측했다. Windows Credential Manager·macOS Keychain 실측, 실서비스 인증/게시·Discord 실전송은 미검증이다.
+
+## 후속 실측: Linux CPU 경로(xreplay) 오디오 (2026-12-26 22:17~22:22 KST, commit 58f4275)
+- 대상: `launcher/src-tauri/src/xreplay.rs` — Linux CPU 폴백은 지금까지 비디오 전용(무음)이었다. `audio_input()`이 `pactl get-default-sink`의 `<sink>.monitor`(PulseAudio/PipeWire) → ALSA `default` 순으로 후보를 만들고, 같은 ffmpeg로 0.25초 프로브(5초 제한)에 성공한 입력만 사용한다. 실패하면 기존과 같이 비디오 전용으로 폴백한다
+- 캡처 명령: 오디오가 있으면 `-f <fmt> -i <dev> -map 0:v:0 -map 1:a:0 -c:a aac -b:a 128k -ar 48000 -ac 2`를 기존 x11grab/libx264 1초 MPEG-TS 세그먼트 명령에 추가 → 같은 RAM 링(30개)과 remux 경로로 MP4에 두 스트림이 함께 저장된다. 오디오 포함 캡처가 첫 세그먼트 전에 실패하면 비디오 전용으로 1회 재시도하고, 30초 무출력 감시로 멈춘 자식을 정리한다
+- 실측 경로: 실제 Fabric 26.1.2 dev client(640×360, 로컬 Paper 26.1.2 사본 127.0.0.1:25568) + 테스트 전용 `ALSA_CONFIG_PATH`(`default` playback → `plughw:Loopback,0`, capture → `plughw:Loopback,1`, `ALSOFT_DRIVERS=alsa`) + `snd-aloop` Loopback 카드. 클라이언트 로그 `OpenAL initialized on device ALSA Default`·`Sound engine started`. 호스트 부하로 Paper watchdog이 서버를 내렸던 첫 시도는 `max-tick-time=-1`로 재실행했다
+- 결과(`audio-summary.txt`, `audio-clip.mp4`, `audio-run.log`, `audio-cargo.log`): `[clips] capture audio: alsa:default`, 클립 15.000초 1280×720 H.264 + AAC 48 kHz 스테레오 15.041초(차이 41 ms), 2,889,289 B. `volumedetect` mean −45.6 dB / max −28.3 dB, astats peak −28.25 dB, 채널당 721,920 샘플, −60 dB·0.4초 이상 무음 구간 없음
+- 회귀 테스트: `cargo test` **104 passed / 0 failed / 9 ignored** (`audio-cargo.log`), `monitor_source_comes_from_the_default_sink`·`capture_args_add_audio_only_when_available` 추가, ignored `recorder::xreplay::tests::real_audio_capture` 1 passed(18.59초, `audio-cargo-ignored.log`)
+- 한계(정직): (1) 이번 실행에서는 하네스의 RCON 패킷 길이 버그로 `/playsound` 주입이 실패해(`audio-rcon.log`) 캡처된 소리는 실제 클라이언트가 스스로 재생한 인게임 오디오(배경음)다 — 버그는 실행 후 하네스에서 수정했다. (2) 호스트에 PulseAudio/PipeWire가 없어 `pactl` 모니터 소스 경로는 미실측이고, 실측은 격리 ALSA loopback의 `alsa:default` 경로다. 실제 데스크톱의 기본 캡처 장치가 마이크일 때의 소스 선택은 미검증이다. (3) Windows/macOS 오디오와 Wayland는 여전히 미검증이다.
