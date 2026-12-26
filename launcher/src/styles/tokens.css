@@ -41,6 +41,7 @@
   --sky-300: #8B97B6;
   --sky-400: #9AA3B8;   /* site --muted */
   --sky-500: #6B7490;   /* site --faint */
+  --sky-550: #5B6480;   /* 4.5:1 small text on --bg, --sunken */
   --sky-600: #4C5670;
   --sky-700: #333C55;
   --sky-800: #20283F;
@@ -64,6 +65,7 @@
   --teal-400:    #5EE6D0;
   --teal-600:    #1BA391;
   --teal-700:    #128273;
+  --teal-800:    #0D6E62;  /* small status text on --success-soft */
 
   --lavender-200: #C7D0FF;
   --lavender-300: #A9B6FF;
@@ -93,13 +95,13 @@
 
   --text:        var(--sky-900);
   --text-2:      var(--sky-600);
-  --text-3:      var(--sky-500);
+  --text-3:      var(--sky-550);
   --text-invert: var(--sky-25);
 
   --accent:            var(--moon-700);
   --accent-hover:      var(--moon-800);
   --accent-fill:       var(--moon-600);
-  --accent-fill-hover: var(--moon-700);
+  --accent-fill-hover: var(--moon-500); /* hover stays lighter than the fill: dark ink keeps 9:1 */
   --accent-soft:       rgb(166 124 40 / 0.10);
   --accent-line:       rgb(166 124 40 / 0.32);
   /* the hero backdrop only — thinner than -soft, since it lies over a whole
@@ -107,7 +109,7 @@
   --accent-wash:       rgb(245 208 110 / 0.16);
   --on-accent:         #231A04;   /* the site's button ink on gold */
 
-  --success:      var(--teal-700);
+  --success:      var(--teal-800);
   --success-soft: #E4F6F2;
   --success-line: #B5E4DB;
   --warning:      var(--amber-700);
@@ -116,9 +118,9 @@
   --danger:       var(--rose-600);
   --danger-soft:  #FDECEF;
   --danger-line:  #F7C4CD;
-  --danger-fill:  var(--rose-500);
-  --danger-fill-hover: var(--rose-600);
-  --info:         var(--lavender-600);
+  --danger-fill:  var(--rose-600);    /* white --fill-ink clears 5.3:1 */
+  --danger-fill-hover: #A93249;
+  --info:         #4656C4;  /* 5.3:1 on --info-soft */
   --info-soft:    #EAEDFD;
   --info-line:    #CDD4FB;
 
@@ -271,8 +273,8 @@
   --danger:       var(--rose-300);
   --danger-soft:  #26141C;
   --danger-line:  #4A2230;
-  --danger-fill:  var(--rose-500);
-  --danger-fill-hover: var(--rose-300);
+  --danger-fill:  var(--rose-600);
+  --danger-fill-hover: #A93249;
   --info:         var(--lavender-400);
   --info-soft:    #141A33;
   --info-line:    #2A3560;

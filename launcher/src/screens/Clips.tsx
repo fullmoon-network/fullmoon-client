@@ -10,7 +10,7 @@ import {
   IconButton,
   Toggle,
 } from "../components/ui";
-import { core, errText } from "../core/client";
+import { core } from "../core/client";
 import type { Clip, ClipSettings, ClipStatus } from "../core/bindings";
 import { useStore } from "../state/store";
 import { useT } from "../i18n";
@@ -172,10 +172,10 @@ export function ClipsScreen() {
       ]);
       setClips(list);
       setStatus(state);
-    } catch (e) {
-      toast("error", errText(e));
+    } catch {
+      toast("error", t("clips.loadError"));
     }
-  }, [toast]);
+  }, [t, toast]);
 
   useEffect(() => {
     let live = true;
@@ -188,15 +188,15 @@ export function ClipsScreen() {
           setSettings(cfg);
           setDraft(cfg);
         }
-      } catch (e) {
-        if (live) toast("error", errText(e));
+      } catch {
+        if (live) toast("error", t("clips.settingsError"));
       }
       if (live) setLoading(false);
     })();
     return () => {
       live = false;
     };
-  }, [refresh, toast]);
+  }, [refresh, t, toast]);
 
   useEffect(() => {
     const timer = window.setInterval(() => {
@@ -282,8 +282,8 @@ export function ClipsScreen() {
     try {
       if (reveal) await core.clips_reveal(id);
       else await core.clips_open(id);
-    } catch (e) {
-      toast("error", errText(e));
+    } catch {
+      toast("error", t(reveal ? "clips.revealError" : "clips.openError"));
     }
   };
 
@@ -294,8 +294,8 @@ export function ClipsScreen() {
       await core.clips_delete(id);
       setClips((prev) => prev.filter((c) => c.id !== id));
       toast("info", t("clips.deletedToast"));
-    } catch (e) {
-      toast("error", errText(e));
+    } catch {
+      toast("error", t("clips.deleteError"));
     } finally {
       setDeleting(false);
     }
@@ -412,11 +412,7 @@ export function ClipsScreen() {
               />
             </div>
             <div className="clip-setup-row">
-              <strong>
-                {lang === "ko"
-                  ? "하이라이트 자동 저장"
-                  : "Save highlights automatically"}
-              </strong>
+              <strong>{t("clips.automatic")}</strong>
               <Toggle
                 checked={draft.automatic}
                 onChange={(automatic) => patchDraft({ automatic })}

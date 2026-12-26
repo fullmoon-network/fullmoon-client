@@ -379,7 +379,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     root.style.setProperty("--accent", dark ? relight(hex, 0.6, 0.7) : relight(hex, 0.26));
     root.style.setProperty("--accent-hover", dark ? relight(hex, 0.71, 0.66) : relight(hex, 0.18));
     root.style.setProperty("--accent-fill", hex);
-    root.style.setProperty("--accent-fill-hover", relight(hex, dark ? 0.46 : 0.31));
+    root.style.setProperty("--accent-fill-hover", relight(hex, dark ? 0.46 : 0.78));
     root.style.setProperty("--accent-soft", alpha(hex, dark ? 0.16 : 0.1));
     root.style.setProperty("--accent-line", alpha(hex, dark ? 0.42 : 0.3));
     root.style.setProperty("--accent-wash", alpha(hex, dark ? 0.13 : 0.07));

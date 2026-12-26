@@ -132,6 +132,29 @@ test("the Korean clip copy is polite 해요체, never 합쇼체 or 반말", () =
     );
 });
 
+test("the English clip copy contains no Korean and no backend jargon", () => {
+  const leaves = Object.values(flatten(en.clips));
+  assert.ok(leaves.length >= 35);
+  for (const text of leaves) {
+    assert.doesNotMatch(text, /[\uac00-\ud7a3]/, `English copy leaked Korean: ${text}`);
+    assert.doesNotMatch(text, /\bOBS\b|WebSocket|ffmpeg|127\.0\.0\.1|:4455|ws:\/\/|\bport\b/i);
+  }
+  const editor = source("src/screens/ClipEditor.tsx");
+  assert.doesNotMatch(editor, />H\.264|>HEVC<|>AV1</, "codec labels come from the dictionaries");
+  assert.match(editor, /clips\.codecs\.h264/);
+  assert.match(editor, /clips\.codecs\.hevc/);
+  assert.match(editor, /clips\.codecs\.av1/);
+});
+
+test("clip failures never print raw core errors to the player", () => {
+  assert.doesNotMatch(screen, /errText\(/, "Clips.tsx must map failures to friendly copy");
+  for (const key of ["loadError", "settingsError", "openError", "revealError", "deleteError"]) {
+    assert.match(screen, new RegExp(`clips\\.${key}`), `Clips.tsx uses clips.${key}`);
+    assert.ok(ko.clips[key as keyof typeof ko.clips], `ko has clips.${key}`);
+  }
+  assert.match(source("src/screens/ClipEditor.tsx"), /BRAND\.name/, "the 300 MB target uses the brand name");
+});
+
 test("neither dictionary misses a leaf key", () => {
   const koKeys = Object.keys(flatten(ko)).sort();
   const enKeys = Object.keys(flatten(en)).sort();

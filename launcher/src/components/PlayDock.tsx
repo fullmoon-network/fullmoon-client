@@ -182,7 +182,7 @@ export function PlayDock() {
   }
 
   return (
-    <footer className={`dock ${visible ? "" : "hidden"}`}>
+    <footer className={`dock ${screen === "play" ? "dock-float" : "dock-flow"} ${visible ? "" : "hidden"}`}>
       <div className="dock-left">
         <DockMenu
           open={accOpen}

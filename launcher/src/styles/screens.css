@@ -1874,7 +1874,7 @@
 
 /* ── clips ───────────────────────────────────────────────────── */
 
-.clips-screen { max-width: var(--content-max); }
+.clips-screen { max-width: var(--content-max); padding-bottom: var(--space-lg); }
 
 .clip-head {
   display: flex;
@@ -2021,7 +2021,7 @@
 }
 
 /* Clip editor — two independent, keyboard-accessible seek controls. */
-.clip-editor { display: grid; gap: 10px; overflow-y: auto; max-height: calc(100vh - 150px); padding: 3px 6px; }
+.clip-editor { display: grid; gap: 10px; padding: 3px 6px; }
 .clip-editor video { width: 100%; height: min(38vh, 350px); border-radius: var(--radius-2); background: #050816; }
 .clip-edit-line, .clip-editor label { display: flex; align-items: center; gap: 12px; justify-content: space-between; font-size: var(--text-small); }
 .clip-edit-line { flex-wrap: wrap; }

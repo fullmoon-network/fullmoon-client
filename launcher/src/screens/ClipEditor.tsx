@@ -6,6 +6,7 @@ import { core, isRealCore } from "../core/client";
 import type { Clip } from "../core/bindings";
 import { exportCopy, preview, type Edit } from "../core/video";
 import { useStore } from "../state/store";
+import BRAND from "../brand";
 
 export function ClipEditor({
   clip,
@@ -178,7 +179,7 @@ export function ClipEditor({
           >
             {[8, 10, 25, 300].map((n) => (
               <option key={n} value={n}>
-                {n === 300 ? "Fullmoon" : "Discord"} · {n} MB
+                {n === 300 ? BRAND.name : "Discord"} · {n} MB
               </option>
             ))}
           </select>
@@ -188,9 +189,9 @@ export function ClipEditor({
             value={codec}
             onChange={(e) => setCodec(e.target.value as Edit["codec"])}
           >
-            <option value="h264">H.264 · {t("clips.compatible")}</option>
-            <option value="hevc">HEVC</option>
-            <option value="av1">AV1</option>
+            <option value="h264">{t("clips.codecs.h264")}</option>
+            <option value="hevc">{t("clips.codecs.hevc")}</option>
+            <option value="av1">{t("clips.codecs.av1")}</option>
           </select>
           <Button
             variant="soft"

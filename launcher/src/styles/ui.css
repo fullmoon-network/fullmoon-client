@@ -23,8 +23,7 @@
 .btn:disabled { opacity: 0.55; cursor: not-allowed; }
 
 .btn-primary { background: var(--accent-fill); color: var(--on-accent); }
-.btn-primary:hover { background: var(--accent-hover); }
-[data-theme="dark"] .btn-primary:hover { background: var(--accent-fill-hover); }
+.btn-primary:hover { background: var(--accent-fill-hover); }
 
 .btn-soft { background: var(--surface); border-color: var(--line-strong); color: var(--text); }
 .btn-soft:hover { border-color: var(--line-ink); }
@@ -210,10 +209,14 @@
   background: var(--scrim);
   display: grid;
   place-items: center;
+  padding: var(--space-md);
   animation: fade-in var(--dur-fast) var(--ease-standard);
 }
 .modal {
+  display: flex;
+  flex-direction: column;
   max-width: calc(100vw - 48px);
+  max-height: calc(100vh - 32px);
   background: var(--overlay);
   border: 1px solid var(--line);
   border-radius: var(--radius-3);
@@ -233,7 +236,7 @@
   letter-spacing: var(--ls-snug);
   line-height: var(--leading-title);
 }
-.modal-body { padding: 14px 20px 20px; }
+.modal-body { padding: 14px 20px 20px; min-height: 0; overflow-y: auto; }
 .modal-actions {
   display: flex;
   justify-content: flex-end;
