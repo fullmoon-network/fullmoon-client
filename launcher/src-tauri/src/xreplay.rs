@@ -6,11 +6,12 @@ use crate::{
     paths, performance,
 };
 use std::{
-    collections::VecDeque, os::unix::fs::DirBuilderExt, path::PathBuf, process::Stdio, sync::Arc,
-    time::Duration,
+    collections::VecDeque, os::unix::fs::DirBuilderExt, path::{Path, PathBuf}, process::Stdio,
+    sync::Arc, time::Duration,
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    process::Command,
     sync::Mutex,
 };
 use x11rb::{
@@ -75,6 +76,159 @@ pub async fn clear() {
     GOP.lock().await.clear();
 }
 
+/// Audio for the CPU path. Linux desktops expose game audio on the default
+/// sink's monitor source; ALSA's default capture device is the fallback. When
+/// neither can be opened the replay stays video-only instead of failing.
+struct AudioInput {
+    format: &'static str,
+    device: String,
+}
+
+/// `pactl get-default-sink` prints a sink such as
+/// `alsa_output.pci-0000_00_1f.3.analog-stereo`; PulseAudio and PipeWire both
+/// expose its monitor source as `<sink>.monitor`.
+fn monitor_source(sink: &str) -> Option<String> {
+    let sink = sink.trim();
+    if sink.is_empty() || sink.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    if sink.ends_with(".monitor") {
+        return Some(sink.to_owned());
+    }
+    Some(format!("{sink}.monitor"))
+}
+
+async fn audio_input(exe: &Path) -> Option<AudioInput> {
+    let mut candidates = Vec::new();
+    if let Ok(output) = Command::new("pactl").arg("get-default-sink").output().await {
+        if output.status.success() {
+            if let Some(device) = monitor_source(&String::from_utf8_lossy(&output.stdout)) {
+                candidates.push(AudioInput { format: "pulse", device });
+            }
+        }
+    }
+    candidates.push(AudioInput { format: "alsa", device: "default".into() });
+    for candidate in candidates {
+        if probe_audio(exe, &candidate).await {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Open the device briefly with the same ffmpeg build so a missing, busy or
+/// permission-denied device is detected before the video capture starts.
+async fn probe_audio(exe: &Path, input: &AudioInput) -> bool {
+    let Ok(mut child) = Command::new(exe)
+        .args([
+            "-hide_banner",
+            "-v",
+            "error",
+            "-f",
+            input.format,
+            "-i",
+            &input.device,
+            "-t",
+            "0.25",
+            "-f",
+            "null",
+            "-",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    match tokio::time::timeout(Duration::from_secs(5), child.wait()).await {
+        Ok(Ok(status)) => status.success(),
+        _ => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            false
+        }
+    }
+}
+
+fn capture_args(id: u32, display: &str, audio: Option<&AudioInput>) -> Vec<String> {
+    let mut args: Vec<String> = vec![
+        "-v".into(),
+        "error".into(),
+        "-y".into(),
+        "-f".into(),
+        "x11grab".into(),
+        "-framerate".into(),
+        "30".into(),
+        "-window_id".into(),
+        id.to_string(),
+        "-i".into(),
+        display.to_owned(),
+    ];
+    if let Some(input) = audio {
+        args.extend([
+            "-f".into(),
+            input.format.into(),
+            "-i".into(),
+            input.device.clone(),
+        ]);
+    }
+    args.extend([
+        "-filter_threads".into(),
+        "1".into(),
+        "-vf".into(),
+        "scale=1280:720:force_original_aspect_ratio=decrease:force_divisible_by=2".into(),
+        "-pix_fmt".into(),
+        "yuv420p".into(),
+        "-c:v".into(),
+        "libx264".into(),
+        "-threads".into(),
+        "2".into(),
+        "-preset".into(),
+        "ultrafast".into(),
+        "-g".into(),
+        "30".into(),
+        "-sc_threshold".into(),
+        "0".into(),
+        "-crf".into(),
+        "22".into(),
+        "-maxrate".into(),
+        "6M".into(),
+        "-bufsize".into(),
+        "6M".into(),
+    ]);
+    if audio.is_some() {
+        args.extend([
+            "-map".into(),
+            "0:v:0".into(),
+            "-map".into(),
+            "1:a:0".into(),
+            "-c:a".into(),
+            "aac".into(),
+            "-b:a".into(),
+            "128k".into(),
+            "-ar".into(),
+            "48000".into(),
+            "-ac".into(),
+            "2".into(),
+        ]);
+    }
+    args.extend([
+        "-f".into(),
+        "segment".into(),
+        "-segment_time".into(),
+        "1".into(),
+        "-segment_list".into(),
+        "pipe:1".into(),
+        "-segment_list_type".into(),
+        "flat".into(),
+        "-segment_wrap".into(),
+        "4".into(),
+        "%d.ts".into(),
+    ]);
+    args
+}
+
 pub async fn record(pid: u32) -> Result<()> {
     let id = loop {
         if let Ok(Some(id)) = tokio::task::spawn_blocking(move || window(pid)).await {
@@ -87,73 +241,76 @@ pub async fn record(pid: u32) -> Result<()> {
     std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
     let scratch = Scratch(dir);
     let exe = clips::tool_for(&clips::load_settings().await, "ffmpeg");
-    let mut child = performance::background(&exe)
-        .current_dir(&scratch.0)
-        .args([
-            "-v",
-            "error",
-            "-y",
-            "-f",
-            "x11grab",
-            "-framerate",
-            "30",
-            "-window_id",
-            &id.to_string(),
-            "-i",
-            &display,
-            "-filter_threads",
-            "1",
-            "-vf",
-            "scale=1280:720:force_original_aspect_ratio=decrease:force_divisible_by=2",
-            "-pix_fmt",
-            "yuv420p",
-            "-c:v",
-            "libx264",
-            "-threads",
-            "2",
-            "-preset",
-            "ultrafast",
-            "-g",
-            "30",
-            "-sc_threshold",
-            "0",
-            "-crf",
-            "22",
-            "-maxrate",
-            "6M",
-            "-bufsize",
-            "6M",
-            "-f",
-            "segment",
-            "-segment_time",
-            "1",
-            "-segment_list",
-            "pipe:1",
-            "-segment_list_type",
-            "flat",
-            "-segment_wrap",
-            "4",
-            "%d.ts",
-        ])
+    let audio = audio_input(&exe).await;
+    match &audio {
+        Some(input) => eprintln!("[clips] capture audio: {}:{}", input.format, input.device),
+        None => eprintln!("[clips] capture audio unavailable; video only"),
+    }
+    let first = capture(&exe, &scratch.0, id, &display, audio.as_ref()).await;
+    if first.is_err() && audio.is_some() && super::state() != 2 {
+        eprintln!("[clips] capture audio failed before any segment; retrying video only");
+        return capture(&exe, &scratch.0, id, &display, None).await;
+    }
+    first
+}
+
+async fn capture(
+    exe: &Path,
+    cwd: &Path,
+    id: u32,
+    display: &str,
+    audio: Option<&AudioInput>,
+) -> Result<()> {
+    let mut child = performance::background(exe)
+        .current_dir(cwd)
+        .args(capture_args(id, display, audio))
         .stdout(Stdio::piped())
         .spawn()?;
     let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
-    while let Some(name) = lines.next_line().await? {
-        if !matches!(name.as_str(), "0.ts" | "1.ts" | "2.ts" | "3.ts") {
-            break;
+    loop {
+        let next = match tokio::time::timeout(Duration::from_secs(30), lines.next_line()).await {
+            Ok(Ok(next)) => next,
+            Ok(Err(error)) => {
+                stop(&mut child).await;
+                return Err(error.into());
+            }
+            Err(_) => {
+                stop(&mut child).await;
+                return Err(Error::Invalid("window capture stalled".into()));
+            }
+        };
+        match next {
+            Some(name) => {
+                if !matches!(name.as_str(), "0.ts" | "1.ts" | "2.ts" | "3.ts") {
+                    break;
+                }
+                let data = match tokio::fs::read(cwd.join(name)).await {
+                    Ok(data) => data,
+                    Err(error) => {
+                        stop(&mut child).await;
+                        return Err(error.into());
+                    }
+                };
+                if data.is_empty() {
+                    continue;
+                }
+                let mut gop = GOP.lock().await;
+                if gop.len() == 30 {
+                    gop.pop_front();
+                }
+                gop.push_back(Arc::new(data));
+                super::STATE.store(2, super::SeqCst);
+            }
+            None => break,
         }
-        let data = tokio::fs::read(scratch.0.join(name)).await?;
-        if data.is_empty() {
-            continue;
-        }
-        let mut gop = GOP.lock().await;
-        if gop.len() == 30 {
-            gop.pop_front();
-        }
-        gop.push_back(Arc::new(data));
-        super::STATE.store(2, super::SeqCst);
     }
+    stop(&mut child).await;
     Err(Error::Invalid("window capture ended".into()))
+}
+
+async fn stop(child: &mut tokio::process::Child) {
+    let _ = child.kill().await;
+    let _ = child.wait().await;
 }
 
 pub async fn save() -> Result<Option<PathBuf>> {
@@ -190,4 +347,158 @@ pub async fn save() -> Result<Option<PathBuf>> {
         return Err(Error::Invalid("remux failed".into()));
     }
     Ok(Some(dest))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn monitor_source_comes_from_the_default_sink() {
+        assert_eq!(
+            monitor_source("alsa_output.pci-0000_00_1f.3.analog-stereo\n").as_deref(),
+            Some("alsa_output.pci-0000_00_1f.3.analog-stereo.monitor")
+        );
+        assert_eq!(
+            monitor_source("  bluez_output.AA_BB_CC.1.monitor ").as_deref(),
+            Some("bluez_output.AA_BB_CC.1.monitor")
+        );
+        assert_eq!(monitor_source(""), None);
+        assert_eq!(monitor_source(" \n"), None);
+        assert_eq!(monitor_source("sink with spaces"), None);
+        assert_eq!(monitor_source("sink\nnext"), None);
+    }
+
+    #[test]
+    fn capture_args_add_audio_only_when_available() {
+        let video = capture_args(7, ":0", None);
+        assert!(video.windows(2).any(|w| w == ["-window_id", "7"]));
+        assert!(video.windows(2).any(|w| w == ["-i", ":0"]));
+        assert_eq!(video.iter().filter(|a| *a == "-i").count(), 1);
+        assert!(!video.contains(&"-c:a".to_owned()));
+        assert!(!video.contains(&"-map".to_owned()));
+        assert_eq!(video.last().unwrap(), "%d.ts");
+
+        let input = AudioInput {
+            format: "alsa",
+            device: "default".into(),
+        };
+        let with = capture_args(7, ":0", Some(&input));
+        let device = with.iter().position(|a| a == "default").unwrap();
+        assert_eq!(&with[device - 3..=device], ["-f", "alsa", "-i", "default"]);
+        assert!(with.windows(2).any(|w| w == ["-map", "0:v:0"]));
+        assert!(with.windows(2).any(|w| w == ["-map", "1:a:0"]));
+        assert!(with.windows(2).any(|w| w == ["-c:a", "aac"]));
+        assert!(with.windows(2).any(|w| w == ["-b:a", "128k"]));
+        assert!(with.windows(2).any(|w| w == ["-ar", "48000"]));
+        assert!(with.windows(2).any(|w| w == ["-ac", "2"]));
+        assert_eq!(with.last().unwrap(), "%d.ts");
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a live Minecraft client, an audio device and DISPLAY"]
+    async fn real_audio_capture() {
+        let dir = PathBuf::from(std::env::var("AUDIO_RUN_DIR").expect("AUDIO_RUN_DIR"));
+        let seconds = std::env::var("AUDIO_SECS")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(12);
+        let mut pid = 0_u32;
+        for _ in 0..2400 {
+            if tokio::fs::metadata(dir.join("game.ready")).await.is_ok() {
+                if let Ok(text) = tokio::fs::read_to_string(dir.join("game.pid")).await {
+                    if let Ok(parsed) = text.trim().parse() {
+                        pid = parsed;
+                        break;
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        assert_ne!(pid, 0, "the harness never signalled game.ready/game.pid");
+        assert_eq!(super::super::state(), 0);
+
+        super::super::started(pid);
+        let mut state = super::super::state();
+        for _ in 0..480 {
+            state = super::super::state();
+            if state == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        assert_eq!(state, 2, "Linux capture never reached the recording state");
+        tokio::time::sleep(Duration::from_secs(seconds)).await;
+
+        let clip = crate::clips::save_clip().await.expect("clip save");
+        super::super::finished().await;
+        assert_eq!(super::super::state(), 0, "capture did not stop cleanly");
+        eprintln!(
+            "[audio] clip {} duration={:?} size={}",
+            clip.path, clip.duration_sec, clip.size_bytes
+        );
+
+        let probe = Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "stream=index,codec_type,codec_name,width,height,sample_rate,channels",
+                "-of",
+                "default=noprint_wrappers=1",
+                &clip.path,
+            ])
+            .output()
+            .await
+            .expect("ffprobe");
+        let streams = String::from_utf8_lossy(&probe.stdout).trim().to_owned();
+        eprintln!("[audio] streams:\n{streams}");
+        assert!(probe.status.success(), "ffprobe failed");
+        assert!(
+            streams.contains("codec_name=h264"),
+            "no H.264 video stream: {streams}"
+        );
+        assert!(
+            streams.contains("codec_name=aac"),
+            "no AAC audio stream: {streams}"
+        );
+        assert!(
+            streams.contains("sample_rate=48000"),
+            "audio is not 48 kHz: {streams}"
+        );
+        assert!(
+            streams.contains("channels=2"),
+            "audio is not stereo: {streams}"
+        );
+
+        let volume = Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-nostats",
+                "-i",
+                &clip.path,
+                "-map",
+                "0:a:0",
+                "-af",
+                "volumedetect",
+                "-f",
+                "null",
+                "-",
+            ])
+            .output()
+            .await
+            .expect("ffmpeg volumedetect");
+        let report = String::from_utf8_lossy(&volume.stderr);
+        let peak = report
+            .lines()
+            .filter_map(|line| line.split("max_volume: ").nth(1))
+            .filter_map(|rest| rest.trim().trim_end_matches(" dB").parse::<f64>().ok())
+            .next_back()
+            .expect("volumedetect did not report max_volume");
+        eprintln!("[audio] max_volume={peak} dB");
+        assert!(
+            peak > -60.0,
+            "captured audio is silent (max_volume {peak} dB)"
+        );
+    }
 }
