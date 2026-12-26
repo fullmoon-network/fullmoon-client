@@ -2,6 +2,7 @@
 
 - 작성 시각: 2026-12-27 KST
 - 워크트리: `/mnt/ssd120/lane-fullmoon-pubg` (branch `feat/clips-pubg`)
+- 빌드 타겟: `launch.sh` 미지정으로 `CARGO_TARGET_DIR=/mnt/ssd240/build/cargo-target/fullmoon-pubg`
 - 작업 영역: `launcher/src-tauri` (Rust core), `launcher/src` (Tauri webview UI)
 - 증거 원칙: 모든 실행 로그·측정 JSON·스크린샷·E2E 스크립트는 git 저장소 밖의 `/mnt/ssd120/evidence/fullmoon-pubg/`에 보관한다. 저장소에는 코드·테스트·이 문서만 커밋한다.
 - 계약 기준: `/mnt/ssd120/lane-fullmoon-clips-sns/web/docs/clips-api.md` (v2, PUBG + Minecraft)
@@ -88,49 +89,55 @@
 - 반환 URL: `https://fullmoon.ink/clips/clp_0123456789abcdef`
 - 한계: 실서비스 서버·Oracle DB·실제 Discord webhook으로의 네트워크 전송이 아니라, 로컬 HTTP 서버에 실제 SNS v2 검증기를 붙인 E2E이다.
 
-### 3.4 PUBG UI/접근성/테마 E2E — Chromium + MockCore
+### 3.4 PUBG UI/접근성/테마 E2E — headless Chromium + MockCore
 
-증거: `/mnt/ssd120/evidence/fullmoon-pubg/ui-run.log`, `/mnt/ssd120/evidence/fullmoon-pubg/ui/report.json`, `/mnt/ssd120/evidence/fullmoon-pubg/ui/*.png`, 실행 스크립트 `/mnt/ssd120/evidence/fullmoon-pubg/ui.mjs`
+증거: `/mnt/ssd120/evidence/fullmoon-pubg/final3-ui.log`, `/mnt/ssd120/evidence/fullmoon-pubg/ui/report.json`, `/mnt/ssd120/evidence/fullmoon-pubg/ui/*.png`, 실행 스크립트 `/mnt/ssd120/evidence/fullmoon-pubg/ui.mjs`
 
 - 결과: `screens=40 checks=124 errors=0`
 - 구성: `ko-dark`, `ko-light`, `en-dark`, `en-light` × 10 화면 = 40개 스크린샷, 124개 DOM assertion, overflow/콘솔 오류 0
 - 확인 항목: 게임 필터(전체/PUBG/Minecraft/빈 상태), 카드 게임 배지, PUBG 에디터의 리플레이 메타 주석(맵/모드/킬/순위), 이벤트 마커(`처치`, `헤드샷`, `기절`, `치킨 디너`), PUBG 게시 폼의 맵/모드 프리필, 업로드 큐 PUBG 배지/상태, 트림 시 `clipStartUtc` 이동(`2026-12-26T11:29:31.000Z`), `matchId` 전달, 빈 제목 전달, Discord 공유 동작, `clips://pubg-event` 토스트와 3초 포스트롤 안내
-- 한계: 패키징된 Tauri 앱의 실 OS 창이 아니라 headless Chromium에서 `MockCore`로 구동한 UI 검증이다.
+- 한계: 패키징된 Tauri 앱의 실 OS 창이 아니라 headless Chromium에서 `MockCore`로 구동한 UI 검증이다. 실 Tauri WebKitGTK 확인 범위는 아래 3.5의 select 렌더링 1경계다.
+
+### 3.5 패키징 Tauri WebKitGTK 실창 — 클립 편집기 select 가독성 경계
+
+증거: `/mnt/ssd120/evidence/fullmoon-pubg/tauri-app/run1/probe-editor.png`, `probe-editor-crop.png` (수정 전), `/mnt/ssd120/evidence/fullmoon-pubg/webview-dark-editor.png`, `webview-light-editor.png` (수정 후), `webview-dark.log`, `webview-light.log`, `tauri-app/run2/probe_webkit_select.sh`, `webview-select-contrast.json`
+
+- 발견: 패키징 Tauri 앱의 WebKitGTK 실창(1280×820, Xvfb)에서 다크 테마 클립 편집기의 `<select>` 2개가 `.input`의 surface/text 색을 무시하고 플랫폼 기본 흰 배경으로 그려졌다. 밝은 텍스트가 흰 배경에 묻혀 읽을 수 없었다(선택 영역 대표 배경 `#F3F3F3`, `--text` `#F4F6FB`, WCAG 대비 1.03:1).
+- 수정: `launcher/src/styles/ui.css`에 `select.input`의 `-webkit-appearance: none`/`appearance: none`, `background-color: var(--surface)`, `color: var(--text)`, CSS 화살표와 `option` 색을 명시했다. `launcher/scripts/clips-contract.test.ts`에 두 `<select>`가 `.input`을 유지하고 WebKit-safe 규칙이 남아 있는지 검증하는 회귀 테스트를 추가했다.
+- 실측: 수정한 코드로 빌드한 Tauri 앱을 다크/라이트 테마에서 각각 실행해 편집기를 캡처했다. 두 테마 모두 선택 항목과 화살표가 읽혔다. 선택 영역 대표 배경은 다크 `#191F32`, 라이트 `#FDFDFD`였고 테마 `--text` 기준 WCAG 대비는 각각 15.13:1, 16.92:1이다. `npm test` 57/57 통과, `npm run build` 성공(`webview-select-gate.log`), `cargo test` 117 passed/0 failed/10 ignored와 `custom-protocol` 빌드 성공(`final3-gate.log`).
+- 한계: 1280×820 Xvfb에서 클립 편집기 select 렌더링 1경계(다크/라이트)만 실 Tauri WebKitGTK로 검증했다. 전체 화면 UI E2E는 여전히 headless Chromium + MockCore이며 Windows/macOS 실기는 미검증이다.
 
 ## 4. 최종 테스트/빌드 게이트
 
 | 게이트 | 결과 | 증거 |
 |---|---|---|
-| `cargo test` (workdir `launcher/src-tauri`, `CARGO_TARGET_DIR=/mnt/ssd120/build/fullmoon-pubg/cargo-target`) | **117 passed / 0 failed / 10 ignored**, exit 0 (39.10 s) | `/mnt/ssd120/evidence/fullmoon-pubg/final-cargo-test.log` |
-| `npm test` (workdir `launcher`, Node v22.16.0) | **56 tests / 56 pass / 0 fail / 0 skipped**, exit 0 (986.71 ms) | `/mnt/ssd120/evidence/fullmoon-pubg/final-npm-test.log` |
-| `npm run build` (`tsc --noEmit && vite build`) | **성공**, 81 modules, 1.42 s, exit 0 | `/mnt/ssd120/evidence/fullmoon-pubg/final-npm-build.log` |
-| `cd launcher && npm test && npm run build` (순차 게이트, Node v22.16.0) | **56/56 통과 + build 성공**, exit 0 | `/mnt/ssd120/evidence/fullmoon-pubg/final-npm-gate.log` |
+| `cargo test` (workdir `launcher/src-tauri`, `CARGO_TARGET_DIR=/mnt/ssd240/build/cargo-target/fullmoon-pubg`) | **117 passed / 0 failed / 10 ignored**, exit 0 (테스트 5.23 s) | `/mnt/ssd120/evidence/fullmoon-pubg/final3-gate.log` |
+| `cargo build --features custom-protocol` | **성공**, dev profile 31.65 s, Tauri 실창 검증 바이너리 | `/mnt/ssd120/evidence/fullmoon-pubg/final3-gate.log` |
+| `npm test && npm run build` (workdir `launcher`, Node v22.16.0, 순차) | **57 tests / 57 pass / 0 fail / 0 skipped + build 성공** (81 modules, 1.79 s), exit 0 | `/mnt/ssd120/evidence/fullmoon-pubg/webview-select-gate.log` |
+| headless Chromium UI E2E | **40 screens / 124 checks / 0 errors** | `/mnt/ssd120/evidence/fullmoon-pubg/final3-ui.log`, `ui/report.json` |
 
-- 빌드 산출물: `dist/index.html` 1.25 kB(gzip 0.70), CSS 91.64 kB(15.63), JS 본번들 327.00 kB(106.04), 부가 청크 0.13/1.41/13.35 kB.
-- 참고: `npm test`는 `--experimental-strip-types`를 사용하므로 Node ≥22가 필요하다. 이 환경의 기본 `/usr/bin/node`는 v20.19.2여서 실패하며, `/opt/node22/bin` (v22.16.0)을 PATH 앞에 두고 실행해 통과시켰다. 기존 증거 `npm-test.log`도 동일한 Node 22 경고를 포함한다.
+- 빌드 산출물: `dist/index.html` 1.25 kB(gzip 0.70), CSS 92.14 kB(15.73), JS 본번들 327.00 kB(106.04), 부가 청크 0.13/1.41/13.35 kB.
+- 참고: `npm test`는 `--experimental-strip-types`를 사용하므로 Node ≥22가 필요하다. 이 환경의 기본 `/usr/bin/node`는 v20.19.2여서 실패하며, `/opt/node22/bin` (v22.16.0)을 PATH 앞에 두고 실행해 통과시켰다.
 - `cargo test`의 10개 ignored는 기존의 실기/네트워크/키링 opt-in 테스트와 PUBG 벤치마크·E2E 테스트다. 그중 PUBG 관련 `measure_accuracy_and_cpu`와 `real_pubg_multipart`는 위 3.1/3.3 증거로 별도 실행 검증했다.
-- 초기 증거 `cargo-test.log`(117 passed / 9 ignored)는 `real_pubg_multipart` 추가 전 로그이며, 최종 로그는 `final-cargo-test.log`(117 passed / 10 ignored)다.
+- 초기 56-test 로그(`final-npm-*`, `final-npm-gate.log`)는 select 회귀 테스트 추가 전 기록이다. 현재 기준은 57개이며, `final3-gate.log`/`webview-select-gate.log` 및 위 3.5가 최종이다.
 
 ## 5. 증거 파일 목록 (`/mnt/ssd120/evidence/fullmoon-pubg/`)
 
-- `final-cargo-test.log` — 최종 Rust 테스트 전체 로그
-- `final-npm-test.log` — 최종 UI 계약 테스트 56개 로그
-- `final-npm-build.log` — 최종 TypeScript/Vite 빌드 로그
-- `final-npm-gate.log` — `npm test && npm run build` 순차 실행 로그
+- `final3-gate.log` — `cargo test` 117 passed/10 ignored 및 `cargo build --features custom-protocol`
+- `webview-select-gate.log` — Node 22 `npm test` 57/57 및 Vite build
+- `final3-ui.log`, `ui.mjs`, `ui/report.json`, `ui/*.png` — 40화면·124체크 headless Chromium UI E2E
+- `tauri-app/run1/probe-editor.png`, `probe-editor-crop.png` — WebKitGTK 수정 전 select 가독성 결함
+- `tauri-app/run2/probe_webkit_select.sh`, `probe-editor-{dark,light}.png`, `webview-dark-editor.png`, `webview-light-editor.png`, `webview-{dark,light}.log` — Tauri WebKitGTK 다크/라이트 실창 캡처
+- `webview-select-contrast.json` — select 배경 대표 픽셀·WCAG 대비 측정
 - `pubg-measure.log` — 이벤트 감지 정확도/분석 CPU(2 해상도)
-- `pubg-screen-reader-cpu.json` — X11grab 화면 리더 CPU 실측 JSON
-- `measure_screen_reader.py` — 위 화면 리더 CPU 측정 스크립트
-- `pubg-e2e-result.json` — PUBG v2 멀티파트 E2E 결과(메타·매직바이트·제목·Discord embed)
-- `pubg-e2e-cargo.log` — `real_pubg_multipart` 실행 로그
-- `pubg-e2e-server.mjs`, `pubg-e2e-server.log` — 실제 SNS v2 검증기를 붙인 로컬 검증 서버
-- `upload-e2e/request.json` — E2E에 투입한 UI 발행 payload
-- `ui-run.log`, `ui.mjs`, `ui/report.json`, `ui/*.png` — 40화면·124체크 UI E2E 결과와 스크린샷
-- `cargo-test.log`, `npm-test.log`, `npm-build.log`, `check.log`, `pubg-measure.log` — 작업 중 누적된 이전 실행 로그
+- `pubg-screen-reader-cpu.json`, `measure_screen_reader.py` — X11grab 화면 리더 CPU 실측 JSON과 스크립트
+- `pubg-e2e-result.json`, `pubg-e2e-cargo.log`, `pubg-e2e-server.mjs`, `pubg-e2e-server.log`, `upload-e2e/request.json` — 실제 SNS v2 검증기를 붙인 PUBG 멀티파트 E2E
+- `final-cargo-test.log`, `final-npm-test.log`, `final-npm-gate.log`, `cargo-test.log`, `npm-test.log`, `npm-build.log`, `check.log` — 이전 회차 로그(현재 기준 수치는 위 최종 로그 사용)
 
 ## 6. 남은 한계 (미검증으로 명시)
 
 - 실제 PUBG + BattlEye 라이브 경기에서의 프로세스 감지/화면 캡처/이벤트 감지/자동 저장은 이 호스트에서 실행하지 못했다.
 - Windows/macOS 실기 런타임, Windows NSIS 패키지, 실제 GPU 인코더 경로는 미검증이다.
 - 실제 Oracle `fullmoon.ink` 업로드, DB 저장, 실제 Discord webhook 전송은 미검증이다(순수 v2 검증기 + 로컬 HTTP E2E까지만 검증).
-- UI E2E는 MockCore 기반이며 패키징된 Tauri 앱의 WebView 실측이 아니다.
+- UI E2E 40화면은 headless Chromium + MockCore다. 패키징 Tauri WebKitGTK 실창은 클립 편집기 select 렌더링 1경계(다크/라이트)만 검증했으며, 전체 화면·Windows/macOS WebView 실측은 아니다.
 - 리플레이 파일과 현재 경기의 매칭은 최신 로컬 리플레이 파일 기준이며, 실제 PUBG 리플레이 파일 생성 시점/여러 경기 연속 플레이에 대한 실기 검증은 미검증이다.

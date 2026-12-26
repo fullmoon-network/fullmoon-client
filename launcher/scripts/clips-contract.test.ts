@@ -20,6 +20,8 @@ const sidebar = source("src/components/Sidebar.tsx");
 const palette = source("src/components/CommandPalette.tsx");
 const app = source("src/App.tsx");
 const store = source("src/state/store.tsx");
+const editor = source("src/screens/ClipEditor.tsx");
+const ui = source("src/styles/ui.css");
 
 const CLIP_METHODS = [
   "clips_list",
@@ -78,6 +80,21 @@ test("MockCore implements all ten clip commands", () => {
       `${method} is missing from MockCore`,
     );
   }
+});
+
+test("clip editor selects stay legible in the WebKitGTK Tauri webview", () => {
+  const selects = [...editor.matchAll(/<select\b[\s\S]*?<\/select>/g)];
+  assert.ok(selects.length >= 2, "clip editor selects are missing");
+  for (const select of selects) {
+    assert.match(select[0], /className="input"/);
+  }
+  const rule = ui.match(/select\.input\s*\{([^}]*)\}/)?.[1] ?? "";
+  assert.ok(rule, "select.input has an explicit WebKit-safe rule");
+  assert.match(rule, /-webkit-appearance:\s*none/);
+  assert.match(rule, /(?:^|;)\s*appearance:\s*none/);
+  assert.match(rule, /background-color:\s*var\(--surface\)/);
+  assert.match(rule, /background-image:/);
+  assert.match(rule, /color:\s*var\(--text\)/);
 });
 
 test("the clips screen is wired into navigation and the store", () => {
