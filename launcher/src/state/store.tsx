@@ -37,6 +37,42 @@ import type {
 } from "../core/bindings";
 import { useT } from "../i18n";
 
+/** A short two-tone chime for a detected PUBG moment. WebAudio only, made on
+ *  demand and silently skipped where audio is unavailable. */
+function momentChime(kind: string) {
+  try {
+    const Ctor =
+      window.AudioContext ??
+      (window as unknown as { webkitAudioContext?: typeof AudioContext })
+        .webkitAudioContext;
+    if (!Ctor) return;
+    const ctx = new Ctor();
+    if (ctx.state === "suspended") void ctx.resume().catch(() => {});
+    const notes =
+      kind === "chicken_dinner"
+        ? [523.25, 659.25, 783.99]
+        : kind === "kill" || kind === "headshot"
+          ? [659.25, 880]
+          : [392, 523.25];
+    notes.forEach((hz, i) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = "sine";
+      osc.frequency.value = hz;
+      const at = ctx.currentTime + i * 0.09;
+      gain.gain.setValueAtTime(0.0001, at);
+      gain.gain.exponentialRampToValueAtTime(0.045, at + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.0001, at + 0.22);
+      osc.connect(gain).connect(ctx.destination);
+      osc.start(at);
+      osc.stop(at + 0.24);
+    });
+    window.setTimeout(() => void ctx.close().catch(() => {}), 1200);
+  } catch {
+    /* the toast still shows */
+  }
+}
+
 export type Screen = "play" | "dashboard" | "home" | "mods" | "clips" | "cosmetics" | "accounts" | "settings";
 export type SettingsTab = "java" | "perf" | "look" | "hud" | "privacy" | "about";
 
@@ -339,6 +375,18 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       toast("error", t("clips.failed"));
     });
 
+    /* PUBG's screen detector reports what it saw; the toast and chime are the
+       only UI it gets, so it never interrupts play. */
+    const offPubgEvent = core.on("clips://pubg-event", ({ kind }) => {
+      const key = `clips.detected.${kind}`;
+      const text = t(key);
+      toast(
+        "info",
+        text.startsWith("clips.detected.") ? t("clips.detected.generic") : text,
+      );
+      momentChime(kind);
+    });
+
     return () => {
       alive = false;
       offInstall();
@@ -347,6 +395,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       offState();
       offClipSaved();
       offClipError();
+      offPubgEvent();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);

@@ -2036,6 +2036,45 @@
 .clip-cover:hover .clip-cover-img { transform:scale(1.035); }
 .clip-kind { position:absolute; left:10px; top:10px; background:rgb(7 11 26 / 78%); color:#fff; font-size:var(--text-caption); border-radius:6px; padding:4px 8px; }
 
+/* ── clips: game filter + badges ─────────────────────────────── */
+.clip-gallery-tools { display:flex; align-items:center; gap:var(--space-sm); flex-wrap:wrap; }
+.clip-filter {
+  display:inline-flex;
+  padding:2px;
+  gap:2px;
+  border:1px solid var(--line);
+  border-radius:var(--radius-2);
+  background:var(--surface);
+}
+.clip-filter-btn {
+  display:inline-flex;
+  align-items:center;
+  gap:6px;
+  height:26px;
+  padding:0 10px;
+  border-radius:var(--radius-1);
+  font-size:var(--text-caption);
+  font-weight:600;
+  color:var(--text-2);
+}
+.clip-filter-btn:hover { color:var(--text); }
+.clip-filter-btn.active { background:var(--line-ink); color:var(--text-invert); }
+.clip-filter-count { font-size:var(--text-overline); }
+/* 88% night-navy over any thumbnail keeps the white badge ≥ 13:1 */
+.clip-game {
+  position:absolute;
+  right:10px;
+  top:10px;
+  background:rgb(7 11 26 / 88%);
+  color:#fff;
+  font-size:var(--text-caption);
+  font-weight:600;
+  border-radius:6px;
+  padding:4px 8px;
+}
+.clip-replay-meta { display:flex; align-items:flex-start; gap:6px; }
+.clip-replay-meta > svg { margin-top:2px; flex:none; color:var(--accent); }
+
 /* Public posts use a separate confirmation step from local edits. */
 .clip-form { display:grid; gap:16px; font-size:var(--text-small); line-height:1.6; }
 .clip-form label { display:grid; gap:6px; font-weight:600; min-width:0; }

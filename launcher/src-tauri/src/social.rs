@@ -71,21 +71,40 @@ pub async fn clips_connection(token: Option<String>) -> Result<bool> {
     Ok(credential(token).await?.is_some())
 }
 
+fn minecraft_game() -> String {
+    "minecraft".into()
+}
+
+/// A publication as the UI sends it. The `game` discriminator picks the v2
+/// metadata shape; older payloads without it stay Minecraft.
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Publication {
     edit: Edit,
+    #[serde(default = "minecraft_game")]
+    game: String,
+    // Minecraft
+    #[serde(default)]
     server: String,
+    #[serde(default)]
     world: String,
+    // PUBG
+    #[serde(default)]
+    map: String,
+    #[serde(default)]
+    game_mode: String,
+    #[serde(default)]
+    clip_start_utc: Option<String>,
+    #[serde(default)]
+    match_id: Option<String>,
+    #[serde(default)]
     title: String,
 }
 impl Publication {
     fn metadata(&self, duration: f64, events: Vec<Marker>) -> Result<Value> {
-        let server = self.server.trim();
-        let world = self.world.trim();
         let title = self.title.trim();
-        if !(1..=40).contains(&server.encode_utf16().count())
-            || !(1..=60).contains(&world.encode_utf16().count())
-            || title.encode_utf16().count() > 80
+        let game = self.game.trim();
+        if title.encode_utf16().count() > 80
             || !(0.0..=600.).contains(&duration)
             || duration == 0.
             || events.len() > 50
@@ -95,9 +114,52 @@ impl Publication {
         {
             return Err(invalid("metadata"));
         }
-        Ok(
-            json!({"game":"minecraft","server":server,"world":world,"title":title,"durationS":duration,"events":events}),
-        )
+        match game {
+            "minecraft" => {
+                let server = self.server.trim();
+                let world = self.world.trim();
+                if !(1..=40).contains(&server.encode_utf16().count())
+                    || !(1..=60).contains(&world.encode_utf16().count())
+                {
+                    return Err(invalid("metadata"));
+                }
+                Ok(json!({"game":"minecraft","server":server,"world":world,"title":title,"durationS":duration,"events":events}))
+            }
+            "pubg" => {
+                let map = self.map.trim();
+                let game_mode = self.game_mode.trim();
+                let clip_start = self.clip_start_utc.as_deref().map(str::trim).unwrap_or("");
+                if !(1..=60).contains(&map.encode_utf16().count())
+                    || !(1..=40).contains(&game_mode.encode_utf16().count())
+                    || clip_start.is_empty()
+                    || time::OffsetDateTime::parse(
+                        clip_start,
+                        &time::format_description::well_known::Rfc3339,
+                    )
+                    .is_err()
+                {
+                    return Err(invalid("metadata"));
+                }
+                let mut meta = json!({
+                    "game": "pubg",
+                    "map": map,
+                    "gameMode": game_mode,
+                    "clipStartUtc": clip_start,
+                    "durationS": duration,
+                    "events": events,
+                });
+                // An absent or empty title asks the server to derive one
+                // (`에란겔 · 3킬`); omit the key entirely for that case.
+                if !title.is_empty() {
+                    meta["title"] = json!(title);
+                }
+                if let Some(id) = self.match_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    meta["matchId"] = json!(id);
+                }
+                Ok(meta)
+            }
+            _ => Err(invalid("metadata")),
+        }
     }
 }
 struct Derived(PathBuf);
@@ -447,6 +509,100 @@ mod tests {
         p.server = "x".repeat(41);
         assert!(p.metadata(3., vec![]).is_err());
     }
+    #[test]
+    fn pubg_v2_contract() {
+        let mut p: Publication = serde_json::from_value(json!({
+            "edit": {"id":"x","start":0,"end":3,"cap":300,"codec":"h264"},
+            "game": "pubg",
+            "map": " Erangel ",
+            "gameMode": " squad-fpp ",
+            "clipStartUtc": "2026-07-09T12:30:41.000Z",
+            "title": "  ",
+            "matchId": " match.bro.official.1 "
+        }))
+        .expect("pubg publication");
+        let events = vec![
+            Marker { kind: "kill".into(), offset_s: 2.0 },
+            Marker { kind: "headshot".into(), offset_s: 2.1 },
+            Marker { kind: "chicken_dinner".into(), offset_s: 3.0 },
+        ];
+        let meta = p.metadata(3., events.clone()).expect("valid pubg meta");
+        assert_eq!(
+            meta,
+            json!({
+                "game": "pubg",
+                "map": "Erangel",
+                "gameMode": "squad-fpp",
+                "clipStartUtc": "2026-07-09T12:30:41.000Z",
+                "durationS": 3.0,
+                "events": [
+                    {"kind":"kill","offsetS":2.0},
+                    {"kind":"headshot","offsetS":2.1},
+                    {"kind":"chicken_dinner","offsetS":3.0}
+                ],
+                "matchId": "match.bro.official.1"
+            })
+        );
+
+        // A non-empty title is trimmed and sent as-is.
+        p.title = "  달빛 아래 치킨  ".into();
+        let titled = p.metadata(3., vec![]).unwrap();
+        assert_eq!(titled["title"], "달빛 아래 치킨");
+        assert!(titled.get("matchId").is_some());
+
+        // Required PUBG fields and the shared limits.
+        let base = serde_json::to_value(&json!({
+            "edit": {"id":"x","start":0,"end":3,"cap":300,"codec":"h264"},
+            "game": "pubg",
+            "map": "Erangel",
+            "gameMode": "squad",
+            "clipStartUtc": "2026-07-09T12:30:41.000Z",
+            "title": ""
+        }))
+        .unwrap();
+        for (key, bad) in [
+            ("map", json!(" ")),
+            ("map", json!("x".repeat(61))),
+            ("gameMode", json!("")),
+            ("gameMode", json!("x".repeat(41))),
+            ("clipStartUtc", json!("not-a-time")),
+            ("clipStartUtc", json!("")),
+            ("title", json!("y".repeat(81))),
+        ] {
+            let mut value = base.clone();
+            value[key] = bad;
+            let broken: Publication = serde_json::from_value(value).unwrap();
+            assert!(broken.metadata(3., vec![]).is_err(), "{key} should be rejected");
+        }
+        let mut unknown = base.clone();
+        unknown["game"] = json!("apex");
+        let broken: Publication = serde_json::from_value(unknown).unwrap();
+        assert!(broken.metadata(3., vec![]).is_err());
+        assert!(p.metadata(3., vec![events[0].clone(); 51]).is_err());
+        assert!(p.metadata(601., vec![]).is_err());
+        assert!(p
+            .metadata(
+                3.,
+                vec![Marker { kind: "kill".into(), offset_s: 3.6 }]
+            )
+            .is_err());
+        assert!(p
+            .metadata(3., vec![Marker { kind: " ".into(), offset_s: 1.0 }])
+            .is_err());
+    }
+
+    #[test]
+    fn minecraft_payload_without_game_stays_minecraft() {
+        let p: Publication = serde_json::from_value(json!({
+            "edit": {"id":"x","start":0,"end":3,"cap":300,"codec":"h264"},
+            "server": "survival",
+            "world": "wild",
+            "title": ""
+        }))
+        .unwrap();
+        assert_eq!(p.metadata(3., vec![]).unwrap()["game"], "minecraft");
+    }
+
     #[tokio::test]
     async fn cancel_only_matching_transfer() {
         let result = cancellable("new".into(), "master".into(), async {
@@ -485,8 +641,13 @@ mod tests {
                         cap,
                         codec: Codec::H264,
                     },
+                    game: "minecraft".into(),
                     server: "Singleplayer".into(),
                     world: "Overworld".into(),
+                    map: String::new(),
+                    game_mode: String::new(),
+                    clip_start_utc: None,
+                    match_id: None,
                     title: String::new(),
                 },
             };
@@ -516,5 +677,44 @@ mod tests {
                 assert_eq!(result.unwrap_err().to_string(), expected);
             }
         }
+    }
+
+    /// End-to-end PUBG v2 upload: the real trimmed MP4 + thumbnail go to a
+    /// local server that validates with the Clips SNS ``clipsCore.validateMeta``
+    /// and sniffs the file magic bytes. Set CLIP_TEST_PORT, CLIP_ID and
+    /// CLIP_PUBG_REQUEST (the Publication JSON the UI would send).
+    #[tokio::test]
+    #[ignore = "runs with an isolated PUBG clip and local v2 validation server"]
+    async fn real_pubg_multipart() {
+        let port: u16 = std::env::var("CLIP_TEST_PORT").unwrap().parse().unwrap();
+        let id = std::env::var("CLIP_ID").unwrap();
+        let request = std::env::var("CLIP_PUBG_REQUEST").expect("CLIP_PUBG_REQUEST");
+        let publication: Publication = serde_json::from_str(&request).unwrap();
+        assert_eq!(publication.game, "pubg");
+        assert_eq!(publication.edit.id, id);
+        assert_eq!(publication.map, "Erangel");
+        assert_eq!(publication.game_mode, "squad-fpp");
+        assert!(publication.clip_start_utc.is_some());
+        let (_, path) = editor::master(&id).await.unwrap();
+        let original = std::fs::read(&path).unwrap();
+        let endpoint = format!("http://127.0.0.1:{port}/api/clips");
+        let token = format!("fmc_{}", "b".repeat(43));
+        let result = cancellable(
+            "pubg-integration".into(),
+            id.clone(),
+            publish(
+                publication,
+                &endpoint,
+                || async { Ok(Some(token.clone())) },
+                |n| println!("upload {n}"),
+            ),
+        )
+        .await;
+        assert_eq!(original, std::fs::read(&path).unwrap());
+        println!("result {}", serde_json::to_string(&result).unwrap());
+        assert_eq!(
+            result.unwrap(),
+            "https://fullmoon.ink/clips/clp_0123456789abcdef"
+        );
     }
 }

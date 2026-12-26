@@ -456,7 +456,48 @@ export class MockCore implements PinionCore {
   private loadouts: Record<string, Loadout>;
   private hudConfigs: Record<string, HudConfig>;
   private servers: ServerEntry[];
-  private clips: Clip[] = [];
+  private clips: Clip[] = [
+    {
+      id: "clip-demo-pubg",
+      game: "pubg",
+      events: [
+        { kind: "kill", offsetS: 19.4 },
+        { kind: "headshot", offsetS: 19.6 },
+        { kind: "knock", offsetS: 22.1 },
+        { kind: "chicken_dinner", offsetS: 25.8 },
+      ],
+      clipStartUtc: "2026-12-26T11:29:30.000Z",
+      replay: {
+        map: "Erangel",
+        gameMode: "squad-fpp",
+        kills: 5,
+        rank: 1,
+        totalPlayers: 64,
+        matchId: "match.bro.official.pc-2018-demo",
+        startedAtUtc: "2026-12-26T11:06:00.000Z",
+      },
+      path: "/mock/clips/clip-demo-pubg.mp4",
+      thumbnailPath: null,
+      createdAt: "2026-12-26T11:30:00.000Z",
+      durationSec: 30,
+      sizeBytes: 48_200_000,
+    },
+    {
+      id: "clip-demo-mc",
+      game: "minecraft",
+      events: [
+        { kind: "boss", offsetS: 18.2 },
+        { kind: "clutch", offsetS: 23.4 },
+      ],
+      clipStartUtc: "2026-12-26T10:11:30.000Z",
+      replay: null,
+      path: "/mock/clips/clip-demo-mc.mp4",
+      thumbnailPath: null,
+      createdAt: "2026-12-26T10:12:00.000Z",
+      durationSec: 30,
+      sizeBytes: 41_300_000,
+    },
+  ];
   private capturing=true;
   private clipSettings: ClipSettings = {
     automatic:true,
@@ -1055,11 +1096,27 @@ export class MockCore implements PinionCore {
 
   async clips_save(): Promise<Clip> {
     await sleep(320);
+    const end = Date.now();
     const clip: Clip = {
       id: uid(),
-      path: `/mock/clips/${Date.now()}.mp4`,
+      game: "pubg",
+      events: [
+        { kind: "kill", offsetS: 26.4 },
+        { kind: "knock", offsetS: 27.2 },
+      ],
+      clipStartUtc: new Date(end - 30_000).toISOString(),
+      replay: {
+        map: "Taego",
+        gameMode: "squad-fpp",
+        kills: 2,
+        rank: 4,
+        totalPlayers: 64,
+        matchId: null,
+        startedAtUtc: null,
+      },
+      path: `/mock/clips/${end}.mp4`,
       thumbnailPath: null,
-      createdAt: new Date().toISOString(),
+      createdAt: new Date(end).toISOString(),
       durationSec: 30,
       sizeBytes: 42_000_000,
     };

@@ -1,8 +1,9 @@
 //! XComposite needs pixmap import, absent on software EGL. Capture only the
-//! launched JVM's X11 window instead. Store closed one-second GOPs in RAM.
+//! launched game's X11 window instead. Store closed one-second GOPs in RAM.
 use crate::{
     clips,
     error::{Error, Result},
+    game::GameKind,
     paths, performance,
 };
 use std::{
@@ -18,7 +19,21 @@ use x11rb::{
     protocol::xproto::{AtomEnum, ConnectionExt},
 };
 
-fn window(pid: u32) -> Option<u32> {
+fn text_property(conn: &impl Connection, window: u32, atom: u32, kind: AtomEnum) -> Option<String> {
+    let prop = conn
+        .get_property(false, window, atom, kind, 0, 100)
+        .ok()?
+        .reply()
+        .ok()?;
+    let text = String::from_utf8_lossy(&prop.value).to_string();
+    (!text.trim().is_empty()).then_some(text)
+}
+
+/// Find an X11 window that belongs to `pid`. For Minecraft the WM_CLASS must
+/// name the game (a JVM may own several helper windows). For PUBG under
+/// Proton the class/title can vary, so any window owned by the game PID is a
+/// fallback — still pure X server metadata, never the game's memory.
+pub fn window_for(pid: u32, kind: GameKind) -> Option<u32> {
     let (conn, screen) = x11rb::connect(None).ok()?;
     let root = conn.setup().roots[screen].root;
     let atom = |name: &[u8]| {
@@ -41,6 +56,8 @@ fn window(pid: u32) -> Option<u32> {
         .reply()
         .ok()?;
     let owner = atom(b"_NET_WM_PID")?;
+    let net_name = atom(b"_NET_WM_NAME")?;
+    let mut fallback = None;
     for id in list.value32()? {
         let prop = conn
             .get_property(false, id, owner, AtomEnum::CARDINAL, 0, 1)
@@ -50,20 +67,22 @@ fn window(pid: u32) -> Option<u32> {
         if prop.value32().and_then(|mut v| v.next()) != Some(pid) {
             continue;
         }
-        let name = conn
-            .get_property(false, id, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 100)
-            .ok()?
-            .reply()
-            .ok()?;
-        if String::from_utf8_lossy(&name.value)
-            .to_lowercase()
-            .contains("minecraft")
-        {
+        let class = text_property(&conn, id, AtomEnum::WM_CLASS.into(), AtomEnum::STRING)
+            .unwrap_or_default();
+        let title = text_property(&conn, id, net_name, AtomEnum::ANY)
+            .or_else(|| text_property(&conn, id, AtomEnum::WM_NAME.into(), AtomEnum::ANY))
+            .unwrap_or_default();
+        let haystack = format!("{class} {title}").to_ascii_lowercase();
+        if kind.window_matches(&haystack) {
             return Some(id);
         }
+        if kind == GameKind::Pubg && fallback.is_none() {
+            fallback = Some(id);
+        }
     }
-    None
+    fallback
 }
+
 struct Scratch(PathBuf);
 impl Drop for Scratch {
     fn drop(&mut self) {
@@ -75,9 +94,9 @@ pub async fn clear() {
     GOP.lock().await.clear();
 }
 
-pub async fn record(pid: u32) -> Result<()> {
+pub async fn record(pid: u32, kind: GameKind) -> Result<()> {
     let id = loop {
-        if let Ok(Some(id)) = tokio::task::spawn_blocking(move || window(pid)).await {
+        if let Ok(Some(id)) = tokio::task::spawn_blocking(move || window_for(pid, kind)).await {
             break id;
         }
         tokio::time::sleep(Duration::from_secs(1)).await;

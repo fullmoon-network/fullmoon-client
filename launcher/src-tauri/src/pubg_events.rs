@@ -1,0 +1,1128 @@
+//! Non-invasive PUBG event detection.
+//!
+//! The detector reads OS-level screen frames at 2–4 Hz (3 Hz in production),
+//! normalises only three small ROIs and classifies visual cues from the kill
+//! feed and centre banner. It never opens the game process, reads its memory,
+//! injects a DLL, installs a graphics hook or touches network packets.
+use crate::{
+    clips,
+    error::{Error, Result},
+    game::GameKind,
+    performance,
+};
+use serde::Serialize;
+use std::{
+    collections::{HashMap, VecDeque},
+    path::Path,
+    process::Stdio,
+    sync::{LazyLock, Mutex},
+    time::{Duration, Instant},
+};
+use tauri::{AppHandle, Emitter};
+use tokio::io::AsyncReadExt;
+
+pub const SAMPLE_HZ: u32 = 3;
+pub const POST_ROLL: Duration = Duration::from_secs(3);
+const AUTO_SAVE_COOLDOWN: Duration = Duration::from_secs(10);
+const FRAME_W: usize = 640;
+const FRAME_H: usize = 360;
+const FRAME_BYTES: usize = FRAME_W * FRAME_H * 3;
+const CANON_W: usize = 320;
+const CANON_H: usize = 180;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EventKind {
+    Kill,
+    Knock,
+    Headshot,
+    ChickenDinner,
+    Death,
+}
+
+impl EventKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Kill => "kill",
+            Self::Knock => "knock",
+            Self::Headshot => "headshot",
+            Self::ChickenDinner => "chicken_dinner",
+            Self::Death => "death",
+        }
+    }
+
+    fn cooldown(self) -> Duration {
+        match self {
+            Self::Headshot => Duration::from_millis(900),
+            Self::Kill | Self::Knock => Duration::from_millis(1400),
+            Self::Death => Duration::from_secs(5),
+            Self::ChickenDinner => Duration::from_secs(10),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Detection {
+    pub kind: EventKind,
+    pub confidence: f32,
+    pub roi: &'static str,
+}
+
+pub struct Frame<'a> {
+    pub width: usize,
+    pub height: usize,
+    pub rgb: &'a [u8],
+}
+
+impl Frame<'_> {
+    pub fn rows(&self) -> Option<usize> {
+        (self.width > 0
+            && self.height > 0
+            && self.rgb.len() == self.width.saturating_mul(self.height).saturating_mul(3))
+        .then_some(self.width)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct Features {
+    fg: f32,
+    white: f32,
+    gold: f32,
+    red: f32,
+    cyan: f32,
+    edge: f32,
+    span_x: f32,
+    bands: u8,
+    changed: f32,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct Baseline {
+    feed_fg: f32,
+    feed_edge: f32,
+    center_fg: f32,
+    center_edge: f32,
+    center_gold: f32,
+    center_red: f32,
+    center_white: f32,
+    global_luma: f32,
+}
+
+pub struct Vision {
+    previous: Vec<u8>,
+    luma: Vec<u8>,
+    baseline: Baseline,
+    frames: usize,
+    feed_active: bool,
+    feed_quiet: u8,
+    feed_last_emit: Option<Instant>,
+    center_state: Option<EventKind>,
+    center_quiet: u8,
+}
+
+impl Default for Vision {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Rect {
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+}
+
+// Coordinates are in the 320×180 canonical space, i.e. 16:9 PUBG HUD anchors.
+const FEED_ROI: Rect = Rect {
+    x: 212,
+    y: 2,
+    w: 106,
+    h: 50,
+};
+const CENTER_ROI: Rect = Rect {
+    x: 78,
+    y: 60,
+    w: 164,
+    h: 54,
+};
+
+fn luma(r: u8, g: u8, b: u8) -> u8 {
+    ((77u32 * r as u32 + 150u32 * g as u32 + 29u32 * b as u32) >> 8) as u8
+}
+
+fn classify(r: u8, g: u8, b: u8) -> (bool, bool, bool, bool, bool) {
+    let mx = r.max(g).max(b);
+    let mn = r.min(g).min(b);
+    let ch = mx.saturating_sub(mn);
+    let y = luma(r, g, b);
+    let fg = mx >= 145 || (y >= 95 && ch >= 65);
+    let white = y >= 160 && ch <= 55;
+    let gold = r >= 160 && g >= 105 && b <= 115 && r.saturating_sub(b) >= 45 && g.saturating_sub(b) >= 20;
+    let red = r >= 130 && r.saturating_sub(g) >= 45 && r.saturating_sub(b) >= 45 && g <= 135;
+    let cyan = b >= 125 && g >= 95 && b.saturating_sub(r) >= 35 && g.saturating_sub(r) >= 15;
+    (fg, white, gold, red, cyan)
+}
+
+impl Vision {
+    pub fn new() -> Self {
+        Self {
+            previous: vec![0; CANON_W * CANON_H],
+            luma: vec![0; CANON_W * CANON_H],
+            baseline: Baseline::default(),
+            frames: 0,
+            feed_active: false,
+            feed_quiet: 0,
+            feed_last_emit: None,
+            center_state: None,
+            center_quiet: 0,
+        }
+    }
+
+    fn sample_canonical(&mut self, frame: &Frame) -> Option<()> {
+        if frame.rows().is_none() {
+            return None;
+        }
+        let mut sum = 0u64;
+        for y in 0..CANON_H {
+            let sy = y * frame.height / CANON_H;
+            for x in 0..CANON_W {
+                let sx = x * frame.width / CANON_W;
+                let src = (sy * frame.width + sx) * 3;
+                let yv = luma(frame.rgb[src], frame.rgb[src + 1], frame.rgb[src + 2]);
+                self.luma[y * CANON_W + x] = yv;
+                sum += yv as u64;
+            }
+        }
+        let global_luma = sum as f32 / (CANON_W * CANON_H) as f32;
+        if self.frames == 0 {
+            // Conservative seed; the moving model learns the real HUD scene
+            // after two neutral frames.
+            self.baseline = Baseline {
+                feed_fg: 0.04,
+                feed_edge: 0.035,
+                center_fg: 0.018,
+                center_edge: 0.035,
+                center_gold: 0.002,
+                center_red: 0.002,
+                center_white: 0.006,
+                global_luma,
+            };
+        }
+        Some(())
+    }
+
+    fn feature(&self, frame: &Frame, roi: Rect, previous_same: bool) -> Features {
+        let count = (roi.w * roi.h) as f32;
+        let mut fg = 0usize;
+        let mut white = 0usize;
+        let mut gold = 0usize;
+        let mut red = 0usize;
+        let mut cyan = 0usize;
+        let mut edges = 0usize;
+        let mut changed = 0usize;
+        let mut min_x = roi.w;
+        let mut max_x = 0usize;
+        let mut rows = [0u16; CANON_H];
+        let mut mask = [false; CANON_W * CANON_H];
+        for yy in 0..roi.h {
+            for xx in 0..roi.w {
+                let cx = roi.x + xx;
+                let cy = roi.y + yy;
+                let ci = cy * CANON_W + cx;
+                let sy = cy * frame.height / CANON_H;
+                let sx = cx * frame.width / CANON_W;
+                let src = (sy * frame.width + sx) * 3;
+                let (r, g, b) = (frame.rgb[src], frame.rgb[src + 1], frame.rgb[src + 2]);
+                let (f, w, go, re, cya) = classify(r, g, b);
+                let idx = yy * roi.w + xx;
+                mask[idx] = f;
+                if f {
+                    fg += 1;
+                    min_x = min_x.min(xx);
+                    max_x = max_x.max(xx);
+                    rows[cy] = rows[cy].saturating_add(1);
+                }
+                white += w as usize;
+                gold += go as usize;
+                red += re as usize;
+                cyan += cya as usize;
+                if previous_same && self.luma[ci].abs_diff(self.previous[ci]) >= 18 {
+                    changed += 1;
+                }
+            }
+        }
+        for yy in 0..roi.h {
+            for xx in 0..roi.w {
+                let idx = yy * roi.w + xx;
+                if !mask[idx] {
+                    continue;
+                }
+                if xx + 1 < roi.w && mask[idx + 1] {
+                    edges += 1;
+                }
+                if yy + 1 < roi.h && mask[idx + roi.w] {
+                    edges += 1;
+                }
+            }
+        }
+        // Text creates both bright pixels and transitions. Counting occupied
+        // rows gives a cheap horizontal-band check without OCR.
+        let row_min = (roi.w / 32).max(2) as u16;
+        let mut bands = 0u8;
+        let mut in_band = false;
+        for yy in 0..roi.h {
+            let on = rows[roi.y + yy] >= row_min;
+            if on && !in_band {
+                bands = bands.saturating_add(1);
+            }
+            in_band = on;
+        }
+        let span_x = if fg > 0 {
+            (max_x.saturating_sub(min_x) + 1) as f32 / roi.w as f32
+        } else {
+            0.0
+        };
+        Features {
+            fg: fg as f32 / count,
+            white: white as f32 / count,
+            gold: gold as f32 / count,
+            red: red as f32 / count,
+            cyan: cyan as f32 / count,
+            edge: edges as f32 / count,
+            span_x,
+            bands,
+            changed: changed as f32 / count,
+        }
+    }
+
+    pub fn analyze(&mut self, frame: &Frame, now: Instant) -> Vec<Detection> {
+        if self.sample_canonical(frame).is_none() {
+            return Vec::new();
+        }
+        let feed = self.feature(frame, FEED_ROI, self.frames > 0);
+        let center = self.feature(frame, CENTER_ROI, self.frames > 0);
+        let cur_luma = self.luma.iter().map(|&v| v as u64).sum::<u64>() as f32
+            / (CANON_W * CANON_H) as f32;
+        let global_delta = cur_luma - self.baseline.global_luma;
+        let mut detections = Vec::new();
+        let baseline_ready = self.frames >= 2;
+
+        // ── kill feed (top-right) ────────────────────────────────────────
+        let feed_energy = feed.fg * 2.0 + feed.edge * 1.2;
+        let feed_bg_energy = self.baseline.feed_fg * 2.0 + self.baseline.feed_edge * 1.2;
+        let feed_candidate = baseline_ready
+            && feed.bands >= 1
+            && feed.bands <= 6
+            && (0.020..=0.55).contains(&feed.fg)
+            && feed.edge >= 0.020
+            && feed.span_x >= 0.24
+            && ((feed_energy - feed_bg_energy) > 0.028 || feed.changed > 0.018);
+        if feed_candidate {
+            let quiet = self.feed_quiet;
+            let new_row = !self.feed_active || feed.changed > 0.075;
+            let spacing_ok = self
+                .feed_last_emit
+                .is_none_or(|last| now.duration_since(last) >= Duration::from_millis(650));
+            if new_row && spacing_ok {
+                let (kind, confidence) = if feed.gold > 0.0016 {
+                    (EventKind::Headshot, (0.55 + feed.gold * 80.0).min(0.98))
+                } else if feed.cyan > 0.0016 {
+                    (EventKind::Knock, (0.55 + feed.cyan * 70.0).min(0.95))
+                } else {
+                    (EventKind::Kill, (0.48 + (feed_energy - feed_bg_energy) * 2.0).min(0.94))
+                };
+                detections.push(Detection {
+                    kind,
+                    confidence,
+                    roi: "killfeed",
+                });
+                if kind == EventKind::Headshot {
+                    detections.push(Detection {
+                        kind: EventKind::Kill,
+                        confidence: (confidence * 0.9).min(0.9),
+                        roi: "killfeed",
+                    });
+                }
+                self.feed_last_emit = Some(now);
+            }
+            self.feed_active = true;
+            self.feed_quiet = 0;
+            let _ = quiet;
+        } else {
+            self.feed_quiet = self.feed_quiet.saturating_add(1);
+            if self.feed_quiet >= 3 {
+                self.feed_active = false;
+            }
+        }
+
+        // ── centre banner: chicken / death / kill / knock ────────────────
+        let center_energy = center.fg * 2.0 + center.edge;
+        let center_bg = self.baseline.center_fg * 2.0 + self.baseline.center_edge;
+        let center_present = baseline_ready
+            && center.bands >= 1
+            && center.bands <= 4
+            && (0.014..=0.55).contains(&center.fg)
+            && center.edge >= 0.012
+            && center.span_x >= 0.20
+            && ((center_energy - center_bg) > 0.024 || center.changed > 0.018);
+        let darkened = cur_luma < self.baseline.global_luma * 0.76 && global_delta < -16.0;
+        let death_visual = baseline_ready
+            && darkened
+            && center.bands >= 1
+            && center.edge >= 0.010
+            && center.fg >= 0.012
+            && (center.white > 0.003 || center.red > 0.003)
+            && center.changed > 0.055;
+        let center_kind = if death_visual {
+            Some((EventKind::Death, (0.62 + (-global_delta / 100.0)).min(0.97), "visibility"))
+        } else if center_present && center.gold > 0.010 && center.fg > 0.045 && center.span_x > 0.42 {
+            Some((
+                EventKind::ChickenDinner,
+                (0.62 + center.gold * 10.0).min(0.99),
+                "banner",
+            ))
+        } else if center_present && center.red > 0.0025 && center.span_x >= 0.24 {
+            Some((EventKind::Kill, (0.56 + center.red * 18.0).min(0.96), "banner"))
+        } else if center_present
+            && (center.white > 0.010 || center.cyan > 0.0025)
+            && center.red < 0.002
+        {
+            Some((
+                EventKind::Knock,
+                (0.54 + (center.white + center.cyan) * 8.0).min(0.94),
+                "banner",
+            ))
+        } else {
+            None
+        };
+        if let Some((kind, confidence, roi)) = center_kind {
+            if self.center_state != Some(kind) {
+                detections.push(Detection {
+                    kind,
+                    confidence,
+                    roi,
+                });
+                self.center_state = Some(kind);
+            }
+            self.center_quiet = 0;
+        } else {
+            self.center_quiet = self.center_quiet.saturating_add(1);
+            if self.center_quiet >= 3 {
+                self.center_state = None;
+            }
+        }
+
+        // Update the moving background model only while a ROI is quiet.
+        if self.frames >= 2 {
+            if !feed_candidate {
+                self.baseline.feed_fg = self.baseline.feed_fg * 0.95 + feed.fg * 0.05;
+                self.baseline.feed_edge = self.baseline.feed_edge * 0.95 + feed.edge * 0.05;
+            }
+            if !center_present && !death_visual {
+                self.baseline.center_fg = self.baseline.center_fg * 0.95 + center.fg * 0.05;
+                self.baseline.center_edge = self.baseline.center_edge * 0.95 + center.edge * 0.05;
+                self.baseline.center_gold = self.baseline.center_gold * 0.95 + center.gold * 0.05;
+                self.baseline.center_red = self.baseline.center_red * 0.95 + center.red * 0.05;
+                self.baseline.center_white = self.baseline.center_white * 0.95 + center.white * 0.05;
+            }
+            if !death_visual {
+                self.baseline.global_luma =
+                    self.baseline.global_luma * 0.97 + cur_luma * 0.03;
+            }
+        }
+        // The current luma becomes the reference for the next frame.
+        std::mem::swap(&mut self.previous, &mut self.luma);
+        self.frames += 1;
+        detections
+    }
+}
+
+// ── timeline / post-roll / coalescing ─────────────────────────────
+
+#[derive(Debug, Clone, PartialEq)]
+struct TimedEvent {
+    at: Instant,
+    kind: EventKind,
+}
+
+#[derive(Default)]
+pub struct Tracker {
+    events: VecDeque<TimedEvent>,
+    last_kind: HashMap<EventKind, Instant>,
+    due: Option<Instant>,
+    first_due: Option<Instant>,
+    last_save: Option<Instant>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Push {
+    Added,
+    Duplicate,
+}
+
+impl Tracker {
+    pub fn push(&mut self, now: Instant, kind: EventKind) -> Push {
+        if let Some(last) = self.last_kind.get(&kind) {
+            if now.duration_since(*last) < kind.cooldown() {
+                return Push::Duplicate;
+            }
+        }
+        self.last_kind.insert(kind, now);
+        if self.events.len() >= 100 {
+            self.events.pop_front();
+        }
+        self.events.push_back(TimedEvent { at: now, kind });
+
+        let cooling = self
+            .last_save
+            .is_some_and(|saved| now.duration_since(saved) < AUTO_SAVE_COOLDOWN);
+        if !cooling {
+            let candidate = now + POST_ROLL;
+            let first = self.first_due.get_or_insert(candidate);
+            // Extend a coalesced burst up to three seconds past its first
+            // event, so post-roll stays three seconds even when a chicken
+            // banner follows a kill.
+            let latest = *first + Duration::from_secs(6);
+            let next = candidate.min(latest);
+            self.due = Some(self.due.map_or(candidate, |old| old.max(next)));
+        }
+        Push::Added
+    }
+
+    pub fn pending_due(&self) -> Option<Instant> {
+        self.due
+    }
+
+    #[cfg(test)]
+    pub fn take_due(&mut self, now: Instant) -> bool {
+        if self.due.is_some_and(|due| now >= due) {
+            self.due = None;
+            self.first_due = None;
+            self.last_save = Some(now);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn dismiss_due(&mut self) {
+        self.due = None;
+        self.first_due = None;
+    }
+
+    pub fn saved(&mut self, now: Instant) {
+        self.due = None;
+        self.first_due = None;
+        self.last_save = Some(now);
+    }
+
+    pub fn markers(&self, end: Instant, duration: f64) -> Vec<crate::model::Marker> {
+        if duration <= 0.0 {
+            return Vec::new();
+        }
+        let mut out: Vec<_> = self
+            .events
+            .iter()
+            .filter_map(|event| {
+                let age = end.checked_duration_since(event.at)?.as_secs_f64();
+                (age <= duration).then(|| crate::model::Marker {
+                    kind: event.kind.as_str().to_owned(),
+                    offset_s: (duration - age).clamp(0.0, duration),
+                })
+            })
+            .take(50)
+            .collect();
+        out.sort_by(|a, b| a.offset_s.total_cmp(&b.offset_s));
+        out
+    }
+
+    pub fn reset_session(&mut self) {
+        self.events.clear();
+        self.last_kind.clear();
+        self.due = None;
+        self.first_due = None;
+        self.last_save = None;
+    }
+}
+
+static TRACK: LazyLock<Mutex<Tracker>> = LazyLock::new(|| Mutex::new(Tracker::default()));
+static APP: LazyLock<Mutex<Option<AppHandle>>> = LazyLock::new(|| Mutex::new(None));
+
+pub fn set_app(app: AppHandle) {
+    *APP.lock().unwrap() = Some(app);
+}
+
+fn emit_event(kind: &str, confidence: f32) {
+    if let Some(app) = APP.lock().unwrap().clone() {
+        let _ = app.emit(
+            "clips://pubg-event",
+            serde_json::json!({
+                "kind": kind,
+                "confidence": confidence,
+            }),
+        );
+    }
+}
+
+pub fn push_detection(now: Instant, detection: &Detection) -> Push {
+    let outcome = TRACK.lock().unwrap().push(now, detection.kind);
+    if outcome == Push::Added {
+        emit_event(detection.kind.as_str(), detection.confidence);
+    }
+    outcome
+}
+
+pub fn markers(end: Instant, duration: f64) -> Vec<crate::model::Marker> {
+    TRACK.lock().unwrap().markers(end, duration)
+}
+
+pub fn reset_session() {
+    TRACK.lock().unwrap().reset_session();
+}
+
+// ── OS-level capture loop ─────────────────────────────────────────
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CaptureTarget {
+    X11 {
+        display: String,
+        window_id: u32,
+    },
+    Gdi {
+        title: Option<String>,
+    },
+}
+
+impl CaptureTarget {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::X11 { .. } => "x11grab",
+            Self::Gdi { .. } => "gdigrab",
+        }
+    }
+}
+
+/// ffmpeg is used strictly as a screen-frame reader. For PUBG we never use a
+/// game-capture hook or an API-injection path; Linux uses X11 screen capture
+/// and Windows uses GDI desktop/window capture.
+pub fn capture_args(target: &CaptureTarget) -> Vec<String> {
+    let mut args = vec![
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-nostdin".into(),
+        "-threads".into(),
+        "1".into(),
+        "-filter_threads".into(),
+        "1".into(),
+        "-f".into(),
+    ];
+    match target {
+        CaptureTarget::X11 { display, window_id } => {
+            args.extend([
+                "x11grab".into(),
+                "-framerate".into(),
+                SAMPLE_HZ.to_string(),
+                "-draw_mouse".into(),
+                "0".into(),
+                "-window_id".into(),
+                window_id.to_string(),
+                "-i".into(),
+                display.clone(),
+            ]);
+        }
+        CaptureTarget::Gdi { title } => {
+            args.extend([
+                "gdigrab".into(),
+                "-framerate".into(),
+                SAMPLE_HZ.to_string(),
+                "-draw_mouse".into(),
+                "0".into(),
+                "-i".into(),
+                title
+                    .as_ref()
+                    .map(|t| format!("title={t}"))
+                    .unwrap_or_else(|| "desktop".into()),
+            ]);
+        }
+    }
+    args.extend([
+        "-an".into(),
+        "-vf".into(),
+        format!("scale={FRAME_W}:{FRAME_H}"),
+        "-f".into(),
+        "rawvideo".into(),
+        "-pix_fmt".into(),
+        "rgb24".into(),
+        "pipe:1".into(),
+    ]);
+    args
+}
+
+pub async fn run(pid: u32, kind: GameKind) -> Result<()> {
+    if kind != GameKind::Pubg {
+        return Ok(());
+    }
+    let target = loop {
+        if !crate::recorder::playing() || crate::recorder::game_kind() != Some(GameKind::Pubg) {
+            return Ok(());
+        }
+        if crate::recorder::state() == 2 {
+            #[cfg(target_os = "linux")]
+            if let Some(window_id) = crate::recorder::xreplay_window(pid, kind) {
+                let display = std::env::var("DISPLAY")
+                    .map_err(|_| Error::Invalid("screen capture unavailable".into()))?;
+                break CaptureTarget::X11 { display, window_id };
+            }
+            let title = crate::game::detect(kind).and_then(|game| game.title);
+            if cfg!(windows) || title.is_some() {
+                break CaptureTarget::Gdi { title };
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    };
+
+    let settings = clips::load_settings().await;
+    let ffmpeg = clips::tool_for(&settings, "ffmpeg");
+    eprintln!("[clips] pubg detector: {}", target.label());
+    run_target(&ffmpeg, &target).await
+}
+
+async fn run_target(exe: &Path, target: &CaptureTarget) -> Result<()> {
+    let mut failures = 0u32;
+    loop {
+        // Wait for the replay buffer to be recording before reading screen
+        // frames; a paused capture must not keep a screen reader alive.
+        while crate::recorder::playing()
+            && crate::recorder::game_kind() == Some(GameKind::Pubg)
+            && crate::recorder::state() != 2
+        {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        if !crate::recorder::playing() || crate::recorder::game_kind() != Some(GameKind::Pubg) {
+            return Ok(());
+        }
+        let spawned_at = Instant::now();
+        let mut command = performance::background(exe);
+        command
+            .args(capture_args(target))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut child = command
+            .spawn()
+            .map_err(|e| Error::Invalid(format!("screen capture could not start: {e}")))?;
+        let mut stdout = child.stdout.take().ok_or_else(|| Error::Invalid("capture pipe".into()))?;
+        let mut vision = Vision::new();
+        let mut frame = vec![0u8; FRAME_BYTES];
+        loop {
+            let read = tokio::time::timeout(
+                Duration::from_secs(5),
+                stdout.read_exact(&mut frame),
+            )
+            .await;
+            if !matches!(read, Ok(Ok(_))) {
+                break;
+            }
+            if !crate::recorder::playing() || crate::recorder::state() != 2 {
+                break;
+            }
+            let now = Instant::now();
+            let frame_ref = Frame {
+                width: FRAME_W,
+                height: FRAME_H,
+                rgb: &frame,
+            };
+            for detection in vision.analyze(&frame_ref, now) {
+                let _ = push_detection(now, &detection);
+            }
+            let settings = clips::load_settings().await;
+            let due = TRACK.lock().unwrap().pending_due();
+            if let Some(due) = due {
+                if due <= now {
+                    if settings.automatic && settings.enabled {
+                        let saved_at = Instant::now();
+                        let result = clips::save_clip().await;
+                        match result {
+                            Ok(clip) => {
+                                TRACK.lock().unwrap().saved(saved_at);
+                                if let Some(app) = APP.lock().unwrap().clone() {
+                                    let _ = app.emit("clips://saved", clip);
+                                }
+                            }
+                            Err(e) => {
+                                eprintln!("[clips] pubg auto save: {e}");
+                                // A manual save or export is using the save
+                                // slot; try again on the next frame instead of
+                                // losing the burst.
+                                if !e.to_string().contains("busy") {
+                                    TRACK.lock().unwrap().dismiss_due();
+                                }
+                            }
+                        }
+                    } else {
+                        TRACK.lock().unwrap().dismiss_due();
+                    }
+                }
+            }
+        }
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        if !crate::recorder::playing() || crate::recorder::game_kind() != Some(GameKind::Pubg) {
+            return Ok(());
+        }
+        // Losing the capture state (a manual pause) is not a failure.
+        if crate::recorder::state() != 2 {
+            continue;
+        }
+        failures = if spawned_at.elapsed() > Duration::from_secs(20) {
+            1
+        } else {
+            failures.saturating_add(1)
+        };
+        if failures >= 5 {
+            return Err(Error::Invalid("screen event detector stopped".into()));
+        }
+        tokio::time::sleep(Duration::from_millis(600)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fill(frame: &mut [u8], w: usize, x: usize, y: usize, rw: usize, rh: usize, c: [u8; 3]) {
+        for yy in y..(y + rh).min(frame.len() / w / 3) {
+            for xx in x..(x + rw).min(w) {
+                let i = (yy * w + xx) * 3;
+                frame[i..i + 3].copy_from_slice(&c);
+            }
+        }
+    }
+
+    // Minimal 5×7 font for synthetic ROI fixtures. Only the tests use it.
+    fn glyph(ch: char) -> [[u8; 5]; 7] {
+        let s: &[u8] = match ch.to_ascii_uppercase() {
+            'A' => &[0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
+            'B' => &[0b11110, 0b10001, 0b10001, 0b11110, 0b10001, 0b10001, 0b11110],
+            'C' => &[0b01111, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b01111],
+            'D' => &[0b11110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b11110],
+            'E' => &[0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111],
+            'F' => &[0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b10000],
+            'G' => &[0b01111, 0b10000, 0b10000, 0b10111, 0b10001, 0b10001, 0b01111],
+            'H' => &[0b10001, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
+            'I' => &[0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b11111],
+            'J' => &[0b00111, 0b00010, 0b00010, 0b00010, 0b10010, 0b10010, 0b01100],
+            'K' => &[0b10001, 0b10010, 0b10100, 0b11000, 0b10100, 0b10010, 0b10001],
+            'L' => &[0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111],
+            'M' => &[0b10001, 0b11011, 0b10101, 0b10101, 0b10001, 0b10001, 0b10001],
+            'N' => &[0b10001, 0b11001, 0b10101, 0b10011, 0b10001, 0b10001, 0b10001],
+            'O' => &[0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
+            'P' => &[0b11110, 0b10001, 0b10001, 0b11110, 0b10000, 0b10000, 0b10000],
+            'Q' => &[0b01110, 0b10001, 0b10001, 0b10001, 0b10101, 0b10010, 0b01101],
+            'R' => &[0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001],
+            'S' => &[0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110],
+            'T' => &[0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100],
+            'U' => &[0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
+            'V' => &[0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01010, 0b00100],
+            'W' => &[0b10001, 0b10001, 0b10001, 0b10101, 0b10101, 0b10101, 0b01010],
+            'X' => &[0b10001, 0b10001, 0b01010, 0b00100, 0b01010, 0b10001, 0b10001],
+            'Y' => &[0b10001, 0b10001, 0b01010, 0b00100, 0b00100, 0b00100, 0b00100],
+            'Z' => &[0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b10000, 0b11111],
+            '0' => &[0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110],
+            '1' => &[0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
+            '!' => &[0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00000, 0b00100],
+            '-' => &[0b00000, 0b00000, 0b00000, 0b11111, 0b00000, 0b00000, 0b00000],
+            '.' => &[0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b00110, 0b00110],
+            _ => &[0; 7],
+        };
+        let mut out = [[0u8; 5]; 7];
+        for (y, row) in s.iter().enumerate() {
+            for x in 0..5 {
+                out[y][x] = (row >> (4 - x)) & 1;
+            }
+        }
+        out
+    }
+
+    fn text(frame: &mut [u8], w: usize, x: usize, y: usize, px: usize, text: &str, c: [u8; 3]) {
+        let mut cx = x;
+        for ch in text.chars() {
+            for (gy, row) in glyph(ch).iter().enumerate() {
+                for gx in 0..5 {
+                    if row[gx] != 0 {
+                        fill(frame, w, cx + gx * px, y + gy * px, px, px, c);
+                    }
+                }
+            }
+            cx += 6 * px;
+        }
+    }
+
+    fn scene(w: usize, h: usize) -> Vec<u8> {
+        // Moving-ish gradient world behind the HUD; deterministic per size.
+        let mut out = vec![0u8; w * h * 3];
+        let sx = w / CANON_W;
+        let sy = h / CANON_H;
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y * w + x) * 3;
+                let gx = (x / sx) as u32;
+                let gy = (y / sy) as u32;
+                out[i] = 18u8.saturating_add(((gx / 3) % 45) as u8);
+                out[i + 1] = 24u8.saturating_add(((gy / 2) % 55) as u8);
+                out[i + 2] = 34u8.saturating_add((((gx + gy) / 4) % 45) as u8);
+            }
+        }
+        out
+    }
+
+    fn with_killfeed(w: usize, h: usize, headshot: bool, knock: bool) -> Vec<u8> {
+        let mut f = scene(w, h);
+        let s = w / CANON_W;
+        // dark pill + two kill-feed lines at top-right
+        fill(&mut f, w, 208 * s, 4 * s, 108 * s, 42 * s, [8, 12, 18]);
+        text(&mut f, w, 216 * s, 9 * s, s, "ALPHA", [245, 245, 245]);
+        text(&mut f, w, 268 * s, 9 * s, s, "BETA", [245, 245, 245]);
+        if headshot {
+            fill(&mut f, w, 252 * s, 8 * s, 5 * s, 8 * s, [255, 190, 55]);
+        } else if knock {
+            fill(&mut f, w, 252 * s, 8 * s, 5 * s, 8 * s, [75, 195, 255]);
+        }
+        text(&mut f, w, 222 * s, 23 * s, s, "GAMMA", [245, 245, 245]);
+        text(&mut f, w, 276 * s, 23 * s, s, "DELTA", [245, 245, 245]);
+        f
+    }
+
+    fn with_banner(w: usize, h: usize, text_value: &str, color: [u8; 3], box_w: usize) -> Vec<u8> {
+        let mut f = scene(w, h);
+        let s = w / CANON_W;
+        let px = s.max(1);
+        let chars = text_value.chars().count();
+        let tw = chars * 6 * px;
+        let x = ((CANON_W * s).saturating_sub(tw)) / 2;
+        let y = 72 * s;
+        let bw = box_w * s;
+        fill(&mut f, w, (CANON_W * s - bw) / 2, 66 * s, bw, 34 * s, [7, 10, 14]);
+        text(&mut f, w, x, y, px, text_value, color);
+        f
+    }
+
+    fn chicken(w: usize, h: usize) -> Vec<u8> {
+        let mut f = scene(w, h);
+        let s = w / CANON_W;
+        let px = s.max(1);
+        let msg = "WINNER WINNER CHICKEN DINNER!";
+        let tw = msg.chars().count() * 6 * px;
+        let x = (w.saturating_sub(tw)) / 2;
+        fill(&mut f, w, w / 5, 62 * s, w * 3 / 5, 40 * s, [20, 16, 8]);
+        fill(&mut f, w, w / 5, 62 * s, w * 3 / 5, 2 * s, [255, 196, 62]);
+        fill(&mut f, w, w / 5, 100 * s, w * 3 / 5, 2 * s, [255, 196, 62]);
+        text(&mut f, w, x, 77 * s, px, msg, [255, 205, 72]);
+        f
+    }
+
+    fn death(w: usize, h: usize) -> Vec<u8> {
+        let mut f = scene(w, h);
+        let s = w / CANON_W;
+        for i in (0..f.len()).step_by(3) {
+            f[i] /= 4;
+            f[i + 1] /= 4;
+            f[i + 2] /= 4;
+        }
+        let msg = "YOU ARE DEAD";
+        let tw = msg.chars().count() * 6 * s;
+        text(&mut f, w, (w - tw) / 2, 76 * s, s, msg, [235, 70, 62]);
+        f
+    }
+
+    fn neutral(w: usize, h: usize, seed: u8) -> Vec<u8> {
+        let mut f = vec![0u8; w * h * 3];
+        let mut state = seed.wrapping_mul(37).wrapping_add(11);
+        for (i, chunk) in f.chunks_exact_mut(3).enumerate() {
+            state = state.wrapping_mul(109).wrapping_add(37);
+            let v = 24 + (state >> 2) % 46 + ((i / w) % 17) as u8;
+            chunk[0] = v / 2;
+            chunk[1] = v * 2 / 3;
+            chunk[2] = v;
+        }
+        f
+    }
+
+    fn analyze_once(w: usize, h: usize, warm: &[Vec<u8>], event: Option<&[u8]>) -> Vec<EventKind> {
+        let mut vision = Vision::new();
+        let now = Instant::now();
+        for f in warm {
+            let _ = vision.analyze(&Frame { width: w, height: h, rgb: f }, now);
+        }
+        let Some(bytes) = event else {
+            let f = neutral(w, h, 9);
+            return vision
+                .analyze(&Frame { width: w, height: h, rgb: &f }, now)
+                .into_iter()
+                .map(|d| d.kind)
+                .collect();
+        };
+        let mut found = Vec::new();
+        for _ in 0..3 {
+            let next = vision.analyze(&Frame { width: w, height: h, rgb: bytes }, now);
+            for d in next {
+                if !found.contains(&d.kind) {
+                    found.push(d.kind);
+                }
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn all_five_pubg_events_are_detected_at_1080p_and_1440p() {
+        for (w, h) in [(1920, 1080), (2560, 1440)] {
+            let warm: Vec<Vec<u8>> = (0..4).map(|i| neutral(w, h, i as u8)).collect();
+            let kill = with_banner(w, h, "YOU KILLED ENEMY", [240, 72, 62], 150);
+            assert!(analyze_once(w, h, &warm, Some(&kill)).contains(&EventKind::Kill), "{w}x{h} kill");
+            let knock = with_banner(w, h, "ENEMY KNOCKED OUT", [238, 242, 246], 160);
+            assert!(analyze_once(w, h, &warm, Some(&knock)).contains(&EventKind::Knock), "{w}x{h} knock");
+            let hs = with_killfeed(w, h, true, false);
+            let got = analyze_once(w, h, &warm, Some(&hs));
+            assert!(got.contains(&EventKind::Headshot) && got.contains(&EventKind::Kill), "{w}x{h} headshot {got:?}");
+            let kf = with_killfeed(w, h, false, false);
+            assert!(analyze_once(w, h, &warm, Some(&kf)).contains(&EventKind::Kill), "{w}x{h} killfeed");
+            let kf_knock = with_killfeed(w, h, false, true);
+            assert!(analyze_once(w, h, &warm, Some(&kf_knock)).contains(&EventKind::Knock), "{w}x{h} knockfeed");
+            let win = chicken(w, h);
+            assert!(analyze_once(w, h, &warm, Some(&win)).contains(&EventKind::ChickenDinner), "{w}x{h} chicken");
+            let dead = death(w, h);
+            assert!(analyze_once(w, h, &warm, Some(&dead)).contains(&EventKind::Death), "{w}x{h} death");
+            let quiet = neutral(w, h, 9);
+            assert!(analyze_once(w, h, &warm, Some(&quiet)).is_empty(), "{w}x{h} neutral scene must stay quiet");
+        }
+    }
+
+    /// Ground-truth accuracy (14 event cases across 1080p/1440p + quiet
+    /// scenes) and the per-frame CPU cost of `Vision::analyze`. Run with:
+    /// `cargo test --release measure_accuracy_and_cpu -- --ignored --nocapture`
+    #[test]
+    #[ignore = "benchmark: prints accuracy and CPU measurements as JSON"]
+    fn measure_accuracy_and_cpu() {
+        for (w, h) in [(1920, 1080), (2560, 1440)] {
+            let warm: Vec<Vec<u8>> = (0..4).map(|i| neutral(w, h, i as u8)).collect();
+            let cases: Vec<(&str, Vec<u8>)> = vec![
+                ("kill", with_banner(w, h, "YOU KILLED ENEMY", [240, 72, 62], 150)),
+                ("knock", with_banner(w, h, "ENEMY KNOCKED OUT", [238, 242, 246], 160)),
+                ("headshot", with_killfeed(w, h, true, false)),
+                ("kill", with_killfeed(w, h, false, false)),
+                ("knock", with_killfeed(w, h, false, true)),
+                ("chicken_dinner", chicken(w, h)),
+                ("death", death(w, h)),
+            ];
+            let mut hits = 0usize;
+            let mut seen_cases = Vec::new();
+            for (expected, bytes) in &cases {
+                let found = analyze_once(w, h, &warm, Some(bytes));
+                let hit = found.iter().any(|k| k.as_str() == *expected);
+                hits += hit as usize;
+                seen_cases.push(serde_json::json!({
+                    "expected": expected,
+                    "seen": found.iter().map(|k| k.as_str()).collect::<Vec<_>>(),
+                    "hit": hit,
+                }));
+            }
+            // False positives: 60 quiet frames with different synthetic world
+            // noise after two warm-up frames.
+            let mut stray = 0usize;
+            let mut vision = Vision::new();
+            let now = Instant::now();
+            for f in warm.iter().take(2) {
+                let _ = vision.analyze(&Frame { width: w, height: h, rgb: f }, now);
+            }
+            for i in 2..62u16 {
+                let frame = neutral(w, h, (i % 200) as u8);
+                if !vision
+                    .analyze(&Frame { width: w, height: h, rgb: &frame }, now)
+                    .is_empty()
+                {
+                    stray += 1;
+                }
+            }
+            // CPU: 240 analyses of a prebuilt frame, timed without fixture
+            // generation. 3 Hz production sampling = 30 analyses per second.
+            let sample = with_banner(w, h, "YOU KILLED ENEMY", [240, 72, 62], 150);
+            let mut vision = Vision::new();
+            for f in &warm {
+                let _ = vision.analyze(&Frame { width: w, height: h, rgb: f }, now);
+            }
+            let mut times = Vec::with_capacity(240);
+            for _ in 0..240 {
+                let start = Instant::now();
+                let _ = vision.analyze(
+                    &Frame { width: w, height: h, rgb: &sample },
+                    now,
+                );
+                times.push(start.elapsed().as_secs_f64() * 1000.0);
+            }
+            times.sort_by(|a, b| a.total_cmp(b));
+            let avg = times.iter().sum::<f64>() / times.len() as f64;
+            let p95 = times[(times.len() * 95 / 100).min(times.len() - 1)];
+            let max = *times.last().unwrap();
+            println!(
+                "PUBG_MEASURE {}",
+                serde_json::json!({
+                    "resolution": format!("{w}x{h}"),
+                    "cases": cases.len(),
+                    "detected": hits,
+                    "accuracy": hits as f64 / cases.len() as f64,
+                    "detail": seen_cases,
+                    "quiet_frames": 60,
+                    "false_positives": stray,
+                    "analyze_ms_avg": avg,
+                    "analyze_ms_p95": p95,
+                    "analyze_ms_max": max,
+                    "cpu_percent_at_3hz_one_core": avg * 3.0 / 10.0,
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn tracker_coalesces_and_saves_three_seconds_after_the_burst() {
+        let mut t = Tracker::default();
+        let start = Instant::now();
+        assert_eq!(t.push(start, EventKind::Kill), Push::Added);
+        assert_eq!(t.push(start + Duration::from_millis(500), EventKind::Kill), Push::Duplicate);
+        assert_eq!(t.push(start + Duration::from_secs(1), EventKind::Headshot), Push::Added);
+        // The burst keeps a full 3 s of post-roll after its latest event.
+        assert_eq!(t.pending_due(), Some(start + Duration::from_secs(4)));
+        assert_eq!(t.push(start + Duration::from_secs(4), EventKind::Knock), Push::Added);
+        assert_eq!(t.pending_due(), Some(start + Duration::from_secs(7)));
+        assert!(!t.take_due(start + Duration::from_secs(6)));
+        assert!(t.take_due(start + Duration::from_secs(7)));
+        let m = t.markers(start + Duration::from_secs(7), 30.0);
+        assert_eq!(m.len(), 3);
+        assert!(m.iter().any(|e| e.kind == "kill"));
+        assert!(m.iter().any(|e| e.kind == "headshot"));
+        assert!(m.iter().any(|e| e.kind == "knock"));
+        // A save cools down auto-saving, but still records the marker.
+        assert_eq!(t.push(start + Duration::from_secs(8), EventKind::Kill), Push::Added);
+        assert!(t.pending_due().is_none());
+    }
+
+    #[test]
+    fn capture_paths_are_os_screen_readers_only() {
+        let x11 = capture_args(&CaptureTarget::X11 {
+            display: ":99".into(),
+            window_id: 42,
+        });
+        assert!(x11.windows(2).any(|w| w[0] == "x11grab" && w[1] == "-framerate"));
+        assert!(x11.windows(2).any(|w| w[0] == "-framerate" && w[1] == "3"));
+        assert!(x11.iter().all(|a| !a.contains("game_capture") && !a.contains("inject")));
+        let gdi = capture_args(&CaptureTarget::Gdi {
+            title: Some("PUBG: BATTLEGROUNDS".into()),
+        });
+        assert!(gdi.iter().any(|a| a == "gdigrab"));
+        assert!(gdi.iter().any(|a| a == "title=PUBG: BATTLEGROUNDS"));
+        assert!(gdi.iter().any(|a| a == "rawvideo"));
+        assert!(gdi.iter().all(|a| !a.contains("game_capture") && !a.contains("d3d11")));
+    }
+}

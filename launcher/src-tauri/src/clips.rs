@@ -295,27 +295,39 @@ async fn capture() -> Result<Clip> {
     }
 
     let end = std::time::Instant::now();
+    let ended_utc = time::OffsetDateTime::now_utc();
     let saved = recorder::save().await?;
     if !contained(&paths::obs_dir().join("inbox"), Path::new(&saved)).await {
         return Err(Error::Invalid("unexpected save path".into()));
     }
-    import_file(&settings, Path::new(&saved), end).await
+    import_file(&settings, Path::new(&saved), end, ended_utc).await
+}
+
+/// Where a clip came from. Empty `game`/`replay` on a live capture means the
+/// core fills them from the running game profile and PUBG's local replay files.
+#[derive(Debug, Clone, Default)]
+pub struct ClipSource {
+    pub game: String,
+    pub ended_utc: Option<time::OffsetDateTime>,
+    pub clip_start_utc: Option<String>,
+    pub replay: Option<crate::pubg_replay::ReplayMeta>,
 }
 
 async fn import_file(
     settings: &ClipSettings,
     source: &Path,
     end: std::time::Instant,
+    ended_utc: time::OffsetDateTime,
 ) -> Result<Clip> {
     if !tokio::fs::try_exists(source).await.unwrap_or(false) {
         return Err(Error::Invalid(format!(
-            "OBS reported a save at {} but there is no file there",
+            "the recording engine reported a save at {} but there is no file there",
             source.display()
         )));
     }
     let extension = video_extension(source).ok_or_else(|| {
         Error::Invalid(format!(
-            "OBS saved {} with an extension the library does not accept",
+            "the recording engine saved {} with an extension the library does not accept",
             source.display()
         ))
     })?;
@@ -327,7 +339,20 @@ async fn import_file(
 
     move_file(source, &destination).await?;
 
-    register(settings, id, destination, Some(end), vec![]).await
+    register(
+        settings,
+        id,
+        destination,
+        Some(end),
+        vec![],
+        Some(ClipSource {
+            game: String::new(),
+            ended_utc: Some(ended_utc),
+            clip_start_utc: None,
+            replay: None,
+        }),
+    )
+    .await
 }
 
 pub async fn register(
@@ -336,15 +361,45 @@ pub async fn register(
     destination: PathBuf,
     end: Option<std::time::Instant>,
     events: Vec<crate::model::Marker>,
+    source: Option<ClipSource>,
 ) -> Result<Clip> {
     let size = tokio::fs::metadata(&destination).await?.len();
     let duration = probe_duration(settings, &destination).await;
     let thumbnail = make_thumbnail(settings, &destination, &id, duration).await;
 
+    let source = source.unwrap_or_default();
+    let live = source.game.is_empty();
+    let game = if live {
+        recorder::game_kind()
+            .unwrap_or(crate::game::GameKind::Minecraft)
+            .id()
+            .to_owned()
+    } else {
+        source.game.clone()
+    };
+    let events = end
+        .map(|at| match game.as_str() {
+            "pubg" => crate::pubg_events::markers(at, duration.unwrap_or_default()),
+            _ => crate::highlights::markers(at, duration.unwrap_or_default()),
+        })
+        .unwrap_or(events);
+    let clip_start_utc = source.clip_start_utc.clone().or_else(|| {
+        source.ended_utc.map(|ended| {
+            let millis = (duration.unwrap_or_default() * 1000.0).round() as i64;
+            iso(ended - time::Duration::milliseconds(millis))
+        })
+    });
+    let replay = if live && game == "pubg" {
+        crate::pubg_replay::load_latest().await
+    } else {
+        source.replay.clone()
+    };
+
     let clip = Clip {
-        events: end
-            .map(|at| crate::highlights::markers(at, duration.unwrap_or_default()))
-            .unwrap_or(events),
+        events,
+        game,
+        clip_start_utc,
+        replay,
         id,
         path: destination.to_string_lossy().into_owned(),
         thumbnail_path: thumbnail.map(|p| p.to_string_lossy().into_owned()),
@@ -661,10 +716,13 @@ pub async fn install_hotkey(app: &AppHandle) -> bool {
     }
 }
 
-fn now_iso() -> String {
-    time::OffsetDateTime::now_utc()
-        .format(&time::format_description::well_known::Rfc3339)
+fn iso(at: time::OffsetDateTime) -> String {
+    at.format(&time::format_description::well_known::Rfc3339)
         .unwrap_or_else(|_| "1970-01-01T00:00:00Z".into())
+}
+
+fn now_iso() -> String {
+    iso(time::OffsetDateTime::now_utc())
 }
 
 #[cfg(test)]
@@ -685,6 +743,9 @@ mod tests {
     fn clip(id: &str, created: &str, path: PathBuf) -> Clip {
         Clip {
             events: vec![],
+            game: "minecraft".into(),
+            clip_start_utc: None,
+            replay: None,
             id: id.into(),
             path: path.to_string_lossy().into_owned(),
             thumbnail_path: None,
@@ -692,6 +753,48 @@ mod tests {
             duration_sec: Some(12.5),
             size_bytes: 1024,
         }
+    }
+
+    #[test]
+    fn legacy_index_rows_read_as_minecraft_and_keep_their_fields() {
+        let clip: Clip = serde_json::from_str(
+            r#"{"id":"old","path":"/x/old.mp4","thumbnailPath":null,"createdAt":"2026-01-01T00:00:00Z","durationSec":30.0,"sizeBytes":1024}"#,
+        )
+        .expect("legacy clip row");
+        assert_eq!(clip.game, "minecraft");
+        assert!(clip.clip_start_utc.is_none());
+        assert!(clip.replay.is_none());
+        let value = serde_json::to_value(&clip).unwrap();
+        assert_eq!(value["game"], "minecraft");
+        assert_eq!(value["events"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn pubg_clip_metadata_round_trips_through_the_index_json() {
+        let mut clip = clip("pubg-1", "2026-12-26T11:30:00Z", PathBuf::from("/tmp/x.mp4"));
+        clip.game = "pubg".into();
+        clip.clip_start_utc = Some("2026-12-26T11:29:30.000Z".into());
+        clip.replay = Some(crate::pubg_replay::ReplayMeta {
+            map: Some("Erangel".into()),
+            game_mode: Some("squad-fpp".into()),
+            kills: Some(5),
+            rank: Some(1),
+            total_players: Some(64),
+            match_id: Some("match.1".into()),
+            started_at_utc: Some("2026-12-26T11:06:00Z".into()),
+        });
+        let text = serde_json::to_string(&clip).unwrap();
+        let back: Clip = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.game, "pubg");
+        assert_eq!(back.clip_start_utc.as_deref(), Some("2026-12-26T11:29:30.000Z"));
+        let replay = back.replay.expect("replay metadata");
+        assert_eq!(replay.map.as_deref(), Some("Erangel"));
+        assert_eq!(replay.game_mode.as_deref(), Some("squad-fpp"));
+        assert_eq!(replay.kills, Some(5));
+        assert_eq!(replay.rank, Some(1));
+        assert_eq!(replay.total_players, Some(64));
+        assert_eq!(replay.match_id.as_deref(), Some("match.1"));
+        assert!(text.contains("\"clipStartUtc\"") && text.contains("\"gameMode\""));
     }
 
     #[test]

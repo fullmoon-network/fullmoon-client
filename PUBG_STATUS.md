@@ -1,0 +1,136 @@
+# Fullmoon PUBG 클립 지원 — 최종 검증 및 마감 상태
+
+- 작성 시각: 2026-12-27 KST
+- 워크트리: `/mnt/ssd120/lane-fullmoon-pubg` (branch `feat/clips-pubg`)
+- 작업 영역: `launcher/src-tauri` (Rust core), `launcher/src` (Tauri webview UI)
+- 증거 원칙: 모든 실행 로그·측정 JSON·스크린샷·E2E 스크립트는 git 저장소 밖의 `/mnt/ssd120/evidence/fullmoon-pubg/`에 보관한다. 저장소에는 코드·테스트·이 문서만 커밋한다.
+- 계약 기준: `/mnt/ssd120/lane-fullmoon-clips-sns/web/docs/clips-api.md` (v2, PUBG + Minecraft)
+
+## 1. BattlEye 비침투 안전성 최종 점검
+
+결론: PUBG 경로에는 **게임 프로세스 메모리 읽기, 코드/데이터 주입, API/그래픽 후킹, 네트워크 패킷 조작이 0건**이다. 경계는 OS가 공개한 프로세스/창 메타데이터와 외부 화면 캡처, 게임이 스스로 저장한 로컬 리플레이 파일 읽기뿐이다.
+
+| 경로 | 사용하는 정보/API | 안전성 경계 |
+|---|---|---|
+| `launcher/src-tauri/src/game.rs` | Linux `/proc/<pid>/comm`, `/proc/<pid>/cmdline`; Windows `CreateToolhelp32Snapshot`(ToolHelp) + `EnumWindows`/`GetWindowTextW`/`GetWindowThreadProcessId`/`IsWindowVisible` | 프로세스 이름·명령줄·창 제목만 조회한다. `OpenProcess`, `ReadProcessMemory`, `WriteProcessMemory`, `VirtualAllocEx`, `CreateRemoteThread`, `SetWindowsHookEx`, `ptrace`, `process_vm_readv`, `/proc/<pid>/mem` 호출 없음 |
+| `launcher/src-tauri/src/recorder.rs` | PUBG 프로필: Windows OBS `monitor_capture`(OS 디스플레이 캡처), macOS `screen_capture`, Linux `xcomposite_input`; Linux CPU 경로는 `xreplay`의 `ffmpeg x11grab` | PUBG는 `game_capture`(그래픽 후킹/주입 경로)를 사용하지 않는다. 테스트 `game_profiles_choose_non_invasive_pubg_capture`가 `kind != "game_capture"`를 강제한다 |
+| `launcher/src-tauri/src/pubg_events.rs` | ffmpeg 외부 화면 읽기: Linux `x11grab -framerate 3 -window_id …`, Windows `gdigrab -framerate 3 title=…`; 640×360 rgb24 3 Hz, 1 thread, 1 filter thread, 2 ROI 분석 | 게임 프로세스에 접속/주입/후킹하지 않는다. 테스트 `capture_paths_are_os_screen_readers_only`가 `game_capture`·`inject`·`d3d11` 부재를 검증한다 |
+| `launcher/src-tauri/src/pubg_replay.rs` | PUBG가 로컬에 기록한 `.replay`/`.rofl`/`.json` 파일을 최대 head 4 MiB + tail 1 MiB만 읽어 JSON/key-value 메타데이터 파싱 | 실행 중인 게임 프로세스를 열지 않는다. 파일 시스템 I/O만 수행한다 |
+| `launcher/src-tauri/Cargo.toml` | Windows 전용 `windows-sys` feature에 `Win32_System_Diagnostics_ToolHelp`, `Win32_UI_WindowsAndMessaging`만 추가 | 메모리/프로세스 조작 feature나 새 FFI 크레이트 없음 |
+| `launcher/src/screens/*`, `launcher/src/state/store.tsx` | UI 필터·배지·PUBG 이벤트 토스트/WebAudio chime | 게임 프로세스와 직접 상호작용하지 않음 |
+
+정적 점검: 변경/신규 파일 전체에서 `ReadProcessMemory`, `WriteProcessMemory`, `OpenProcess`, `VirtualAlloc`, `CreateRemoteThread`, `SetWindowsHookEx`, `/proc/<pid>/mem`, `process_vm_readv`, `ptrace` 호출은 0건이다. (문자열이 등장하는 곳은 위 안전 경계를 설명하는 주석과 이를 금지하는 단위 테스트의 assertion뿐이다.)
+
+정직한 한계: 이 호스트에는 실제 PUBG/Steam/Proton + BattlEye 런타임이 없어 라이브 세션에서의 BattlEye 오탐 여부를 실행 검증하지 못했다. 위 결과는 코드 정적 점검 + 단위 테스트로 강제한 경계이며, Windows/macOS 실게임 검증은 별도 실기 테스트가 필요하다.
+
+## 2. Clips API v2 PUBG 계약 정합성
+
+기준 문서: `/mnt/ssd120/lane-fullmoon-clips-sns/web/docs/clips-api.md`
+
+- 업로드: `POST /api/clips`, `multipart/form-data`, `Authorization: Bearer <fmc_…>`, 필드 순서 `meta` → `file` → `thumbnail`. 실제 E2E에서 `form.keys() == ["meta","file","thumbnail"]` 확인.
+- 공통 `meta`: `durationS`는 0보다 크고 ≤600, `events`는 ≤50이고 각 항목의 `kind`가 비어 있지 않으며 `0 ≤ offsetS ≤ durationS + 0.5`, `title`은 trim 후 ≤80자.
+- PUBG `meta`: `game: "pubg"`, `map` 1..60자, `gameMode` 1..40자, `clipStartUtc` RFC3339 instant, 선택 `matchId`, 선택 `title`.
+  - 자동 제목을 원할 때는 `title` 키를 아예 보내지 않아 서버가 `에란겔 · N킬`을 파생하게 한다.
+  - 트리밍 시 `clipStartUtc`를 master 시작 시각 + `edit.start`초만큼 이동한다. `editor::clips_export`와 UI `pubgClipStart` 모두 동일 규칙이다.
+  - `events`는 트리밍 구간 안의 이벤트만 `offsetS`로 전송하고, 구간 밖 이벤트는 제외된다.
+- 파일: 영상은 H.264 MP4, ≤300 MiB; 썸네일은 JPEG, ≤5 MiB (서버 매직바이트 sniff 대상).
+- 서버 응답: 201 `{ clip: { id: "clp_…" } }`를 검증하고 `https://fullmoon.ink/clips/<id>`를 반환한다.
+- 기존 로컬 업로드 큐 호환: `Publication.game`이 없는 예전 큐 항목은 이 런처 내부에서 Minecraft로 해석된다(로컬 v1 큐가 모두 Minecraft였음). 새 PUBG 업로드는 항상 `game: "pubg"`를 명시한다.
+- 서버 v1 호환성(게임 미지정 = PUBG)은 서버 계약의 몫이며, 이 런처는 새 업로드에 `game`을 명시해 모호성을 만들지 않는다.
+
+계약 검증 증거:
+- `launcher/src-tauri/src/social.rs` 단위 테스트 `pubg_v2_contract`: 필수 필드·길이 상한·RFC3339·이벤트 상한·빈 제목 생략·`matchId` trim·잘못된 game 거부를 확인.
+- `/mnt/ssd120/evidence/fullmoon-pubg/pubg-e2e-result.json`: 로컬 검증 서버가 **실제 SNS v2 `validateMeta`·`sniffVideo`·`sniffImage`·`deriveTitleFor`·`buildDiscordPayload`**를 import해 실행한 결과.
+- `/mnt/ssd120/evidence/fullmoon-pubg/pubg-e2e-server.mjs`: 위 검증 서버 스크립트.
+- `/mnt/ssd120/evidence/fullmoon-pubg/pubg-e2e-cargo.log`: `social::tests::real_pubg_multipart` 1 passed / 0 failed (2.72초).
+
+## 3. 실측 수치
+
+### 3.1 PUBG 이벤트 감지 정확도 및 분석 CPU — 합성 HUD 픽스처
+
+증거: `/mnt/ssd120/evidence/fullmoon-pubg/pubg-measure.log` (release 빌드, `pubg_events::tests::measure_accuracy_and_cpu`)
+
+| 해상도 | 케이스 | 감지 | 정확도 | 오탐 | 조용한 프레임 | analyze 평균 | p95 | 최대 | 3 Hz 기준 분석 CPU(1코어 대비) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1920×1080 | 7 | 7 | 1.0 (100%) | 0 | 60 | 0.566376 ms | 1.674205 ms | 3.307921 ms | 0.169913% |
+| 2560×1440 | 7 | 7 | 1.0 (100%) | 0 | 60 | 0.446426 ms | 0.676949 ms | 1.954560 ms | 0.133928% |
+
+- `test result: ok. 1 passed; 0 failed; 125 filtered out; finished in 4.61s`
+- 케이스: `kill`, `knock`, `headshot`(+`kill` 동반), `kill`, `knock`, `chicken_dinner`, `death` — 모두 기대 이벤트를 감지.
+- 한계: 실제 PUBG 경기 화면이 아니라 테스트가 만든 합성 HUD/배너 프레임에서의 측정이다.
+
+### 3.2 외부 화면 리더 프로세스 CPU — Xvfb + X11grab
+
+증거: `/mnt/ssd120/evidence/fullmoon-pubg/pubg-screen-reader-cpu.json`, 실행 스크립트 `/mnt/ssd120/evidence/fullmoon-pubg/measure_screen_reader.py`
+
+파이프라인: `ffmpeg x11grab 3fps -> scale 640x360 rgb24 -> pipe`, Xvfb에서 창을 80 ms마다 이동시켜 손상 프레임을 지속 발생시킨 조건.
+
+| 해상도 | 측정 시간 | 읽은 프레임 | 실효 FPS | ffmpeg CPU 시간 | ffmpeg CPU(1코어 대비) |
+|---|---:|---:|---:|---:|---:|
+| 1920×1080 | 12.09 s | 34 | 2.81 | 0.25 s | **2.07%** |
+| 2560×1440 | 12.10 s | 34 | 2.81 | 0.25 s | **2.07%** |
+
+- 위 2.07%는 **ffmpeg 화면 리더 프로세스 단독** 측정이다. 3.1의 분석 CPU(1080p 0.17%, 1440p 0.13%)와는 별도 실행이며, 실제 PUBG를 대상으로 합산 측정한 수치라고 주장하지 않는다.
+- 한계: 실제 PUBG 창이 아니라 Xvfb 위 합성 `xmessage` 창을 이동한 조건이다.
+
+### 3.3 PUBG v2 멀티파트 업로드 E2E — 실제 SNS v2 순수 검증기
+
+증거: `/mnt/ssd120/evidence/fullmoon-pubg/pubg-e2e-result.json`, `/mnt/ssd120/evidence/fullmoon-pubg/pubg-e2e-cargo.log`, `/mnt/ssd120/evidence/fullmoon-pubg/upload-e2e/request.json`
+
+- `ok: true`; multipart 필드 순서 `["meta","file","thumbnail"]`
+- `game: "pubg"`, `map: "Erangel"`, `gameMode: "squad-fpp"`, `clipStartUtc: "2026-12-26T12:00:01.000Z"`, `durationS: 3`, `matchId: "match.bro.official.pc-2018-e2e"`
+- 이벤트 4개: `kill` 0초, `headshot` 0.5초, `knock` 1초, `chicken_dinner` 2초. 트리밍 밖 `death` 이벤트는 제외됨.
+- 빈 `title`은 키 자체를 생략해 서버 파생 제목을 사용: `에란겔 · 1킬`
+- 영상: **1,494,225 bytes**, `mp4` 매직바이트 확인
+- 썸네일: **11,595 bytes**, `jpg` 매직바이트 확인
+- Discord embed: 제목 `에란겔 · 1킬`, 색상 `15057019` (`0xe5c07b`), 필드 `배그 · 에란겔`, `처치 · 노크 · headshot`, `테스터`, `0:03`; 비디오/썸네일 절대 URL 포함
+- 진행률 콜백: 8, 17, 26, 35, 43, 52, 61, 70, 78, 87, 96, 99%
+- 반환 URL: `https://fullmoon.ink/clips/clp_0123456789abcdef`
+- 한계: 실서비스 서버·Oracle DB·실제 Discord webhook으로의 네트워크 전송이 아니라, 로컬 HTTP 서버에 실제 SNS v2 검증기를 붙인 E2E이다.
+
+### 3.4 PUBG UI/접근성/테마 E2E — Chromium + MockCore
+
+증거: `/mnt/ssd120/evidence/fullmoon-pubg/ui-run.log`, `/mnt/ssd120/evidence/fullmoon-pubg/ui/report.json`, `/mnt/ssd120/evidence/fullmoon-pubg/ui/*.png`, 실행 스크립트 `/mnt/ssd120/evidence/fullmoon-pubg/ui.mjs`
+
+- 결과: `screens=40 checks=124 errors=0`
+- 구성: `ko-dark`, `ko-light`, `en-dark`, `en-light` × 10 화면 = 40개 스크린샷, 124개 DOM assertion, overflow/콘솔 오류 0
+- 확인 항목: 게임 필터(전체/PUBG/Minecraft/빈 상태), 카드 게임 배지, PUBG 에디터의 리플레이 메타 주석(맵/모드/킬/순위), 이벤트 마커(`처치`, `헤드샷`, `기절`, `치킨 디너`), PUBG 게시 폼의 맵/모드 프리필, 업로드 큐 PUBG 배지/상태, 트림 시 `clipStartUtc` 이동(`2026-12-26T11:29:31.000Z`), `matchId` 전달, 빈 제목 전달, Discord 공유 동작, `clips://pubg-event` 토스트와 3초 포스트롤 안내
+- 한계: 패키징된 Tauri 앱의 실 OS 창이 아니라 headless Chromium에서 `MockCore`로 구동한 UI 검증이다.
+
+## 4. 최종 테스트/빌드 게이트
+
+| 게이트 | 결과 | 증거 |
+|---|---|---|
+| `cargo test` (workdir `launcher/src-tauri`, `CARGO_TARGET_DIR=/mnt/ssd120/build/fullmoon-pubg/cargo-target`) | **117 passed / 0 failed / 10 ignored**, exit 0 (39.10 s) | `/mnt/ssd120/evidence/fullmoon-pubg/final-cargo-test.log` |
+| `npm test` (workdir `launcher`, Node v22.16.0) | **56 tests / 56 pass / 0 fail / 0 skipped**, exit 0 (986.71 ms) | `/mnt/ssd120/evidence/fullmoon-pubg/final-npm-test.log` |
+| `npm run build` (`tsc --noEmit && vite build`) | **성공**, 81 modules, 1.42 s, exit 0 | `/mnt/ssd120/evidence/fullmoon-pubg/final-npm-build.log` |
+| `cd launcher && npm test && npm run build` (순차 게이트, Node v22.16.0) | **56/56 통과 + build 성공**, exit 0 | `/mnt/ssd120/evidence/fullmoon-pubg/final-npm-gate.log` |
+
+- 빌드 산출물: `dist/index.html` 1.25 kB(gzip 0.70), CSS 91.64 kB(15.63), JS 본번들 327.00 kB(106.04), 부가 청크 0.13/1.41/13.35 kB.
+- 참고: `npm test`는 `--experimental-strip-types`를 사용하므로 Node ≥22가 필요하다. 이 환경의 기본 `/usr/bin/node`는 v20.19.2여서 실패하며, `/opt/node22/bin` (v22.16.0)을 PATH 앞에 두고 실행해 통과시켰다. 기존 증거 `npm-test.log`도 동일한 Node 22 경고를 포함한다.
+- `cargo test`의 10개 ignored는 기존의 실기/네트워크/키링 opt-in 테스트와 PUBG 벤치마크·E2E 테스트다. 그중 PUBG 관련 `measure_accuracy_and_cpu`와 `real_pubg_multipart`는 위 3.1/3.3 증거로 별도 실행 검증했다.
+- 초기 증거 `cargo-test.log`(117 passed / 9 ignored)는 `real_pubg_multipart` 추가 전 로그이며, 최종 로그는 `final-cargo-test.log`(117 passed / 10 ignored)다.
+
+## 5. 증거 파일 목록 (`/mnt/ssd120/evidence/fullmoon-pubg/`)
+
+- `final-cargo-test.log` — 최종 Rust 테스트 전체 로그
+- `final-npm-test.log` — 최종 UI 계약 테스트 56개 로그
+- `final-npm-build.log` — 최종 TypeScript/Vite 빌드 로그
+- `final-npm-gate.log` — `npm test && npm run build` 순차 실행 로그
+- `pubg-measure.log` — 이벤트 감지 정확도/분석 CPU(2 해상도)
+- `pubg-screen-reader-cpu.json` — X11grab 화면 리더 CPU 실측 JSON
+- `measure_screen_reader.py` — 위 화면 리더 CPU 측정 스크립트
+- `pubg-e2e-result.json` — PUBG v2 멀티파트 E2E 결과(메타·매직바이트·제목·Discord embed)
+- `pubg-e2e-cargo.log` — `real_pubg_multipart` 실행 로그
+- `pubg-e2e-server.mjs`, `pubg-e2e-server.log` — 실제 SNS v2 검증기를 붙인 로컬 검증 서버
+- `upload-e2e/request.json` — E2E에 투입한 UI 발행 payload
+- `ui-run.log`, `ui.mjs`, `ui/report.json`, `ui/*.png` — 40화면·124체크 UI E2E 결과와 스크린샷
+- `cargo-test.log`, `npm-test.log`, `npm-build.log`, `check.log`, `pubg-measure.log` — 작업 중 누적된 이전 실행 로그
+
+## 6. 남은 한계 (미검증으로 명시)
+
+- 실제 PUBG + BattlEye 라이브 경기에서의 프로세스 감지/화면 캡처/이벤트 감지/자동 저장은 이 호스트에서 실행하지 못했다.
+- Windows/macOS 실기 런타임, Windows NSIS 패키지, 실제 GPU 인코더 경로는 미검증이다.
+- 실제 Oracle `fullmoon.ink` 업로드, DB 저장, 실제 Discord webhook 전송은 미검증이다(순수 v2 검증기 + 로컬 HTTP E2E까지만 검증).
+- UI E2E는 MockCore 기반이며 패키징된 Tauri 앱의 WebView 실측이 아니다.
+- 리플레이 파일과 현재 경기의 매칭은 최신 로컬 리플레이 파일 기준이며, 실제 PUBG 리플레이 파일 생성 시점/여러 경기 연속 플레이에 대한 실기 검증은 미검증이다.

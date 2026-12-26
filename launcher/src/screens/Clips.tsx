@@ -11,7 +11,7 @@ import {
   Toggle,
 } from "../components/ui";
 import { core } from "../core/client";
-import type { Clip, ClipSettings, ClipStatus } from "../core/bindings";
+import type { Clip, ClipGame, ClipSettings, ClipStatus } from "../core/bindings";
 import { useStore } from "../state/store";
 import { useT } from "../i18n";
 
@@ -106,6 +106,12 @@ function ClipCard({
             {t(`clips.kinds.${clip.events[0].kind}`)}
           </span>
         )}
+        <span
+          className={`clip-game clip-game-${clip.game}`}
+          data-game={clip.game}
+        >
+          {t(`clips.games.${clip.game}`)}
+        </span>
         <span className="clip-cover-time num">{time}</span>
       </button>
       <div className="clip-card-body">
@@ -163,6 +169,7 @@ export function ClipsScreen() {
   const [setupOpen, setSetupOpen] = useState(false);
   const [confirmId, setConfirmId] = useState<string | null>(null);
   const [deleting, setDeleting] = useState(false);
+  const [filter, setFilter] = useState<"all" | ClipGame>("all");
 
   const refresh = useCallback(async () => {
     try {
@@ -303,6 +310,15 @@ export function ClipsScreen() {
 
   const obs = status?.obs ?? "disconnected";
   const obsTone = obs === "connected" ? "ok" : obs === "error" ? "err" : "dim";
+  const gameCount = (game: ClipGame) =>
+    clips.filter((c) => c.game === game).length;
+  const visible =
+    filter === "all" ? clips : clips.filter((c) => c.game === filter);
+  const filterOptions: Array<{ value: "all" | ClipGame; label: string; n: number }> = [
+    { value: "all", label: t("clips.games.all"), n: clips.length },
+    { value: "minecraft", label: t("clips.games.minecraft"), n: gameCount("minecraft") },
+    { value: "pubg", label: t("clips.games.pubg"), n: gameCount("pubg") },
+  ];
 
   return (
     <div className="screen-pad clips-screen">
@@ -452,9 +468,30 @@ export function ClipsScreen() {
       <UploadQueue jobs={jobs} />
       <div className="clip-gallery-head">
         <h2>{t("clips.galleryTitle")}</h2>
-        <span className="clip-count num">
-          {t("clips.countFmt", { n: clips.length })}
-        </span>
+        <div className="clip-gallery-tools">
+          <div
+            className="clip-filter"
+            role="group"
+            aria-label={t("clips.filterLabel")}
+          >
+            {filterOptions.map((option) => (
+              <button
+                key={option.value}
+                type="button"
+                className={`clip-filter-btn ${filter === option.value ? "active" : ""}`}
+                aria-pressed={filter === option.value}
+                data-game={option.value}
+                onClick={() => setFilter(option.value)}
+              >
+                {option.label}
+                <span className="clip-filter-count num">{option.n}</span>
+              </button>
+            ))}
+          </div>
+          <span className="clip-count num">
+            {t("clips.countFmt", { n: visible.length })}
+          </span>
+        </div>
       </div>
 
       {loading ? (
@@ -481,9 +518,20 @@ export function ClipsScreen() {
             )
           }
         />
+      ) : visible.length === 0 ? (
+        <Empty
+          icon="clips"
+          title={t("clips.filterEmptyTitle")}
+          hint={t("clips.filterEmptyHint")}
+          action={
+            <Button variant="soft" onClick={() => setFilter("all")}>
+              {t("clips.games.all")}
+            </Button>
+          }
+        />
       ) : (
         <div className="clip-grid stagger">
-          {clips.map((clip) => (
+          {visible.map((clip) => (
             <ClipCard
               key={clip.id}
               clip={clip}

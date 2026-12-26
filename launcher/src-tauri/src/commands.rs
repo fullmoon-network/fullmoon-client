@@ -811,6 +811,9 @@ pub async fn clips_save() -> Result<Clip> {
 
 #[tauri::command]
 pub async fn clips_replay_start(app: AppHandle) -> Result<ClipStatus> {
+    // One click is enough: if PUBG is already running, pick it up now rather
+    // than waiting for the background watcher's next tick.
+    crate::recorder::ensure_game().await;
     crate::recorder::start().await?;
     Ok(clips::status(&app).await)
 }
@@ -854,7 +857,17 @@ pub async fn clips_settings_set(
     patch: clips::ClipSettingsPatch,
 ) -> Result<ClipSettings> {
     let settings = clips::update_settings(patch).await?;
-    if !settings.enabled {crate::recorder::stop().await;} else if crate::recorder::playing(){crate::recorder::start().await?;}
+    if !settings.enabled {
+        crate::recorder::unwatch().await;
+        // Finish the whole session, not just pause it: the PUBG detector
+        // task, game kind and PID all belong to a disabled feature now.
+        crate::recorder::finished().await;
+    } else {
+        crate::recorder::watch(app.clone()).await;
+        if crate::recorder::playing() {
+            crate::recorder::start().await?;
+        }
+    }
     clips::install_hotkey(&app).await;
     Ok(settings)
 }

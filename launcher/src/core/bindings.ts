@@ -257,8 +257,27 @@ export interface ServerStatus {
    when ffmpeg is absent or the frame grab failed, and the UI falls back to a
    generated cover. `createdAt` is RFC 3339 UTC. */
 
+export type ClipGame = "minecraft" | "pubg";
+
+/** PUBG's own local replay metadata, when a matching replay was found. */
+export interface ClipReplayMeta {
+  map: string | null;
+  gameMode: string | null;
+  kills: number | null;
+  rank: number | null;
+  totalPlayers: number | null;
+  matchId: string | null;
+  startedAtUtc: string | null;
+}
+
 export interface Clip {
-  events?: {kind:string; offsetS:number}[];
+  events?: { kind: string; offsetS: number }[];
+  /** which game the clip belongs to; core rows written before PUBG read as "minecraft" */
+  game: ClipGame;
+  /** UTC instant of the clip's first frame (PUBG uploads require it) */
+  clipStartUtc?: string | null;
+  /** local PUBG replay metadata used to prefill map / mode / match id */
+  replay?: ClipReplayMeta | null;
   id: string;
   path: string;
   thumbnailPath: string | null;
@@ -293,6 +312,7 @@ export interface CoreEvents {
   "auth://device": { userCode: string; verificationUri: string; expiresIn: number };
   "clips://saved": Clip;
   "clips://error": { message: string };
+  "clips://pubg-event": { kind: string; confidence: number };
   "download://progress": {
     taskId: string;
     file: string;

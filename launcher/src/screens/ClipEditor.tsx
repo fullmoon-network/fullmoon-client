@@ -58,10 +58,31 @@ export function ClipEditor({
       setBusy(false);
     }
   }
+  const kindLabel = (kind: string) => {
+    const label = t(`clips.kinds.${kind}`);
+    return label.startsWith("clips.kinds.") ? kind : label;
+  };
+  const replayBits = clip.replay
+    ? [
+        clip.replay.map,
+        clip.replay.gameMode,
+        clip.replay.kills !== null
+          ? t("clips.replayKills", { n: clip.replay.kills })
+          : "",
+        clip.replay.rank !== null
+          ? t("clips.replayRank", { n: clip.replay.rank })
+          : "",
+      ].filter(Boolean)
+    : [];
   if (publish)
     return (
       <Modal open onClose={close} title={t("clips.share")} width={520}>
-        <PublishForm edit={edit} back={() => setPublish(false)} close={close} />
+        <PublishForm
+          clip={clip}
+          edit={edit}
+          back={() => setPublish(false)}
+          close={close}
+        />
       </Modal>
     );
   return (
@@ -112,6 +133,11 @@ export function ClipEditor({
             }}
           />
         )}
+        {clip.game === "pubg" && replayBits.length > 0 && (
+          <p className="clip-sub clip-replay-meta" role="note">
+            {t("clips.replayMeta", { details: replayBits.join(" · ") })}
+          </p>
+        )}
         <div className="clip-edit-line">
           <strong>{t("clips.trim")}</strong>
           <span className="num">
@@ -128,8 +154,8 @@ export function ClipEditor({
           {clip.events?.map((m, i) => (
             <button
               key={i}
-              title={t(`clips.kinds.${m.kind}`)}
-              aria-label={`${t(`clips.kinds.${m.kind}`)} ${m.offsetS.toFixed(1)}`}
+              title={kindLabel(m.kind)}
+              aria-label={`${kindLabel(m.kind)} ${m.offsetS.toFixed(1)}`}
               style={{
                 left: `${Math.min(100, (m.offsetS / (length || 1)) * 100)}%`,
               }}

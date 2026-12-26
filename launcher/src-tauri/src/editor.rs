@@ -209,12 +209,31 @@ pub async fn render(edit: &Edit) -> Result<(Clip, PathBuf)> {
 pub async fn clips_export(edit: Edit) -> Result<Clip> {
     let (master, output) = render(&edit).await?;
     let id = output.file_stem().unwrap().to_string_lossy().into_owned();
+    // A trimmed copy of a PUBG clip keeps the match metadata and moves the
+    // clip's start instant by the trim offset so uploads stay time-accurate.
+    let shifted_start = master
+        .clip_start_utc
+        .as_deref()
+        .and_then(|raw| {
+            time::OffsetDateTime::parse(raw, &time::format_description::well_known::Rfc3339).ok()
+        })
+        .and_then(|at| {
+            (at + time::Duration::milliseconds((edit.start * 1000.0).round() as i64))
+                .format(&time::format_description::well_known::Rfc3339)
+                .ok()
+        });
     clips::register(
         &clips::load_settings().await,
         id,
         output,
         None,
         edit.events(&master),
+        Some(clips::ClipSource {
+            game: master.game.clone(),
+            ended_utc: None,
+            clip_start_utc: shifted_start,
+            replay: master.replay.clone(),
+        }),
     )
     .await
 }

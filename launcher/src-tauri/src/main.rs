@@ -11,6 +11,7 @@ mod economy;
 mod editor;
 mod error;
 mod fabric;
+mod game;
 mod hud;
 mod highlights;
 mod install;
@@ -26,6 +27,8 @@ mod offline;
 mod paths;
 mod performance;
 mod portable;
+mod pubg_events;
+mod pubg_replay;
 mod recorder;
 mod ping;
 mod shaders;
@@ -50,6 +53,8 @@ fn main() {
                 paths::ensure_dir(&paths::instances_dir()).await?;
                 paths::ensure_dir(&paths::clips_dir()).await?;
                 handle.manage(state::AppState::load().await?);
+                pubg_events::set_app(handle.clone());
+                recorder::watch(handle.clone()).await;
                 Ok::<(), error::Error>(())
             })?;
             Ok(())

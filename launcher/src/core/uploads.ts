@@ -1,9 +1,16 @@
 import type { Edit } from "./video";
+import type { ClipGame } from "./bindings";
 
 export interface Publication {
   edit: Edit;
+  /** absent on jobs queued before v2 (they were Minecraft) */
+  game?: ClipGame;
   server: string;
   world: string;
+  map?: string;
+  gameMode?: string;
+  clipStartUtc?: string;
+  matchId?: string;
   title: string;
 }
 export interface Job {
