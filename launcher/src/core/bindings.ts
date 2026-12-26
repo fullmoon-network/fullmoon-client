@@ -9,6 +9,15 @@
    ───────────────────────────────────────────────────────────── */
 
 import type { Anchor } from "./hud";
+import type {
+  StudioAsset,
+  StudioPeaks,
+  StudioProject,
+  StudioProjectSummary,
+  StudioProxy,
+  StudioRenderRequest,
+  StudioRenderResult,
+} from "../studio/types";
 
 // ── auth ──────────────────────────────────────────────────────
 
@@ -394,6 +403,26 @@ export interface PinionCore {
   /** the stored thumbnail as a `data:` URL, or null when the core made none —
    *  the webview has no filesystem access, so this is how the cover is shown */
   clips_thumbnail(id: string): Promise<string | null>;
+
+  // studio — universal multi-track editor, media bin, projects and local FFmpeg render
+  studio_project_save(project: StudioProject): Promise<StudioProjectSummary>;
+  studio_project_list(): Promise<StudioProjectSummary[]>;
+  studio_project_load(id: string): Promise<StudioProject>;
+  studio_project_delete(id: string): Promise<void>;
+  studio_recovery_save(project: StudioProject): Promise<void>;
+  studio_recovery_load(): Promise<StudioProject | null>;
+  studio_recovery_clear(): Promise<void>;
+  studio_media_import(paths: string[]): Promise<StudioAsset[]>;
+  /** returns a webview-playable URL for a user-imported local asset */
+  studio_media_preview(asset: StudioAsset): Promise<string>;
+  studio_proxy(asset: StudioAsset, height: 480 | 720): Promise<StudioProxy>;
+  studio_peaks(asset: StudioAsset): Promise<StudioPeaks>;
+  studio_frame(asset: StudioAsset, atSec: number, width: number): Promise<string | null>;
+  studio_render(
+    req: StudioRenderRequest,
+    progress: (pct: number) => void,
+    destination?: string | null,
+  ): Promise<StudioRenderResult>;
 
   // event subscription — returns an unsubscribe fn
   on<E extends CoreEventName>(event: E, cb: (payload: CoreEvents[E]) => void): () => void;

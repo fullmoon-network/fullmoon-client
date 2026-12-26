@@ -1,0 +1,104 @@
+# Fullmoon Clip Studio (E1~E4) — 상태 · 실측 보고서
+
+- 워크트리: `/mnt/ssd120/lane-fullmoon-studio` (symlink `/home/person/lane-workspaces/fullmoon-studio`)
+- 브랜치: `feat/clips-studio` (base: `e8a6996`)
+- 증거(레포 밖): `/mnt/ssd120/evidence/fullmoon-studio/`
+- 빌드/스크래치(레포 밖): `CARGO_TARGET_DIR=/mnt/ssd120/build/fullmoon-studio/cargo-target`, `FULLMOON_STUDIO_SCRATCH=/mnt/ssd120/build/fullmoon-studio/test-tmp`
+- 최종 실측: 2026-12-27 05:53~06:05 KST (Linux, FFmpeg 7.1.5, Node v22.16.0, Chrome headless shell 159.0.8154.112)
+
+## 요구사항 체크리스트 (모두 실측 통과 항목만 체크)
+
+- [x] **E1 트랙/프로젝트/히스토리** — 5종 트랙(video·overlay·text·sticker·audio) 무제한 추가/삭제/재정렬/잠금/뮤트/솔로, 비파괴 JSON 저장·복원(정규화 포함), bounded Undo/Redo(미래 스택 초기화) — 계약 테스트 3개 통과
+- [x] **E2 저사양 프리미티브** — LRU 캐시 상한, 프레임 캐시 키(preview scale)·inflight dedupe, 피크 캐시 상한, 480→720 프록시 비용 사다리, 트랙/클립 가상화, 프레임 미터, **React 상태 밖 60Hz 트랜스포트 클럭** — 계약 테스트 4개 통과
+- [x] **E3 Vegas식 조작 + 범용 효과** — `S` 분할(양쪽 비파괴, sourceStart 보존), 자기 스냅, 리플 삭제, 자동 크로스페이드, 마커, 키프레임 easing(linear/ease-in-out/끝점 유지), 원클릭 효과(속도 0.25~4×·프리즈·PiP·크로마키·블렌드·블러·컬러·오디오 노멀라이즈/더킹), mute/solo 필터와 플레이헤드 로컬 디코드 윈도우 — 계약 테스트 5개 통과
+- [x] **E4 범용 내보내기 프리셋** — YouTube 1080p60 / 4K60, Shorts·Reels 9:16(배경 블러), Discord 8MB / 25MB(2-pass 상한), Clip SNS 300MB, H.264/HEVC/AV1 코덱 오버라이드 — 계약 테스트 1개 + FFmpeg 실측 8개 케이스 통과
+- [x] **2단 UX** — 기존 간편 편집(트리밍) 유지 + `고급 편집(Studio)` 버튼으로 진입, 완성본을 기존 SNS `PublishForm`으로 연결 — 계약 테스트 1개 통과
+- [x] **범용 미디어/프로젝트 관리** — 미디어 빈 피커 + 드래그&드롭(비디오/이미지/오디오), 새 프로젝트·저장·불러오기·삭제, 자동 저장 + 복구 초안 UI — 계약 테스트 3개 통과
+- [x] **i18n/테마/접근성** — Studio 키 ko/en 동일 트리(>120키), dark/light 토큰 세트, headless 실측 WCAG AA 위반 0 — 계약 테스트 2개 + 대비 감사 8회 통과
+- [x] **Rust 백엔드** — 13개 studio 커맨드 등록(bindings·mock·tauriCore·main.rs 정합), `filter_complex_script`·GPU 우선/저우선순위·2-pass·효과 필터 경로, 경로 이탈/확장자/용량 검증 — 계약 테스트 3개 + cargo 통과
+- [ ] Windows/macOS 패키징·실측, 실 GPU 인코더 가속 (호스트에 HW 인코더 없음 — `gpu=false` 소프트웨어 폴백만 실측)
+
+## 최종 테스트 · 빌드 (2026-12-27 06:0x KST)
+
+| 항목 | 결과 | 로그 |
+|---|---|---|
+| `npm test` | **79 passed / 0 failed** (studio 계약 23개 포함) | `npm-test.log` |
+| `npm run build` | 통과 (`tsc --noEmit` + vite build, index 452.42 kB / gzip 142.67 kB) | `npm-build.log` |
+| `cargo test` (전체) | **110 passed / 0 failed / 10 ignored** | `cargo-test-full.log` |
+| `cargo test studio::tests` | 8 passed / 0 failed / 2 ignored(FFmpeg 실측) | `cargo-studio-unit.log` |
+
+실행 예:
+```bash
+cd launcher && PATH=/opt/node22/bin:$PATH npm test && PATH=/opt/node22/bin:$PATH npm run build
+cd launcher/src-tauri && CARGO_TARGET_DIR=/mnt/ssd120/build/fullmoon-studio/cargo-target \
+  FULLMOON_STUDIO_SCRATCH=/mnt/ssd120/build/fullmoon-studio/test-tmp cargo test
+```
+
+## FFmpeg 실제 렌더 실측 (프로덕션 `studio_render` 경로, `outputs/export-presets-summary.json`)
+
+호스트에 HW 인코더가 없어 전부 소프트웨어 폴백(`gpu=false`, libx264/libx265/libaom-av1)으로 실행됐다.
+
+| 케이스 | 출력 | 해상도@fps | 인코더 | 패스 | 재생시간 | 실제 크기 | 소요 |
+|---|---|---|---|---|---|---|---|
+| youtube-1080p60 | `outputs/export-youtube-1080p60.mp4` | 1920×1080@60 | libx264 | 1 | 1.50s | 663,099 B | 6.3s |
+| youtube-4k60 | `outputs/export-youtube-4k60.mp4` | 3840×2160@60 | libx264 | 1 | 0.75s | 826,545 B | 11.8s |
+| shorts-9x16 | `outputs/export-shorts-9x16.mp4` | 1080×1920@60 | libx264 | 1 | 1.50s | 410,290 B | 11.4s |
+| discord-8mb | `outputs/export-discord-8mb.mp4` | 1280×720@30 | libx264 | **2** | 12.0s | **7,494,826 B (<8MB)** | 18.7s |
+| discord-25mb | `outputs/export-discord-25mb.mp4` | 1920×1080@30 | libx264 | **2** | 12.0s | **23,457,164 B (<25MB)** | 36.9s |
+| clip-sns-300mb | `outputs/export-clip-sns-300mb.mp4` | 1280×720@60 | libx264 | **2** | 2.0s | 2,979,766 B | 5.7s |
+| codec-hevc | `outputs/export-codec-hevc.mp4` | 640×360@30 | libx265 | 1 | 1.0s | 103,435 B | 2.4s |
+| codec-av1 | `outputs/export-codec-av1.mp4` | 640×360@30 | libaom-av1 | 1 | 1.0s | 102,693 B | 2.8s |
+
+- 실행 로그: `cargo-render-presets.log` (1 passed, 103.39s), 케이스별 `outputs/export-*.{ffprobe.json,filter.txt,mp4,*.png}` 존재 확인
+- 멀티트랙 렌더: `cargo-render-multitrack.log` (1 passed, **16.87s**) → `outputs/evidence-multitrack.mp4` (640×360@30, 4.8s, 770,897 B), 0.5/1.5/3.0s 프레임(`evidence-multitrack-*.png`) **육안 확인** — 블렌드 레이어가 비활성 구간/부분 투명도에서 원본을 오염시키던 마젠타 결함은 `maskedmerge` 기반 알파 마스킹으로 수정 완료
+- 한계(정직): 4K60은 0.75s, 2-pass 상한은 12s 소재 기준이다. 긴 실사 영상에서의 소요 시간·용량 수렴은 미검증이며, GPU 인코더(NVENC/AMF/QSV/VideoToolbox/VA-API) 가속은 미검증이다.
+
+## Headless Chromium 시각 · 성능 검증
+
+- 대상: production preview(`http://127.0.0.1:5932`, vite preview) + mock 코어의 `?studio=stress` (64트랙 × 256클립, 42.59s), 1600×1000, Chrome headless shell 159.0.8154.112
+- 스크립트: `launcher/scripts/studio-evidence.mjs` → `studio-evidence-summary.json`, `studio-evidence-prod.log`, `bench/studio-timeline-bench.json`, `bench/studio-contrast.json`
+
+### 스크린샷 10장 (전수 육안 확인 — `screenshots/`)
+
+`studio-dark-ko-16x9`, `studio-light-ko-16x9`, `studio-dark-en-16x9`, `studio-light-en-16x9`, `studio-dark-ko-9x16`, `studio-light-en-9x16`, `studio-dark-ko-clip-selected`, `studio-dark-ko-export-dialog`, `studio-dark-ko-export-discord8`, `studio-light-en-projects-dialog`
+
+- 레이아웃 깨짐/잘림 없음. 9:16 스테이지, 내보내기 프리셋(7종·코덱 선택·메타 4필드), Discord 8MB 선택 시 1280×720@30·4000kbps·8MB·2-pass 표기, 프로젝트 다이얼로그 빈 상태 문구 확인
+- WCAG AA 대비 감사 8회: **위반 0건**, 최소 대비 dark **5.19:1** / light **4.68:1**
+
+### 64트랙×256클립 벤치마크
+
+| 구간 | fps | mean | p95 | p99 | >50ms |
+|---|---|---|---|---|---|
+| idle | **60.0** | 16.66ms | 16.7ms | 16.8ms | 0 |
+| scroll | **59.6** | 16.78ms | 16.7ms | 16.8ms | 0 |
+| play | **51.9** | 19.27ms | 16.8ms | 99.9ms | 3 |
+| zoom(연속 편집) | **59.9** | 16.69ms | 16.7ms | 16.8ms | 0 |
+
+- 가상화: DOM에 8/64 트랙 행 · 24개 클립만 렌더(전체 1420 노드)
+- 재생 검증(이번 보강): 재생 클릭 후 2.71s 동안 타임코드 `00:00.00 → 00:02.71`, 버튼 `재생 → 일시 정지`, 플레이헤드 `translateX(119.526px)` 이동 확인. 미달 시 evidence 스크립트가 `errors`에 기록한다
+- 액션 지연: low-spec 토글 38.6ms, 트랙 추가 42.0ms, JS heap 30.0MB(사용)/40.8MB(할당)
+- 측정 환경: 공유 호스트 loadavg ~3, `/proc/pressure/io` avg10 3.4 (타 레인 빌드 없을 때 순차 실행)
+
+### 이번 세션에서 수정한 결함 (fix-first)
+
+1. **재생 버튼 무반응(치명)** — `togglePlay`가 `setPlaying` 업데이터 내부에서 `setShuttleRate(1)`을 호출해 프로덕션 React 빌드에서 `playing` 전이가 유실됐다(속도 표시만 1×, 재생은 안 됨). 상태 갱신을 모두 top-level로 옮겨 수정.
+2. **첫 rAF 틱에서 즉시 정지** — 커밋 시점 `performance.now()`가 첫 rAF 타임스탬프(프레임 시작 시각)보다 클 수 있어 `dt < 0` → `next <= 0` 분기로 재생이 0초에 멈췄다(간헐 재현). `dt`를 0 이상으로 클램프하고 정지 분기를 진행 방향(`rate > 0` / `rate < 0`)으로 제한.
+3. **재생 중 60Hz 전체 리렌더 제거** — 플레이헤드를 React state에서 꺼내 `src/studio/playhead.ts`(useSyncExternalStore)로 분리. `StudioPreview`는 리프 구독자(`PreviewStage`·`TransportTimecode`·`ActiveClipsBadge`·`AudioMeter`)만 갱신하고, `PreviewMedia`는 `memo`로 키프레임/전환/비디오/프리즈 클립만 tick마다 리렌더한다. 플레이헤드 라인/룰러 커서는 `left` 대신 `transform: translateX` + `will-change`로 합성. (실제 재생이 되지 않던 이전 46fps 측정은 폐기 — 수정 후 31.4fps → 51.9fps로 개선)
+4. **회귀 방지** — `E2: transport clock keeps 60 Hz playhead ticks outside React state` 테스트 추가(npm 78→79), evidence 스크립트에 재생 진행/전송 버튼 상태 검증 추가
+
+## 알려진 한계 (정직)
+
+- **GPU 인코더**: 호스트에 하드웨어 인코더가 없어 NVENC/AMF/QSV/VA-API/VideoToolbox 가속은 실측하지 못했다(전부 소프트웨어 폴백).
+- **브라우저 프리뷰 소재**: mock 코어는 파일시스템·OS 키링 대신 SVG/placeholder를 반환하므로 headless 프리뷰는 실제 비디오 디코딩이 아닌 placeholder 레이어로 측정됐다. 실제 대용량 미디어의 프리뷰 디코딩/스크럽 성능은 미검증이며, FFmpeg 렌더 경로만 실클립으로 검증했다.
+- **재생 fps**: 64트랙·256클립 스트레스에서 play 51.9fps(idle/scroll/zoom 60fps). 정적 레이어 memo 이후에도 48개 동시 레이어와 리프 텍스트/미터 갱신이 남아 p99 스파이크(1회 150ms)가 있다. 일반 규모 프로젝트에서는 더 여유로울 것으로 보지만 별도 실측은 하지 않았다.
+- **FFmpeg 실측 소재**: 4K60 0.75s, 2-pass 12s 등 짧은 합성 클립 기준이다. 긴 실사 영상의 소요 시간·용량 수렴은 미검증.
+- **플랫폼**: Linux만 실측했다. Windows/macOS 패키징·실행·OS 보안 저장소 연동은 미검증.
+- **프로젝트 저장/복구**: 브라우저 실측은 mock localStorage 기반이며, Rust 프로젝트/복구 저장소는 단위 테스트(`project_recovery_list_delete_roundtrip`)로만 검증했다.
+- **포트**: 타 레인이 5921을 점유 중이어서 이 레인은 dev 5931 / preview 5932를 사용했다. 측정 종료 후 프리뷰 서버는 정리했다.
+
+## 증거 경로 (`/mnt/ssd120/evidence/fullmoon-studio/`, 레포 밖)
+
+- 테스트/빌드: `npm-test.log`, `npm-build.log`, `cargo-test-full.log`, `cargo-studio-unit.log`, `cargo-test-no-run.log`
+- FFmpeg 실측: `cargo-render-multitrack.log`, `cargo-render-presets.log`, `outputs/`(mp4·ffprobe.json·filter.txt·png), `fixtures/`, `preset-render-root/`, `render-root/`
+- 시각/성능: `studio-evidence-summary.json`, `studio-evidence-prod.log`, `screenshots/*.png`(10장), `bench/studio-timeline-bench.json`, `bench/studio-contrast.json`
+- 실험/디버그: `experiments/` (증거 전용, 저장소에 포함하지 않음)

@@ -39,6 +39,15 @@ import type {
   Settings,
   VersionSummary,
 } from "./bindings";
+import type {
+  StudioAsset,
+  StudioPeaks,
+  StudioProject,
+  StudioProjectSummary,
+  StudioProxy,
+  StudioRenderRequest,
+  StudioRenderResult,
+} from "../studio/types";
 import { isAnchor } from "./hud";
 import { levelOf } from "./logLevel";
 import { loadState, saveState } from "./persistence";
@@ -1111,5 +1120,191 @@ export class MockCore implements PinionCore {
     void id;
     await sleep(20);
     return null;
+  }
+
+  /* ── studio: browser-safe persistence, demo media and honest simulated renders ── */
+
+  private studioProjectMap(): Record<string, StudioProject> {
+    if (typeof localStorage === "undefined") return {};
+    try {
+      const raw = localStorage.getItem("pinion.studio.projects.v1");
+      return raw ? (JSON.parse(raw) as Record<string, StudioProject>) : {};
+    } catch {
+      return {};
+    }
+  }
+
+  private writeStudioProjects(map: Record<string, StudioProject>) {
+    if (typeof localStorage === "undefined") return;
+    try {
+      localStorage.setItem("pinion.studio.projects.v1", JSON.stringify(map));
+    } catch {
+      /* quota-limited mock: the in-memory caller already has the project */
+    }
+  }
+
+  private studioSummary(project: StudioProject): StudioProjectSummary {
+    const clipCount = project.tracks.reduce((n, t) => n + t.clips.length, 0);
+    return {
+      id: project.id,
+      name: project.name,
+      updatedAt: project.updatedAt,
+      sourceClipId: project.sourceClipId,
+      trackCount: project.tracks.length,
+      clipCount,
+      sizeBytes: new Blob([JSON.stringify(project)]).size,
+    };
+  }
+
+  async studio_project_save(project: StudioProject): Promise<StudioProjectSummary> {
+    await sleep(30);
+    const copy = JSON.parse(JSON.stringify(project)) as StudioProject;
+    const map = this.studioProjectMap();
+    map[copy.id] = copy;
+    this.writeStudioProjects(map);
+    return this.studioSummary(copy);
+  }
+
+  async studio_project_list(): Promise<StudioProjectSummary[]> {
+    await sleep(20);
+    return Object.values(this.studioProjectMap())
+      .map((p) => this.studioSummary(p))
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  }
+
+  async studio_project_load(id: string): Promise<StudioProject> {
+    await sleep(20);
+    const project = this.studioProjectMap()[id];
+    if (!project) throw `project ${id} not found`;
+    return JSON.parse(JSON.stringify(project)) as StudioProject;
+  }
+
+  async studio_project_delete(id: string): Promise<void> {
+    await sleep(15);
+    const map = this.studioProjectMap();
+    delete map[id];
+    this.writeStudioProjects(map);
+  }
+
+  async studio_recovery_save(project: StudioProject): Promise<void> {
+    if (typeof localStorage === "undefined") return;
+    try {
+      localStorage.setItem("pinion.studio.recovery.v1", JSON.stringify(project));
+    } catch {
+      /* synchronous draft lives in the UI's own key as a fallback */
+    }
+  }
+
+  async studio_recovery_load(): Promise<StudioProject | null> {
+    if (typeof localStorage === "undefined") return null;
+    try {
+      const raw = localStorage.getItem("pinion.studio.recovery.v1");
+      return raw ? (JSON.parse(raw) as StudioProject) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  async studio_recovery_clear(): Promise<void> {
+    if (typeof localStorage !== "undefined") localStorage.removeItem("pinion.studio.recovery.v1");
+  }
+
+  async studio_media_import(paths: string[]): Promise<StudioAsset[]> {
+    await sleep(30);
+    return paths.map((path) => {
+      const name = path.split(/[\\/]/).pop() || path;
+      const lower = name.toLowerCase();
+      const kind: StudioAsset["kind"] = /\.(png|jpe?g|webp|gif|bmp)$/.test(lower)
+        ? "image"
+        : /\.(mp3|wav|ogg|oga|m4a|aac|flac)$/.test(lower)
+          ? "audio"
+          : "video";
+      return {
+        id: uid(),
+        name,
+        kind,
+        path,
+        durationSec: kind === "image" ? 5 : 12,
+        width: kind === "audio" ? 0 : 1920,
+        height: kind === "audio" ? 0 : 1080,
+        fps: kind === "image" ? 0 : 30,
+        hasAudio: kind !== "image",
+        sizeBytes: 0,
+      };
+    });
+  }
+
+  async studio_media_preview(asset: StudioAsset): Promise<string> {
+    return asset.url ?? asset.path;
+  }
+
+  async studio_proxy(asset: StudioAsset, height: 480 | 720): Promise<StudioProxy> {
+    await sleep(10);
+    return { path: asset.path, url: asset.url, height, cached: true };
+  }
+
+  async studio_peaks(asset: StudioAsset): Promise<StudioPeaks> {
+    await sleep(12);
+    const duration = Math.max(1, asset.durationSec || 12);
+    const buckets = Array.from({ length: 120 }, (_, i) => {
+      const a = Math.abs(Math.sin(i * 0.37 + asset.name.length)) * 0.62;
+      const b = Math.abs(Math.sin(i * 0.11 + 1.7)) * 0.28;
+      const envelope = Math.sin((i / 119) * Math.PI * 0.9 + 0.12);
+      return Math.min(1, (a + b + 0.08) * Math.max(0.18, envelope));
+    });
+    return { assetId: asset.id, durationSec: duration, sampleRate: 8000, buckets, cached: true };
+  }
+
+  async studio_frame(asset: StudioAsset, atSec: number, width: number): Promise<string | null> {
+    const hue = [...asset.id].reduce((n, c) => (n * 31 + c.charCodeAt(0)) % 360, 0);
+    const tone = asset.kind === "audio" ? 154 : asset.kind === "image" ? 42 : hue;
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${Math.max(64, width)}" height="90" viewBox="0 0 320 180"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop stop-color="hsl(${tone} 38% 38%)"/><stop offset="1" stop-color="hsl(${tone + 24} 34% 15%)"/></linearGradient></defs><rect width="320" height="180" fill="url(#g)"/><circle cx="${120 + ((atSec * 17) % 80)}" cy="72" r="46" fill="rgba(255,255,255,.12)"/><path d="M0 142 Q90 112 180 142 T320 136 V180 H0Z" fill="rgba(5,8,22,.4)"/></svg>`;
+    return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+  }
+
+  async studio_render(
+    req: StudioRenderRequest,
+    progress: (pct: number) => void,
+  ): Promise<StudioRenderResult> {
+    for (let i = 1; i <= 5; i++) {
+      await sleep(110);
+      progress(i * 20);
+    }
+    let duration = 0;
+    for (const track of req.project.tracks) {
+      for (const clip of track.clips) duration = Math.max(duration, clip.start + clip.duration);
+    }
+    duration = Math.max(duration, 1);
+    const destination = req.destination;
+    let clip: StudioRenderResult["clip"] = null;
+    if (!destination) {
+      const id = `studio-${uid()}`;
+      clip = {
+        id,
+        path: `/mock/studio/${id}.mp4`,
+        thumbnailPath: null,
+        createdAt: new Date().toISOString(),
+        durationSec: duration,
+        sizeBytes: Math.round(duration * req.bitrateKbps * 125),
+      };
+      this.clips = [clip, ...this.clips];
+      this.emit("clips://saved", clip as Clip);
+    }
+    return {
+      projectId: req.project.id,
+      clip,
+      outputPath: destination ?? clip?.path ?? null,
+      sizeBytes: clip?.sizeBytes ?? Math.round(duration * req.bitrateKbps * 125),
+      durationSec: duration,
+      width: req.width,
+      height: req.height,
+      fps: req.fps,
+      codec: req.codec,
+      encoder: "browser-demo",
+      gpu: false,
+      passes: req.capMb ? 2 : 1,
+      filterGraphPath: "",
+      simulated: true,
+    };
   }
 }

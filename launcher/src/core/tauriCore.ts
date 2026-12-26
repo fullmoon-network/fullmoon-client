@@ -1,3 +1,5 @@
+import { Channel, convertFileSrc } from "@tauri-apps/api/core";
+
 /* tauriCore.ts — the contract, spoken over IPC.
 
    Every method is a thin `invoke` of the identically-named Rust command;
@@ -38,6 +40,15 @@ import type {
   LaunchOpts,
   LogLevel,
 } from "./bindings";
+import type {
+  StudioAsset,
+  StudioPeaks,
+  StudioProject,
+  StudioProjectSummary,
+  StudioProxy,
+  StudioRenderRequest,
+  StudioRenderResult,
+} from "../studio/types";
 
 type Invoke = <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
 
@@ -156,6 +167,36 @@ export class TauriCore implements PinionCore {
   clips_settings_set = (patch: Partial<ClipSettings>) =>
     this.call<ClipSettings>("clips_settings_set", { patch });
   clips_thumbnail = (id: string) => this.call<string | null>("clips_thumbnail", { id });
+
+  // studio
+  studio_project_save = (project: StudioProject) =>
+    this.call<StudioProjectSummary>("studio_project_save", { project });
+  studio_project_list = () => this.call<StudioProjectSummary[]>("studio_project_list");
+  studio_project_load = (id: string) => this.call<StudioProject>("studio_project_load", { id });
+  studio_project_delete = (id: string) => this.call<void>("studio_project_delete", { id });
+  studio_recovery_save = (project: StudioProject) =>
+    this.call<void>("studio_recovery_save", { project });
+  studio_recovery_load = () => this.call<StudioProject | null>("studio_recovery_load");
+  studio_recovery_clear = () => this.call<void>("studio_recovery_clear");
+  studio_media_import = (paths: string[]) =>
+    this.call<StudioAsset[]>("studio_media_import", { paths });
+  studio_media_preview = async (asset: StudioAsset) => {
+    const path = await this.call<string>("studio_media_preview", { asset });
+    return convertFileSrc(path);
+  };
+  studio_proxy = async (asset: StudioAsset, height: 480 | 720) => {
+    const proxy = await this.call<StudioProxy>("studio_proxy", { asset, height });
+    return { ...proxy, url: convertFileSrc(proxy.path) };
+  };
+  studio_peaks = (asset: StudioAsset) => this.call<StudioPeaks>("studio_peaks", { asset });
+  studio_frame = (asset: StudioAsset, atSec: number, width: number) =>
+    this.call<string | null>("studio_frame", { asset, atSec, width });
+  studio_render = (req: StudioRenderRequest, progress: (pct: number) => void, destination?: string | null) => {
+    const channel = new Channel<number>();
+    channel.onmessage = progress;
+    const payload = destination === undefined ? req : { ...req, destination };
+    return this.call<StudioRenderResult>("studio_render", { req: payload, progress: channel });
+  };
 
   /* Events go through the event plugin, not the raw internals object — the
      internals only carry `invoke`. Registration is async while the store's

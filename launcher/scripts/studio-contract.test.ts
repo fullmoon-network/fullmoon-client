@@ -1,0 +1,720 @@
+/* Fullmoon Clip Studio — E1..E4 contract + behavioural tests.
+ *
+ * Covers the universal-editor requirements end to end without a browser:
+ *   - non-destructive project model (tracks, clips, split, snap, ripple, history)
+ *   - universal effects (keyframes/easing, PiP, chroma, blend, ducking, presets)
+ *   - low-spec helpers (LRU/peak caches, proxy choice, virtualization, decode window)
+ *   - export presets (YouTube 1080p/4K60, Shorts 9:16, Discord 8/25MB, Clip SNS, codecs)
+ *   - UI wiring (2-step entry, media bin drag/drop, autosave/recovery, Studio controls)
+ *   - Rust render contract (filter_complex_script, GPU-first/low priority, 2-pass, effects)
+ *   - i18n parity for the Studio dictionary
+ */
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import test from "node:test";
+
+import en from "../src/i18n/en.ts";
+import ko from "../src/i18n/ko.ts";
+import * as model from "../src/studio/model.ts";
+import * as cache from "../src/studio/cache.ts";
+import { createPlayheadClock } from "../src/studio/playhead.ts";
+
+const source = (path: string) =>
+  readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
+
+const bindings = source("src/core/bindings.ts");
+const mock = source("src/core/mockCore.ts");
+const tauri = source("src/core/tauriCore.ts");
+const mainRs = source("src-tauri/src/main.rs");
+const studioRs = source("src-tauri/src/studio.rs");
+const clipEditor = source("src/screens/ClipEditor.tsx");
+const clipStudio = source("src/screens/ClipStudio.tsx");
+const timeline = source("src/screens/StudioTimeline.tsx");
+const preview = source("src/screens/StudioPreview.tsx");
+const inspector = source("src/screens/StudioInspector.tsx");
+const studioCss = source("src/styles/studio.css");
+const mediaTs = source("src/studio/media.ts");
+const appTsx = source("src/App.tsx");
+
+const STUDIO_COMMANDS = [
+  "studio_project_save",
+  "studio_project_list",
+  "studio_project_load",
+  "studio_project_delete",
+  "studio_recovery_save",
+  "studio_recovery_load",
+  "studio_recovery_clear",
+  "studio_media_import",
+  "studio_media_preview",
+  "studio_proxy",
+  "studio_peaks",
+  "studio_frame",
+  "studio_render",
+] as const;
+
+function flatten(value: unknown, prefix = "", out: Record<string, string> = {}) {
+  if (typeof value === "string") {
+    out[prefix] = value;
+    return out;
+  }
+  if (value !== null && typeof value === "object") {
+    for (const [key, child] of Object.entries(value)) {
+      flatten(child, prefix ? `${prefix}.${key}` : key, out);
+    }
+  }
+  return out;
+}
+
+/* ───────────────────────── contract wiring ───────────────────────── */
+
+test("all 13 studio commands are declared, mocked, bridged and registered in Rust", () => {
+  const section = bindings.slice(
+    bindings.indexOf("// studio —"),
+    bindings.indexOf("// event subscription"),
+  );
+  assert.ok(section.length > 0, "studio section missing from bindings.ts");
+  for (const name of STUDIO_COMMANDS) {
+    assert.match(section, new RegExp(`\\b${name}\\(`), `${name} missing from bindings.ts`);
+    assert.match(mock, new RegExp(`async ${name}\\(`), `${name} missing from mockCore.ts`);
+    assert.ok(tauri.includes(`"${name}"`), `${name} missing from tauriCore.ts invoke calls`);
+    assert.match(mainRs, new RegExp(`studio::${name}`), `${name} not registered in main.rs`);
+    assert.match(studioRs, new RegExp(`pub async fn ${name}\\(`), `${name} not implemented in studio.rs`);
+  }
+  const listed = section.split("\n").filter((line) => /studio_[a-z_]+\(/.test(line));
+  assert.equal(listed.length, STUDIO_COMMANDS.length, "bindings studio surface drifted");
+});
+
+test("the 2-step editor entry is preserved: quick trim -> 고급 편집(Studio)", () => {
+  assert.match(clipEditor, /data-clip-studio-open/);
+  assert.match(clipEditor, /t\("studio\.open"\)/);
+  assert.match(clipEditor, /<ClipStudio/);
+  assert.match(clipEditor, /onShare=\{\(rendered\) =>/);
+  assert.match(clipEditor, /<PublishForm edit=\{publish\}/);
+  // The quick trim/upload flow is still the default branch.
+  assert.match(clipEditor, /t\("clips\.edit"\)/);
+  assert.match(clipEditor, /t\("clips\.share"\)/);
+  // Stress harness is mock-only and never replaces the real entry point.
+  assert.match(appTsx, /!isRealCore/);
+  assert.match(appTsx, /get\("studio"\) === "stress"/);
+});
+
+test("media bin accepts universal video/image/audio formats via picker and drag&drop", () => {
+  for (const ext of ["mp4", "mov", "mkv", "webm", "png", "jpg", "webp", "mp3", "wav", "ogg"]) {
+    assert.ok(
+      mediaTs.includes(`"${ext}"`),
+      `media extension ${ext} missing from STUDIO_MEDIA_EXTENSIONS`,
+    );
+    assert.ok(model.assetKindForMime(`sample.${ext}`) !== null, `assetKindForMime rejected .${ext}`);
+  }
+  assert.equal(model.assetKindForMime("a.mkv"), "video");
+  assert.equal(model.assetKindForMime("a.webp"), "image");
+  assert.equal(model.assetKindForMime("a.ogg"), "audio");
+  assert.equal(model.assetKindForMime("a.exe"), null);
+  assert.match(mediaTs, /export const STUDIO_MEDIA_ACCEPT/);
+  for (const mime of ["video/", "image/", "audio/"]) {
+    assert.ok(mediaTs.includes(mime), `accept string missing ${mime}`);
+  }
+  assert.match(clipStudio, /data-studio-dropzone/);
+  assert.match(clipStudio, /onDragOver=/);
+  assert.match(clipStudio, /onDrop=\{\(e\) => void onMediaDrop\(e\)\}/);
+  assert.match(clipStudio, /importBrowserFiles/);
+  assert.match(clipStudio, /importFromPicker/);
+  assert.match(clipStudio, /importNativePaths/);
+  assert.match(clipStudio, /data-studio-import/);
+  assert.match(clipStudio, /data-studio-asset=/);
+});
+
+test("standalone project management: new/blank, save/load/delete, autosave + recovery", () => {
+  assert.match(clipStudio, /createBlankProject/);
+  assert.match(clipStudio, /studio_project_list/);
+  assert.match(clipStudio, /studio_project_save/);
+  assert.match(clipStudio, /studio_project_load/);
+  assert.match(clipStudio, /studio_project_delete/);
+  assert.match(clipStudio, /studio_recovery_save/);
+  assert.match(clipStudio, /studio_recovery_load/);
+  assert.match(clipStudio, /studio_recovery_clear/);
+  assert.match(clipStudio, /t\("studio\.recoveryTitle"\)/);
+  assert.match(clipStudio, /t\("studio\.newProject"\)/);
+  assert.match(clipStudio, /data-studio-projects/);
+  assert.match(clipStudio, /autosave/);
+  // Independent local export dialog, separate from the SNS publish flow.
+  assert.match(clipStudio, /EXPORT_PRESETS/);
+  assert.match(clipStudio, /presetToRenderRequest/);
+  assert.match(clipStudio, /studio_render/);
+  assert.match(clipStudio, /data-studio-export/);
+});
+
+test("Vegas feel + Movavi one-click controls are wired in the UI", () => {
+  for (const needle of [
+    "splitClipAt",
+    "rippleDeleteClip",
+    "snapTime",
+    "addMarker",
+    "data-studio-ripple",
+  ]) {
+    assert.ok(
+      clipStudio.includes(needle) || timeline.includes(needle),
+      `${needle} missing from Studio UI`,
+    );
+  }
+  assert.match(clipStudio, /e\.key\.toLowerCase\(\) === "j"/);
+  assert.match(clipStudio, /e\.key\.toLowerCase\(\) === "k"/);
+  assert.match(clipStudio, /e\.key\.toLowerCase\(\) === "l"/);
+  assert.match(clipStudio, /e\.key\.toLowerCase\(\) === "s"/);
+  assert.match(clipStudio, /e\.key === "Delete" \|\| e\.key === "Backspace"/);
+  assert.match(timeline, /<kbd>S<\/kbd>/);
+  assert.match(timeline, /<kbd>J<\/kbd>/);
+  assert.match(timeline, /virtualTrackWindow/);
+  assert.match(timeline, /virtualClipWindow/);
+  assert.match(timeline, /studioPeakCache/);
+  assert.match(timeline, /studioFrameCache/);
+  assert.match(preview, /previewScale: 1 \| 0\.5 \| 0\.25/);
+  assert.match(preview, /visualClipsAt\(project, playhead\)/);
+  assert.match(preview, /active clip range is decoded/i);
+  assert.match(clipStudio, /data-studio-undo/);
+  assert.match(clipStudio, /data-studio-redo/);
+  assert.match(clipStudio, /lowSpec/);
+  assert.match(clipStudio, /chooseProxyHeight/);
+  assert.match(inspector, /chromaKey|chroma/);
+});
+
+/* ───────────────────────── E1: tracks, project, history ───────────────────────── */
+
+test("E1: unlimited tracks — add/remove/reorder/lock/mute/solo for all five kinds", () => {
+  let project = model.createBlankProject("E1");
+  const initial = project.tracks.length;
+  for (const kind of model.TRACK_KINDS) {
+    project = model.addTrack(project, kind);
+  }
+  assert.equal(project.tracks.length, initial + model.TRACK_KINDS.length);
+  // 50+ unlimited tracks.
+  for (let i = 0; i < 50; i++) project = model.addTrack(project, "video");
+  assert.ok(project.tracks.length >= 55, `expected 55+ tracks, got ${project.tracks.length}`);
+
+  const track = project.tracks[10];
+  project = model.updateTrack(project, track.id, { locked: true, muted: true, solo: true });
+  const locked = project.tracks.find((t) => t.id === track.id)!;
+  assert.deepEqual(
+    { locked: locked.locked, muted: locked.muted, solo: locked.solo },
+    { locked: true, muted: true, solo: true },
+  );
+
+  // reorder: moving up swaps with the neighbour and is non-mutating.
+  const before = project;
+  const target = project.tracks[4];
+  const neighbour = project.tracks[3];
+  const moved = model.moveTrack(project, target.id, -1);
+  assert.equal(moved.tracks[3].id, target.id);
+  assert.equal(moved.tracks[4].id, neighbour.id);
+  assert.equal(before.tracks[3].id, neighbour.id, "source project was mutated");
+
+  // locked tracks reject clip edits.
+  const clip = model.blankClip({ id: "locked-clip", start: 0, duration: 2 });
+  assert.equal(model.addClip(project, track.id, clip), project);
+  // unlock -> add works
+  const unlocked = model.updateTrack(project, track.id, { locked: false });
+  const withClip = model.addClip(unlocked, track.id, clip);
+  assert.ok(model.locateClip(withClip, "locked-clip"));
+
+  const afterRemove = model.removeTrack(withClip, track.id);
+  assert.equal(afterRemove.tracks.some((t) => t.id === track.id), false);
+});
+
+test("E1: non-destructive JSON save/restore round-trip + normalization", () => {
+  const project = model.createProjectFromClip({
+    id: "clip-1",
+    path: "/media/demo.mp4",
+    durationSec: 12,
+    sizeBytes: 1234,
+    events: [{ kind: "kill", offsetS: 2.5 }],
+  });
+  const stretched = model.addTrack(project, "overlay", "Extra");
+  const json = JSON.stringify(stretched);
+  const restored = model.normalizeProject(JSON.parse(json));
+  assert.equal(restored.id, stretched.id);
+  assert.equal(restored.tracks.length, stretched.tracks.length);
+  assert.equal(restored.markers.length, 1);
+  assert.equal(restored.assets.length, 1);
+  // saving again from the restored copy is byte-identical (stable schema)
+  assert.equal(JSON.stringify(model.normalizeProject(JSON.parse(JSON.stringify(restored)))), JSON.stringify(restored));
+});
+
+test("E1: bounded Undo/Redo history with future reset", () => {
+  const base = model.createBlankProject("history");
+  let history = model.createHistory(base, 3);
+  const a = model.addTrack(history.present, "video");
+  const b = model.addTrack(a, "text");
+  const c = model.addTrack(b, "audio");
+  const d = model.addTrack(c, "sticker");
+  history = model.commitHistory(history, a);
+  history = model.commitHistory(history, b);
+  history = model.commitHistory(history, c);
+  history = model.commitHistory(history, d);
+  assert.equal(history.past.length, 3, "history must stay bounded");
+  assert.equal(history.present.tracks.length, d.tracks.length);
+  assert.deepEqual(model.historyFlags(history), { canUndo: true, canRedo: false });
+
+  history = model.undoHistory(history);
+  assert.notEqual(history.present, d);
+  assert.deepEqual(model.historyFlags(history), { canUndo: true, canRedo: true });
+  const undone = history;
+  history = model.redoHistory(history);
+  assert.equal(history.present, d);
+  assert.equal(history.past.length, 3);
+
+  // a new commit after undo drops the redo future
+  const branch = model.commitHistory(undone, model.addTrack(undone.present, "overlay"));
+  assert.deepEqual(model.historyFlags(branch), { canUndo: true, canRedo: false });
+});
+
+/* ───────────────────────── E3: Vegas operations ───────────────────────── */
+
+test("E3: S split keeps both halves non-destructive and preserves source ranges", () => {
+  const asset = {
+    id: "a1",
+    name: "a.mp4",
+    kind: "video" as const,
+    path: "/a.mp4",
+    durationSec: 20,
+    width: 1920,
+    height: 1080,
+    fps: 60,
+    hasAudio: true,
+    sizeBytes: 10,
+  };
+  let project = model.createBlankProject();
+  const trackId = project.tracks[0].id;
+  const clip = model.mediaClipFromAsset(asset, "video", 0, "c1");
+  project = model.addClip(project, trackId, clip);
+  const { project: split, rightId } = model.splitClipAt(project, "c1", 3);
+  assert.ok(rightId, "split did not produce a right half");
+  const left = model.locateClip(split, "c1")!.clip;
+  const right = model.locateClip(split, rightId!)!.clip;
+  assert.equal(left.start, 0);
+  assert.ok(Math.abs(left.duration - 3) < 1e-6);
+  assert.equal(right.start, 3);
+  assert.ok(Math.abs(right.sourceStart - 3) < 1e-6, "right half must advance sourceStart");
+  assert.ok(Math.abs(left.duration + right.duration - clip.duration) < 1e-6);
+  // splitting outside the clip / at the very edge is rejected
+  assert.equal(model.splitClipAt(project, "c1", 0.01).rightId, null);
+  assert.equal(model.splitClipAt(project, "c1", 99).rightId, null);
+});
+
+test("E3: magnetic snap, ripple delete, auto crossfade and markers", () => {
+  let project = model.createBlankProject("vegas");
+  assert.equal(project.snap, true);
+  assert.equal(project.autoCrossfade, true);
+  const trackId = project.tracks[0].id;
+  const first = model.blankClip({ id: "first", start: 0, duration: 4 });
+  const second = model.blankClip({ id: "second", start: 6, duration: 3 });
+  project = model.addClip(project, trackId, first);
+  project = model.addClip(project, trackId, second);
+  project = model.addMarker(project, 8, "kill", "kill");
+  assert.equal(project.markers.length, 1);
+
+  // magnetic snap: 5.97 -> 6.0 edge; 7.97 -> 8.0 marker; far away is untouched
+  assert.deepEqual(
+    { ...model.snapTime(project, 5.97, 0.1), dist: undefined },
+    { time: 6, snapped: true, guide: 6, dist: undefined },
+  );
+  const markerSnap = model.snapTime(project, 7.97, 0.1);
+  assert.equal(markerSnap.snapped, true);
+  assert.equal(markerSnap.time, 8);
+  assert.equal(model.snapTime(project, 5.5, 0.1).snapped, false);
+
+  // ripple delete closes the gap on the same track.
+  const afterRipple = model.rippleDeleteClip(project, "second");
+  assert.equal(model.locateClip(afterRipple, "second"), null);
+  const afterRemove = model.rippleDeleteClip(project, "first");
+  const moved = model.locateClip(afterRemove, "second")!.clip;
+  assert.equal(moved.start, 2, "clip after removed clip should ripple by 4s");
+
+  // auto crossfade: overlapping clips fade in/out via transitionAlpha.
+  let xfade = model.createBlankProject("xfade");
+  const tid = xfade.tracks[0].id;
+  const a = model.blankClip({ id: "a", start: 0, duration: 4, crossfade: 0.5 });
+  const b = model.blankClip({ id: "b", start: 3.5, duration: 4, crossfade: 0.5 });
+  xfade = model.addClip(xfade, tid, a);
+  xfade = model.addClip(xfade, tid, b);
+  const bClip = model.locateClip(xfade, "b")!.clip;
+  const siblings = xfade.tracks[0].clips;
+  assert.equal(model.transitionAlpha(bClip, siblings, 0), 0);
+  assert.ok(Math.abs(model.transitionAlpha(bClip, siblings, 0.25) - 0.5) < 1e-6);
+  assert.ok(model.transitionAlpha(bClip, siblings, 2) > 0.9);
+  // one-click transition preset arms fade-out even without explicit crossfade
+  xfade = model.applyOneClickEffect(xfade, "b", { type: "transition", preset: "fade" });
+  const withTransition = model.locateClip(xfade, "b")!.clip;
+  assert.equal(withTransition.transition, "fade");
+  assert.ok(model.transitionAlpha(withTransition, siblings, withTransition.duration - 0.01) < 0.1);
+});
+
+/* ───────────────────────── E3: universal effects ───────────────────────── */
+
+test("E3: keyframes ease linearly vs ease-in-out and hold endpoints", () => {
+  assert.equal(model.easingValue(0.5, "linear"), 0.5);
+  assert.equal(model.easingValue(0.5, "ease-in-out"), 0.5);
+  assert.ok(model.easingValue(0.25, "ease-in-out") < 0.25);
+  assert.ok(model.easingValue(0.75, "ease-in-out") > 0.75);
+  assert.equal(model.easingValue(-2, "ease-in-out"), 0);
+  assert.equal(model.easingValue(5, "linear"), 1);
+
+  const clip = model.blankClip({
+    id: "kf",
+    start: 0,
+    duration: 4,
+    keyframes: [
+      model.makeKeyframe(0, { posX: 0, posY: 0, scale: 1, rotation: 0, opacity: 1 }),
+      model.makeKeyframe(2, { posX: 0.5, posY: 0.25, scale: 1.5, rotation: 10, opacity: 0.5 }),
+    ],
+  });
+  clip.keyframes[1].at = 2;
+  const start = model.transformAt(clip, 0);
+  const mid = model.transformAt(clip, 1);
+  const end = model.transformAt(clip, 2);
+  assert.equal(mid.posX, 0.25);
+  assert.equal(mid.scale, 1.25);
+  assert.equal(mid.rotation, 5);
+  assert.equal(mid.opacity, 0.75);
+  assert.deepEqual({ x: start.posX, s: start.scale }, { x: 0, s: 1 });
+  assert.deepEqual({ x: end.posX, s: end.scale }, { x: 0.5, s: 1.5 });
+});
+
+test("E3: one-click effects cover speed/freeze/PiP/chroma/blend/blur/color/audio", () => {
+  let project = model.createBlankProject("effects");
+  const trackId = project.tracks[0].id;
+  const audioTrackId = project.tracks[1].id;
+  project = model.addClip(project, trackId, model.blankClip({ id: "v", start: 0, duration: 5, sourceSpan: 5 }));
+  project = model.addClip(project, audioTrackId, {
+    ...model.blankClip({ id: "music", start: 0, duration: 5 }),
+    kind: "audio",
+    assetId: "asset-music",
+    ducking: true,
+  });
+  project = model.addClip(project, audioTrackId, {
+    ...model.blankClip({ id: "voice", start: 1, duration: 2 }),
+    kind: "audio",
+    assetId: "asset-voice",
+    ducking: false,
+  });
+
+  project = model.applyOneClickEffect(project, "v", { type: "speed", speed: 2 });
+  assert.equal(model.locateClip(project, "v")!.clip.speed, 2);
+  project = model.applyOneClickEffect(project, "v", { type: "speed", speed: 16 });
+  assert.equal(model.locateClip(project, "v")!.clip.speed, model.MAX_SPEED, "speed clamps to 4x");
+  project = model.applyOneClickEffect(project, "v", { type: "speed", speed: 0.01 });
+  assert.equal(model.locateClip(project, "v")!.clip.speed, model.MIN_SPEED, "speed clamps to 0.25x");
+  project = model.applyOneClickEffect(project, "v", { type: "speed", speed: 1 });
+  project = model.applyOneClickEffect(project, "v", { type: "freeze", seconds: 1.5 });
+  assert.equal(model.locateClip(project, "v")!.clip.freeze, 1.5);
+  project = model.applyOneClickEffect(project, "v", { type: "pip" });
+  const pip = model.locateClip(project, "v")!.clip;
+  assert.ok(pip.scale < 1 && pip.posX > 0 && pip.posY < 0, "PiP must shrink and corner the clip");
+  project = model.applyOneClickEffect(project, "v", { type: "chroma", enabled: true });
+  assert.equal(model.locateClip(project, "v")!.clip.chromaKey.enabled, true);
+  project = model.applyOneClickEffect(project, "v", { type: "blend", blend: "screen" });
+  assert.equal(model.locateClip(project, "v")!.clip.blend, "screen");
+  project = model.applyOneClickEffect(project, "v", { type: "shorts-blur", enabled: true });
+  assert.equal(model.locateClip(project, "v")!.clip.backgroundBlur, true);
+  project = model.applyOneClickEffect(project, "v", { type: "color", preset: "cinematic" });
+  assert.equal(model.locateClip(project, "v")!.clip.colorPreset, "cinematic");
+  project = model.applyOneClickEffect(project, "music", { type: "normalize", enabled: true });
+  assert.equal(model.locateClip(project, "music")!.clip.normalize, true);
+  project = model.applyOneClickEffect(project, "music", { type: "ducking", enabled: true });
+  assert.equal(model.locateClip(project, "music")!.clip.ducking, true);
+
+  // ducking: isolate music (ducking) + voice (not ducking) so the gain math is exact.
+  let mix = model.createBlankProject("duck");
+  const musicTrack = mix.tracks[1].id;
+  mix = model.addClip(mix, musicTrack, {
+    ...model.blankClip({ id: "bed", start: 0, duration: 5 }),
+    kind: "audio",
+    assetId: "asset-bed",
+    volume: 1,
+    ducking: true,
+  });
+  mix = model.addClip(mix, musicTrack, {
+    ...model.blankClip({ id: "vo", start: 1, duration: 2 }),
+    kind: "audio",
+    assetId: "asset-vo",
+    volume: 1,
+    ducking: false,
+  });
+  const withVoice = model.audioGainAt(mix, 1.5);
+  const noVoice = model.audioGainAt(mix, 4.0);
+  const unducked = model.audioGainAt(model.updateClip(mix, "bed", { ducking: false }), 1.5);
+  assert.ok(withVoice < unducked, `ducked mix (${withVoice}) must sit below unducked (${unducked})`);
+  assert.ok(Math.abs(withVoice - 1.28) < 1e-6, `bed should duck to 0.28 under voice, got ${withVoice}`);
+  assert.ok(Math.abs(unducked - 2) < 1e-6, `unducked bed + voice should be 2, got ${unducked}`);
+  assert.ok(Math.abs(noVoice - 1) < 1e-6, `un-ducked bed alone should be unity, got ${noVoice}`);
+});
+
+test("E3: mute/solo filtering and playhead-local decode window", () => {
+  const project = model.createStressProject(60, 4);
+  const soloTrack = project.tracks[0];
+  const soloed = model.updateTrack(project, soloTrack.id, { solo: true });
+  const active = model.visualClipsAt(soloed, 0.5);
+  assert.ok(active.length > 0);
+  assert.ok(active.every((entry) => entry.track.id === soloTrack.id), "solo must isolate a track");
+  const muted = model.updateTrack(soloed, soloTrack.id, { muted: true });
+  assert.equal(model.visualClipsAt(muted, 0.5).length, 0, "a muted solo track must not render");
+  assert.equal(model.audioClipsAt(muted, 0.5).length, 0, "solo isolates audio tracks too");
+  // 60 tracks x 4 clips = 240 clips, but only the clips touching the playhead decode.
+  const decode = cache.decodeWindow(project.tracks, 0.5);
+  assert.ok(decode.length >= 1 && decode.length <= project.tracks.length);
+});
+
+/* ───────────────────────── E2: low-spec primitives ───────────────────────── */
+
+test("E2: transport clock keeps 60 Hz playhead ticks outside React state", () => {
+  const clock = createPlayheadClock(0);
+  let wakeups = 0;
+  const off = clock.subscribe(() => { wakeups += 1; });
+  clock.set(0);
+  assert.equal(wakeups, 0, "identical time must not wake subscribers");
+  clock.set(0.016);
+  clock.set(0.032);
+  assert.equal(clock.get(), 0.032);
+  assert.equal(wakeups, 2);
+  off();
+  clock.set(1);
+  assert.equal(wakeups, 2, "unsubscribed listeners are dropped");
+  assert.equal(clock.get(), 1);
+});
+
+test("E2: LRU cache bounds memory and reports hit/miss/eviction stats", () => {
+  const lru = new cache.LruCache<string, number>(3);
+  lru.set("a", 1);
+  lru.set("b", 2);
+  lru.set("c", 3);
+  assert.equal(lru.get("a"), 1);
+  assert.equal(lru.get("missing"), undefined);
+  lru.set("d", 4); // evicts "b" (least recently used)
+  assert.equal(lru.has("b"), false);
+  assert.equal(lru.has("a"), true);
+  const stats = lru.stats();
+  assert.deepEqual(
+    { size: stats.size, capacity: stats.capacity, hits: stats.hits, misses: stats.misses, evictions: stats.evictions },
+    { size: 3, capacity: 3, hits: 1, misses: 1, evictions: 1 },
+  );
+  assert.ok(stats.utilization > 0.99);
+  lru.clear();
+  assert.equal(lru.stats().size, 0);
+  assert.throws(() => new cache.LruCache<number, number>(0), RangeError);
+});
+
+test("E2: frame cache keys include preview scale, dedupes in-flight loads, peaks bounded", async () => {
+  assert.equal(cache.studioFrameCache.lru.capacity, 128);
+  const fc = new cache.FrameCache(2);
+  const asset = { id: "asset-1" } as never;
+  assert.notEqual(fc.key("asset-1", 1.04, 1920, 1), fc.key("asset-1", 1.04, 1920, 0.5));
+  assert.equal(fc.key("asset-1", 1.02, 1920, 1), fc.key("asset-1", 1.04, 1920, 1), "0.1s buckets");
+  assert.notEqual(fc.key("asset-1", 1.04, 1920, 1), fc.key("asset-1", 1.06, 1920, 1));
+  let calls = 0;
+  let release!: (v: string) => void;
+  const loader = () =>
+    new Promise<string>((resolve) => {
+      calls++;
+      release = resolve;
+    });
+  const p1 = fc.getOrLoad(asset, 2, 1920, 1, loader);
+  const p2 = fc.getOrLoad(asset, 2, 1920, 1, loader);
+  release("frame://1");
+  assert.equal(await p1, "frame://1");
+  assert.equal(await p2, "frame://1");
+  assert.equal(calls, 1, "in-flight request should be de-duplicated");
+  // second lookup hits the LRU, no new request
+  assert.equal(await fc.getOrLoad(asset, 2, 1920, 1, loader), "frame://1");
+  assert.equal(calls, 1);
+  const peaks = new cache.PeakCache();
+  for (let i = 0; i < 30; i++) peaks.set(`a${i}`, [i]);
+  assert.equal(peaks.lru.stats().size, 24, "peaks cache is bounded");
+  assert.equal(peaks.get("a0"), undefined, "oldest peaks evicted");
+  assert.deepEqual(peaks.get("a29"), [29]);
+});
+
+test("E2: proxy cost ladder, timeline virtualization and frame meter", () => {
+  assert.equal(cache.chooseProxyHeight({ kind: "video", height: 1080 }, true, 1), 480);
+  assert.equal(cache.chooseProxyHeight({ kind: "video", height: 1080 }, false, 0.25), 480);
+  assert.equal(cache.chooseProxyHeight({ kind: "video", height: 1080 }, false, 0.5), 720);
+  assert.equal(cache.chooseProxyHeight({ kind: "video", height: 1080 }, false, 1), 720);
+  assert.equal(cache.chooseProxyHeight({ kind: "audio", height: 0 }, false, 1), 480);
+
+  const win = cache.virtualTrackWindow(0, 480, 36, 64, 2);
+  assert.ok(win.rendered <= 20, `only a viewport window should render, got ${win.rendered}/64`);
+  assert.equal(win.total, 64);
+  assert.equal(win.start, 0);
+  const mid = cache.virtualTrackWindow(36 * 40, 480, 36, 64, 2);
+  assert.ok(mid.start >= 38 && mid.end <= 64 && mid.rendered <= 20);
+
+  const clips = Array.from({ length: 220 }, (_, i) =>
+    model.blankClip({ id: `c${i}`, start: i * 2, duration: 1.5 }),
+  );
+  const culled = cache.virtualClipWindow(clips, 100, 120, 2);
+  assert.ok(culled.length > 0 && culled.length < 30, `clip culling failed: ${culled.length}`);
+
+  const meter = new cache.FrameMeter(4);
+  [0, 16, 32, 48, 64, 80].forEach((t) => meter.tick(t));
+  const summary = meter.summary();
+  assert.equal(summary.frames, 4);
+  assert.ok(summary.fps > 55 && summary.fps < 70);
+  assert.ok(summary.meanMs > 0 && summary.p95Ms >= summary.p50Ms);
+});
+
+/* ───────────────────────── E4: export presets ───────────────────────── */
+
+test("E4: universal export presets — YouTube 1080p/4K60, Shorts 9:16, Discord 8/25MB, Clip SNS", () => {
+  const byId = new Map(model.EXPORT_PRESETS.map((p) => [p.id, p]));
+  const yt1080 = byId.get("youtube-1080p60")!;
+  assert.deepEqual([yt1080.width, yt1080.height, yt1080.fps], [1920, 1080, 60]);
+  const yt4k = byId.get("youtube-4k60")!;
+  assert.deepEqual([yt4k.width, yt4k.height, yt4k.fps], [3840, 2160, 60]);
+  const shorts = byId.get("shorts-9x16")!;
+  assert.deepEqual([shorts.width, shorts.height, shorts.aspect, shorts.backgroundBlur], [1080, 1920, "9:16", true]);
+  const d8 = byId.get("discord-8mb")!;
+  assert.equal(d8.capMb, 8);
+  const d25 = byId.get("discord-25mb")!;
+  assert.equal(d25.capMb, 25);
+  const sns = byId.get("clip-sns")!;
+  assert.equal(sns.capMb, 300);
+  assert.equal(sns.target, "sns");
+
+  let project = model.createProjectFromClip({
+    id: "clip",
+    path: "/media/clip.mp4",
+    durationSec: 10,
+  });
+  const req1080 = model.presetToRenderRequest(project, "youtube-1080p60", undefined, "/out/yt.mp4");
+  assert.deepEqual([req1080.width, req1080.height, req1080.fps, req1080.capMb], [1920, 1080, 60, null]);
+  assert.equal(req1080.destination, "/out/yt.mp4");
+  const req8 = model.presetToRenderRequest(project, "discord-8mb");
+  assert.equal(req8.capMb, 8);
+  const req25 = model.presetToRenderRequest(project, "discord-25mb");
+  assert.equal(req25.capMb, 25);
+  const reqSns = model.presetToRenderRequest(project, "clip-sns");
+  assert.equal(reqSns.capMb, 300);
+  assert.equal(reqSns.preset, "clip-sns");
+  // codec override for HEVC / AV1
+  assert.equal(model.presetToRenderRequest(project, "youtube-1080p60", "hevc").codec, "hevc");
+  assert.equal(model.presetToRenderRequest(project, "youtube-1080p60", "av1").codec, "av1");
+  // Shorts preset applies background blur to universal visual clips in the render copy only.
+  const reqShorts = model.presetToRenderRequest(project, "shorts-9x16");
+  assert.equal(reqShorts.width, 1080);
+  assert.equal(reqShorts.height, 1920);
+  const blurred = reqShorts.project.tracks.flatMap((t) => t.clips).filter((c) => c.backgroundBlur);
+  assert.ok(blurred.length >= 1, "shorts preset must enable background blur on rendered clips");
+  const original = project.tracks.flatMap((t) => t.clips).filter((c) => c.backgroundBlur);
+  assert.equal(original.length, 0, "preset conversion must not mutate the source project");
+  // all three codecs are selectable in the UI
+  for (const codec of ["h264", "hevc", "av1"]) assert.ok(clipStudio.includes(`value="${codec}"`));
+});
+
+/* ───────────────────────── Rust render contract ───────────────────────── */
+
+test("Rust render: filter_complex_script, GPU-first + low priority + 2-pass size caps", () => {
+  assert.match(studioRs, /filter_complex_script/);
+  assert.match(studioRs, /-filter_threads|filter_threads/);
+  assert.match(studioRs, /Libx264|libx264/);
+  assert.match(studioRs, /libx265/);
+  assert.match(studioRs, /libaom-av1/);
+  assert.match(studioRs, /nvenc|qsv|amf|videotoolbox/);
+  assert.match(studioRs, /gpu/);
+  assert.match(studioRs, /two_pass|passes|pass_log/);
+  assert.match(studioRs, /cap_mb/);
+  assert.match(studioRs, /-nostdin/);
+  assert.match(studioRs, /background|setpriority|priority/i);
+  assert.match(studioRs, /480/);
+  assert.match(studioRs, /720/);
+  assert.match(studioRs, /peaks/);
+  assert.match(studioRs, /proxy/);
+});
+
+test("Rust render: every universal effect has a real FFmpeg filter path", () => {
+  for (const needle of [
+    "chromakey=",
+    "zoompan=z=",
+    "sendcmd=f=opacity-",
+    "rotate=angle=",
+    "colorbalance=",
+    "boxblur=24:2",
+    "maskedmerge=planes=15",
+    "alphaextract,format=gray,format=rgba",
+    "c3_mode=lighten",
+    "drawtext=",
+    "sidechaincompress=",
+    "dynaudnorm=",
+    "atempo=",
+    "afade=t=in",
+    "afade=t=out",
+    "adelay=",
+    "apad=whole_dur=",
+    "aresample=48000",
+  ]) {
+    assert.ok(studioRs.includes(needle), `studio.rs missing FFmpeg effect: ${needle}`);
+  }
+  // Blend modes must be localised by alpha mask (not a global tint).
+  assert.match(studioRs, /alphaextract/);
+  assert.match(studioRs, /maskedmerge/);
+});
+
+test("Rust: destination validation and media registry reject escapes", () => {
+  assert.match(studioRs, /fn validate_destination/);
+  assert.match(studioRs, /renders_dir/);
+  assert.match(studioRs, /canonicalize/);
+  assert.match(studioRs, /VIDEO_EXTENSIONS/);
+  assert.match(studioRs, /IMAGE_EXTENSIONS/);
+  assert.match(studioRs, /AUDIO_EXTENSIONS/);
+  assert.match(studioRs, /replace\('\\\\', "\/"\)/);
+});
+
+/* ───────────────────────── i18n + theming ───────────────────────── */
+
+test("i18n: every Studio key exists in both Korean and English with identical shape", () => {
+  const enFlat = flatten((en as Record<string, unknown>).studio, "studio");
+  const koFlat = flatten((ko as Record<string, unknown>).studio, "studio");
+  const enKeys = Object.keys(enFlat).sort();
+  const koKeys = Object.keys(koFlat).sort();
+  assert.ok(enKeys.length > 120, `expected a full Studio dictionary, got ${enKeys.length} keys`);
+  assert.deepEqual(koKeys, enKeys, "ko/en studio dictionaries drifted");
+  for (const key of enKeys) {
+    assert.ok(enFlat[key].trim().length > 0, `${key} is empty in en`);
+    assert.ok(koFlat[key].trim().length > 0, `${key} is empty in ko`);
+  }
+  for (const required of [
+    "studio.open",
+    "studio.title",
+    "studio.mediaBin",
+    "studio.import",
+    "studio.projects",
+    "studio.newProject",
+    "studio.recoveryTitle",
+    "studio.export",
+    "studio.trackVideo",
+    "studio.trackOverlay",
+    "studio.trackText",
+    "studio.trackSticker",
+    "studio.trackAudio",
+    "studio.lowSpec",
+    "studio.previewScale",
+    "studio.split",
+    "studio.snap",
+    "studio.crossfade",
+    "studio.rippleDelete",
+  ]) {
+    assert.ok(required in enFlat, `missing i18n key ${required}`);
+  }
+});
+
+test("theme: studio.css carries explicit dark and light token sets", () => {
+  assert.match(studioCss, /\[data-theme="dark"\] \.studio-shell/);
+  assert.match(studioCss, /\.studio-shell \{/);
+  // tokenised colours only — the shell background/foreground follow the theme
+  assert.match(studioCss, /background: var\(--bg\)/);
+  assert.match(studioCss, /color: var\(--text\)/);
+  // focus-visible ring for keyboard accessibility (WCAG AA)
+  assert.match(studioCss, /:focus-visible/);
+  assert.match(studioCss, /min-height: 0/);
+  // timeline rows have a fixed height so virtualization math stays exact
+  assert.match(timeline, /const ROW_H = 40/);
+  assert.match(timeline, /index \* ROW_H/);
+  assert.match(studioCss, /\.studio-lane/);
+});

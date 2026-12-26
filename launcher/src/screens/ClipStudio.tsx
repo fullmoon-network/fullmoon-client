@@ -1,0 +1,1672 @@
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type DragEvent as ReactDragEvent,
+} from "react";
+import { Icon, type IconName } from "../components/Icon";
+import { Button, Empty, ProgressBar } from "../components/ui";
+import { core, isRealCore } from "../core/client";
+import type { Clip } from "../core/bindings";
+import { useT } from "../i18n";
+import {
+  chooseProxyHeight,
+  studioFrameCache,
+} from "../studio/cache.ts";
+import {
+  importBrowserFiles,
+  importFromPicker,
+  importNativePaths,
+  mediaSizeLabel,
+  resolveAssetPreview,
+  STUDIO_MEDIA_ACCEPT,
+} from "../studio/media.ts";
+import {
+  EXPORT_PRESETS,
+  addClip,
+  addKeyframeAt,
+  addMarker,
+  addTrack,
+  applyOneClickEffect,
+  changeClipSpeed,
+  clamp,
+  cloneProject,
+  commitHistory,
+  createBlankProject,
+  createHistory,
+  createProjectFromClip,
+  createStressProject,
+  historyFlags,
+  locateClip,
+  makeStickerClip,
+  makeTextClip,
+  mediaClipFromAsset,
+  moveClip,
+  moveTrack,
+  normalizeProject,
+  nowIso,
+  presetToRenderRequest,
+  projectDuration,
+  redoHistory,
+  removeClip,
+  removeKeyframe,
+  removeTrack,
+  resetTransform,
+  rippleDeleteClip,
+  setClipFreeze,
+  snapTime,
+  splitClipAt,
+  trimClip,
+  undoHistory,
+  updateClip,
+  updateKeyframe,
+  updateTrack,
+  visualClipsAt,
+} from "../studio/model.ts";
+import { createPlayheadClock, type PlayheadClock } from "../studio/playhead.ts";
+import type {
+  StudioAsset,
+  StudioClip,
+  StudioCodec,
+  StudioExportPresetId,
+  StudioHistory,
+  StudioKeyframe,
+  StudioProject,
+  StudioProjectSummary,
+  StudioProxy,
+  StudioRenderResult,
+  StudioTrack,
+  StudioTrackKind,
+} from "../studio/types.ts";
+import { StudioTimeline } from "./StudioTimeline";
+import { StudioPreview, formatPreciseTime } from "./StudioPreview";
+import { StudioInspector } from "./StudioInspector";
+
+type HistoryState = StudioHistory<StudioProject> & { limit?: number };
+
+interface Notice {
+  id: number;
+  tone: "info" | "success" | "error";
+  text: string;
+}
+
+const TRACK_KIND_ICON: Record<StudioTrackKind, IconName> = {
+  video: "film",
+  overlay: "layers",
+  text: "text",
+  sticker: "star",
+  audio: "music",
+};
+
+const PRESET_ICON: Record<StudioExportPresetId, IconName> = {
+  local: "save",
+  "youtube-1080p60": "play",
+  "youtube-4k60": "maximize",
+  "shorts-9x16": "maximize",
+  "discord-8mb": "download",
+  "discord-25mb": "download",
+  "clip-sns": "globe",
+};
+
+function safeFileName(value: string): string {
+  const clean = value.trim().replace(/[\\/:*?"<>|]+/g, "-").replace(/\s+/g, " ").slice(0, 64);
+  return clean || "fullmoon-studio";
+}
+
+function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  if (bytes >= 1_048_576) return `${(bytes / 1_048_576).toFixed(1)} MB`;
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${Math.round(bytes)} B`;
+}
+
+function formatDuration(sec: number): string {
+  const safe = Math.max(0, sec);
+  const m = Math.floor(safe / 60);
+  const s = Math.floor(safe % 60);
+  return `${m}:${String(s).padStart(2, "0")}`;
+}
+
+function initialProjectFor(clip: Clip): StudioProject {
+  if (typeof window !== "undefined") {
+    const query = new URLSearchParams(window.location.search);
+    if (query.get("studio") === "stress") return createStressProject(64, 4);
+  }
+  return createProjectFromClip(clip);
+}
+
+function findSelected(project: StudioProject, clipId: string | null, trackId: string | null): { clip: StudioClip | null; track: StudioTrack | null } {
+  if (clipId) {
+    const found = locateClip(project, clipId);
+    if (found) return { clip: found.clip, track: found.track };
+  }
+  const track = project.tracks.find((t) => t.id === trackId) ?? null;
+  return { clip: null, track };
+}
+
+function firstUsableTrack(project: StudioProject, kind: StudioTrackKind): StudioTrack | null {
+  return project.tracks.find((track) => track.kind === kind && !track.locked) ?? null;
+}
+
+function MediaThumb({ asset }: { asset: StudioAsset }) {
+  const [thumb, setThumb] = useState<string | null>(asset.url && asset.kind === "image" ? asset.url : null);
+  useEffect(() => {
+    let live = true;
+    if (asset.url && asset.kind === "image") {
+      setThumb(asset.url);
+      return;
+    }
+    void studioFrameCache
+      .getOrLoad(asset, Math.min(asset.durationSec * 0.35, 2), 320, 1, (a, sec, width) => core.studio_frame(a, sec, width))
+      .then((url) => {
+        if (live) setThumb(url);
+      });
+    return () => {
+      live = false;
+    };
+  }, [asset]);
+  return (
+    <span className={`studio-media-thumb kind-${asset.kind}`}>
+      {thumb ? <img src={thumb} alt="" draggable={false} /> : <Icon name={asset.kind === "audio" ? "music" : asset.kind === "image" ? "image" : "film"} size={22} />}
+      <span className="studio-media-kind"><Icon name={asset.kind === "audio" ? "music" : asset.kind === "image" ? "image" : "film"} size={10} /></span>
+      {asset.durationSec > 0 && <span className="studio-media-duration num">{formatDuration(asset.durationSec)}</span>}
+    </span>
+  );
+}
+
+function RecoveryDialog({
+  project,
+  onRecover,
+  onDiscard,
+}: {
+  project: StudioProject;
+  onRecover: () => void;
+  onDiscard: () => void;
+}) {
+  const { t } = useT();
+  const clips = project.tracks.reduce((n, tr) => n + tr.clips.length, 0);
+  return (
+    <div className="studio-dialog-backdrop" role="presentation">
+      <div className="studio-dialog studio-dialog-small" role="dialog" aria-modal="true" aria-labelledby="studio-recovery-title">
+        <div className="studio-dialog-head">
+          <span className="studio-dialog-icon"><Icon name="restore" size={18} /></span>
+          <div>
+            <h2 id="studio-recovery-title">{t("studio.recoveryTitle")}</h2>
+            <p>{t("studio.recoveryBody")}</p>
+          </div>
+        </div>
+        <div className="studio-recovery-card">
+          <strong>{project.name}</strong>
+          <span>{t("studio.projectStats", { tracks: project.tracks.length, clips, duration: `${projectDuration(project).toFixed(1)}s` })}</span>
+          <span className="num">{new Date(project.updatedAt).toLocaleString()}</span>
+        </div>
+        <div className="studio-dialog-actions">
+          <Button variant="ghost" onClick={onDiscard}>{t("studio.discardRecovery")}</Button>
+          <Button variant="primary" icon="restore" onClick={onRecover}>{t("studio.recover")}</Button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function ProjectDialog({
+  open,
+  currentId,
+  onClose,
+  onLoad,
+  onNew,
+  notify,
+}: {
+  open: boolean;
+  currentId: string;
+  onClose: () => void;
+  onLoad: (project: StudioProject) => void;
+  onNew: () => void;
+  notify: (text: string, tone?: Notice["tone"]) => void;
+}) {
+  const { t, lang } = useT();
+  const [items, setItems] = useState<StudioProjectSummary[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [query, setQuery] = useState("");
+  const [busyId, setBusyId] = useState<string | null>(null);
+
+  const refresh = useCallback(async () => {
+    setLoading(true);
+    try {
+      setItems(await core.studio_project_list());
+    } catch {
+      notify(t("studio.importError"), "error");
+    } finally {
+      setLoading(false);
+    }
+  }, [notify, t]);
+
+  useEffect(() => {
+    if (open) {
+      setQuery("");
+      void refresh();
+    }
+  }, [open, refresh]);
+
+  if (!open) return null;
+  const filtered = items.filter((item) => item.name.toLowerCase().includes(query.trim().toLowerCase()));
+  return (
+    <div className="studio-dialog-backdrop" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
+      <div className="studio-dialog studio-projects-dialog" role="dialog" aria-modal="true" aria-labelledby="studio-projects-title">
+        <div className="studio-dialog-head">
+          <span className="studio-dialog-icon"><Icon name="folder" size={18} /></span>
+          <div>
+            <h2 id="studio-projects-title">{t("studio.projectsTitle")}</h2>
+            <p>{t("studio.projectsHint")}</p>
+          </div>
+          <button className="studio-dialog-close" aria-label={t("studio.close")} onClick={onClose}><Icon name="x" size={18} /></button>
+        </div>
+        <div className="studio-project-toolbar">
+          <label className="studio-search">
+            <Icon name="search" size={14} />
+            <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder={t("studio.searchProjects")} />
+          </label>
+          <Button variant="primary" icon="plus" onClick={onNew}>{t("studio.newProject")}</Button>
+        </div>
+        <div className="studio-project-list">
+          {loading ? (
+            <div className="studio-project-loading"><span className="spinner" /></div>
+          ) : filtered.length === 0 ? (
+            <Empty icon="folder" title={t("studio.noProjects")} hint={t("studio.projectsHint")} />
+          ) : (
+            filtered.map((item) => (
+              <article key={item.id} className={`studio-project-card ${item.id === currentId ? "is-current" : ""}`}>
+                <div className="studio-project-card-icon"><Icon name="clips" size={20} /></div>
+                <div className="studio-project-card-info">
+                  <strong>{item.name}</strong>
+                  <span>{t("studio.projectStats", { tracks: item.trackCount, clips: item.clipCount, duration: formatBytes(item.sizeBytes) })}</span>
+                  <em className="num">{new Date(item.updatedAt).toLocaleString(lang === "ko" ? "ko-KR" : "en-US")}</em>
+                </div>
+                {item.id === currentId && <span className="studio-chip studio-chip-accent">{t("studio.selected")}</span>}
+                <Button
+                  size="sm"
+                  variant="soft"
+                  loading={busyId === item.id}
+                  onClick={() => {
+                    setBusyId(item.id);
+                    void core
+                      .studio_project_load(item.id)
+                      .then((project) => {
+                        onLoad(project);
+                        notify(t("studio.toastLoaded"), "success");
+                      })
+                      .catch(() => notify(t("studio.importError"), "error"))
+                      .finally(() => setBusyId(null));
+                  }}
+                >
+                  {t("studio.openProject")}
+                </Button>
+                <button
+                  className="studio-icon-btn danger"
+                  title={t("studio.deleteProject")}
+                  aria-label={t("studio.deleteProject")}
+                  onClick={() => {
+                    void core
+                      .studio_project_delete(item.id)
+                      .then(() => {
+                        notify(t("studio.toastDeleted"), "info");
+                        void refresh();
+                      })
+                      .catch(() => notify(t("studio.importError"), "error"));
+                  }}
+                >
+                  <Icon name="trash" size={15} />
+                </button>
+              </article>
+            ))
+          )}
+        </div>
+        <div className="studio-dialog-footnote"><Icon name="info" size={13} /> {t("studio.deleteConfirm")}</div>
+      </div>
+    </div>
+  );
+}
+
+function ExportDialog({
+  open,
+  project,
+  onClose,
+  onShare,
+  onBackToLibrary,
+  notify,
+}: {
+  open: boolean;
+  project: StudioProject;
+  onClose: () => void;
+  onShare: (clip: StudioRenderResult["clip"]) => void;
+  onBackToLibrary: () => void;
+  notify: (text: string, tone?: Notice["tone"]) => void;
+}) {
+  const { t } = useT();
+  const [presetId, setPresetId] = useState<StudioExportPresetId>("youtube-1080p60");
+  const [codec, setCodec] = useState<StudioCodec>("h264");
+  const [running, setRunning] = useState(false);
+  const [pct, setPct] = useState(0);
+  const [result, setResult] = useState<StudioRenderResult | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const preset = EXPORT_PRESETS.find((p) => p.id === presetId) ?? EXPORT_PRESETS[0];
+
+  useEffect(() => {
+    if (!open) return;
+    setError(null);
+    setResult(null);
+    setPct(0);
+    setRunning(false);
+  }, [open]);
+
+  if (!open) return null;
+  const clipCount = project.tracks.reduce((n, track) => n + track.clips.length, 0);
+  const duration = projectDuration(project);
+  const cap = preset.capMb === 0 ? null : preset.capMb;
+
+  async function runExport(destinationMode: "local" | "library") {
+    if (clipCount === 0 || duration < 0.1) {
+      notify(t("studio.renderRequired"), "error");
+      return;
+    }
+    let destination: string | null = null;
+    if (destinationMode === "local") {
+      if (isRealCore) {
+        try {
+          const { save } = await import("@tauri-apps/plugin-dialog");
+          const chosen = await save({
+            defaultPath: `${safeFileName(project.name)}-${preset.id}.mp4`,
+            filters: [{ name: "MP4 video", extensions: ["mp4"] }],
+          });
+          if (!chosen) return;
+          destination = Array.isArray(chosen) ? chosen[0] : chosen;
+        } catch {
+          notify(t("studio.renderError"), "error");
+          return;
+        }
+      } else {
+        destination = `/mock/exports/${safeFileName(project.name)}-${preset.id}.mp4`;
+      }
+    }
+    setRunning(true);
+    setPct(0);
+    setResult(null);
+    setError(null);
+    try {
+      const request = presetToRenderRequest(project, presetId, codec, destination);
+      const rendered = await core.studio_render(request, (value) => setPct(clamp(Math.round(value), 0, 100)), destination);
+      setPct(100);
+      setResult(rendered);
+      if (rendered.simulated) notify(t("studio.renderDemo"), "info");
+      else notify(t(rendered.clip ? "studio.toastRenderLibrary" : "studio.toastRenderLocal"), "success");
+    } catch (e) {
+      setError(typeof e === "string" ? e : e instanceof Error ? e.message : t("studio.renderError"));
+    } finally {
+      setRunning(false);
+    }
+  }
+
+  const presetKeys: Record<StudioExportPresetId, { name: string; desc: string }> = {
+    local: { name: "presetLocal", desc: "presetLocalDesc" },
+    "youtube-1080p60": { name: "presetYouTube1080", desc: "presetYouTube1080Desc" },
+    "youtube-4k60": { name: "presetYouTube4K", desc: "presetYouTube4KDesc" },
+    "shorts-9x16": { name: "presetShorts", desc: "presetShortsDesc" },
+    "discord-8mb": { name: "presetDiscord8", desc: "presetDiscord8Desc" },
+    "discord-25mb": { name: "presetDiscord25", desc: "presetDiscord25Desc" },
+    "clip-sns": { name: "presetClipSns", desc: "presetClipSnsDesc" },
+  };
+
+  return (
+    <div className="studio-dialog-backdrop" onMouseDown={(e) => e.target === e.currentTarget && !running && onClose()}>
+      <div className="studio-dialog studio-export-dialog" role="dialog" aria-modal="true" aria-labelledby="studio-export-title">
+        <div className="studio-dialog-head">
+          <span className="studio-dialog-icon"><Icon name="upload" size={18} /></span>
+          <div>
+            <h2 id="studio-export-title">{t("studio.exportTitle")}</h2>
+            <p>{t("studio.exportHint")}</p>
+          </div>
+          <button className="studio-dialog-close" aria-label={t("studio.closeExport")} disabled={running} onClick={onClose}><Icon name="x" size={18} /></button>
+        </div>
+
+        {result ? (
+          <div className="studio-export-result">
+            <div className={`studio-export-success ${result.simulated ? "is-demo" : ""}`}>
+              <span className="studio-export-success-icon"><Icon name={result.simulated ? "info" : "check"} size={24} /></span>
+              <div>
+                <strong>{result.simulated ? t("studio.renderDemo") : t("studio.renderComplete")}</strong>
+                <span>{result.width}×{result.height} · {result.fps}fps · {result.codec.toUpperCase()} · {formatBytes(result.sizeBytes)}</span>
+              </div>
+            </div>
+            <div className="studio-result-grid">
+              <div><span>{t("studio.encoder")}</span><strong className="num">{result.encoder}{result.gpu ? " · GPU" : ""}</strong></div>
+              <div><span>{t("studio.passes")}</span><strong className="num">{result.passes}-pass</strong></div>
+              <div><span>{t("studio.duration")}</span><strong className="num">{result.durationSec.toFixed(2)}s</strong></div>
+              <div><span>{t("studio.fileSize")}</span><strong className="num">{formatBytes(result.sizeBytes)}</strong></div>
+            </div>
+            {result.outputPath && (
+              <div className="studio-output-path">
+                <span>{t("studio.outputPath")}</span>
+                <code>{result.outputPath}</code>
+              </div>
+            )}
+            <div className="studio-dialog-actions">
+              <Button variant="ghost" onClick={onClose}>{t("studio.closeExport")}</Button>
+              {result.clip && (
+                <Button variant="soft" icon="clips" onClick={onBackToLibrary}>{t("studio.openLibrary")}</Button>
+              )}
+              {result.clip && (
+                <Button variant="primary" icon="globe" onClick={() => onShare(result.clip)}>{t("studio.shareRendered")}</Button>
+              )}
+            </div>
+          </div>
+        ) : (
+          <>
+            <div className="studio-export-presets" role="radiogroup" aria-label={t("studio.exportTitle")}>
+              {EXPORT_PRESETS.map((item) => (
+                <button
+                  key={item.id}
+                  role="radio"
+                  aria-checked={presetId === item.id}
+                  className={`studio-export-preset ${presetId === item.id ? "is-active" : ""}`}
+                  disabled={running}
+                  onClick={() => {
+                    setPresetId(item.id);
+                    setCodec(item.codec);
+                  }}
+                >
+                  <span className="studio-export-preset-icon"><Icon name={PRESET_ICON[item.id]} size={17} /></span>
+                  <span>
+                    <strong>{t(`studio.${presetKeys[item.id].name}`)}</strong>
+                    <em>{t(`studio.${presetKeys[item.id].desc}`)}</em>
+                  </span>
+                  {presetId === item.id && <Icon name="check" size={16} />}
+                </button>
+              ))}
+            </div>
+
+            <div className="studio-export-config">
+              <label className="studio-mini-field">
+                <span>{t("studio.codec")}</span>
+                <select className="input" value={codec} disabled={running} onChange={(e) => setCodec(e.target.value as StudioCodec)}>
+                  <option value="h264">{t("studio.codecH264")}</option>
+                  <option value="hevc">{t("studio.codecHEVC")}</option>
+                  <option value="av1">{t("studio.codecAV1")}</option>
+                </select>
+              </label>
+              <div className="studio-export-facts">
+                <div><span>{t("studio.resolution")}</span><strong className="num">{preset.width}×{preset.height}</strong></div>
+                <div><span>{t("studio.fps")}</span><strong className="num">{preset.fps} fps</strong></div>
+                <div><span>{t("studio.bitrate")}</span><strong className="num">{preset.bitrateKbps} kbps</strong></div>
+                <div><span>{t("studio.sizeLimit")}</span><strong className="num">{cap ? `${cap} MB` : t("studio.unlimited")}</strong></div>
+              </div>
+              <div className="studio-export-features">
+                <span><Icon name="zap" size={12} /> {t("studio.gpuFirst")}</span>
+                <span><Icon name="cpu" size={12} /> {t("studio.lowPriority")}</span>
+                {cap && <span><Icon name="refresh" size={12} /> {t("studio.twoPass")} · {cap} MB</span>}
+                <span><Icon name="clips" size={12} /> {t("studio.projectStats", { tracks: project.tracks.length, clips: clipCount, duration: `${duration.toFixed(1)}s` })}</span>
+              </div>
+            </div>
+
+            {running ? (
+              <div className="studio-render-running" aria-live="polite">
+                <div className="studio-render-running-head">
+                  <span><span className="spinner" /> {t("studio.rendering")}</span>
+                  <strong className="num">{pct}%</strong>
+                </div>
+                <ProgressBar pct={pct} />
+                <p>{pct === 0 ? t("studio.renderPreparing") : t("studio.renderProgress", { pct })}</p>
+              </div>
+            ) : error ? (
+              <div className="studio-render-error" role="alert">
+                <Icon name="info" size={16} />
+                <div><strong>{t("studio.renderError")}</strong><span>{error}</span></div>
+              </div>
+            ) : null}
+
+            <div className="studio-dialog-actions studio-export-actions">
+              <Button variant="ghost" disabled={running} onClick={onClose}>{t("studio.cancel")}</Button>
+              <span className="studio-action-spacer" />
+              {preset.target === "sns" ? (
+                <>
+                  <Button variant="soft" icon="folder" disabled={running} onClick={() => void runExport("local")}>{t("studio.exportLocalFile")}</Button>
+                  <Button variant="primary" icon="globe" loading={running} onClick={() => void runExport("library")}>{t("studio.exportAndShare")}</Button>
+                </>
+              ) : (
+                <>
+                  <Button variant="soft" icon="clips" disabled={running} onClick={() => void runExport("library")}>{t("studio.exportToLibrary")}</Button>
+                  <Button variant="primary" icon="upload" loading={running} onClick={() => void runExport("local")}>{t("studio.exportLocalFile")}</Button>
+                </>
+              )}
+            </div>
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
+
+export function ClipStudio({
+  clip,
+  close,
+  refresh,
+  onShare,
+}: {
+  clip: Clip;
+  close: () => void;
+  refresh: () => void;
+  onShare?: (clip: Clip) => void;
+}) {
+  const { t, lang } = useT();
+  const initial = useMemo(() => initialProjectFor(clip), [clip]);
+  const [history, setHistory] = useState<HistoryState>(() => createHistory(initial) as HistoryState);
+  const project = history.present;
+  const [dirty, setDirty] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [autosaveAt, setAutosaveAt] = useState<Date | null>(null);
+  const [selectedClipId, setSelectedClipId] = useState<string | null>(() => initial.tracks[0]?.clips[0]?.id ?? null);
+  const [selectedTrackId, setSelectedTrackId] = useState<string | null>(() => initial.tracks[0]?.id ?? null);
+  /* The transport clock lives outside React state: 60 Hz playhead ticks only
+   * wake the small subscribers (ruler, playhead line, preview stage), never the
+   * 64-track timeline, media bin or inspector. */
+  const playheadClockRef = useRef<PlayheadClock | null>(null);
+  if (!playheadClockRef.current) playheadClockRef.current = createPlayheadClock(0);
+  const playheadClock = playheadClockRef.current;
+  const [playing, setPlaying] = useState(false);
+  const [shuttleRate, setShuttleRate] = useState(0);
+  const [previewScale, setPreviewScale] = useState<1 | 0.5 | 0.25>(1);
+  const [pps, setPps] = useState(44);
+  const [assetUrls, setAssetUrls] = useState<Record<string, string>>({});
+  const [proxies, setProxies] = useState<Record<string, StudioProxy>>({});
+  const [dropActive, setDropActive] = useState(false);
+  const [importing, setImporting] = useState(false);
+  const [projectsOpen, setProjectsOpen] = useState(false);
+  const [exportOpen, setExportOpen] = useState(false);
+  const [recovery, setRecovery] = useState<StudioProject | null>(null);
+  const [notices, setNotices] = useState<Notice[]>([]);
+  const noticeId = useRef(0);
+  const projectRef = useRef(project);
+  const playheadRef = useRef(0);
+  const dirtyRef = useRef(dirty);
+  const actionsRef = useRef({} as Record<string, (...args: never[]) => unknown>);
+  projectRef.current = project;
+  dirtyRef.current = dirty;
+
+  const notify = useCallback((text: string, tone: Notice["tone"] = "info") => {
+    const id = ++noticeId.current;
+    setNotices((prev) => [...prev.slice(-3), { id, tone, text }]);
+    window.setTimeout(() => setNotices((prev) => prev.filter((n) => n.id !== id)), 4200);
+  }, []);
+
+  const flags = historyFlags(history);
+  const totalDuration = useMemo(() => Math.max(1, projectDuration(project)), [project]);
+  const selected = useMemo(
+    () => findSelected(project, selectedClipId, selectedTrackId),
+    [project, selectedClipId, selectedTrackId],
+  );
+  const assets = useMemo(
+    () => Object.fromEntries(project.assets.map((asset) => [asset.id, asset])) as Record<string, StudioAsset>,
+    [project.assets],
+  );
+  const clips = useMemo(() => project.tracks.reduce((n, track) => n + track.clips.length, 0), [project.tracks]);
+
+  const apply = useCallback((updater: StudioProject | ((current: StudioProject) => StudioProject)) => {
+    setHistory((current) => {
+      const next = typeof updater === "function" ? updater(current.present) : updater;
+      if (next === current.present) return current;
+      return commitHistory(current, next) as HistoryState;
+    });
+  }, []);
+
+  const mutate = useCallback(
+    (updater: StudioProject | ((current: StudioProject) => StudioProject)) => {
+      apply(updater);
+      setDirty(true);
+    },
+    [apply],
+  );
+
+  const replaceProject = useCallback((next: StudioProject, markDirty = false) => {
+    setHistory(createHistory(next) as HistoryState);
+    setSelectedClipId(null);
+    setSelectedTrackId(null);
+    playheadRef.current = 0;
+    playheadClock.set(0);
+    setPlaying(false);
+    setShuttleRate(0);
+    setDirty(markDirty);
+  }, [playheadClock]);
+
+  const seek = useCallback(
+    (time: number) => {
+      const next = clamp(time, 0, Math.max(0, projectDuration(projectRef.current)));
+      playheadRef.current = next;
+      playheadClock.set(next);
+    },
+    [playheadClock],
+  );
+
+  /* playback loop: rAF advances the editor clock, J/K/L sets direction + rate */
+  useEffect(() => {
+    if (!playing) return;
+    let frame = 0;
+    let last = performance.now();
+    const tick = (now: number) => {
+      /* rAF timestamps are frame-start times and can predate the performance.now()
+       * captured on commit; clamp so the first tick never rewinds the transport. */
+      const dt = Math.min(0.1, Math.max(0, (now - last) / 1000));
+      last = now;
+      const rate = shuttleRate === 0 ? 1 : shuttleRate;
+      const total = Math.max(0.1, projectDuration(projectRef.current));
+      let next = playheadRef.current + dt * rate;
+      if (rate > 0 && next >= total) {
+        next = total;
+        setPlaying(false);
+      } else if (rate < 0 && next <= 0) {
+        next = 0;
+        setPlaying(false);
+      }
+      playheadRef.current = next;
+      playheadClock.set(next);
+      if (rate > 0 ? next < total : next > 0) frame = requestAnimationFrame(tick);
+    };
+    frame = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(frame);
+  }, [playing, shuttleRate, playheadClock]);
+
+  const togglePlay = useCallback(() => {
+    /* keep every state update at the top level: queueing setShuttleRate inside
+     * the setPlaying updater loses the playing transition in production React. */
+    if (playing) {
+      setPlaying(false);
+      return;
+    }
+    if (playheadRef.current >= projectDuration(projectRef.current) - 0.02) {
+      playheadRef.current = 0;
+      playheadClock.set(0);
+    }
+    if (shuttleRate <= 0) setShuttleRate(1);
+    setPlaying(true);
+  }, [playing, shuttleRate, playheadClock]);
+
+  const shuttle = useCallback((direction: -1 | 0 | 1) => {
+    if (direction === 0) {
+      setPlaying(false);
+      setShuttleRate(0);
+      return;
+    }
+    setShuttleRate((current) => {
+      const same = Math.sign(current) === direction;
+      const speed = same ? Math.min(4, Math.max(1, Math.abs(current)) * 2) : 1;
+      return direction * speed;
+    });
+    setPlaying(true);
+  }, []);
+
+  const stopTransport = useCallback(() => {
+    setPlaying(false);
+    setShuttleRate(0);
+    seek(0);
+  }, [seek]);
+
+  const stepFrame = useCallback(
+    (delta: number) => {
+      setPlaying(false);
+      setShuttleRate(0);
+      seek(playheadRef.current + delta);
+    },
+    [seek],
+  );
+
+  /* resolve imported/clip media preview URLs once per asset */
+  useEffect(() => {
+    let live = true;
+    for (const asset of project.assets) {
+      if (assetUrls[asset.id]) continue;
+      void resolveAssetPreview(asset).then((url) => {
+        if (live && url) setAssetUrls((prev) => (prev[asset.id] ? prev : { ...prev, [asset.id]: url }));
+      });
+    }
+    return () => {
+      live = false;
+    };
+  }, [project.assets, assetUrls]);
+
+  /* automatic 480p/720p proxy only for video clips touching the playhead */
+  const computeActiveVideoKey = useCallback(() => {
+    const ids = new Set<string>();
+    for (const item of visualClipsAt(project, playheadClock.get())) {
+      if (item.clip.kind !== "media" || !item.clip.assetId) continue;
+      const asset = assets[item.clip.assetId];
+      if (asset?.kind === "video") ids.add(asset.id);
+    }
+    return [...ids].sort().join("|");
+  }, [project, assets, playheadClock]);
+
+  const [activeVideoKey, setActiveVideoKey] = useState(() => computeActiveVideoKey());
+
+  useEffect(() => {
+    let lastKey = computeActiveVideoKey();
+    setActiveVideoKey(lastKey);
+    return playheadClock.subscribe(() => {
+      const nextKey = computeActiveVideoKey();
+      if (nextKey === lastKey) return;
+      lastKey = nextKey;
+      setActiveVideoKey(nextKey);
+    });
+  }, [computeActiveVideoKey, playheadClock]);
+
+  useEffect(() => {
+    if (!activeVideoKey) return;
+    let live = true;
+    for (const id of activeVideoKey.split("|")) {
+      const asset = assets[id];
+      if (!asset) continue;
+      const height = chooseProxyHeight(asset, project.lowSpec, previewScale);
+      const key = `${asset.id}:${height}`;
+      if (proxies[key]) continue;
+      void core
+        .studio_proxy(asset, height)
+        .then((proxy) => {
+          if (live) setProxies((prev) => (prev[key] ? prev : { ...prev, [key]: proxy }));
+        })
+        .catch(() => {});
+    }
+    return () => {
+      live = false;
+    };
+  }, [activeVideoKey, assets, project.lowSpec, previewScale, proxies]);
+
+  const previewAssetUrls = useMemo(() => {
+    const merged = { ...assetUrls };
+    for (const [key, proxy] of Object.entries(proxies)) {
+      if (!proxy.url) continue;
+      const assetId = key.split(":")[0];
+      const asset = assets[assetId];
+      if (!asset) continue;
+      const height = chooseProxyHeight(asset, project.lowSpec, previewScale);
+      if (key === `${assetId}:${height}`) merged[assetId] = proxy.url;
+    }
+    return merged;
+  }, [assetUrls, proxies, assets, project.lowSpec, previewScale]);
+
+  const proxyLabel = useMemo(() => {
+    const firstId = activeVideoKey.split("|")[0];
+    const asset = assets[firstId];
+    const height = asset ? chooseProxyHeight(asset, project.lowSpec, previewScale) : project.lowSpec ? 480 : 720;
+    return t(height === 480 ? "studio.proxy480" : "studio.proxy720");
+  }, [activeVideoKey, assets, project.lowSpec, previewScale, t]);
+
+  /* recovery probe */
+  useEffect(() => {
+    if (new URLSearchParams(window.location.search).get("studio") === "stress") return;
+    let live = true;
+    void core
+      .studio_recovery_load()
+      .then((saved) => {
+        if (!live || !saved || saved.version !== 1) return;
+        const age = Date.now() - new Date(saved.updatedAt).getTime();
+        const hasWork = saved.tracks.some((track) => track.clips.length > 0);
+        if (hasWork && Number.isFinite(age) && age < 7 * 86400_000) setRecovery(saved);
+      })
+      .catch(() => {});
+    return () => {
+      live = false;
+    };
+  }, []);
+
+  /* autosave into both localStorage and the core recovery slot (debounced) */
+  useEffect(() => {
+    if (!dirty) return;
+    const timer = window.setTimeout(() => {
+      try {
+        localStorage.setItem(`pinion.studio.draft.${project.id}`, JSON.stringify(project));
+      } catch {
+        /* quota */
+      }
+      void core
+        .studio_recovery_save(project)
+        .then(() => setAutosaveAt(new Date()))
+        .catch(() => {});
+    }, 1200);
+    return () => window.clearTimeout(timer);
+  }, [project, dirty]);
+
+  useEffect(
+    () => () => {
+      if (dirtyRef.current) void core.studio_recovery_save(projectRef.current).catch(() => {});
+    },
+    [],
+  );
+
+  /* native Tauri file drops (browser drops go through the Media Bin handler) */
+  useEffect(() => {
+    if (!isRealCore) return;
+    let unlisten: (() => void) | null = null;
+    let live = true;
+    void import("@tauri-apps/api/webview")
+      .then(({ getCurrentWebview }) =>
+        getCurrentWebview().onDragDropEvent((event) => {
+          if (event.payload.type === "enter" || event.payload.type === "over") setDropActive(true);
+          else if (event.payload.type === "leave") setDropActive(false);
+          else if (event.payload.type === "drop") {
+            setDropActive(false);
+            const paths = event.payload.paths.filter((p) => !p.startsWith("http"));
+            if (!paths.length) return;
+            setImporting(true);
+            void importNativePaths(paths)
+              .then((next) => {
+                if (next.length) {
+                  mutate((p) => {
+                    const existing = new Set(p.assets.map((a) => a.path));
+                    const fresh = next.filter((a) => !existing.has(a.path));
+                    return { ...p, assets: [...p.assets, ...fresh], updatedAt: nowIso() };
+                  });
+                  notify(t("studio.importedFmt", { n: next.length }), "success");
+                }
+              })
+              .catch(() => notify(t("studio.importError"), "error"))
+              .finally(() => setImporting(false));
+          }
+        }),
+      )
+      .then((stop) => {
+        if (live) unlisten = stop;
+        else stop();
+      })
+      .catch(() => {});
+    return () => {
+      live = false;
+      unlisten?.();
+    };
+  }, [mutate, notify, t]);
+
+  /* project list / recovery / save actions */
+  const saveProject = useCallback(async () => {
+    setSaving(true);
+    try {
+      const saved: StudioProject = { ...projectRef.current, updatedAt: nowIso() };
+      await core.studio_project_save(saved);
+      setHistory((current) => ({ ...current, present: saved }) as HistoryState);
+      await core.studio_recovery_clear().catch(() => {});
+      try {
+        localStorage.removeItem(`pinion.studio.draft.${saved.id}`);
+      } catch {
+        /* ignore */
+      }
+      setDirty(false);
+      notify(t("studio.toastSaved"), "success");
+    } catch {
+      notify(t("studio.importError"), "error");
+    } finally {
+      setSaving(false);
+    }
+  }, [notify, t]);
+
+  const newBlankProject = useCallback(() => {
+    if (dirtyRef.current) void core.studio_recovery_save(projectRef.current).catch(() => {});
+    const blank = createBlankProject(lang === "ko" ? "새 프로젝트" : "Untitled project");
+    replaceProject(blank, false);
+    setProjectsOpen(false);
+    notify(t("studio.toastProjectCreated"), "success");
+  }, [lang, notify, replaceProject]);
+
+  const loadProject = useCallback(
+    (loaded: StudioProject) => {
+      replaceProject(normalizeProject(loaded), false);
+      setProjectsOpen(false);
+    },
+    [replaceProject],
+  );
+
+  const recoverDraft = useCallback(() => {
+    if (!recovery) return;
+    replaceProject(normalizeProject(recovery), false);
+    setRecovery(null);
+    void core.studio_recovery_clear().catch(() => {});
+    notify(t("studio.recoveryRestored"), "success");
+  }, [notify, recovery, replaceProject]);
+
+  const discardRecovery = useCallback(() => {
+    setRecovery(null);
+    void core.studio_recovery_clear().catch(() => {});
+    for (const key of Object.keys(localStorage)) {
+      if (key.startsWith("pinion.studio.draft.")) {
+        try {
+          localStorage.removeItem(key);
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+  }, []);
+
+  const undo = useCallback(() => {
+    setHistory((current) => undoHistory(current) as HistoryState);
+    setDirty(true);
+  }, []);
+
+  const redo = useCallback(() => {
+    setHistory((current) => redoHistory(current) as HistoryState);
+    setDirty(true);
+  }, []);
+
+  /* media import + media-bin drops */
+  const addAssets = useCallback(
+    (next: StudioAsset[]) => {
+      if (!next.length) return;
+      mutate((current) => {
+        const existing = new Set(current.assets.map((a) => a.path));
+        const fresh = next.filter((a) => !existing.has(a.path));
+        if (!fresh.length) return current;
+        return { ...current, assets: [...current.assets, ...fresh], updatedAt: nowIso() };
+      });
+      notify(t("studio.importedFmt", { n: next.length }), "success");
+    },
+    [mutate, notify, t],
+  );
+
+  const importMedia = useCallback(async () => {
+    setImporting(true);
+    try {
+      const imported = await importFromPicker();
+      addAssets(imported);
+    } catch {
+      notify(t("studio.importError"), "error");
+    } finally {
+      setImporting(false);
+    }
+  }, [addAssets, notify, t]);
+
+  const onMediaDrop = useCallback(
+    async (event: ReactDragEvent) => {
+      event.preventDefault();
+      setDropActive(false);
+      if (event.dataTransfer.files?.length && !isRealCore) {
+        setImporting(true);
+        try {
+          addAssets(await importBrowserFiles([...event.dataTransfer.files]));
+        } catch {
+          notify(t("studio.importError"), "error");
+        } finally {
+          setImporting(false);
+        }
+      }
+    },
+    [addAssets, notify, t],
+  );
+
+  /* timeline mutation handlers */
+  const stopPlayback = useCallback(() => {
+    setPlaying(false);
+    setShuttleRate(0);
+  }, []);
+
+  const selectClip = useCallback((clipId: string, trackId: string) => {
+    setSelectedClipId(clipId);
+    setSelectedTrackId(trackId);
+  }, []);
+
+  const selectTrack = useCallback((trackId: string) => setSelectedTrackId(trackId), []);
+  const clearSelection = useCallback(() => setSelectedClipId(null), []);
+
+  const addAssetToTimeline = useCallback(
+    (assetId: string, trackId?: string, at?: number) => {
+      const current = projectRef.current;
+      const asset = current.assets.find((a) => a.id === assetId);
+      if (!asset) return;
+      let working = cloneProject(current);
+      let target = trackId ? working.tracks.find((tr) => tr.id === trackId) : null;
+      const compatible = (tr: StudioTrack) => {
+        if (tr.locked) return false;
+        if (asset.kind === "audio") return tr.kind === "audio";
+        return tr.kind === "video" || tr.kind === "overlay";
+      };
+      if (target && !compatible(target)) return;
+      if (!target) {
+        target = working.tracks.find(compatible) ?? null;
+        if (!target) {
+          const kind: StudioTrackKind = asset.kind === "audio" ? "audio" : "video";
+          working = addTrack(working, kind);
+          target = working.tracks.find((tr) => tr.kind === kind && !tr.locked) ?? null;
+        }
+      }
+      if (!target) return;
+      const sourceAt = at ?? playheadRef.current;
+      const snapped = snapTime(working, sourceAt, working.snap ? 8 / pps : 0, playheadRef.current);
+      const created = mediaClipFromAsset(asset, target.kind, Math.max(0, snapped.time));
+      created.name = asset.name.replace(/\.[^.]+$/, "") || asset.name;
+      const next = addClip(working, target.id, created);
+      mutate(next);
+      setSelectedClipId(created.id);
+      setSelectedTrackId(target.id);
+      notify(t("studio.toastClipAdded"), "success");
+    },
+    [mutate, notify, pps, t],
+  );
+
+  const addTextAt = useCallback(() => {
+    const current = projectRef.current;
+    let working = cloneProject(current);
+    let target = working.tracks.find((tr) => tr.kind === "text" && !tr.locked);
+    if (!target) {
+      working = addTrack(working, "text");
+      target = working.tracks.find((tr) => tr.kind === "text" && !tr.locked);
+    }
+    if (!target) return;
+    const created = makeTextClip(playheadRef.current);
+    const next = addClip(working, target.id, created);
+    mutate(next);
+    selectClip(created.id, target.id);
+  }, [mutate, selectClip]);
+
+  const addStickerAt = useCallback(() => {
+    const current = projectRef.current;
+    let working = cloneProject(current);
+    let target = working.tracks.find((tr) => tr.kind === "sticker" && !tr.locked);
+    if (!target) {
+      working = addTrack(working, "sticker");
+      target = working.tracks.find((tr) => tr.kind === "sticker" && !tr.locked);
+    }
+    if (!target) return;
+    const created = makeStickerClip(playheadRef.current);
+    const next = addClip(working, target.id, created);
+    mutate(next);
+    selectClip(created.id, target.id);
+  }, [mutate, selectClip]);
+
+  const handleMoveClip = useCallback(
+    (clipId: string, start: number, toTrackId?: string) => {
+      const current = projectRef.current;
+      const found = locateClip(current, clipId);
+      if (found?.track.locked) {
+        notify(t("studio.toastLockBlocked"), "error");
+        return;
+      }
+      const next = moveClip(current, clipId, start, toTrackId);
+      mutate(next);
+      if (toTrackId) {
+        const moved = locateClip(next, clipId);
+        setSelectedTrackId(moved?.track.id ?? toTrackId);
+      }
+    },
+    [mutate, notify, t],
+  );
+
+  const handleTrimClip = useCallback(
+    (clipId: string, edge: "start" | "end", time: number) => {
+      mutate(trimClip(projectRef.current, clipId, edge, time));
+    },
+    [mutate],
+  );
+
+  const handleSplit = useCallback(() => {
+    const current = projectRef.current;
+    const at = playheadRef.current;
+    let clipId: string | null = null;
+    const chosen = selectedClipId ? locateClip(current, selectedClipId) : null;
+    if (chosen && !chosen.track.locked && at > chosen.clip.start && at < chosen.clip.start + chosen.clip.duration) {
+      clipId = chosen.clip.id;
+    } else if (selectedTrackId) {
+      const track = current.tracks.find((tr) => tr.id === selectedTrackId);
+      if (track && !track.locked) {
+        clipId = track.clips.find((c) => at > c.start && at < c.start + c.duration)?.id ?? null;
+      }
+    }
+    if (!clipId) {
+      for (const track of current.tracks) {
+        if (track.locked) continue;
+        const hit = track.clips.find((c) => at > c.start && at < c.start + c.duration);
+        if (hit) {
+          clipId = hit.id;
+          break;
+        }
+      }
+    }
+    if (!clipId) {
+      notify(t("studio.toastNoPlayheadClip"), "error");
+      return;
+    }
+    const result = splitClipAt(current, clipId, at);
+    if (!result.rightId) {
+      notify(t("studio.toastNoPlayheadClip"), "info");
+      return;
+    }
+    mutate(result.project);
+    const right = locateClip(result.project, result.rightId);
+    if (right) {
+      setSelectedClipId(right.clip.id);
+      setSelectedTrackId(right.track.id);
+    }
+    notify(t("studio.toastSplit"), "success");
+  }, [mutate, notify, selectedClipId, selectedTrackId, t]);
+
+  const handleRippleDelete = useCallback(
+    (clipId: string) => {
+      const found = locateClip(projectRef.current, clipId);
+      if (found?.track.locked) {
+        notify(t("studio.toastLockBlocked"), "error");
+        return;
+      }
+      mutate(rippleDeleteClip(projectRef.current, clipId));
+      if (selectedClipId === clipId) setSelectedClipId(null);
+      notify(t("studio.toastRipple"), "info");
+    },
+    [mutate, notify, selectedClipId, t],
+  );
+
+  const handleDelete = useCallback(
+    (clipId: string) => {
+      mutate(removeClip(projectRef.current, clipId));
+      if (selectedClipId === clipId) setSelectedClipId(null);
+    },
+    [mutate, selectedClipId],
+  );
+
+  const handleAddTrack = useCallback(
+    (kind: StudioTrackKind) => {
+      const current = projectRef.current;
+      const existing = new Set(current.tracks.map((track) => track.id));
+      const next = addTrack(current, kind);
+      const created = next.tracks.find((track) => !existing.has(track.id));
+      mutate(next);
+      if (created) setSelectedTrackId(created.id);
+    },
+    [mutate],
+  );
+
+  const handleUpdateTrack = useCallback(
+    (trackId: string, patch: Partial<Pick<StudioTrack, "locked" | "muted" | "solo">>) => {
+      mutate(updateTrack(projectRef.current, trackId, patch));
+    },
+    [mutate],
+  );
+
+  const handleMoveTrack = useCallback(
+    (trackId: string, direction: -1 | 1) => mutate(moveTrack(projectRef.current, trackId, direction)),
+    [mutate],
+  );
+
+  const handleRemoveTrack = useCallback(
+    (trackId: string) => {
+      mutate(removeTrack(projectRef.current, trackId));
+      if (selectedTrackId === trackId) {
+        setSelectedTrackId(null);
+        setSelectedClipId(null);
+      }
+    },
+    [mutate, selectedTrackId],
+  );
+
+  const handleToggleSnap = useCallback(() => {
+    mutate({ ...projectRef.current, snap: !projectRef.current.snap, updatedAt: nowIso() });
+  }, [mutate]);
+
+  const handleToggleCrossfade = useCallback(() => {
+    mutate(normalizeProject({ ...projectRef.current, autoCrossfade: !projectRef.current.autoCrossfade, updatedAt: nowIso() }));
+  }, [mutate]);
+
+  const handleAddMarker = useCallback(() => {
+    const label = `${t("studio.marker")} ${projectRef.current.markers.length + 1}`;
+    mutate(addMarker(projectRef.current, playheadRef.current, label));
+    notify(t("studio.toastMarker"), "success");
+  }, [mutate, notify, t]);
+
+  const handleUpdateClip = useCallback(
+    (clipId: string, patch: Partial<StudioClip>) => {
+      mutate(updateClip(projectRef.current, clipId, patch));
+    },
+    [mutate],
+  );
+
+  const handleEffect = useCallback(
+    (clipId: string, effect: Parameters<typeof applyOneClickEffect>[2]) => {
+      mutate(applyOneClickEffect(projectRef.current, clipId, effect));
+    },
+    [mutate],
+  );
+
+  const handleAddKeyframe = useCallback(
+    (clipId: string, at: number): string | null => {
+      const result = addKeyframeAt(projectRef.current, clipId, at);
+      if (result.keyframeId) mutate(result.project);
+      return result.keyframeId;
+    },
+    [mutate],
+  );
+
+  const handleUpdateKeyframe = useCallback(
+    (clipId: string, keyframeId: string, patch: Partial<StudioKeyframe>) => {
+      mutate(updateKeyframe(projectRef.current, clipId, keyframeId, patch));
+    },
+    [mutate],
+  );
+
+  const handleRemoveKeyframe = useCallback(
+    (clipId: string, keyframeId: string) => {
+      mutate(removeKeyframe(projectRef.current, clipId, keyframeId));
+    },
+    [mutate],
+  );
+
+  const handleResetTransform = useCallback(
+    (clipId: string) => mutate(resetTransform(projectRef.current, clipId)),
+    [mutate],
+  );
+
+  const handleSetAspect = useCallback(
+    (aspect: StudioProject["aspect"]) => {
+      mutate({
+        ...projectRef.current,
+        aspect,
+        width: aspect === "9:16" ? 1080 : 1920,
+        height: aspect === "9:16" ? 1920 : 1080,
+        updatedAt: nowIso(),
+      });
+    },
+    [mutate],
+  );
+
+  const handleApplyShorts = useCallback(() => {
+    const next = cloneProject(projectRef.current);
+    next.aspect = "9:16";
+    next.width = 1080;
+    next.height = 1920;
+    next.updatedAt = nowIso();
+    for (const track of next.tracks) {
+      if (track.kind !== "video" && track.kind !== "overlay") continue;
+      for (const clip of track.clips) if (clip.kind === "media" || clip.kind === "image") clip.backgroundBlur = true;
+    }
+    mutate(normalizeProject(next));
+  }, [mutate]);
+
+  const handleSetLowSpec = useCallback(
+    (on: boolean) => mutate({ ...projectRef.current, lowSpec: on, updatedAt: nowIso() }),
+    [mutate],
+  );
+
+  const handleShare = useCallback(
+    (rendered: StudioRenderResult["clip"]) => {
+      if (!rendered || !onShare) return;
+      refresh();
+      onShare(rendered as Clip);
+    },
+    [onShare, refresh],
+  );
+
+  /* keep selection valid after undo/remove */
+  useEffect(() => {
+    if (selectedClipId && !locateClip(project, selectedClipId)) setSelectedClipId(null);
+    if (selectedTrackId && !project.tracks.some((tr) => tr.id === selectedTrackId)) setSelectedTrackId(null);
+  }, [project, selectedClipId, selectedTrackId]);
+
+  /* global editing shortcuts read through a ref so the listener stays stable */
+  actionsRef.current = {
+    togglePlay,
+    shuttle,
+    handleSplit,
+    handleRippleDelete,
+    handleDelete,
+    undo,
+    redo,
+    saveProject,
+    handleAddMarker,
+    close,
+    seek,
+    selectedClipId,
+  } as unknown as Record<string, (...args: never[]) => unknown>;
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const typing = !!target && (["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName) || target.isContentEditable);
+      const mod = e.ctrlKey || e.metaKey;
+      const actions = actionsRef.current as unknown as {
+        togglePlay: () => void;
+        shuttle: (d: -1 | 0 | 1) => void;
+        handleSplit: () => void;
+        handleRippleDelete: (id: string) => void;
+        handleDelete: (id: string) => void;
+        undo: () => void;
+        redo: () => void;
+        saveProject: () => Promise<void>;
+        handleAddMarker: () => void;
+        close: () => void;
+        seek: (t: number) => void;
+        selectedClipId: string | null;
+      };
+      if (mod && e.key.toLowerCase() === "s") {
+        e.preventDefault();
+        void actions.saveProject();
+        return;
+      }
+      if (typing) return;
+      if (mod && e.key.toLowerCase() === "z") {
+        e.preventDefault();
+        if (e.shiftKey) actions.redo();
+        else actions.undo();
+        return;
+      }
+      if (mod && e.key.toLowerCase() === "y") {
+        e.preventDefault();
+        actions.redo();
+        return;
+      }
+      if (e.key === "Escape") {
+        if (!exportOpen && !projectsOpen && !recovery) actions.close();
+        return;
+      }
+      if (e.code === "Space") {
+        e.preventDefault();
+        actions.togglePlay();
+        return;
+      }
+      if (e.key.toLowerCase() === "j") {
+        e.preventDefault();
+        actions.shuttle(-1);
+        return;
+      }
+      if (e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        actions.shuttle(0);
+        return;
+      }
+      if (e.key.toLowerCase() === "l") {
+        e.preventDefault();
+        actions.shuttle(1);
+        return;
+      }
+      if (e.key.toLowerCase() === "s") {
+        e.preventDefault();
+        actions.handleSplit();
+        return;
+      }
+      if (e.key === "Delete" || e.key === "Backspace") {
+        e.preventDefault();
+        if (!actions.selectedClipId) return;
+        if (e.shiftKey) actions.handleDelete(actions.selectedClipId);
+        else actions.handleRippleDelete(actions.selectedClipId);
+        return;
+      }
+      if (e.key.toLowerCase() === "m") {
+        e.preventDefault();
+        actions.handleAddMarker();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [exportOpen, projectsOpen, recovery]);
+
+  const autosaveLabel = saving
+    ? t("studio.saving")
+    : dirty
+      ? autosaveAt
+        ? `${t("studio.autosaved")} · ${autosaveAt.toLocaleTimeString(lang === "ko" ? "ko-KR" : "en-US", { hour: "2-digit", minute: "2-digit" })}`
+        : t("studio.unsaved")
+      : t("studio.saved");
+
+  return (
+    <div className="studio-shell" data-studio-root data-studio-project={project.id} data-studio-low-spec={project.lowSpec ? "true" : "false"}>
+      <header className="studio-topbar">
+        <div className="studio-brand">
+          <span className="studio-brand-mark"><Icon name="clips" size={18} /></span>
+          <div className="studio-brand-text">
+            <strong>{t("studio.title")}</strong>
+            <span>{t("studio.subtitle")}</span>
+          </div>
+        </div>
+        <div className="studio-project-name-wrap">
+          <input
+            className="studio-project-name"
+            aria-label={t("studio.projectName")}
+            value={project.name}
+            maxLength={80}
+            onChange={(e) => mutate({ ...projectRef.current, name: e.target.value, updatedAt: nowIso() })}
+          />
+          <span className={`studio-save-state ${dirty ? "is-dirty" : ""}`}>
+            <i /> {autosaveLabel}
+          </span>
+        </div>
+        <div className="studio-top-actions">
+          <div className="studio-history-group">
+            <button className="studio-icon-btn" title={t("studio.undo")} aria-label={t("studio.undo")} disabled={!flags.canUndo} onClick={undo} data-studio-undo><Icon name="undo" size={16} /></button>
+            <button className="studio-icon-btn" title={t("studio.redo")} aria-label={t("studio.redo")} disabled={!flags.canRedo} onClick={redo} data-studio-redo><Icon name="redo" size={16} /></button>
+          </div>
+          <div className="studio-segmented" role="group" aria-label={t("studio.shortsPreset")}>
+            <button className={project.aspect === "16:9" ? "is-active" : ""} onClick={() => handleSetAspect("16:9")}>{t("studio.aspect169")}</button>
+            <button className={project.aspect === "9:16" ? "is-active" : ""} onClick={handleApplyShorts}>{t("studio.aspect916")}</button>
+          </div>
+          <div className="studio-segmented studio-scale-group" role="group" aria-label={t("studio.previewQuality")}>
+            {([1, 0.5, 0.25] as const).map((scale) => (
+              <button key={scale} className={previewScale === scale ? "is-active" : ""} onClick={() => setPreviewScale(scale)} title={t("studio.previewQuality")}>
+                {scale === 1 ? "1×" : scale === 0.5 ? "1/2" : "1/4"}
+              </button>
+            ))}
+          </div>
+          <button className={`studio-low-spec ${project.lowSpec ? "is-on" : ""}`} title={project.lowSpec ? t("studio.lowSpecOn") : t("studio.lowSpecOff")} aria-pressed={project.lowSpec} onClick={() => handleSetLowSpec(!project.lowSpec)}>
+            <Icon name="cpu" size={14} /><span>{t("studio.lowSpec")}</span>
+          </button>
+          <span className="studio-tool-sep" />
+          <Button size="sm" variant="ghost" icon="folder" onClick={() => setProjectsOpen(true)} data-studio-projects>{t("studio.projects")}</Button>
+          <Button size="sm" variant="soft" icon="save" loading={saving} onClick={() => void saveProject()} data-studio-save>{t("studio.save")}</Button>
+          <Button size="sm" variant="primary" icon="upload" onClick={() => setExportOpen(true)} data-studio-export>{t("studio.export")}</Button>
+          <button className="studio-icon-btn studio-close-btn" title={t("studio.close")} aria-label={t("studio.close")} onClick={close}><Icon name="x" size={18} /></button>
+        </div>
+      </header>
+
+      <div className="studio-workspace">
+        <aside className="studio-panel studio-media-panel" aria-label={t("studio.mediaBin")}>
+          <div className="studio-panel-head">
+            <div className="studio-panel-title">
+              <Icon name="folder" size={15} />
+              <strong>{t("studio.mediaBin")}</strong>
+              <span className="studio-count num">{project.assets.length}</span>
+            </div>
+            <Button size="sm" variant="soft" icon="plus" loading={importing} onClick={() => void importMedia()} data-studio-import>{t("studio.import")}</Button>
+          </div>
+          <div
+            className={`studio-dropzone ${dropActive ? "is-active" : ""} ${project.assets.length === 0 ? "is-empty" : ""}`}
+            onDragOver={(e) => {
+              e.preventDefault();
+              e.dataTransfer.dropEffect = "copy";
+              setDropActive(true);
+            }}
+            onDragLeave={() => setDropActive(false)}
+            onDrop={(e) => void onMediaDrop(e)}
+            data-studio-dropzone
+          >
+            <span className="studio-dropzone-icon"><Icon name={dropActive ? "download" : "upload"} size={20} /></span>
+            <div>
+              <strong>{dropActive ? t("studio.dropActive") : t("studio.dropTitle")}</strong>
+              <span>{t("studio.dropHint")}</span>
+            </div>
+            {!isRealCore && (
+              <label className="studio-dropzone-input">
+                <input
+                  type="file"
+                  multiple
+                  accept={STUDIO_MEDIA_ACCEPT}
+                  aria-label={t("studio.import")}
+                  onChange={(e) => {
+                    const files = [...(e.target.files ?? [])];
+                    if (files.length) void importBrowserFiles(files).then(addAssets).catch(() => notify(t("studio.importError"), "error"));
+                    e.target.value = "";
+                  }}
+                />
+              </label>
+            )}
+          </div>
+          <div className="studio-media-list">
+            {project.assets.length === 0 ? (
+              <div className="studio-media-empty">
+                <span className="studio-media-empty-icon"><Icon name="film" size={24} /></span>
+                <strong>{t("studio.emptyBin")}</strong>
+                <p>{t("studio.emptyBinHint")}</p>
+              </div>
+            ) : (
+              project.assets.map((asset) => (
+                <article
+                  key={asset.id}
+                  className={`studio-media-card ${asset.missing ? "is-missing" : ""}`}
+                  draggable={!asset.missing}
+                  onDragStart={(e) => {
+                    e.dataTransfer.setData("application/x-fullmoon-asset", asset.id);
+                    e.dataTransfer.setData("text/plain", asset.id);
+                    e.dataTransfer.effectAllowed = "copy";
+                  }}
+                  data-studio-asset={asset.id}
+                  data-asset-kind={asset.kind}
+                >
+                  <MediaThumb asset={asset} />
+                  <div className="studio-media-info">
+                    <strong title={asset.name}>{asset.name}</strong>
+                    <span>{mediaSizeLabel(asset)}{mediaSizeLabel(asset) && " · "}{asset.kind === "image" ? t("studio.image") : asset.kind === "audio" ? t("studio.audio") : t("studio.video")}</span>
+                    <em>{asset.missing ? t("studio.missing") : t("studio.dragAssetHint")}</em>
+                  </div>
+                  <button
+                    className="studio-media-add"
+                    title={t("studio.addToTimeline")}
+                    aria-label={`${t("studio.addToTimeline")} ${asset.name}`}
+                    disabled={asset.missing}
+                    onClick={() => addAssetToTimeline(asset.id)}
+                  >
+                    <Icon name="plus" size={15} />
+                  </button>
+                </article>
+              ))
+            )}
+          </div>
+          <div className="studio-media-foot">
+            <span><Icon name="info" size={12} /> {t("studio.livePreview")}</span>
+            <span className="num">LRU {studioFrameCache.lru.stats().size}/{studioFrameCache.lru.stats().capacity}</span>
+          </div>
+        </aside>
+
+        <StudioPreview
+          project={project}
+          assets={assets}
+          assetUrls={previewAssetUrls}
+          playheadClock={playheadClock}
+          playing={playing}
+          shuttleRate={shuttleRate}
+          previewScale={previewScale}
+          proxyLabel={proxyLabel}
+          onSeek={seek}
+          onTogglePlay={togglePlay}
+          onStop={stopTransport}
+          onShuttle={shuttle}
+          onStep={stepFrame}
+          onSplit={handleSplit}
+          onToggleSnap={handleToggleSnap}
+          onToggleCrossfade={handleToggleCrossfade}
+          onAddCaption={addTextAt}
+          onAddSticker={addStickerAt}
+        />
+
+        <StudioInspector
+          project={project}
+          clip={selected.clip}
+          track={selected.track}
+          playheadClock={playheadClock}
+          onUpdateClip={handleUpdateClip}
+          onMoveClip={handleMoveClip}
+          onEffect={handleEffect}
+          onAddKeyframe={handleAddKeyframe}
+          onUpdateKeyframe={handleUpdateKeyframe}
+          onRemoveKeyframe={handleRemoveKeyframe}
+          onResetTransform={handleResetTransform}
+          onAddCaption={addTextAt}
+          onAddSticker={addStickerAt}
+          onSetAspect={handleSetAspect}
+          onApplyShorts={handleApplyShorts}
+          onSetLowSpec={handleSetLowSpec}
+        />
+
+        <StudioTimeline
+          project={project}
+          playheadClock={playheadClock}
+          selectedClipId={selectedClipId}
+          selectedTrackId={selectedTrackId}
+          pps={pps}
+          onPps={setPps}
+          onSeek={seek}
+          onSelectClip={selectClip}
+          onSelectTrack={selectTrack}
+          onClearSelection={clearSelection}
+          onToggleSnap={handleToggleSnap}
+          onToggleCrossfade={handleToggleCrossfade}
+          onAddTrack={handleAddTrack}
+          onRemoveTrack={handleRemoveTrack}
+          onUpdateTrack={handleUpdateTrack}
+          onMoveTrack={handleMoveTrack}
+          onMoveClip={handleMoveClip}
+          onTrimClip={handleTrimClip}
+          onDropAsset={addAssetToTimeline}
+          onAddClipToTrack={(trackId, time) => {
+            const track = projectRef.current.tracks.find((tr) => tr.id === trackId);
+            if (track) {
+              const asset = projectRef.current.assets.find((a) => (track.kind === "audio" ? a.kind === "audio" : a.kind === "video" || a.kind === "image"));
+              if (asset) addAssetToTimeline(asset.id, trackId, time);
+              else notify(t("studio.emptyBinHint"), "info");
+            }
+          }}
+          onRippleDelete={handleRippleDelete}
+          onDeleteClip={handleDelete}
+          onSplit={handleSplit}
+          onAddMarker={handleAddMarker}
+          onAddCaption={addTextAt}
+          onAddSticker={addStickerAt}
+        />
+
+        <div className="studio-status-strip">
+          <span><i className="studio-status-dot" /> {t("studio.projectStats", { tracks: project.tracks.length, clips, duration: formatPreciseTime(totalDuration) })}</span>
+          <span>{t("studio.shortcutAltSnap")}</span>
+          <span>{t("studio.livePreview")} · {proxyLabel} · {t("studio.lowSpec")} {project.lowSpec ? "ON" : "OFF"}</span>
+        </div>
+      </div>
+
+      {recovery && (
+        <RecoveryDialog project={recovery} onRecover={recoverDraft} onDiscard={discardRecovery} />
+      )}
+
+      <ProjectDialog
+        open={projectsOpen}
+        currentId={project.id}
+        onClose={() => setProjectsOpen(false)}
+        onLoad={loadProject}
+        onNew={newBlankProject}
+        notify={notify}
+      />
+
+      <ExportDialog
+        open={exportOpen}
+        project={project}
+        onClose={() => setExportOpen(false)}
+        onShare={handleShare}
+        onBackToLibrary={() => {
+          refresh();
+          setExportOpen(false);
+          close();
+        }}
+        notify={notify}
+      />
+
+      <div className="studio-toast-stack" aria-live="polite" aria-atomic="false">
+        {notices.map((notice) => (
+          <div key={notice.id} className={`studio-toast is-${notice.tone}`}>
+            <Icon name={notice.tone === "error" ? "info" : notice.tone === "success" ? "check" : "info"} size={15} />
+            <span>{notice.text}</span>
+          </div>
+        ))}
+      </div>
+
+      <div className={`studio-global-drop ${dropActive ? "is-active" : ""}`} aria-hidden>
+        <span className="studio-global-drop-icon"><Icon name="download" size={30} /></span>
+        <strong>{t("studio.dropActive")}</strong>
+        <span>{t("studio.dropHint")}</span>
+      </div>
+    </div>
+  );
+}

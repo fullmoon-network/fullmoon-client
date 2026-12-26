@@ -1,0 +1,1140 @@
+/* Pure, deterministic editor model. Every mutation returns a fresh project so
+ * the UI can keep a bounded undo/redo history and the core can persist plain JSON. */
+import type {
+  StudioAsset,
+  StudioBlend,
+  StudioClip,
+  StudioClipKind,
+  StudioCodec,
+  StudioColorPreset,
+  StudioEasing,
+  StudioEffect,
+  StudioExportPreset,
+  StudioExportPresetId,
+  StudioHistory,
+  StudioKeyframe,
+  StudioMarker,
+  StudioProject,
+  StudioRenderRequest,
+  StudioTrack,
+  StudioTrackKind,
+  StudioTransform,
+} from "./types.ts";
+
+export const MIN_CLIP_SEC = 0.1;
+export const MIN_SPEED = 0.25;
+export const MAX_SPEED = 4;
+export const HISTORY_LIMIT = 80;
+export const PROJECT_VERSION = 1 as const;
+
+export const TRACK_KINDS: StudioTrackKind[] = [
+  "video",
+  "overlay",
+  "text",
+  "sticker",
+  "audio",
+];
+
+export const SPEED_PRESETS = [0.25, 0.5, 1, 1.5, 2, 4] as const;
+
+export const COLOR_PRESETS: Array<{
+  id: StudioColorPreset;
+  filter: string;
+  contrast: number;
+  saturation: number;
+  brightness: number;
+}> = [
+  { id: "none", filter: "none", contrast: 1, saturation: 1, brightness: 0 },
+  { id: "warm", filter: "sepia(.18) saturate(1.16) contrast(1.04)", contrast: 1.04, saturation: 1.16, brightness: 0.025 },
+  { id: "cool", filter: "saturate(.92) hue-rotate(8deg) contrast(1.06)", contrast: 1.06, saturation: 0.92, brightness: -0.01 },
+  { id: "vivid", filter: "saturate(1.45) contrast(1.12)", contrast: 1.12, saturation: 1.45, brightness: 0.01 },
+  { id: "mono", filter: "grayscale(1) contrast(1.12)", contrast: 1.12, saturation: 0, brightness: 0 },
+  { id: "cinematic", filter: "contrast(1.16) saturate(.84) sepia(.10)", contrast: 1.16, saturation: 0.84, brightness: -0.018 },
+];
+
+export const CAPTION_PRESETS = [
+  { id: "caption-bottom", fontSize: 42, color: "#FFFFFF", background: "#0B101FE0", bold: true, align: "center" as const },
+  { id: "caption-pop", fontSize: 54, color: "#F5D06E", background: "#0B101FCC", bold: true, align: "center" as const },
+  { id: "caption-minimal", fontSize: 34, color: "#FFFFFF", background: "#00000000", bold: false, align: "center" as const },
+  { id: "caption-ticker", fontSize: 30, color: "#0B101F", background: "#F5D06EF2", bold: true, align: "left" as const },
+];
+
+export const STICKER_PRESETS = ["★", "♥", "⚡", "✦", "✓", "!"];
+export const STICKER_COLORS = ["#F5D06E", "#FF6B7A", "#65D6C4", "#FFFFFF", "#7DA7FF"];
+
+export const EXPORT_PRESETS: StudioExportPreset[] = [
+  {
+    id: "local",
+    width: 1920,
+    height: 1080,
+    fps: 60,
+    aspect: "16:9",
+    codec: "h264",
+    capMb: 0,
+    bitrateKbps: 12_000,
+    backgroundBlur: false,
+    target: "local",
+  },
+  {
+    id: "youtube-1080p60",
+    width: 1920,
+    height: 1080,
+    fps: 60,
+    aspect: "16:9",
+    codec: "h264",
+    capMb: 0,
+    bitrateKbps: 12_000,
+    backgroundBlur: false,
+    target: "local",
+  },
+  {
+    id: "youtube-4k60",
+    width: 3840,
+    height: 2160,
+    fps: 60,
+    aspect: "16:9",
+    codec: "h264",
+    capMb: 0,
+    bitrateKbps: 40_000,
+    backgroundBlur: false,
+    target: "local",
+  },
+  {
+    id: "shorts-9x16",
+    width: 1080,
+    height: 1920,
+    fps: 60,
+    aspect: "9:16",
+    codec: "h264",
+    capMb: 0,
+    bitrateKbps: 10_000,
+    backgroundBlur: true,
+    target: "local",
+  },
+  {
+    id: "discord-8mb",
+    width: 1280,
+    height: 720,
+    fps: 30,
+    aspect: "16:9",
+    codec: "h264",
+    capMb: 8,
+    bitrateKbps: 4_000,
+    backgroundBlur: false,
+    target: "local",
+  },
+  {
+    id: "discord-25mb",
+    width: 1920,
+    height: 1080,
+    fps: 30,
+    aspect: "16:9",
+    codec: "h264",
+    capMb: 25,
+    bitrateKbps: 10_000,
+    backgroundBlur: false,
+    target: "local",
+  },
+  {
+    id: "clip-sns",
+    width: 1280,
+    height: 720,
+    fps: 60,
+    aspect: "16:9",
+    codec: "h264",
+    capMb: 300,
+    bitrateKbps: 12_000,
+    backgroundBlur: false,
+    target: "sns",
+  },
+];
+
+export function uid(prefix: string): string {
+  const raw =
+    typeof globalThis.crypto?.randomUUID === "function"
+      ? globalThis.crypto.randomUUID().replaceAll("-", "").slice(0, 16)
+      : `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`;
+  return `${prefix}-${raw}`;
+}
+
+export function nowIso(): string {
+  return new Date().toISOString();
+}
+
+export function clamp(value: number, lo: number, hi: number): number {
+  return Math.min(hi, Math.max(lo, value));
+}
+
+export function cloneProject<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value)) as T;
+}
+
+export function blankClip(patch: Partial<StudioClip> = {}): StudioClip {
+  return {
+    id: uid("clip"),
+    kind: "media",
+    assetId: null,
+    name: "Clip",
+    start: 0,
+    duration: 5,
+    sourceStart: 0,
+    sourceSpan: 5,
+    speed: 1,
+    freeze: 0,
+    volume: 1,
+    fadeIn: 0,
+    fadeOut: 0,
+    normalize: false,
+    ducking: false,
+    scale: 1,
+    rotation: 0,
+    posX: 0,
+    posY: 0,
+    opacity: 1,
+    keyframes: [],
+    chromaKey: { enabled: false, color: "#00FF00", similarity: 0.28, blend: 0.08 },
+    blend: "normal",
+    fit: "contain",
+    colorPreset: "none",
+    transition: "none",
+    transitionDuration: 0.35,
+    crossfade: 0,
+    backgroundBlur: false,
+    ...patch,
+  };
+}
+
+export function makeTrack(kind: StudioTrackKind, name?: string): StudioTrack {
+  const defaults: Record<StudioTrackKind, string> = {
+    video: "Video",
+    overlay: "Overlay",
+    text: "Text",
+    sticker: "Stickers",
+    audio: "Audio",
+  };
+  return {
+    id: uid("track"),
+    kind,
+    name: name ?? defaults[kind],
+    locked: false,
+    muted: false,
+    solo: false,
+    clips: [],
+  };
+}
+
+export function assetKindForMime(name: string, mime = ""): StudioAsset["kind"] | null {
+  const ext = name.toLowerCase().split(".").pop() ?? "";
+  if (["mp4", "mov", "mkv", "webm", "m4v"].includes(ext) || mime.startsWith("video/")) return "video";
+  if (["png", "jpg", "jpeg", "webp", "gif", "bmp"].includes(ext) || mime.startsWith("image/")) return "image";
+  if (["mp3", "wav", "ogg", "oga", "m4a", "aac", "flac"].includes(ext) || mime.startsWith("audio/")) return "audio";
+  return null;
+}
+
+export function mediaClipFromAsset(
+  asset: StudioAsset,
+  trackKind: StudioTrackKind,
+  start: number,
+  id?: string,
+): StudioClip {
+  const visualKind: StudioClipKind =
+    asset.kind === "audio" || trackKind === "audio"
+      ? "audio"
+      : asset.kind === "image"
+        ? "image"
+        : "media";
+  const sourceDuration =
+    asset.kind === "image"
+      ? 5
+      : Math.max(MIN_CLIP_SEC, Number.isFinite(asset.durationSec) ? asset.durationSec : 5);
+  const span = visualKind === "audio" || visualKind === "media" ? sourceDuration : 0;
+  return blankClip({
+    id: id ?? uid("clip"),
+    kind: visualKind,
+    assetId: asset.id,
+    name: asset.name,
+    start: Math.max(0, start),
+    duration: asset.kind === "image" ? 5 : sourceDuration,
+    sourceStart: 0,
+    sourceSpan: span,
+    volume: visualKind === "audio" || asset.hasAudio ? 1 : 0,
+    fit: visualKind === "image" || asset.kind === "video" ? "contain" : "contain",
+    keyframes:
+      visualKind === "image"
+        ? [
+            makeKeyframe(0, { scale: 1, posX: 0, posY: 0 }),
+            makeKeyframe(5, { scale: 1.06, posX: 0, posY: 0 }),
+          ]
+        : [],
+  });
+}
+
+export function makeTextClip(start: number, content = "새 자막을 입력하세요", preset = 0): StudioClip {
+  const p = CAPTION_PRESETS[clamp(preset, 0, CAPTION_PRESETS.length - 1)];
+  return blankClip({
+    kind: "text",
+    name: content.slice(0, 28) || "Text",
+    start: Math.max(0, start),
+    duration: 3,
+    sourceSpan: 0,
+    volume: 0,
+    posY: preset === 0 ? 0.74 : preset === 1 ? 0.5 : preset === 2 ? 0.82 : 0.88,
+    text: {
+      content,
+      fontSize: p.fontSize,
+      color: p.color,
+      background: p.background,
+      bold: p.bold,
+      align: p.align,
+    },
+  });
+}
+
+export function makeStickerClip(start: number, glyph = "★", color = "#F5D06E"): StudioClip {
+  return blankClip({
+    kind: "sticker",
+    name: `Sticker ${glyph}`,
+    start: Math.max(0, start),
+    duration: 2.5,
+    sourceSpan: 0,
+    volume: 0,
+    posX: 0.56,
+    posY: -0.5,
+    sticker: {
+      glyph,
+      size: 148,
+      color,
+      background: "#0B101F99",
+    },
+  });
+}
+
+export function makeKeyframe(at: number, transform: Partial<StudioTransform> = {}): StudioKeyframe {
+  return {
+    id: uid("kf"),
+    at: Math.max(0, at),
+    posX: transform.posX ?? 0,
+    posY: transform.posY ?? 0,
+    scale: transform.scale ?? 1,
+    rotation: transform.rotation ?? 0,
+    opacity: transform.opacity ?? 1,
+    easing: "ease-in-out",
+  };
+}
+
+export function createBlankProject(name = "Untitled project"): StudioProject {
+  const stamp = nowIso();
+  return {
+    version: PROJECT_VERSION,
+    id: uid("project"),
+    name,
+    sourceClipId: null,
+    createdAt: stamp,
+    updatedAt: stamp,
+    width: 1920,
+    height: 1080,
+    fps: 60,
+    aspect: "16:9",
+    lowSpec: false,
+    snap: true,
+    autoCrossfade: true,
+    assets: [],
+    tracks: [makeTrack("video", "Video 1"), makeTrack("audio")],
+    markers: [],
+  };
+}
+
+export function createProjectFromClip(
+  clip: {
+    id: string;
+    path: string;
+    durationSec: number | null;
+    sizeBytes?: number;
+    events?: { kind: string; offsetS: number }[];
+    createdAt?: string;
+  },
+  name?: string,
+): StudioProject {
+  const base = createBlankProject(name ?? "Studio project");
+  const duration = Math.max(0.5, clip.durationSec ?? 30);
+  const asset: StudioAsset = {
+    id: `asset-${clip.id}`,
+    name: `${clip.id.length > 18 ? `${clip.id.slice(0, 18)}…` : clip.id}.mp4`,
+    kind: "video",
+    path: clip.path,
+    sourceClipId: clip.id,
+    durationSec: duration,
+    width: 1920,
+    height: 1080,
+    fps: 60,
+    hasAudio: true,
+    sizeBytes: clip.sizeBytes ?? 0,
+  };
+  base.sourceClipId = clip.id;
+  base.assets = [asset];
+  const videoTrack = makeTrack("video", "Video 1");
+  const media = mediaClipFromAsset(asset, "video", 0, `clip-${clip.id}`);
+  media.name = clip.id.length > 18 ? `${clip.id.slice(0, 18)}…` : clip.id;
+  videoTrack.clips = [media];
+  base.tracks = [
+    videoTrack,
+    makeTrack("overlay", "Overlay 1"),
+    makeTrack("text", "Captions"),
+    makeTrack("sticker", "Stickers"),
+    makeTrack("audio", "Music / SFX"),
+  ];
+  base.markers = (clip.events ?? []).map((m, i) => ({
+    id: `marker-${clip.id}-${i}`,
+    time: m.offsetS,
+    label: m.kind,
+    kind: m.kind,
+  }));
+  return normalizeProject(base);
+}
+
+export function createBlankProjectForSource(builtInAsset: StudioAsset, name = "New project"): StudioProject {
+  const project = createBlankProject(name);
+  project.assets = [builtInAsset];
+  project.sourceClipId = builtInAsset.sourceClipId ?? null;
+  return project;
+}
+
+/** 64 tracks × 4 clips = 256 clips — deterministic benchmark fixture. */
+export function createStressProject(trackCount = 64, clipsPerTrack = 4): StudioProject {
+  const project = createBlankProject(`Stress ${trackCount}×${clipsPerTrack}`);
+  project.lowSpec = true;
+  const videoAsset: StudioAsset = {
+    id: "asset-stress-video",
+    name: "stress-master.mp4",
+    kind: "video",
+    path: "/mock/stress-master.mp4",
+    durationSec: 60,
+    width: 1920,
+    height: 1080,
+    fps: 60,
+    hasAudio: true,
+    sizeBytes: 120_000_000,
+  };
+  const audioAsset: StudioAsset = {
+    id: "asset-stress-audio",
+    name: "stress-beat.wav",
+    kind: "audio",
+    path: "/mock/stress-beat.wav",
+    durationSec: 48,
+    width: 0,
+    height: 0,
+    fps: 0,
+    hasAudio: true,
+    sizeBytes: 8_000_000,
+  };
+  project.assets = [videoAsset, audioAsset];
+  const lanes: StudioTrackKind[] = ["video", "video", "overlay", "video", "audio", "overlay", "video", "audio"];
+  project.tracks = Array.from({ length: trackCount }, (_, index) => {
+    const kind = lanes[index % lanes.length];
+    const track = makeTrack(kind, `${kind === "audio" ? "Audio" : kind === "overlay" ? "Overlay" : "Video"} ${index + 1}`);
+    track.solo = false;
+    track.muted = index > 0 && index % 23 === 0;
+    for (let n = 0; n < clipsPerTrack; n++) {
+      const start = n * 11.2 + (index % 5) * 0.15;
+      const base = mediaClipFromAsset(kind === "audio" ? audioAsset : videoAsset, kind, start, `stress-c-${index}-${n}`);
+      base.duration = kind === "audio" ? 8.4 : 7.8 + (n % 3) * 0.35;
+      base.sourceStart = n * 4.2;
+      base.sourceSpan = base.duration;
+      base.volume = kind === "audio" ? 0.72 : index % 4 === 0 ? 0 : 0.9;
+      base.ducking = kind === "audio" && index % 4 === 0;
+      base.scale = kind === "overlay" ? 0.34 : 1;
+      base.posX = kind === "overlay" ? (n % 2 ? 0.55 : -0.55) : 0;
+      base.colorPreset = index % 6 === 0 ? "cinematic" : index % 5 === 0 ? "warm" : "none";
+      base.transition = n === 0 ? "fade" : "none";
+      track.clips.push(base);
+    }
+    return track;
+  });
+  project.markers = [
+    { id: "stress-m1", time: 6.5, label: "Kill", kind: "kill" },
+    { id: "stress-m2", time: 17.2, label: "Clutch", kind: "clutch" },
+    { id: "stress-m3", time: 31.8, label: "Boss", kind: "boss" },
+  ];
+  return normalizeProject(project);
+}
+
+export function cloneTrack(track: StudioTrack): StudioTrack {
+  return JSON.parse(JSON.stringify(track)) as StudioTrack;
+}
+
+function insertTrack(project: StudioProject, track: StudioTrack) {
+  if (track.kind === "audio") {
+    project.tracks.push(track);
+  } else if (track.kind === "video") {
+    const audioAt = project.tracks.findIndex((t) => t.kind === "audio");
+    project.tracks.splice(audioAt < 0 ? project.tracks.length : audioAt, 0, track);
+  } else {
+    project.tracks.unshift(track);
+  }
+}
+
+export function addTrack(project: StudioProject, kind: StudioTrackKind, name?: string): StudioProject {
+  const next = cloneProject(project);
+  const count = next.tracks.filter((t) => t.kind === kind).length + 1;
+  const label =
+    name ??
+    `${kind === "video" ? "Video" : kind === "overlay" ? "Overlay" : kind === "text" ? "Text" : kind === "sticker" ? "Stickers" : "Audio"} ${count}`;
+  insertTrack(next, makeTrack(kind, label));
+  next.updatedAt = nowIso();
+  return normalizeProject(next);
+}
+
+export function removeTrack(project: StudioProject, trackId: string): StudioProject {
+  const next = cloneProject(project);
+  next.tracks = next.tracks.filter((t) => t.id !== trackId);
+  next.updatedAt = nowIso();
+  return normalizeProject(next);
+}
+
+export function moveTrack(project: StudioProject, trackId: string, direction: -1 | 1): StudioProject {
+  const next = cloneProject(project);
+  const at = next.tracks.findIndex((t) => t.id === trackId);
+  const to = at + direction;
+  if (at < 0 || to < 0 || to >= next.tracks.length) return project;
+  [next.tracks[at], next.tracks[to]] = [next.tracks[to], next.tracks[at]];
+  next.updatedAt = nowIso();
+  return next;
+}
+
+export function updateTrack(
+  project: StudioProject,
+  trackId: string,
+  patch: Partial<Pick<StudioTrack, "name" | "locked" | "muted" | "solo">>,
+): StudioProject {
+  const next = cloneProject(project);
+  const track = next.tracks.find((t) => t.id === trackId);
+  if (!track) return project;
+  Object.assign(track, patch);
+  next.updatedAt = nowIso();
+  return next;
+}
+
+export function locateClip(project: StudioProject, clipId: string) {
+  for (let trackIndex = 0; trackIndex < project.tracks.length; trackIndex++) {
+    const track = project.tracks[trackIndex];
+    const clipIndex = track.clips.findIndex((c) => c.id === clipId);
+    if (clipIndex >= 0) return { track, clip: track.clips[clipIndex], trackIndex, clipIndex };
+  }
+  return null;
+}
+
+export function addClip(project: StudioProject, trackId: string, clip: StudioClip): StudioProject {
+  const next = cloneProject(project);
+  const track = next.tracks.find((t) => t.id === trackId);
+  if (!track || track.locked) return project;
+  track.clips.push(clip);
+  next.updatedAt = nowIso();
+  return normalizeProject(next);
+}
+
+export function updateClip(
+  project: StudioProject,
+  clipId: string,
+  patch: Partial<StudioClip> | ((clip: StudioClip) => Partial<StudioClip>),
+): StudioProject {
+  const next = cloneProject(project);
+  const found = locateClip(next, clipId);
+  if (!found || found.track.locked) return project;
+  const delta = typeof patch === "function" ? patch(found.clip) : patch;
+  Object.assign(found.clip, delta);
+  next.updatedAt = nowIso();
+  return normalizeProject(next);
+}
+
+export function moveClip(
+  project: StudioProject,
+  clipId: string,
+  start: number,
+  toTrackId?: string,
+): StudioProject {
+  const next = cloneProject(project);
+  const found = locateClip(next, clipId);
+  if (!found || found.track.locked) return project;
+  const targetTrack = toTrackId
+    ? next.tracks.find((t) => t.id === toTrackId)
+    : found.track;
+  if (!targetTrack || targetTrack.locked) return project;
+  const [clip] = found.track.clips.splice(found.clipIndex, 1);
+  clip.start = Math.max(0, start);
+  targetTrack.clips.push(clip);
+  next.updatedAt = nowIso();
+  return normalizeProject(next);
+}
+
+export function removeClip(project: StudioProject, clipId: string): StudioProject {
+  const next = cloneProject(project);
+  const found = locateClip(next, clipId);
+  if (!found || found.track.locked) return project;
+  found.track.clips.splice(found.clipIndex, 1);
+  next.updatedAt = nowIso();
+  return normalizeProject(next);
+}
+
+/** Vegas-style ripple delete: remove the clip and close the same-track gap. */
+export function rippleDeleteClip(project: StudioProject, clipId: string): StudioProject {
+  const next = cloneProject(project);
+  const found = locateClip(next, clipId);
+  if (!found || found.track.locked) return project;
+  const removedAt = found.clip.start;
+  const removedLength = found.clip.duration;
+  found.track.clips.splice(found.clipIndex, 1);
+  for (const clip of found.track.clips) {
+    if (clip.start >= removedAt - 1e-6) {
+      clip.start = Math.max(0, clip.start - removedLength);
+    }
+  }
+  next.updatedAt = nowIso();
+  return normalizeProject(next);
+}
+
+function baseDuration(clip: StudioClip): number {
+  if (clip.kind === "media" || clip.kind === "audio") {
+    return Math.max(0, clip.sourceSpan / clamp(clip.speed, MIN_SPEED, MAX_SPEED));
+  }
+  return Math.max(0, clip.duration - clip.freeze);
+}
+
+export function splitClipAt(
+  project: StudioProject,
+  clipId: string,
+  at: number,
+): { project: StudioProject; rightId: string | null } {
+  const next = cloneProject(project);
+  const found = locateClip(next, clipId);
+  if (!found || found.track.locked) return { project, rightId: null };
+  const { clip } = found;
+  const local = at - clip.start;
+  if (local <= MIN_CLIP_SEC || local >= clip.duration - MIN_CLIP_SEC) {
+    return { project, rightId: null };
+  }
+  if ((clip.kind === "media" || clip.kind === "audio") && local >= baseDuration(clip) - 1e-4) {
+    // Splitting inside the held final frame is intentionally ignored rather than
+    // inventing a second zero-length source range.
+    return { project, rightId: null };
+  }
+  const right = JSON.parse(JSON.stringify(clip)) as StudioClip;
+  right.id = uid("clip");
+  right.start = at;
+  right.duration = clip.duration - local;
+  right.crossfade = 0;
+  right.fadeOut = Math.min(right.fadeOut, right.duration / 2);
+  right.keyframes = clip.keyframes
+    .filter((k) => k.at > local)
+    .map((k) => ({ ...k, id: uid("kf"), at: clamp(k.at - local, 0, right.duration) }));
+
+  clip.duration = local;
+  clip.crossfade = 0;
+  clip.fadeOut = Math.min(clip.fadeOut, local / 2);
+  clip.keyframes = clip.keyframes
+    .filter((k) => k.at < local)
+    .map((k) => ({ ...k, at: clamp(k.at, 0, local) }));
+
+  if (clip.kind === "media" || clip.kind === "audio") {
+    const movedSource = local * clamp(clip.speed, MIN_SPEED, MAX_SPEED);
+    clip.sourceSpan = Math.max(0, Math.min(clip.sourceSpan, movedSource));
+    right.sourceStart = clip.sourceStart + movedSource;
+    right.sourceSpan = Math.max(0, right.sourceSpan - movedSource);
+    clip.freeze = 0;
+  }
+
+  found.track.clips.push(right);
+  next.updatedAt = nowIso();
+  return { project: normalizeProject(next), rightId: right.id };
+}
+
+export function trimClip(
+  project: StudioProject,
+  clipId: string,
+  edge: "start" | "end",
+  time: number,
+): StudioProject {
+  const next = cloneProject(project);
+  const found = locateClip(next, clipId);
+  if (!found || found.track.locked) return project;
+  const { clip } = found;
+  const end = clip.start + clip.duration;
+  if (edge === "start") {
+    const start = clamp(time, 0, end - MIN_CLIP_SEC);
+    const delta = start - clip.start;
+    const nextDuration = end - start;
+    if (clip.kind === "media" || clip.kind === "audio") {
+      const nextBase = Math.max(0, nextDuration - clip.freeze);
+      const consumed = Math.max(0, delta) * clamp(clip.speed, MIN_SPEED, MAX_SPEED);
+      clip.sourceStart = Math.max(0, clip.sourceStart + consumed);
+      clip.sourceSpan = Math.min(clip.sourceSpan, nextBase * clamp(clip.speed, MIN_SPEED, MAX_SPEED));
+      clip.freeze = Math.max(0, nextDuration - clip.sourceSpan / clamp(clip.speed, MIN_SPEED, MAX_SPEED));
+    }
+    clip.start = start;
+    clip.duration = nextDuration;
+  } else {
+    const nextEnd = clamp(time, clip.start + MIN_CLIP_SEC, clip.start + clip.duration + 3600);
+    clip.duration = nextEnd - clip.start;
+    if (clip.kind === "media" || clip.kind === "audio") {
+      const base = Math.max(0, clip.duration - clip.freeze);
+      clip.sourceSpan = Math.min(clip.sourceSpan, base * clamp(clip.speed, MIN_SPEED, MAX_SPEED));
+      clip.freeze = Math.max(0, clip.duration - clip.sourceSpan / clamp(clip.speed, MIN_SPEED, MAX_SPEED));
+    }
+  }
+  next.updatedAt = nowIso();
+  return normalizeProject(next);
+}
+
+export function changeClipSpeed(project: StudioProject, clipId: string, speed: number): StudioProject {
+  const next = cloneProject(project);
+  const found = locateClip(next, clipId);
+  if (!found || found.track.locked) return project;
+  const { clip } = found;
+  if (clip.kind !== "media" && clip.kind !== "audio") return project;
+  const sourceTime = clip.sourceSpan / clamp(clip.speed, MIN_SPEED, MAX_SPEED);
+  clip.speed = clamp(speed, MIN_SPEED, MAX_SPEED);
+  clip.duration = Math.max(MIN_CLIP_SEC, sourceTime / clip.speed + clip.freeze);
+  next.updatedAt = nowIso();
+  return normalizeProject(next);
+}
+
+export function setClipFreeze(project: StudioProject, clipId: string, freeze: number): StudioProject {
+  const next = cloneProject(project);
+  const found = locateClip(next, clipId);
+  if (!found || found.track.locked) return project;
+  const { clip } = found;
+  if (clip.kind !== "media" && clip.kind !== "audio") return project;
+  clip.freeze = clamp(freeze, 0, 10);
+  const base = clip.sourceSpan / clamp(clip.speed, MIN_SPEED, MAX_SPEED);
+  clip.duration = Math.max(MIN_CLIP_SEC, base + clip.freeze);
+  next.updatedAt = nowIso();
+  return normalizeProject(next);
+}
+
+export function addMarker(project: StudioProject, time: number, label: string, kind = "marker"): StudioProject {
+  const next = cloneProject(project);
+  next.markers.push({
+    id: uid("marker"),
+    time: Math.max(0, time),
+    label: label.trim() || "Marker",
+    kind,
+  });
+  next.markers.sort((a, b) => a.time - b.time);
+  next.updatedAt = nowIso();
+  return next;
+}
+
+export function removeMarker(project: StudioProject, markerId: string): StudioProject {
+  const next = cloneProject(project);
+  next.markers = next.markers.filter((m) => m.id !== markerId);
+  next.updatedAt = nowIso();
+  return next;
+}
+
+export function snapCandidates(
+  project: StudioProject,
+  playhead: number,
+  excludeClipId?: string,
+): Array<{ time: number; kind: "edge" | "playhead" | "marker" | "zero" }> {
+  const out: Array<{ time: number; kind: "edge" | "playhead" | "marker" | "zero" }> = [
+    { time: 0, kind: "zero" },
+    { time: Math.max(0, playhead), kind: "playhead" },
+  ];
+  for (const track of project.tracks) {
+    for (const clip of track.clips) {
+      if (clip.id === excludeClipId) continue;
+      out.push({ time: clip.start, kind: "edge" });
+      out.push({ time: clip.start + clip.duration, kind: "edge" });
+    }
+  }
+  for (const marker of project.markers) out.push({ time: marker.time, kind: "marker" });
+  return out;
+}
+
+export function snapTime(
+  project: StudioProject,
+  candidate: number,
+  thresholdSec: number,
+  playhead = 0,
+  excludeClipId?: string,
+): { time: number; snapped: boolean; guide: number | null } {
+  const clamped = Math.max(0, candidate);
+  if (!project.snap || thresholdSec <= 0) return { time: clamped, snapped: false, guide: null };
+  let best = { time: clamped, snapped: false, guide: null as number | null, dist: thresholdSec + 1 };
+  for (const target of snapCandidates(project, playhead, excludeClipId)) {
+    const dist = Math.abs(target.time - candidate);
+    if (dist <= thresholdSec && dist < best.dist) {
+      best = { time: Math.max(0, target.time), snapped: true, guide: target.time, dist };
+    }
+  }
+  return best;
+}
+
+export function projectDuration(project: StudioProject): number {
+  let end = 0;
+  for (const track of project.tracks) {
+    for (const clip of track.clips) end = Math.max(end, clip.start + clip.duration);
+  }
+  for (const marker of project.markers) end = Math.max(end, marker.time);
+  return end;
+}
+
+export function timelineLength(project: StudioProject, minimum = 12): number {
+  return Math.max(minimum, projectDuration(project) + 2);
+}
+
+export function normalizeProject(project: StudioProject): StudioProject {
+  const next = project;
+  for (const track of next.tracks) {
+    for (const clip of track.clips) {
+      clip.start = Math.max(0, Number.isFinite(clip.start) ? clip.start : 0);
+      clip.duration = Math.max(MIN_CLIP_SEC, Number.isFinite(clip.duration) ? clip.duration : MIN_CLIP_SEC);
+      clip.speed = clamp(Number.isFinite(clip.speed) ? clip.speed : 1, MIN_SPEED, MAX_SPEED);
+      clip.freeze = clamp(Number.isFinite(clip.freeze) ? clip.freeze : 0, 0, 10);
+      clip.volume = clamp(Number.isFinite(clip.volume) ? clip.volume : 1, 0, 2);
+      clip.opacity = clamp(Number.isFinite(clip.opacity) ? clip.opacity : 1, 0, 1);
+      clip.scale = clamp(Number.isFinite(clip.scale) ? clip.scale : 1, 0.05, 4);
+      clip.rotation = clamp(Number.isFinite(clip.rotation) ? clip.rotation : 0, -180, 180);
+      clip.posX = clamp(Number.isFinite(clip.posX) ? clip.posX : 0, -2, 2);
+      clip.posY = clamp(Number.isFinite(clip.posY) ? clip.posY : 0, -2, 2);
+      clip.transitionDuration = clamp(
+        Number.isFinite(clip.transitionDuration) ? clip.transitionDuration : 0.35,
+        0,
+        2,
+      );
+      clip.fadeIn = clamp(Number.isFinite(clip.fadeIn) ? clip.fadeIn : 0, 0, 5);
+      clip.fadeOut = clamp(Number.isFinite(clip.fadeOut) ? clip.fadeOut : 0, 0, 5);
+      clip.crossfade = 0;
+    }
+    track.clips.sort((a, b) => a.start - b.start || a.id.localeCompare(b.id));
+    for (let i = 0; i + 1 < track.clips.length; i++) {
+      const a = track.clips[i];
+      const b = track.clips[i + 1];
+      const overlap = Math.max(0, a.start + a.duration - b.start);
+      a.crossfade = next.autoCrossfade
+        ? Math.min(overlap, a.duration, b.duration, 2)
+        : 0;
+    }
+  }
+  return next;
+}
+
+export function transformAt(clip: StudioClip, localTime: number, siblingClips: StudioClip[] = []): StudioTransform {
+  let base: StudioTransform = {
+    posX: clip.posX,
+    posY: clip.posY,
+    scale: clip.scale,
+    rotation: clip.rotation,
+    opacity: clip.opacity,
+  };
+  const kfs = [...clip.keyframes].sort((a, b) => a.at - b.at);
+  if (kfs.length === 1) {
+    const k = kfs[0];
+    base = { posX: k.posX, posY: k.posY, scale: k.scale, rotation: k.rotation, opacity: k.opacity };
+  } else if (kfs.length > 1) {
+    const t = clamp(localTime, 0, clip.duration);
+    if (t <= kfs[0].at) {
+      const k = kfs[0];
+      base = { posX: k.posX, posY: k.posY, scale: k.scale, rotation: k.rotation, opacity: k.opacity };
+    } else if (t >= kfs[kfs.length - 1].at) {
+      const k = kfs[kfs.length - 1];
+      base = { posX: k.posX, posY: k.posY, scale: k.scale, rotation: k.rotation, opacity: k.opacity };
+    } else {
+      let i = 0;
+      while (i + 1 < kfs.length && kfs[i + 1].at < t) i++;
+      const a = kfs[i];
+      const b = kfs[i + 1];
+      const span = Math.max(1e-6, b.at - a.at);
+      const raw = clamp((t - a.at) / span, 0, 1);
+      const eased = easingValue(raw, a.easing);
+      const mix = (x: number, y: number) => x + (y - x) * eased;
+      base = {
+        posX: mix(a.posX, b.posX),
+        posY: mix(a.posY, b.posY),
+        scale: mix(a.scale, b.scale),
+        rotation: mix(a.rotation, b.rotation),
+        opacity: mix(a.opacity, b.opacity),
+      };
+    }
+  }
+  return {
+    ...base,
+    opacity: base.opacity * transitionAlpha(clip, siblingClips, localTime),
+  };
+}
+
+export function easingValue(t: number, easing: StudioEasing): number {
+  const x = clamp(t, 0, 1);
+  return easing === "ease-in-out" ? x * x * (3 - 2 * x) : x;
+}
+
+/** Symmetric alpha ramp for auto-crossfades and one-click transitions. */
+export function transitionAlpha(clip: StudioClip, siblings: StudioClip[], localTime: number): number {
+  const overlapPrev = siblings.reduce((best, other) => {
+    if (other.id === clip.id || other.crossfade <= 0) return best;
+    const startsInside = other.start < clip.start && other.start + other.duration > clip.start;
+    if (!startsInside) return best;
+    return Math.max(best, Math.min(other.crossfade, other.start + other.duration - clip.start));
+  }, 0);
+  const fadeIn = overlapPrev > 0 ? overlapPrev : 0;
+  const fadeOut =
+    clip.crossfade > 0
+      ? clip.crossfade
+      : clip.transition !== "none" && siblings.length >= 1
+        ? Math.max(0, clip.transitionDuration)
+        : 0;
+  let alpha = 1;
+  if (fadeIn > 0) alpha *= clamp(localTime / fadeIn, 0, 1);
+  if (fadeOut > 0) alpha *= clamp((clip.duration - localTime) / fadeOut, 0, 1);
+  return clamp(alpha, 0, 1);
+}
+
+export interface ActiveVisual {
+  track: StudioTrack;
+  clip: StudioClip;
+  localTime: number;
+  siblings: StudioClip[];
+}
+
+export function visualClipsAt(project: StudioProject, time: number): ActiveVisual[] {
+  const soloAny = project.tracks.some((t) => t.solo);
+  const active: ActiveVisual[] = [];
+  // Array order is top-to-bottom; render bottom-to-top so higher tracks draw last.
+  for (let trackIndex = project.tracks.length - 1; trackIndex >= 0; trackIndex--) {
+    const track = project.tracks[trackIndex];
+    if (!["video", "overlay", "text", "sticker"].includes(track.kind)) continue;
+    if (track.muted) continue;
+    if (soloAny && !track.solo) continue;
+    for (const clip of track.clips) {
+      if (time >= clip.start && time < clip.start + clip.duration) {
+        active.push({ track, clip, localTime: time - clip.start, siblings: track.clips });
+      }
+    }
+  }
+  return active;
+}
+
+export function audioClipsAt(project: StudioProject, time: number): ActiveVisual[] {
+  const soloAny = project.tracks.some((t) => t.solo);
+  const active: ActiveVisual[] = [];
+  for (const track of project.tracks) {
+    if (track.muted) continue;
+    if (soloAny && !track.solo) continue;
+    for (const clip of track.clips) {
+      if (clip.kind !== "audio" && clip.kind !== "media") continue;
+      if (time >= clip.start && time < clip.start + clip.duration) {
+        active.push({ track, clip, localTime: time - clip.start, siblings: track.clips });
+      }
+    }
+  }
+  return active;
+}
+
+/** Preview audio gain incl. fades and simple ducking approximation. */
+export function audioGainAt(project: StudioProject, time: number): number {
+  const soloAny = project.tracks.some((t) => t.solo);
+  const active = audioClipsAt(project, time);
+  const hasVoice = active.some(({ clip }) => !clip.ducking);
+  let gain = 0;
+  for (const { clip, localTime } of active) {
+    let g = clip.volume;
+    if (clip.fadeIn > 0) g *= clamp(localTime / clip.fadeIn, 0, 1);
+    if (clip.fadeOut > 0) g *= clamp((clip.duration - localTime) / clip.fadeOut, 0, 1);
+    if (clip.ducking && hasVoice) g *= 0.28;
+    gain += g * (clip.normalize ? 1.12 : 1);
+  }
+  void soloAny;
+  return clamp(gain, 0, 2);
+}
+
+export function addKeyframeAt(
+  project: StudioProject,
+  clipId: string,
+  at: number,
+): { project: StudioProject; keyframeId: string | null } {
+  const next = cloneProject(project);
+  const found = locateClip(next, clipId);
+  if (!found || found.track.locked) return { project, keyframeId: null };
+  const { clip } = found;
+  const local = clamp(at - clip.start, 0, clip.duration);
+  if (clip.keyframes.length === 0) {
+    const first = makeKeyframe(0, {
+      posX: clip.posX,
+      posY: clip.posY,
+      scale: clip.scale,
+      rotation: clip.rotation,
+      opacity: clip.opacity,
+    });
+    first.easing = "ease-in-out";
+    const last = makeKeyframe(clip.duration, {
+      posX: clip.posX,
+      posY: clip.posY,
+      scale: clip.scale,
+      rotation: clip.rotation,
+      opacity: clip.opacity,
+    });
+    last.easing = "ease-in-out";
+    clip.keyframes = local > 0.05 && local < clip.duration - 0.05 ? [first, makeKeyframe(local, { ...transformAt(clip, local) }), last] : [first, last];
+  } else {
+    clip.keyframes.push(makeKeyframe(local, { ...transformAt(clip, local) }));
+    clip.keyframes.sort((a, b) => a.at - b.at);
+  }
+  const match = clip.keyframes.reduce((best, k) =>
+    Math.abs(k.at - local) < Math.abs(best.at - local) ? k : best,
+  );
+  next.updatedAt = nowIso();
+  return { project: normalizeProject(next), keyframeId: match.id };
+}
+
+export function updateKeyframe(
+  project: StudioProject,
+  clipId: string,
+  keyframeId: string,
+  patch: Partial<StudioKeyframe>,
+): StudioProject {
+  const next = cloneProject(project);
+  const found = locateClip(next, clipId);
+  if (!found || found.track.locked) return project;
+  const kf = found.clip.keyframes.find((k) => k.id === keyframeId);
+  if (!kf) return project;
+  Object.assign(kf, patch);
+  kf.at = clamp(kf.at, 0, found.clip.duration);
+  kf.scale = clamp(kf.scale, 0.05, 4);
+  kf.opacity = clamp(kf.opacity, 0, 1);
+  kf.posX = clamp(kf.posX, -2, 2);
+  kf.posY = clamp(kf.posY, -2, 2);
+  kf.rotation = clamp(kf.rotation, -180, 180);
+  found.clip.keyframes.sort((a, b) => a.at - b.at);
+  next.updatedAt = nowIso();
+  return normalizeProject(next);
+}
+
+export function removeKeyframe(project: StudioProject, clipId: string, keyframeId: string): StudioProject {
+  const next = cloneProject(project);
+  const found = locateClip(next, clipId);
+  if (!found || found.track.locked) return project;
+  found.clip.keyframes = found.clip.keyframes.filter((k) => k.id !== keyframeId);
+  next.updatedAt = nowIso();
+  return normalizeProject(next);
+}
+
+export function resetTransform(project: StudioProject, clipId: string): StudioProject {
+  return updateClip(project, clipId, {
+    scale: 1,
+    rotation: 0,
+    posX: 0,
+    posY: 0,
+    opacity: 1,
+    keyframes: [],
+  });
+}
+
+export function applyOneClickEffect(
+  project: StudioProject,
+  clipId: string,
+  effect: StudioEffect,
+): StudioProject {
+  switch (effect.type) {
+    case "speed":
+      return changeClipSpeed(project, clipId, effect.speed);
+    case "freeze":
+      return setClipFreeze(project, clipId, effect.seconds);
+    case "color":
+      return updateClip(project, clipId, { colorPreset: effect.preset });
+    case "transition":
+      return updateClip(project, clipId, {
+        transition: effect.preset,
+        transitionDuration: effect.preset === "none" ? 0 : 0.4,
+      });
+    case "pip":
+      return updateClip(project, clipId, { scale: 0.36, posX: 0.56, posY: -0.48, fit: "cover" });
+    case "shorts-blur":
+      return updateClip(project, clipId, { backgroundBlur: effect.enabled });
+    case "blend":
+      return updateClip(project, clipId, { blend: effect.blend });
+    case "chroma":
+      return updateClip(project, clipId, (clip) => ({
+        chromaKey: { ...clip.chromaKey, enabled: effect.enabled },
+      }));
+    case "normalize":
+      return updateClip(project, clipId, { normalize: effect.enabled });
+    case "ducking":
+      return updateClip(project, clipId, { ducking: effect.enabled });
+  }
+}
+
+export function presetToRenderRequest(
+  project: StudioProject,
+  presetId: StudioExportPresetId,
+  codecOverride?: StudioCodec,
+  destination: string | null = null,
+): StudioRenderRequest {
+  const preset = EXPORT_PRESETS.find((p) => p.id === presetId) ?? EXPORT_PRESETS[0];
+  const renderProject = cloneProject(project);
+  renderProject.width = preset.width;
+  renderProject.height = preset.height;
+  renderProject.fps = preset.fps;
+  renderProject.aspect = preset.aspect;
+  if (preset.backgroundBlur) {
+    for (const track of renderProject.tracks) {
+      if (track.kind !== "video" && track.kind !== "overlay") continue;
+      for (const clip of track.clips) {
+        if (clip.kind === "media" || clip.kind === "image") clip.backgroundBlur = true;
+      }
+    }
+  }
+  return {
+    project: renderProject,
+    preset: preset.id,
+    codec: codecOverride ?? preset.codec,
+    width: preset.width,
+    height: preset.height,
+    fps: preset.fps,
+    capMb: preset.capMb === 0 ? null : preset.capMb,
+    bitrateKbps: preset.bitrateKbps,
+    destination,
+  };
+}
+
+export function createHistory<T>(present: T, limit = HISTORY_LIMIT): StudioHistory<T> {
+  return { past: [], present, future: [], limit } as StudioHistory<T> & { limit: number };
+}
+
+export function commitHistory<T>(
+  history: StudioHistory<T> & { limit?: number },
+  next: T,
+): StudioHistory<T> {
+  if (Object.is(next, history.present)) return history;
+  const limit = history.limit ?? HISTORY_LIMIT;
+  return {
+    past: [...history.past, history.present].slice(-limit),
+    present: next,
+    future: [],
+    ...(history.limit !== undefined ? { limit } : {}),
+  } as StudioHistory<T>;
+}
+
+export function undoHistory<T>(history: StudioHistory<T> & { limit?: number }): StudioHistory<T> {
+  if (!history.past.length) return history;
+  const previous = history.past[history.past.length - 1];
+  return {
+    past: history.past.slice(0, -1),
+    present: previous,
+    future: [history.present, ...history.future],
+    ...(history.limit !== undefined ? { limit: history.limit } : {}),
+  } as StudioHistory<T>;
+}
+
+export function redoHistory<T>(history: StudioHistory<T> & { limit?: number }): StudioHistory<T> {
+  if (!history.future.length) return history;
+  const next = history.future[0];
+  return {
+    past: [...history.past, history.present],
+    present: next,
+    future: history.future.slice(1),
+    ...(history.limit !== undefined ? { limit: history.limit } : {}),
+  } as StudioHistory<T>;
+}
+
+export function historyFlags(history: StudioHistory<unknown>) {
+  return { canUndo: history.past.length > 0, canRedo: history.future.length > 0 };
+}

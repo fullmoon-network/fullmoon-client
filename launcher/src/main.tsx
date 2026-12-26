@@ -10,6 +10,7 @@ import "./styles/base.css";
 import "./styles/ui.css";
 import "./styles/shell.css";
 import "./styles/screens.css";
+import "./styles/studio.css";
 
 /* brand.json → CSS vars before first paint (PLAN §0/§6);
    the store effect re-derives per-theme values after mount */

@@ -16,6 +16,9 @@ import { ClipsScreen } from "./screens/Clips";
 import { CosmeticsScreen } from "./screens/Cosmetics";
 import { AccountsScreen } from "./screens/Accounts";
 import { SettingsScreen } from "./screens/Settings";
+import { ClipStudio } from "./screens/ClipStudio";
+import { isRealCore } from "./core/client";
+import type { Clip } from "./core/bindings";
 import { useStore } from "./state/store";
 import { useT } from "./i18n";
 
@@ -61,6 +64,36 @@ export default function App() {
     return (
       <div className="app-splash">
         <Logo size={44} withWord={false} />
+      </div>
+    );
+  }
+
+  /* Deterministic visual/performance harness for the mock build only. The
+     production Tauri launcher always enters Studio through the existing clip
+     editor's 고급 편집(Studio) button. */
+  if (
+    !isRealCore &&
+    typeof window !== "undefined" &&
+    new URLSearchParams(window.location.search).get("studio") === "stress"
+  ) {
+    const demoClip: Clip = {
+      id: "studio-stress-demo",
+      path: "/mock/studio-stress-demo.mp4",
+      thumbnailPath: null,
+      createdAt: new Date().toISOString(),
+      durationSec: 12,
+      sizeBytes: 24_000_000,
+    };
+    return (
+      <div className="app">
+        <ClipStudio
+          clip={demoClip}
+          close={() => {
+            window.history.replaceState(null, "", window.location.pathname);
+            window.location.reload();
+          }}
+          refresh={() => {}}
+        />
       </div>
     );
   }
