@@ -2356,6 +2356,107 @@ mod tests {
             initial.viewable
         );
     }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs XWayland and a helper with two same-PID PUBG windows"]
+    async fn real_x11_multi_window_event_targets_main() {
+        assert!(std::env::var_os("DISPLAY").is_some());
+        assert!(std::env::var_os("WAYLAND_DISPLAY").is_some());
+        let helper = std::env::var("CAPTURE_MULTI_BIN").expect("CAPTURE_MULTI_BIN");
+        let id_file = std::path::PathBuf::from(
+            std::env::var("CAPTURE_MULTI_ID_FILE").expect("CAPTURE_MULTI_ID_FILE"),
+        );
+        let _ = tokio::fs::remove_file(&id_file).await;
+        let ffmpeg = clips::tool_for(&clips::load_settings().await, "ffmpeg");
+        let mut client = tokio::process::Command::new(&helper)
+            .arg(&id_file)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("X11 multi-window helper");
+        let pid = client.id().unwrap_or(0);
+        let mut ids = None;
+        for _ in 0..80 {
+            if let Ok(text) = tokio::fs::read_to_string(&id_file).await {
+                let values: Vec<u32> = text
+                    .split_whitespace()
+                    .filter_map(|part| part.parse().ok())
+                    .collect();
+                if values.len() == 2 {
+                    ids = Some((values[0], values[1]));
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let (overlay, main_window) = ids.expect("two X11 window ids");
+        let mut both_registered = false;
+        for _ in 0..80 {
+            let list = tokio::process::Command::new("xprop")
+                .args(["-root", "_NET_CLIENT_LIST"])
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+                .await
+                .ok()
+                .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+                .unwrap_or_default();
+            let listed = list.contains(&format!("0x{overlay:x}"))
+                && list.contains(&format!("0x{main_window:x}"));
+            let viewable = x11_window_state(overlay)
+                .await
+                .is_some_and(|state| state.viewable)
+                && x11_window_state(main_window)
+                    .await
+                    .is_some_and(|state| state.viewable);
+            if listed && viewable {
+                both_registered = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(
+            both_registered,
+            "both same-PID X11 windows were not registered as viewable"
+        );
+        crate::recorder::set_test_session(true, Some(GameKind::Pubg), 2);
+        let (target, _) = select_linux_target(pid, GameKind::Pubg)
+            .await
+            .expect("multi-window event target");
+        let CaptureTarget::X11 { window_id, .. } = target else {
+            panic!("expected X11 event target, got {}", target.label());
+        };
+        let restarts_before = X11_READER_RESTARTS.load(std::sync::atomic::Ordering::Relaxed);
+        let task = tokio::spawn(async move { run_screen_target(&ffmpeg, &target, pid).await });
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        let alive_after = !task.is_finished();
+        let restarts = X11_READER_RESTARTS.load(std::sync::atomic::Ordering::Relaxed);
+        crate::recorder::set_test_session(false, None, 0);
+        let stopped = tokio::time::timeout(Duration::from_secs(5), task).await;
+        let _ = client.kill().await;
+        let _ = client.wait().await;
+        assert_eq!(
+            window_id, main_window,
+            "event detector selected the overlay instead of the largest game window"
+        );
+        assert!(
+            alive_after,
+            "event detection stopped on the selected main window"
+        );
+        match stopped {
+            Ok(Ok(Ok(()))) => {}
+            Ok(Ok(Err(e))) => panic!("event detection failed on multi-window target: {e}"),
+            other => panic!("event detection did not stop cleanly: {other:?}"),
+        }
+        println!(
+            "x11_multi_window_event target={window_id:#x} overlay={overlay:#x} main={main_window:#x} restarts={} alive_after={alive_after}",
+            restarts - restarts_before
+        );
+    }
+
     #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore = "needs an XWayland session whose X11 window can be recreated at runtime"]
