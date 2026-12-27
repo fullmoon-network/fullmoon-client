@@ -1964,6 +1964,84 @@ fn caption_max_line_milli(font_size: f64) -> i32 {
         .max(2000)
 }
 
+/* Emoji grapheme clusters: ZWJ families, skin-tone modifiers, variation
+ * selectors, tag sequences, keycaps and regional-indicator flags are measured
+ * and wrapped as one unit, matching `wrapCaptionText()` in the editor. */
+fn caption_is_emoji_cp(cp: u32) -> bool {
+    (0x2600..=0x27BF).contains(&cp) || (0x1F000..=0x1FAFF).contains(&cp)
+}
+
+fn caption_is_regional_indicator(cp: u32) -> bool {
+    (0x1F1E6..=0x1F1FF).contains(&cp)
+}
+
+fn caption_is_keycap_base(cp: u32) -> bool {
+    (0x30..=0x39).contains(&cp) || cp == 0x23 || cp == 0x2A
+}
+
+fn caption_cluster_start(ch: char) -> bool {
+    let cp = ch as u32;
+    caption_is_emoji_cp(cp) || caption_is_keycap_base(cp)
+}
+
+fn caption_cluster_end(chars: &[char], start: usize) -> usize {
+    let cp = chars[start] as u32;
+    if caption_is_keycap_base(cp)
+        && start + 2 < chars.len()
+        && chars[start + 1] as u32 == 0xFE0F
+        && chars[start + 2] as u32 == 0x20E3
+    {
+        return start + 3;
+    }
+    if !caption_is_emoji_cp(cp) {
+        return start + 1;
+    }
+    let mut i = start + 1;
+    if caption_is_regional_indicator(cp)
+        && i < chars.len()
+        && caption_is_regional_indicator(chars[i] as u32)
+    {
+        return i + 1;
+    }
+    while i < chars.len() {
+        let next = chars[i] as u32;
+        if next == 0xFE0E
+            || next == 0xFE0F
+            || (0x1F3FB..=0x1F3FF).contains(&next)
+            || next == 0x20E3
+            || (0xE0020..=0xE007F).contains(&next)
+        {
+            i += 1;
+            continue;
+        }
+        if next == 0x200D && i + 1 < chars.len() && caption_is_emoji_cp(chars[i + 1] as u32) {
+            i += 2;
+            continue;
+        }
+        break;
+    }
+    i
+}
+
+fn caption_cluster_width_milli(chars: &[char], start: usize, end: usize) -> i32 {
+    if end - start == 1 {
+        caption_char_width_milli(chars[start])
+    } else {
+        1200
+    }
+}
+
+fn caption_range_width_milli(chars: &[char]) -> i32 {
+    let mut width = 0i32;
+    let mut i = 0usize;
+    while i < chars.len() {
+        let end = caption_cluster_end(chars, i);
+        width += caption_cluster_width_milli(chars, i, end);
+        i = end;
+    }
+    width
+}
+
 fn append_caption_literal(
     atom: &str,
     max_width: i32,
@@ -1971,14 +2049,18 @@ fn append_caption_literal(
     line_width: &mut i32,
     wrapped: &mut Vec<String>,
 ) {
-    for ch in atom.chars() {
-        let width = caption_char_width_milli(ch);
+    let chars: Vec<char> = atom.chars().collect();
+    let mut k = 0usize;
+    while k < chars.len() {
+        let end = caption_cluster_end(&chars, k);
+        let width = caption_cluster_width_milli(&chars, k, end);
         if !line.is_empty() && *line_width + width > max_width {
             wrapped.push(std::mem::take(line));
             *line_width = 0;
         }
-        line.push(ch);
+        line.extend(&chars[k..end]);
         *line_width += width;
+        k = end;
     }
 }
 
@@ -2002,7 +2084,11 @@ fn wrap_caption_text(content: &str, font_size: f64) -> String {
                 continue;
             }
             let mut atom = String::new();
-            if caption_breakable(ch) {
+            if caption_cluster_start(ch) {
+                let end = caption_cluster_end(&chars, i);
+                atom.extend(&chars[i..end]);
+                i = end;
+            } else if caption_breakable(ch) {
                 atom.push(ch);
                 i += 1;
             } else {
@@ -2015,7 +2101,7 @@ fn wrap_caption_text(content: &str, font_size: f64) -> String {
                     i += 1;
                 }
             }
-            let atom_width: i32 = atom.chars().map(caption_char_width_milli).sum();
+            let atom_width = caption_range_width_milli(&atom.chars().collect::<Vec<char>>());
             if line.is_empty() {
                 if pending_width > 0 {
                     if pending_width + atom_width <= max_width {
@@ -6012,5 +6098,76 @@ mod tests {
             serde_json::to_vec_pretty(&serde_json::json!({ "cases": log, "vaapiDevice": null })).unwrap(),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn emoji_clusters_wrap_identically_to_preview() {
+        let family = "👨‍👩‍👧‍👦";
+        let flag = "🇰🇷";
+        let heart = "❤️";
+        let thumb = "👍🏽";
+        let keycap = "1️⃣";
+        let technologist = "👩‍💻";
+
+        assert_eq!(wrap_caption_text(&family.repeat(12), 42.0), family.repeat(12));
+        let fam_lines: Vec<String> = wrap_caption_text(&family.repeat(40), 42.0)
+            .split('\n')
+            .map(str::to_string)
+            .collect();
+        assert_eq!(
+            fam_lines.iter().map(|l| l.chars().count()).collect::<Vec<_>>(),
+            vec![210, 70]
+        );
+        assert_eq!(fam_lines.join(""), family.repeat(40));
+        assert!(fam_lines
+            .iter()
+            .all(|l| !l.starts_with('\u{200d}') && !l.ends_with('\u{200d}')));
+
+        let flag_lines: Vec<String> = wrap_caption_text(&flag.repeat(40), 42.0)
+            .split('\n')
+            .map(str::to_string)
+            .collect();
+        assert_eq!(
+            flag_lines.iter().map(|l| l.chars().count()).collect::<Vec<_>>(),
+            vec![60, 20]
+        );
+        assert_eq!(flag_lines.join(""), flag.repeat(40));
+
+        let heart_lines: Vec<String> = wrap_caption_text(&heart.repeat(31), 42.0)
+            .split('\n')
+            .map(str::to_string)
+            .collect();
+        assert_eq!(
+            heart_lines.iter().map(|l| l.chars().count()).collect::<Vec<_>>(),
+            vec![60, 2]
+        );
+        assert_eq!(heart_lines.join(""), heart.repeat(31));
+
+        let thumb_lines: Vec<String> = wrap_caption_text(&thumb.repeat(31), 42.0)
+            .split('\n')
+            .map(str::to_string)
+            .collect();
+        assert_eq!(
+            thumb_lines.iter().map(|l| l.chars().count()).collect::<Vec<_>>(),
+            vec![60, 2]
+        );
+        assert_eq!(thumb_lines.join(""), thumb.repeat(31));
+
+        let tech_lines: Vec<String> = wrap_caption_text(&technologist.repeat(31), 42.0)
+            .split('\n')
+            .map(str::to_string)
+            .collect();
+        assert_eq!(
+            tech_lines.iter().map(|l| l.chars().count()).collect::<Vec<_>>(),
+            vec![90, 3]
+        );
+        assert_eq!(tech_lines.join(""), technologist.repeat(31));
+
+        assert_eq!(wrap_caption_text(&keycap.repeat(5), 42.0), keycap.repeat(5));
+        let korean = "가".repeat(80);
+        assert_eq!(
+            wrap_caption_text(&korean, 42.0),
+            format!("{}\n{}\n{}", "가".repeat(35), "가".repeat(35), "가".repeat(10))
+        );
     }
 }

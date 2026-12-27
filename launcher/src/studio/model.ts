@@ -247,21 +247,101 @@ function captionMaxLineMilli(fontSize: number): number {
   return Math.max(2000, Math.floor(CAPTION_LINE_BUDGET_MILLI / size) - CAPTION_HORIZONTAL_PADDING_MILLI);
 }
 
+/** Emoji grapheme clusters: ZWJ families, skin-tone modifiers, variation
+ *  selectors, tag sequences, keycaps and regional-indicator flags must be
+ *  measured and wrapped as one unit so a break never splits a glyph and a
+ *  family emoji counts as one emoji instead of 4 emoji + 3 ZWJ widths. */
+function captionIsEmojiCp(cp: number): boolean {
+  return (cp >= 0x2600 && cp <= 0x27bf) || (cp >= 0x1f000 && cp <= 0x1faff);
+}
+
+function captionIsRegionalIndicator(cp: number): boolean {
+  return cp >= 0x1f1e6 && cp <= 0x1f1ff;
+}
+
+function captionIsKeycapBase(cp: number): boolean {
+  return (cp >= 0x30 && cp <= 0x39) || cp === 0x23 || cp === 0x2a;
+}
+
+function captionIsClusterStart(ch: string): boolean {
+  const cp = ch.codePointAt(0) ?? 0;
+  return captionIsEmojiCp(cp) || captionIsKeycapBase(cp);
+}
+
+/** Exclusive end index of the cluster starting at `start` in code points. */
+function captionClusterEnd(chars: string[], start: number): number {
+  const cp = chars[start].codePointAt(0) ?? 0;
+  if (
+    captionIsKeycapBase(cp) &&
+    start + 2 < chars.length &&
+    (chars[start + 1].codePointAt(0) ?? 0) === 0xfe0f &&
+    (chars[start + 2].codePointAt(0) ?? 0) === 0x20e3
+  ) {
+    return start + 3;
+  }
+  if (!captionIsEmojiCp(cp)) return start + 1;
+  let i = start + 1;
+  if (
+    captionIsRegionalIndicator(cp) &&
+    i < chars.length &&
+    captionIsRegionalIndicator(chars[i].codePointAt(0) ?? 0)
+  ) {
+    return i + 1;
+  }
+  while (i < chars.length) {
+    const next = chars[i].codePointAt(0) ?? 0;
+    if (
+      next === 0xfe0e ||
+      next === 0xfe0f ||
+      (next >= 0x1f3fb && next <= 0x1f3ff) ||
+      next === 0x20e3 ||
+      (next >= 0xe0020 && next <= 0xe007f)
+    ) {
+      i++;
+      continue;
+    }
+    if (next === 0x200d && i + 1 < chars.length && captionIsEmojiCp(chars[i + 1].codePointAt(0) ?? 0)) {
+      i += 2;
+      continue;
+    }
+    break;
+  }
+  return i;
+}
+
+function captionClusterWidthMilli(chars: string[], start: number, end: number): number {
+  return end - start === 1 ? captionCharWidthMilli(chars[start]) : 1200;
+}
+
+function captionRangeWidthMilli(chars: string[]): number {
+  let width = 0;
+  for (let i = 0; i < chars.length; ) {
+    const end = captionClusterEnd(chars, i);
+    width += captionClusterWidthMilli(chars, i, end);
+    i = end;
+  }
+  return width;
+}
+
 export function wrapCaptionText(content: string, fontSize: number): string {
   const maxWidth = captionMaxLineMilli(fontSize);
   const paragraphs = content.replace(/\r\n?/g, "\n").split("\n");
   const wrapped: string[] = [];
 
   const appendLiteral = (atom: string, line: { text: string; width: number }) => {
-    for (const ch of Array.from(atom)) {
-      const width = captionCharWidthMilli(ch);
+    const atomChars = Array.from(atom);
+    for (let k = 0; k < atomChars.length; ) {
+      const end = captionClusterEnd(atomChars, k);
+      const segment = atomChars.slice(k, end).join("");
+      const width = captionClusterWidthMilli(atomChars, k, end);
       if (line.text.length > 0 && line.width + width > maxWidth) {
         wrapped.push(line.text);
         line.text = "";
         line.width = 0;
       }
-      line.text += ch;
+      line.text += segment;
       line.width += width;
+      k = end;
     }
   };
 
@@ -280,7 +360,11 @@ export function wrapCaptionText(content: string, fontSize: number): string {
         continue;
       }
       let atom = "";
-      if (isCjkOrEmoji(ch)) {
+      if (captionIsClusterStart(ch)) {
+        const end = captionClusterEnd(chars, i);
+        atom = chars.slice(i, end).join("");
+        i = end;
+      } else if (isCjkOrEmoji(ch)) {
         atom = ch;
         i++;
       } else {
@@ -288,8 +372,7 @@ export function wrapCaptionText(content: string, fontSize: number): string {
           atom += chars[i++];
         }
       }
-      let atomWidth = 0;
-      for (const c of Array.from(atom)) atomWidth += captionCharWidthMilli(c);
+      const atomWidth = captionRangeWidthMilli(Array.from(atom));
 
       if (line.text.length === 0) {
         if (pendingWidth > 0) {

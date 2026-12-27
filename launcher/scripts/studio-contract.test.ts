@@ -1712,3 +1712,45 @@ test("E1: studio time rounding carries at the displayed precision", () => {
   assert.equal(model.formatStudioTime(5.25, "hundredths", true), "00:05.25");
   assert.equal(model.formatStudioTime(3661.5, "hundredths", true), "1:01:01.50");
 });
+
+test("E3: emoji ZWJ, flags, skin tones and keycaps wrap as single clusters", () => {
+  const family = "👨‍👩‍👧‍👦";
+  const flag = "🇰🇷";
+  const heart = "❤️";
+  const thumb = "👍🏽";
+  const keycap = "1️⃣";
+  const technologist = "👩‍💻";
+
+  // 12 families used to measure as 12×(4 emoji + 3 ZWJ) and split into 3
+  // lines mid-sequence; each family now counts as one 1.2em cluster.
+  assert.equal(model.wrapCaptionText(family.repeat(12), 42), family.repeat(12));
+  const famLines = model.wrapCaptionText(family.repeat(40), 42).split("\n");
+  assert.deepEqual(famLines.map((l) => [...l].length), [210, 70]);
+  assert.equal(famLines.join(""), family.repeat(40), "no family sequence may be split");
+  assert.ok(!famLines.some((l) => l.startsWith("\u200d") || l.endsWith("\u200d")));
+
+  const flagLines = model.wrapCaptionText(flag.repeat(40), 42).split("\n");
+  assert.deepEqual(flagLines.map((l) => [...l].length), [60, 20]);
+  assert.equal(flagLines.join(""), flag.repeat(40));
+
+  const heartLines = model.wrapCaptionText(heart.repeat(31), 42).split("\n");
+  assert.deepEqual(heartLines.map((l) => [...l].length), [60, 2]);
+  assert.equal(heartLines.join(""), heart.repeat(31));
+
+  const thumbLines = model.wrapCaptionText(thumb.repeat(31), 42).split("\n");
+  assert.deepEqual(thumbLines.map((l) => [...l].length), [60, 2]);
+  assert.equal(thumbLines.join(""), thumb.repeat(31));
+
+  const techLines = model.wrapCaptionText(technologist.repeat(31), 42).split("\n");
+  assert.deepEqual(techLines.map((l) => [...l].length), [90, 3]);
+  assert.equal(techLines.join(""), technologist.repeat(31));
+
+  assert.equal(model.wrapCaptionText(keycap.repeat(5), 42), keycap.repeat(5));
+  assert.equal(
+    model.wrapCaptionText("가".repeat(80), 42),
+    ["가".repeat(35), "가".repeat(35), "가".repeat(10)].join("\n"),
+    "plain Korean wrapping is unchanged",
+  );
+  assert.ok(studioRs.includes("fn caption_cluster_end(chars: &[char], start: usize) -> usize"));
+  assert.ok(studioRs.includes("fn caption_range_width_milli(chars: &[char]) -> i32"));
+});
