@@ -1690,6 +1690,54 @@ fn find_font(bold: bool) -> Option<String> {
     None
 }
 
+/* Return the selected font's line-height ratio from hhea/head.
+ * FFmpeg drawtext gets the same line advance as the preview's CSS line-height
+ * so automatically wrapped multi-line captions keep their vertical rhythm. */
+fn font_line_metrics(path: &Path) -> Option<f64> {
+    let data = std::fs::read(path).ok()?;
+    let u16_at = |at: usize| -> Option<u16> {
+        let bytes = data.get(at..at + 2)?;
+        Some(u16::from_be_bytes([bytes[0], bytes[1]]))
+    };
+    let u32_at = |at: usize| -> Option<u32> {
+        let bytes = data.get(at..at + 4)?;
+        Some(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    };
+    let i16_at = |at: usize| -> Option<i16> {
+        let bytes = data.get(at..at + 2)?;
+        Some(i16::from_be_bytes([bytes[0], bytes[1]]))
+    };
+    let mut font_offset = 0usize;
+    if data.starts_with(b"ttcf") {
+        let count = u32_at(8)? as usize;
+        if count == 0 {
+            return None;
+        }
+        font_offset = u32_at(12)? as usize;
+    }
+    let table_count = u16_at(font_offset + 4)? as usize;
+    let mut head = None;
+    let mut hhea = None;
+    for index in 0..table_count {
+        let record = font_offset + 12 + index * 16;
+        let tag = data.get(record..record + 4)?;
+        let table_offset = u32_at(record + 8)? as usize;
+        if tag == b"head" {
+            head = Some(table_offset);
+        } else if tag == b"hhea" {
+            hhea = Some(table_offset);
+        }
+    }
+    let upem = u16_at(head? + 18)? as f64;
+    let ascender = i16_at(hhea? + 4)? as f64;
+    let descender = i16_at(hhea? + 6)? as f64;
+    let line_gap = i16_at(hhea? + 8)? as f64;
+    if upem <= 0.0 {
+        return None;
+    }
+    Some((ascender - descender + line_gap) / upem)
+}
+
 fn keyframe_value_expr_with_var(
     keyframes: &[StudioKeyframe],
     field: fn(&StudioKeyframe) -> f64,
@@ -1867,6 +1915,149 @@ fn color_grade_chain(preset: StudioColorPreset) -> String {
     }
 }
 
+/* Keep caption line breaks identical to `wrapCaptionText()` in the editor.
+ * Widths are thousandths of an em and deliberately conservative so a line that
+ * fits here also fits the browser (Pretendard) and the FFmpeg fallback (Noto
+ * Sans CJK) without either renderer silently wrapping it a second time. */
+const CAPTION_LINE_BUDGET_MILLI: f64 = 1_574_400.0; // 0.82 * 1920 * 1000
+const CAPTION_HORIZONTAL_PADDING_MILLI: i32 = 480;
+
+fn caption_breakable(ch: char) -> bool {
+    let cp = ch as u32;
+    (0x1100..=0x11FF).contains(&cp)
+        || (0x2E80..=0xA4CF).contains(&cp)
+        || (0xAC00..=0xD7AF).contains(&cp)
+        || (0xF900..=0xFAFF).contains(&cp)
+        || (0xFE30..=0xFE4F).contains(&cp)
+        || (0xFF00..=0xFFEF).contains(&cp)
+        || (0x20000..=0x3FFFD).contains(&cp)
+        || (0x2600..=0x27BF).contains(&cp)
+        || (0x1F000..=0x1FAFF).contains(&cp)
+}
+
+fn caption_char_width_milli(ch: char) -> i32 {
+    if ch.is_whitespace() {
+        return 350;
+    }
+    if caption_breakable(ch) {
+        let cp = ch as u32;
+        return if (0x2600..=0x27BF).contains(&cp) || (0x1F000..=0x1FAFF).contains(&cp) {
+            1200
+        } else {
+            1040
+        };
+    }
+    match ch {
+        'M' | 'W' | 'm' | 'w' | '@' | '#' | '%' | '&' => 920,
+        'i' | 'l' | 'I' | 'J' | 'j' | 't' | 'f' | 'r' | '1' | '|' | '.' | ',' | ':' | ';'
+        | '\'' | '!' => 340,
+        'A'..='Z' => 720,
+        'a'..='z' | '0'..='9' => 620,
+        c if (c as u32) < 128 => 480,
+        _ => 920,
+    }
+}
+
+fn caption_max_line_milli(font_size: f64) -> i32 {
+    let size = if font_size.is_finite() { font_size.max(1.0) } else { 42.0 };
+    (((CAPTION_LINE_BUDGET_MILLI / size).floor() as i32) - CAPTION_HORIZONTAL_PADDING_MILLI)
+        .max(2000)
+}
+
+fn append_caption_literal(
+    atom: &str,
+    max_width: i32,
+    line: &mut String,
+    line_width: &mut i32,
+    wrapped: &mut Vec<String>,
+) {
+    for ch in atom.chars() {
+        let width = caption_char_width_milli(ch);
+        if !line.is_empty() && *line_width + width > max_width {
+            wrapped.push(std::mem::take(line));
+            *line_width = 0;
+        }
+        line.push(ch);
+        *line_width += width;
+    }
+}
+
+fn wrap_caption_text(content: &str, font_size: f64) -> String {
+    let max_width = caption_max_line_milli(font_size);
+    let normalized = content.replace("\r\n", "\n").replace('\r', "\n");
+    let mut wrapped = Vec::new();
+    for paragraph in normalized.split('\n') {
+        let chars: Vec<char> = paragraph.chars().collect();
+        let mut line = String::new();
+        let mut line_width = 0i32;
+        let mut pending = String::new();
+        let mut pending_width = 0i32;
+        let mut i = 0usize;
+        while i < chars.len() {
+            let ch = chars[i];
+            if ch.is_whitespace() {
+                pending.push(ch);
+                pending_width += caption_char_width_milli(ch);
+                i += 1;
+                continue;
+            }
+            let mut atom = String::new();
+            if caption_breakable(ch) {
+                atom.push(ch);
+                i += 1;
+            } else {
+                while i < chars.len() {
+                    let next = chars[i];
+                    if next.is_whitespace() || caption_breakable(next) {
+                        break;
+                    }
+                    atom.push(next);
+                    i += 1;
+                }
+            }
+            let atom_width: i32 = atom.chars().map(caption_char_width_milli).sum();
+            if line.is_empty() {
+                if pending_width > 0 {
+                    if pending_width + atom_width <= max_width {
+                        line.push_str(&pending);
+                        line_width = pending_width;
+                    }
+                    pending.clear();
+                    pending_width = 0;
+                }
+                if line_width + atom_width <= max_width {
+                    line.push_str(&atom);
+                    line_width += atom_width;
+                } else {
+                    append_caption_literal(&atom, max_width, &mut line, &mut line_width, &mut wrapped);
+                }
+            } else if line_width + pending_width + atom_width <= max_width {
+                line.push_str(&pending);
+                line.push_str(&atom);
+                line_width += pending_width + atom_width;
+                pending.clear();
+                pending_width = 0;
+            } else {
+                wrapped.push(std::mem::take(&mut line));
+                line_width = 0;
+                pending.clear();
+                pending_width = 0;
+                if atom_width <= max_width {
+                    line = atom;
+                    line_width = atom_width;
+                } else {
+                    append_caption_literal(&atom, max_width, &mut line, &mut line_width, &mut wrapped);
+                }
+            }
+        }
+        if pending_width > 0 && line_width + pending_width <= max_width {
+            line.push_str(&pending);
+        }
+        wrapped.push(line);
+    }
+    wrapped.join("\n")
+}
+
 fn blend_mode_name(blend: StudioBlend) -> &'static str {
     match blend {
         StudioBlend::Normal => "normal",
@@ -1974,7 +2165,7 @@ impl<'a> RenderGraph<'a> {
             used_audio: false,
         };
         graph.parts.push(format!(
-            "color=c=0x070B1A:s={}x{}:r={}:d={:.3},format=rgba[canvas0]",
+            "color=c=0x070B1A:s={}x{}:r={}:d={:.3},format=gbrap[canvas0]",
             width, height, fps, total
         ));
         graph
@@ -2076,7 +2267,7 @@ impl<'a> RenderGraph<'a> {
         if blend == StudioBlend::Normal {
             let next = self.label("canvas");
             self.parts.push(format!(
-                "[{}][{}]overlay=x='{}':y='{}':enable='{}':eof_action=pass:shortest=0[{}]",
+                "[{}][{}]overlay=format=gbrp:x='{}':y='{}':enable='{}':eof_action=pass:shortest=0[{}]",
                 self.canvas, layer, x, y, enable, next
             ));
             self.canvas = next;
@@ -2088,20 +2279,29 @@ impl<'a> RenderGraph<'a> {
         //   1. place the RGBA layer on a transparent full-frame carrier,
         //   2. extract that layer alpha into a full-frame mask (0 outside the
         //      clip, 0 where the clip is transparent, partial while fading),
-        //   3. blend the carrier against the canvas in RGB (c3 stays opaque),
+        //   3. blend the carrier against the canvas in planar RGB (GBRAP),
+        //      not FFmpeg's default yuv420 overlay path, so multiply/overlay
+        //      run on the same RGB channels as CSS mix-blend-mode (c3 stays opaque),
         //   4. maskedmerge keeps the canvas wherever the mask is 0.
         let carrier = self.label("blendcarrier");
         self.parts.push(format!(
-            "color=c=0x000000@0.0:s={}x{}:r={}:d={:.3},format=rgba[{}]",
+            "color=c=0x000000@0.0:s={}x{}:r={}:d={:.3},format=gbrap[{}]",
             self.width, self.height, self.fps, self.total, carrier
         ));
-        let full = self.label("blendfull");
+        let full_source = self.label("blendfull");
         self.parts.push(format!(
-            "[{carrier}][{layer}]overlay=x='{x}':y='{y}':enable='{enable}':eof_action=pass:shortest=0,format=rgba[{full}]"
+            "[{carrier}][{layer}]overlay=format=gbrp:x='{x}':y='{y}':enable='{enable}':eof_action=pass:shortest=0[{full_source}]"
         ));
+        // A filtergraph output pad can only be consumed once. Split the
+        // full-frame carrier so the alpha mask and RGB blend read the same
+        // frame instead of FFmpeg silently reusing another branch's input.
+        let full = self.label("blendfull");
+        let full_mask = self.label("blendfullmask");
+        self.parts
+            .push(format!("[{full_source}]split=2[{full}][{full_mask}]"));
         let mask = self.label("blendmask");
         self.parts.push(format!(
-            "[{full}]alphaextract,format=gray,format=rgba[{mask}]"
+            "[{full_mask}]alphaextract,format=gray,format=gbrap[{mask}]"
         ));
         let base = self.label("blendbase");
         let carry = self.label("blendmerge");
@@ -2229,7 +2429,7 @@ impl<'a> RenderGraph<'a> {
             self.parts.push(format!("{bg_chain}[{bg_layer}]"));
             let next = self.label("canvas");
             self.parts.push(format!(
-                "[{}][{}]overlay=0:0:enable='between(t,{:.4},{:.4})':eof_action=pass:shortest=0[{}]",
+                "[{}][{}]overlay=format=gbrp:x=0:y=0:enable='between(t,{:.4},{:.4})':eof_action=pass:shortest=0[{}]",
                 self.canvas,
                 bg_layer,
                 clip.start,
@@ -2382,7 +2582,12 @@ impl<'a> RenderGraph<'a> {
         };
         let file_name = self.label("text");
         let text_file = self.job_dir.join(format!("{file_name}.txt"));
-        std::fs::write(&text_file, content.as_bytes())
+        let display_text = if is_sticker {
+            content
+        } else {
+            wrap_caption_text(&content, font_size)
+        };
+        std::fs::write(&text_file, display_text.as_bytes())
             .map_err(|e| Error::Invalid(format!("could not write caption: {e}")))?;
 
         let scale_animated = clip_scale_varies(clip);
@@ -2399,6 +2604,31 @@ impl<'a> RenderGraph<'a> {
         let font_opt = match &font {
             Some(path) => format!("fontfile='{}'", filter_escape_path(Path::new(path))),
             None => "font='Sans'".to_string(),
+        };
+        // Match `.studio-graphic { line-height: 1.16 }` on captions. The
+        // selected Noto CJK face has a taller natural line box (1.448em), so
+        // drawtext needs a negative line_spacing plus y_align=font to keep
+        // wrapped multi-line captions at the same height and vertical center.
+        // Stickers override line-height to 1 in CSS and keep their previous
+        // single-line centering unchanged.
+        let (line_opts, y_expr) = if is_sticker {
+            (String::new(), "(h-text_h)/2".to_string())
+        } else {
+            const PREVIEW_LINE_HEIGHT: f64 = 1.16;
+            let line_ratio = font
+                .as_deref()
+                .and_then(|path| font_line_metrics(Path::new(path)))
+                .unwrap_or(PREVIEW_LINE_HEIGHT);
+            let line_count = display_text.split('\n').count().max(1) as f64;
+            let line_spacing = ((PREVIEW_LINE_HEIGHT - line_ratio) * font_px as f64).round() as i32;
+            let line_advance = (line_ratio * font_px as f64 + line_spacing as f64).max(1.0);
+            let text_height = line_advance * line_count;
+            let text_y = (self.height as f64 - text_height) * 0.5
+                + (PREVIEW_LINE_HEIGHT - line_ratio) * 0.5 * font_px as f64;
+            (
+                format!(":line_spacing={line_spacing}:y_align=font"),
+                format!("{text_y:.2}"),
+            )
         };
         let (_, bg_alpha) = parse_hex_color(&background, "#00000000");
         let box_opt = if bg_alpha > 2 {
@@ -2425,7 +2655,7 @@ impl<'a> RenderGraph<'a> {
             "t",
         );
         let drawtext = format!(
-            "drawtext={font_opt}:textfile={file_name}.txt:expansion=none:text_align={align}:fontsize={font_px}:fontcolor={}{box_opt}:alpha='{alpha_expr}':x='(w-text_w)/2':y='(h-text_h)/2'",
+            "drawtext={font_opt}:textfile={file_name}.txt:expansion=none:text_align={align}:fontsize={font_px}{line_opts}:fontcolor={}{box_opt}:alpha='{alpha_expr}':x='(w-text_w)/2':y='{y_expr}'",
             ff_color(&color, "#FFFFFF")
         );
         let mut chain = format!(
@@ -4306,7 +4536,7 @@ mod tests {
             "c0_mode=screen",
             "c0_mode=multiply",
             "c3_mode=lighten",
-            "alphaextract,format=gray,format=rgba",
+            "alphaextract,format=gray,format=gbrap",
             "maskedmerge=planes=15",
             "boxblur=24:2",
             "eq=saturation=1.15",
@@ -4410,6 +4640,111 @@ mod tests {
         let _ = std::fs::remove_dir_all(&job);
     }
 
+    #[test]
+    fn long_captions_wrap_identically_to_preview_and_use_rgb_blends() {
+        let korean = "가".repeat(80);
+        let expected_korean = format!(
+            "{}\n{}\n{}",
+            "가".repeat(35),
+            "가".repeat(35),
+            "가".repeat(10)
+        );
+        assert_eq!(wrap_caption_text(&korean, 42.0), expected_korean);
+        let mixed = "Fullmoon Clip Studio 긴 한글 자막 자동 줄바꿈과 overlay multiply 블렌드 정합";
+        assert_eq!(
+            wrap_caption_text(mixed, 48.0),
+            "Fullmoon Clip Studio 긴 한글 자막 자동 줄바꿈과 overlay\nmultiply 블렌드 정합"
+        );
+        assert_eq!(wrap_caption_text("A\r\nB", 42.0), "A\nB");
+        assert_eq!(wrap_caption_text("", 42.0), "");
+        let wrapped = wrap_caption_text(&korean, 42.0);
+        let max_width = caption_max_line_milli(42.0);
+        assert!(wrapped.split('\n').all(|line| {
+            line.chars().map(caption_char_width_milli).sum::<i32>() <= max_width
+        }));
+
+        // The render plan writes the same wrapped text to drawtext's textfile.
+        let job = scratch_dir("caption-wrap-job");
+        let mut caption = text_clip("caption", 0.0, 2.0);
+        caption.text.as_mut().unwrap().content = korean.clone();
+        caption.text.as_mut().unwrap().font_size = 42.0;
+        let mut project = base_project("caption-wrap", 640, 360, 30);
+        project.tracks = vec![StudioTrack {
+            id: "t-text".into(),
+            kind: StudioTrackKind::Text,
+            name: "Captions".into(),
+            clips: vec![caption],
+            ..StudioTrack::default()
+        }];
+        let resolved = HashMap::new();
+        let plan = build_render_plan(&project, &resolved, &job, 640, 360, 30, 2.0).unwrap();
+        assert!(plan.script.contains("drawtext="));
+        assert!(plan.script.contains("line_spacing="));
+        assert!(plan.script.contains("y_align=font"));
+        let text_file = job.join("text1.txt");
+        assert_eq!(
+            std::fs::read_to_string(&text_file).unwrap(),
+            expected_korean,
+            "FFmpeg textfile must receive the pre-wrapped caption"
+        );
+        let _ = std::fs::remove_dir_all(&job);
+
+        // Multiply and Overlay must blend full-resolution RGB in GBRAP, with
+        // the canvas (backdrop) as FFmpeg's first input, matching CSS
+        // mix-blend-mode's Overlay formula (condition on the backdrop).
+        let mut multiply = image_clip("multiply", "img", 0.0, 2.0);
+        multiply.blend = StudioBlend::Multiply;
+        let mut overlay = image_clip("overlay", "img", 0.0, 2.0);
+        overlay.blend = StudioBlend::Overlay;
+        let mut project = base_project("blend-wrap", 640, 360, 30);
+        project.tracks = vec![
+            StudioTrack {
+                id: "t-overlay".into(),
+                kind: StudioTrackKind::Overlay,
+                name: "Overlay".into(),
+                clips: vec![overlay],
+                ..StudioTrack::default()
+            },
+            StudioTrack {
+                id: "t-multiply".into(),
+                kind: StudioTrackKind::Overlay,
+                name: "Multiply".into(),
+                clips: vec![multiply],
+                ..StudioTrack::default()
+            },
+        ];
+        let mut resolved = HashMap::new();
+        resolved.insert(
+            "img".into(),
+            ResolvedMedia {
+                path: PathBuf::from("/tmp/img.png"),
+                kind: StudioAssetKind::Image,
+                duration_sec: 5.0,
+                has_audio: false,
+            },
+        );
+        let job = scratch_dir("blend-rgb-job");
+        let script = build_render_plan(&project, &resolved, &job, 640, 360, 30, 2.0)
+            .unwrap()
+            .script;
+        assert!(script.contains("format=gbrap[canvas0]"));
+        assert!(script.contains("overlay=format=gbrp:"));
+        assert!(script.contains("split=2[blendfull"));
+        assert!(script.contains("alphaextract,format=gray,format=gbrap"));
+        for mode in ["multiply", "overlay"] {
+            let line = script
+                .lines()
+                .find(|line| line.contains(&format!("blend=c0_mode={mode}")))
+                .unwrap_or_else(|| panic!("missing {mode} blend line:\n{script}"));
+            assert!(line.contains("c3_mode=lighten"), "alpha must stay opaque: {line}");
+            let base_at = line.find("[blendbase").expect("missing blend base");
+            let full_at = line.find("[blendfull").expect("missing blend source");
+            assert!(base_at < full_at, "canvas must remain FFmpeg input #0: {line}");
+        }
+        assert!(script.contains("maskedmerge=planes=15"));
+        let _ = std::fs::remove_dir_all(&job);
+    }
+
     // ── real FFmpeg evidence harness ─────────────────────────
 
     fn ensure_fixtures(dir: &Path) {
@@ -4486,6 +4821,61 @@ mod tests {
         let mut hasher = Sha256::new();
         hasher.update(std::fs::read(path).unwrap());
         hex::encode(hasher.finalize())
+    }
+
+    fn ensure_solid_png(path: &Path, color: &str, width: u32, height: u32) {
+        if path.is_file() && std::fs::metadata(path).map(|m| m.len() > 0).unwrap_or(false) {
+            return;
+        }
+        let status = std::process::Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i"])
+            .arg(format!("color=c={color}:s={width}x{height},format=rgb24"))
+            .args(["-frames:v", "1"])
+            .arg(path)
+            .status()
+            .expect("ffmpeg solid fixture generation failed to start");
+        assert!(status.success(), "solid fixture failed for {}", path.display());
+    }
+
+    fn ensure_alpha_box_png(
+        path: &Path,
+        width: u32,
+        height: u32,
+        color: &str,
+        x: u32,
+        y: u32,
+        box_width: u32,
+        box_height: u32,
+    ) {
+        // Regenerate unconditionally: drawbox leaves alpha untouched on a
+        // transparent canvas, while an opaque source padded with transparent
+        // black gives the layer a real alpha border to blend against.
+        let _ = std::fs::remove_file(path);
+        let status = std::process::Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i"])
+            .arg(format!(
+                "color=c={color}:s={box_width}x{box_height},format=rgba,pad={width}:{height}:{x}:{y}:color=0x00000000"
+            ))
+            .args(["-frames:v", "1"])
+            .arg(path)
+            .status()
+            .expect("ffmpeg alpha fixture generation failed to start");
+        assert!(status.success(), "alpha fixture failed for {}", path.display());
+    }
+
+    fn rgb_at_from_mp4(path: &Path, at: &str, x: u32, y: u32) -> [u8; 3] {
+        let crop = format!("format=rgb24,crop=1:1:{x}:{y}");
+        let output = std::process::Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-ss", at, "-i"])
+            .arg(path)
+            .args([
+                "-frames:v", "1", "-vf", &crop, "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
+            ])
+            .output()
+            .expect("ffmpeg pixel sample failed to start");
+        assert!(output.status.success(), "ffmpeg pixel sample failed for {}", path.display());
+        assert_eq!(output.stdout.len(), 3, "expected one packed RGB pixel");
+        [output.stdout[0], output.stdout[1], output.stdout[2]]
     }
 
     fn ffprobe_info(path: &Path) -> serde_json::Value {
@@ -4567,14 +4957,17 @@ mod tests {
         image.scale = 0.22;
         image.pos_x = 0.62;
         image.pos_y = 0.46;
-        image.blend = StudioBlend::Lighten;
+        // Exercise the asymmetric Overlay path in the real render alongside
+        // Multiply on the warm insert (Screen and Lighten were covered before).
+        image.blend = StudioBlend::Overlay;
         image.keyframes = vec![
             keyframe("img-k1", 0.0, 0.62, 0.46, 0.16, -10.0, 0.75, StudioEasing::EaseInOut),
             keyframe("img-k2", 2.4, 0.62, 0.46, 0.24, 10.0, 1.0, StudioEasing::Linear),
         ];
 
         let mut caption = text_clip("caption", 0.25, 3.7);
-        caption.text.as_mut().unwrap().content = "Fullmoon Clip Studio\n멀티트랙 테스트".into();
+        caption.text.as_mut().unwrap().content =
+            "Fullmoon Clip Studio 긴 한글 자막 자동 줄바꿈과 overlay multiply 블렌드 정합".into();
         // Red caption under Mono proves the text-layer grade reaches the real
         // FFmpeg render (previously the preset was preview-only).
         caption.text.as_mut().unwrap().color = "#FF4D4D".into();
@@ -4776,7 +5169,19 @@ mod tests {
             .collect();
         assert_eq!(source_hashes_before, source_hashes_after, "source media was modified");
         let graph = std::fs::read_to_string(outputs.join("evidence-multitrack.filter.txt")).unwrap();
-        for needle in ["chromakey=", "zoompan=z=", "sendcmd=f=opacity-", "blend=c0_mode=", "maskedmerge=planes=15", "drawtext=", "sidechaincompress=", "boxblur=24:2"] {
+        for needle in [
+            "chromakey=",
+            "zoompan=z=",
+            "sendcmd=f=opacity-",
+            "format=gbrap",
+            "overlay=format=gbrp",
+            "c0_mode=multiply",
+            "c0_mode=overlay",
+            "maskedmerge=planes=15",
+            "drawtext=",
+            "sidechaincompress=",
+            "boxblur=24:2",
+        ] {
             assert!(graph.contains(needle), "real render graph missing {needle}");
         }
         let out = ffprobe_info(&destination);
@@ -4788,6 +5193,280 @@ mod tests {
                 "cases": log,
                 "sourceHashesUnchanged": source_hashes_before == source_hashes_after,
                 "sourceHashes": source_hashes_before,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "runs real FFmpeg blend renders and writes evidence"]
+    async fn rgb_blend_render_evidence() {
+        let evidence = evidence_dir();
+        let fixtures = evidence.join("fixtures");
+        std::fs::create_dir_all(&fixtures).unwrap();
+        let base_png = fixtures.join("blend-base.png");
+        let top_png = fixtures.join("blend-top-alpha.png");
+        ensure_solid_png(&base_png, "0x336699", 640, 360);
+        // Keep the blend operand opaque only in the center so the outside
+        // corner proves overlay/multiply never bleed past the alpha mask.
+        ensure_alpha_box_png(&top_png, 640, 360, "0xD08030", 160, 90, 320, 180);
+        let outputs = evidence.join("outputs");
+        std::fs::create_dir_all(&outputs).unwrap();
+
+        let mut cases = Vec::new();
+        for (mode, blend) in [
+            ("multiply", StudioBlend::Multiply),
+            ("overlay", StudioBlend::Overlay),
+        ] {
+            let root = evidence.join(format!("render-root-blend-{mode}"));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(&root).unwrap();
+            let assets = imported_assets(&root, &fixtures, &["blend-base.png", "blend-top-alpha.png"]).await;
+            let base_asset = asset_by_name(&assets, "blend-base.png");
+            let top_asset = asset_by_name(&assets, "blend-top-alpha.png");
+            let bottom = image_clip("base", &base_asset.id, 0.0, 3.0);
+            let mut upper = image_clip("top", &top_asset.id, 0.0, 3.0);
+            upper.blend = blend;
+            let mut project = base_project("blend-parity", 640, 360, 30);
+            project.assets = assets.to_vec();
+            project.tracks = vec![
+                StudioTrack {
+                    id: "t-top".into(),
+                    kind: StudioTrackKind::Overlay,
+                    name: "Top".into(),
+                    clips: vec![upper],
+                    ..StudioTrack::default()
+                },
+                StudioTrack {
+                    id: "t-base".into(),
+                    kind: StudioTrackKind::Video,
+                    name: "Base".into(),
+                    clips: vec![bottom],
+                    ..StudioTrack::default()
+                },
+            ];
+            normalize_project(&mut project);
+            let name = format!("blend-{mode}");
+            let destination = outputs.join(format!("{name}.mp4"));
+            let _ = std::fs::remove_file(&destination);
+            let req = StudioRenderRequest {
+                project,
+                preset: "local".into(),
+                codec: StudioCodec::H264,
+                width: 640,
+                height: 360,
+                fps: 30,
+                cap_mb: None,
+                bitrate_kbps: 3500,
+                destination: Some(destination.to_string_lossy().into_owned()),
+            };
+            let mut log = Vec::new();
+            let result = run_evidence_render(&root, &outputs, &name, &req, &mut log).await;
+            let graph = std::fs::read_to_string(outputs.join(format!("{name}.filter.txt"))).unwrap();
+            assert!(graph.contains("format=gbrap[canvas0]"), "missing GBRAP canvas: {graph}");
+            assert!(graph.contains("overlay=format=gbrp:"), "missing planar RGB overlay: {graph}");
+            assert!(
+                graph.contains(&format!(
+                    "c0_mode={mode}:c1_mode={mode}:c2_mode={mode}:c3_mode=lighten"
+                )),
+                "missing {mode} RGB blend: {graph}"
+            );
+            let rgb = rgb_at_from_mp4(&destination, "0.5", 320, 180);
+            let css_rgb = match mode {
+                "multiply" => [42, 51, 29],
+                "overlay" => [83, 102, 89],
+                _ => unreachable!(),
+            };
+            let max_delta = rgb
+                .iter()
+                .zip(css_rgb)
+                .map(|(actual, expected)| (*actual as i32 - expected as i32).abs())
+                .max()
+                .unwrap();
+            assert!(
+                max_delta <= 5,
+                "{mode} final RGB {rgb:?} drifted from CSS {css_rgb:?} (max delta {max_delta})"
+            );
+            let outside = rgb_at_from_mp4(&destination, "0.5", 10, 10);
+            let base_rgb = [51, 102, 153];
+            let outside_delta = outside
+                .iter()
+                .zip(base_rgb)
+                .map(|(actual, expected)| (*actual as i32 - expected as i32).abs())
+                .max()
+                .unwrap();
+            assert!(
+                outside_delta <= 5,
+                "{mode} blended outside the layer alpha mask: {outside:?} vs base {base_rgb:?} (max delta {outside_delta})"
+            );
+            cases.push(serde_json::json!({
+                "mode": mode,
+                "centerRgb": rgb,
+                "cssRgb": css_rgb,
+                "maxDelta": max_delta,
+                "outsideRgb": outside,
+                "baseRgb": base_rgb,
+                "outsideMaxDelta": outside_delta,
+                "sizeBytes": result.size_bytes,
+                "filterGraphPath": result.filter_graph_path,
+            }));
+            let _ = std::fs::remove_dir_all(&root);
+        }
+        std::fs::write(
+            outputs.join("blend-rgb-summary.json"),
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "baseHex": "#336699",
+                "topHex": "#D08030",
+                "topAlphaBox": [160, 90, 320, 180],
+                "cases": cases,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn white_bbox_from_mp4(
+        path: &Path,
+        at: &str,
+        width: u32,
+        height: u32,
+    ) -> (usize, Option<[u32; 4]>, Vec<(u32, u32)>) {
+        let output = std::process::Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-ss", at, "-i"])
+            .arg(path)
+            .args(["-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
+            .output()
+            .expect("ffmpeg caption frame sample failed to start");
+        assert!(output.status.success(), "ffmpeg caption frame sample failed");
+        let data = output.stdout;
+        let w = width as usize;
+        let h = height as usize;
+        assert_eq!(data.len(), w * h * 3, "unexpected decoded frame size");
+        let mut rows = vec![false; h];
+        let mut white = 0usize;
+        let mut min_x = w;
+        let mut min_y = h;
+        let mut max_x = 0usize;
+        let mut max_y = 0usize;
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y * w + x) * 3;
+                if data[i] >= 100 && data[i + 1] >= 100 && data[i + 2] >= 100 {
+                    white += 1;
+                    rows[y] = true;
+                    min_x = min_x.min(x);
+                    min_y = min_y.min(y);
+                    max_x = max_x.max(x);
+                    max_y = max_y.max(y);
+                }
+            }
+        }
+        let mut bands = Vec::new();
+        let mut start: Option<u32> = None;
+        for (y, hit) in rows.into_iter().enumerate() {
+            if hit {
+                if start.is_none() {
+                    start = Some(y as u32);
+                }
+            } else if let Some(first) = start.take() {
+                bands.push((first, y as u32 - 1));
+            }
+        }
+        if let Some(first) = start {
+            bands.push((first, height - 1));
+        }
+        let bbox = (white > 0).then(|| [min_x as u32, min_y as u32, max_x as u32, max_y as u32]);
+        (white, bbox, bands)
+    }
+
+    #[tokio::test]
+    #[ignore = "runs a real FFmpeg caption render and writes evidence"]
+    async fn caption_wrap_render_evidence() {
+        let evidence = evidence_dir();
+        let outputs = evidence.join("outputs");
+        std::fs::create_dir_all(&outputs).unwrap();
+        let root = evidence.join("caption-wrap-root");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let input = "Fullmoon Clip Studio 긴 한글 자막 자동 줄바꿈과 overlay multiply 블렌드 정합";
+        let expected = wrap_caption_text(input, 48.0);
+        assert_eq!(expected.lines().count(), 2);
+        let mut caption = text_clip("caption", 0.0, 2.0);
+        caption.pos_y = 0.74;
+        caption.text.as_mut().unwrap().content = input.into();
+        let mut project = base_project("caption-wrap-parity", 640, 360, 30);
+        project.tracks = vec![StudioTrack {
+            id: "t-text".into(),
+            kind: StudioTrackKind::Text,
+            name: "Captions".into(),
+            clips: vec![caption],
+            ..StudioTrack::default()
+        }];
+        normalize_project(&mut project);
+
+        let destination = outputs.join("caption-wrap-parity.mp4");
+        let _ = std::fs::remove_file(&destination);
+        let req = StudioRenderRequest {
+            project,
+            preset: "local".into(),
+            codec: StudioCodec::H264,
+            width: 640,
+            height: 360,
+            fps: 30,
+            cap_mb: None,
+            bitrate_kbps: 3500,
+            destination: Some(destination.to_string_lossy().into_owned()),
+        };
+        let mut log = Vec::new();
+        let result = run_evidence_render(&root, &outputs, "caption-wrap-parity", &req, &mut log).await;
+
+        let graph = std::fs::read_to_string(outputs.join("caption-wrap-parity.filter.txt")).unwrap();
+        assert!(graph.contains("line_spacing="));
+        assert!(graph.contains("y_align=font"));
+        // The actual render job must contain the exact pre-wrapped caption.
+        let mut text_job = None;
+        for job in std::fs::read_dir(renders_dir(&root)).unwrap().flatten() {
+            for file in std::fs::read_dir(job.path()).unwrap().flatten() {
+                if file.file_name().to_string_lossy().starts_with("text")
+                    && file.file_name().to_string_lossy().ends_with(".txt")
+                {
+                    text_job = Some((file.path(), std::fs::read_to_string(file.path()).unwrap()));
+                }
+            }
+        }
+        let (text_path, textfile) = text_job.expect("real caption job did not write a textfile");
+        assert_eq!(textfile, expected, "render textfile must match shared wrapping");
+        let (white, bbox, bands) = white_bbox_from_mp4(&destination, "0.5", 640, 360);
+        assert!(white > 100, "caption pixels missing from real render: {white}");
+        let bbox = bbox.expect("caption bbox missing");
+        assert_eq!(bands.len(), 2, "real render did not preserve two caption lines: {bands:?}");
+        assert!(bbox[0] > 0 && bbox[1] > 0 && bbox[2] < 639 && bbox[3] < 359, "caption clipped: {bbox:?}");
+        let normalized = serde_json::json!({
+            "left": bbox[0] as f64 / 640.0,
+            "right": (bbox[2] + 1) as f64 / 640.0,
+            "top": bbox[1] as f64 / 360.0,
+            "bottom": (bbox[3] + 1) as f64 / 360.0,
+            "centerX": (bbox[0] + bbox[2] + 1) as f64 / 2.0 / 640.0,
+            "centerY": (bbox[1] + bbox[3] + 1) as f64 / 2.0 / 360.0,
+        });
+        std::fs::write(
+            outputs.join("caption-wrap-summary.json"),
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "input": input,
+                "expected": expected,
+                "expectedLines": expected.lines().count(),
+                "textfilePath": text_path,
+                "textfileMatches": true,
+                "width": 640,
+                "height": 360,
+                "whitePixels": white,
+                "bbox": bbox,
+                "normalizedBBox": normalized,
+                "lineBands": bands,
+                "sizeBytes": result.size_bytes,
+                "filterGraphPath": result.filter_graph_path,
             }))
             .unwrap(),
         )

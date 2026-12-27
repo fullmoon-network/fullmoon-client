@@ -204,6 +204,135 @@ export function blankClip(patch: Partial<StudioClip> = {}): StudioClip {
   };
 }
 
+/* Captions are pre-wrapped with the same deterministic widths in the preview
+ * and the Rust/FFmpeg text file. Counting em-widths in thousandths keeps the
+ * line breaks independent of whether the browser uses Pretendard or the
+ * exporter falls back to Noto Sans CJK, so the two renderers cannot disagree
+ * about where a long Korean or English caption wraps. */
+export const CAPTION_MAX_WIDTH_RATIO = 0.82;
+export const CAPTION_HORIZONTAL_PADDING_MILLI = 480;
+const CAPTION_LINE_BUDGET_MILLI = 1_574_400; // 0.82 * 1920 * 1000
+
+function isCjkOrEmoji(ch: string): boolean {
+  const cp = ch.codePointAt(0) ?? 0;
+  return (
+    (cp >= 0x1100 && cp <= 0x11ff) ||
+    (cp >= 0x2e80 && cp <= 0xa4cf) ||
+    (cp >= 0xac00 && cp <= 0xd7af) ||
+    (cp >= 0xf900 && cp <= 0xfaff) ||
+    (cp >= 0xfe30 && cp <= 0xfe4f) ||
+    (cp >= 0xff00 && cp <= 0xffef) ||
+    (cp >= 0x20000 && cp <= 0x3fffd) ||
+    (cp >= 0x2600 && cp <= 0x27bf) ||
+    (cp >= 0x1f000 && cp <= 0x1faff)
+  );
+}
+
+function captionCharWidthMilli(ch: string): number {
+  const cp = ch.codePointAt(0) ?? 0;
+  if (/\p{White_Space}/u.test(ch)) return 350;
+  if (isCjkOrEmoji(ch)) {
+    return cp >= 0x2600 && cp <= 0x27bf || cp >= 0x1f000 && cp <= 0x1faff ? 1200 : 1040;
+  }
+  if ("MWmw@#%&".includes(ch)) return 920;
+  if ("ilIJjtfr1|.,:;'!".includes(ch)) return 340;
+  if (ch >= "A" && ch <= "Z") return 720;
+  if (/[A-Za-z0-9]/.test(ch)) return 620;
+  if (cp < 128) return 480;
+  return 920;
+}
+
+function captionMaxLineMilli(fontSize: number): number {
+  const size = Number.isFinite(fontSize) ? Math.max(1, fontSize) : 42;
+  return Math.max(2000, Math.floor(CAPTION_LINE_BUDGET_MILLI / size) - CAPTION_HORIZONTAL_PADDING_MILLI);
+}
+
+export function wrapCaptionText(content: string, fontSize: number): string {
+  const maxWidth = captionMaxLineMilli(fontSize);
+  const paragraphs = content.replace(/\r\n?/g, "\n").split("\n");
+  const wrapped: string[] = [];
+
+  const appendLiteral = (atom: string, line: { text: string; width: number }) => {
+    for (const ch of Array.from(atom)) {
+      const width = captionCharWidthMilli(ch);
+      if (line.text.length > 0 && line.width + width > maxWidth) {
+        wrapped.push(line.text);
+        line.text = "";
+        line.width = 0;
+      }
+      line.text += ch;
+      line.width += width;
+    }
+  };
+
+  for (const paragraph of paragraphs) {
+    const chars = Array.from(paragraph);
+    const line = { text: "", width: 0 };
+    let pending = "";
+    let pendingWidth = 0;
+    let i = 0;
+    while (i < chars.length) {
+      const ch = chars[i];
+      if (/\p{White_Space}/u.test(ch)) {
+        pending += ch;
+        pendingWidth += captionCharWidthMilli(ch);
+        i++;
+        continue;
+      }
+      let atom = "";
+      if (isCjkOrEmoji(ch)) {
+        atom = ch;
+        i++;
+      } else {
+        while (i < chars.length && !/\p{White_Space}/u.test(chars[i]) && !isCjkOrEmoji(chars[i])) {
+          atom += chars[i++];
+        }
+      }
+      let atomWidth = 0;
+      for (const c of Array.from(atom)) atomWidth += captionCharWidthMilli(c);
+
+      if (line.text.length === 0) {
+        if (pendingWidth > 0) {
+          if (pendingWidth + atomWidth <= maxWidth) {
+            line.text += pending;
+            line.width = pendingWidth;
+          }
+          pending = "";
+          pendingWidth = 0;
+        }
+        if (line.width + atomWidth <= maxWidth) {
+          line.text += atom;
+          line.width += atomWidth;
+        } else {
+          appendLiteral(atom, line);
+        }
+      } else if (line.width + pendingWidth + atomWidth <= maxWidth) {
+        line.text += pending + atom;
+        line.width += pendingWidth + atomWidth;
+        pending = "";
+        pendingWidth = 0;
+      } else {
+        wrapped.push(line.text);
+        line.text = "";
+        line.width = 0;
+        pending = "";
+        pendingWidth = 0;
+        if (atomWidth <= maxWidth) {
+          line.text = atom;
+          line.width = atomWidth;
+        } else {
+          appendLiteral(atom, line);
+        }
+      }
+    }
+    if (pendingWidth > 0 && line.width + pendingWidth <= maxWidth) {
+      line.text += pending;
+    }
+    wrapped.push(line.text);
+  }
+  return wrapped.join("\n");
+}
+
 export function makeTrack(kind: StudioTrackKind, name?: string): StudioTrack {
   const defaults: Record<StudioTrackKind, string> = {
     video: "Video",

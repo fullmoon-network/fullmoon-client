@@ -867,7 +867,7 @@ test("E3: caption and sticker clips render their actual graphics in preview", ()
   assert.deepEqual(new Set(active.map((item) => item.clip.kind)), new Set(["text", "sticker"]));
   assert.ok(preview.includes('className="studio-graphic studio-caption"'));
   assert.ok(preview.includes('data-graphic="text"'));
-  assert.ok(preview.includes("{clip.text.content}"));
+  assert.ok(preview.includes("{captionText}"));
   assert.ok(preview.includes('"--graphic-scale": `${clip.text.fontSize / 1920}`'));
   assert.ok(preview.includes("color: clip.text.color"));
   assert.ok(preview.includes("background: clip.text.background"));
@@ -882,7 +882,7 @@ test("E3: caption and sticker clips render their actual graphics in preview", ()
   assert.ok(studioCss.includes("container-type: inline-size"));
   assert.ok(studioCss.includes("--graphic-size: calc(100cqw * var(--graphic-scale))"));
   assert.ok(studioCss.includes("font-size: var(--graphic-size)"));
-  assert.ok(studioCss.includes("white-space: pre-wrap"));
+  assert.ok(studioCss.includes("white-space: pre;"));
   assert.ok(studioCss.includes(".studio-caption {"));
   assert.ok(studioCss.includes(".studio-sticker {"));
 });
@@ -910,6 +910,58 @@ test("E3: caption and sticker color presets apply in preview and FFmpeg text lay
   for (const preset of ["Warm", "Cool", "Vivid", "Mono", "Cinematic"]) {
     assert.ok(studioRs.includes(`StudioColorPreset::${preset} =>`), `missing ${preset} grade mapping`);
   }
+});
+
+test("E3: long Korean and English captions wrap identically in preview and FFmpeg", () => {
+  const koreanExpected = ["가".repeat(35), "가".repeat(35), "가".repeat(10)].join("\n");
+  assert.equal(model.wrapCaptionText("가".repeat(80), 42), koreanExpected);
+  const mixedInput = "Fullmoon Clip Studio 긴 한글 자막 자동 줄바꿈과 overlay multiply 블렌드 정합";
+  assert.equal(
+    model.wrapCaptionText(mixedInput, 48),
+    "Fullmoon Clip Studio 긴 한글 자막 자동 줄바꿈과 overlay\nmultiply 블렌드 정합",
+  );
+  assert.equal(model.wrapCaptionText("A\r\nB", 42), "A\nB", "manual line breaks are preserved");
+  assert.equal(model.wrapCaptionText("", 42), "", "empty captions stay empty");
+
+  // The preview must render the shared pre-wrapped text, and its layer must
+  // constrain the inline graphic to the same 82% stage width as drawtext.
+  assert.ok(preview.includes("wrapCaptionText(clip.text.content, clip.text.fontSize)"));
+  assert.ok(studioCss.includes(".studio-preview-layer.is-graphic { width: 82%; max-width: 92%;"));
+  assert.ok(studioCss.includes("white-space: pre;"));
+  assert.ok(studioCss.includes("overflow-wrap: normal;"));
+  const textStart = studioRs.indexOf("fn build_text_layer(");
+  const textEnd = studioRs.indexOf("fn finalize(", textStart);
+  assert.ok(textStart >= 0 && textEnd > textStart);
+  const textLayer = studioRs.slice(textStart, textEnd);
+  assert.ok(studioRs.includes("fn wrap_caption_text(content: &str, font_size: f64) -> String"));
+  assert.ok(studioRs.includes("fn font_line_metrics(path: &Path) -> Option<f64>"));
+  assert.ok(studioRs.includes("const PREVIEW_LINE_HEIGHT: f64 = 1.16"));
+  assert.ok(textLayer.includes("wrap_caption_text(&content, font_size)"));
+  assert.ok(textLayer.includes("display_text.as_bytes()"));
+  assert.ok(textLayer.includes("line_spacing={line_spacing}"));
+  assert.ok(textLayer.includes("y_align=font"));
+});
+
+test("E3: overlay and multiply blends keep RGB operands aligned with CSS", () => {
+  assert.ok(preview.includes('multiply: "multiply"'));
+  assert.ok(preview.includes('overlay: "overlay"'));
+  assert.ok(preview.includes("mixBlendMode: BLEND[clip.blend]"));
+
+  const blendStart = studioRs.indexOf("fn overlay_layer(");
+  const blendEnd = studioRs.indexOf("fn opacity_chain(", blendStart);
+  assert.ok(blendStart >= 0 && blendEnd > blendStart);
+  const blendLayer = studioRs.slice(blendStart, blendEnd);
+  // FFmpeg blend's #0 is A/top and #1 is B/bottom; CSS overlay tests the
+  // backdrop, so the canvas must remain the first operand and both inputs
+  // must stay full-resolution planar RGB instead of the default yuv420 path.
+  assert.ok(studioRs.includes("format=gbrap[canvas0]"));
+  assert.ok(blendLayer.includes("overlay=format=gbrp:"));
+  assert.ok(blendLayer.includes("format=gbrap"));
+  assert.ok(blendLayer.includes("split=2[{full}][{full_mask}]"));
+  assert.ok(blendLayer.includes("alphaextract,format=gray,format=gbrap"));
+  assert.ok(blendLayer.includes("[{base}][{full}]blend="));
+  assert.ok(blendLayer.includes("c0_mode={mode}:c1_mode={mode}:c2_mode={mode}:c3_mode=lighten"));
+  assert.ok(blendLayer.includes("maskedmerge=planes=15"));
 });
 
 /* ───────────────────────── E2: low-spec primitives ───────────────────────── */
@@ -1161,7 +1213,7 @@ test("Rust render: every universal effect has a real FFmpeg filter path", () => 
     "colorbalance=",
     "boxblur=24:2",
     "maskedmerge=planes=15",
-    "alphaextract,format=gray,format=rgba",
+    "alphaextract,format=gray,format=gbrap",
     "c3_mode=lighten",
     "drawtext=",
     "sidechaincompress=",

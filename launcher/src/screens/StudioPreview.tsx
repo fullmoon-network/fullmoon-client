@@ -12,6 +12,7 @@ import {
   transitionAlpha,
   visiblePreviewClipsAt,
   visualClipsAt,
+  wrapCaptionText,
 } from "../studio/model.ts";
 import type { StudioAsset, StudioClip, StudioProject } from "../studio/types.ts";
 
@@ -216,6 +217,10 @@ const PreviewMedia = memo(function PreviewMedia({
     objectFit: clip.fit,
     filter: chromaFilter ? `url(#${chromaFilter})` : undefined,
   };
+  const captionText = useMemo(
+    () => (clip.kind === "text" && clip.text ? wrapCaptionText(clip.text.content, clip.text.fontSize) : ""),
+    [clip.kind, clip.text?.content, clip.text?.fontSize],
+  );
 
   let content: ReactNode;
   if (clip.kind === "text" && clip.text) {
@@ -231,7 +236,7 @@ const PreviewMedia = memo(function PreviewMedia({
           textAlign: clip.text.align,
         } as CSSProperties}
       >
-        {clip.text.content}
+        {captionText}
       </div>
     );
   } else if (clip.kind === "sticker" && clip.sticker) {

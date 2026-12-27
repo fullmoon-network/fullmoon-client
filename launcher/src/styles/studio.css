@@ -507,7 +507,7 @@
 }
 .studio-preview-layer.is-media { width: 100%; height: 100%; max-width: none; max-height: none; display: block; }
 .studio-preview-layer.is-media .studio-layer-media { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; display: block; }
-.studio-preview-layer.is-graphic { width: auto; height: auto; text-align: center; }
+.studio-preview-layer.is-graphic { width: 82%; max-width: 92%; height: auto; text-align: center; }
 .studio-preview-layer.has-key { isolation: isolate; }
 .studio-graphic {
   --graphic-size: calc(100cqw * var(--graphic-scale));
@@ -517,8 +517,10 @@
   font-family: var(--font-sans);
   font-size: var(--graphic-size);
   line-height: 1.16;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
+  /* Captions arrive pre-wrapped from wrapCaptionText(), matching the
+   * drawtext textfile line-for-line; avoid a second CSS wrap pass. */
+  white-space: pre;
+  overflow-wrap: normal;
 }
 .studio-caption {
   padding: calc(var(--graphic-size) * 0.24);
