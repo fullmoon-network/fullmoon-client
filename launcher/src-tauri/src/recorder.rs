@@ -265,8 +265,8 @@ pub fn xreplay_window(pid: u32, kind: GameKind) -> Option<u32> {
 }
 
 #[cfg(target_os = "linux")]
-pub fn xreplay_window_size(window: u32) -> Option<(u16, u16)> {
-    xreplay::window_size(window)
+pub fn xreplay_window_state(window: u32) -> Option<(u16, u16, bool)> {
+    xreplay::window_state(window).map(|state| (state.size.0, state.size.1, state.viewable))
 }
 
 #[cfg(target_os = "linux")]

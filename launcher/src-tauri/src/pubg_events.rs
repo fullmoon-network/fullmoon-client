@@ -930,21 +930,35 @@ fn x11_window_id(_target: &CaptureTarget) -> Option<u32> {
 }
 
 #[cfg(target_os = "linux")]
-async fn x11_window_size(window: u32) -> Option<(u16, u16)> {
-    tokio::task::spawn_blocking(move || crate::recorder::xreplay_window_size(window))
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct X11WindowState {
+    size: (u16, u16),
+    viewable: bool,
+}
+
+#[cfg(target_os = "linux")]
+async fn x11_window_state(window: u32) -> Option<X11WindowState> {
+    tokio::task::spawn_blocking(move || crate::recorder::xreplay_window_state(window))
         .await
         .ok()
         .flatten()
+        .map(|(width, height, viewable)| X11WindowState {
+            size: (width, height),
+            viewable,
+        })
 }
 
-/// ffmpeg's x11grab window capture keeps the geometry from startup; reopen
-/// the frame reader when the X11 window is resized mid-session.
+/// ffmpeg's x11grab window capture keeps the geometry and XGetImage connection
+/// from startup. Reopen the frame reader when the window is resized, unmapped
+/// (minimised/hidden) or remapped so event detection continues without
+/// burning the failure budget.
 #[cfg(target_os = "linux")]
-async fn wait_x11_size_change(window: u32, initial: Option<(u16, u16)>) {
+async fn wait_x11_window_change(window: u32, initial: X11WindowState) -> Option<X11WindowState> {
     loop {
         tokio::time::sleep(Duration::from_millis(250)).await;
-        if x11_window_size(window).await != initial {
-            return;
+        let current = x11_window_state(window).await;
+        if current != Some(initial) {
+            return current;
         }
     }
 }
@@ -966,10 +980,26 @@ async fn run_screen_target(exe: &Path, target: &CaptureTarget) -> Result<()> {
         }
         let spawned_at = Instant::now();
         #[cfg(target_os = "linux")]
-        let initial = match window {
-            Some(window) => x11_window_size(window).await,
+        let mut initial = match window {
+            Some(window) => x11_window_state(window).await,
             None => None,
         };
+        #[cfg(target_os = "linux")]
+        if let Some(window) = window {
+            while initial.is_some_and(|state| !state.viewable) {
+                eprintln!("[clips] X11 window is not viewable; waiting for event detector");
+                wait_x11_window_change(window, initial.expect("unviewable state")).await;
+                if !crate::recorder::playing()
+                    || crate::recorder::game_kind() != Some(GameKind::Pubg)
+                {
+                    return Ok(());
+                }
+                initial = x11_window_state(window).await;
+            }
+            if initial.is_none() {
+                return Err(Error::Invalid("screen event target disappeared".into()));
+            }
+        }
         #[cfg(not(target_os = "linux"))]
         let initial: Option<(u16, u16)> = None;
         let mut command = performance::background(exe);
@@ -985,10 +1015,10 @@ async fn run_screen_target(exe: &Path, target: &CaptureTarget) -> Result<()> {
             .take()
             .ok_or_else(|| Error::Invalid("capture pipe".into()))?;
         #[cfg(target_os = "linux")]
-        let resized = match (window, initial) {
-            (Some(window), Some(_)) => tokio::select! {
+        let changed = match (window, initial) {
+            (Some(window), Some(state)) => tokio::select! {
                 _ = analyse_stream(&mut stdout) => false,
-                _ = wait_x11_size_change(window, initial) => true,
+                _ = wait_x11_window_change(window, state) => true,
             },
             _ => {
                 analyse_stream(&mut stdout).await;
@@ -996,7 +1026,7 @@ async fn run_screen_target(exe: &Path, target: &CaptureTarget) -> Result<()> {
             }
         };
         #[cfg(not(target_os = "linux"))]
-        let resized = {
+        let changed = {
             let _ = initial;
             analyse_stream(&mut stdout).await;
             false
@@ -1010,9 +1040,27 @@ async fn run_screen_target(exe: &Path, target: &CaptureTarget) -> Result<()> {
         if crate::recorder::state() != 2 {
             continue;
         }
-        if resized {
+        #[cfg(target_os = "linux")]
+        let after = match window {
+            Some(window) => x11_window_state(window).await,
+            None => None,
+        };
+        #[cfg(target_os = "linux")]
+        let window_changed = changed
+            || match (window, initial) {
+                (Some(_), Some(before)) => after != Some(before),
+                _ => false,
+            };
+        #[cfg(not(target_os = "linux"))]
+        let window_changed = changed;
+        if window_changed {
             #[cfg(test)]
             X11_READER_RESTARTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            #[cfg(target_os = "linux")]
+            if after.is_some_and(|state| !state.viewable) {
+                eprintln!("[clips] X11 window is not viewable; waiting for detector to resume");
+                continue;
+            }
             eprintln!("[clips] X11 window changed size; reopening the detector");
             tokio::time::sleep(Duration::from_millis(200)).await;
             continue;
@@ -1922,6 +1970,116 @@ mod tests {
         println!(
             "x11_resize_event restarts={} alive_grow={alive_grow} alive_shrink={alive_shrink} window={window_id:#x}",
             restarts - before
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs an XWayland session whose X11 window can be unmapped at runtime"]
+    async fn real_x11_window_unmap_keeps_event_detection() {
+        assert!(std::env::var_os("DISPLAY").is_some());
+        assert!(std::env::var_os("WAYLAND_DISPLAY").is_some());
+        let ffmpeg = clips::tool_for(&clips::load_settings().await, "ffmpeg");
+        let mut client = tokio::process::Command::new("xmessage")
+            .args([
+                "-name",
+                "fullmoon-unmap",
+                "-title",
+                "PUBG Unmap",
+                "-geometry",
+                "400x200+40+40",
+                "hello",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("xmessage");
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        let pid = client.id().unwrap_or(0);
+        crate::recorder::set_test_session(true, Some(GameKind::Pubg), 2);
+        let (target, _) = select_linux_target(pid, GameKind::Pubg)
+            .await
+            .expect("X11 event target");
+        let CaptureTarget::X11 { window_id, .. } = target else {
+            panic!("expected X11 event target, got {}", target.label());
+        };
+        let initial = x11_window_state(window_id)
+            .await
+            .expect("X11 event window state");
+        assert!(initial.viewable, "X11 event window was not viewable");
+        let before = X11_READER_RESTARTS.load(std::sync::atomic::Ordering::Relaxed);
+        let task = tokio::spawn(async move { run_screen_target(&ffmpeg, &target).await });
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        assert!(!task.is_finished(), "event detection stopped before the unmap");
+        let window_arg = format!("{window_id:#x}");
+        let status = tokio::process::Command::new("xdotool")
+            .args(["windowunmap", &window_arg])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await
+            .expect("xdotool windowunmap");
+        assert!(status.success(), "xdotool windowunmap failed");
+        let mut unmapped = false;
+        for _ in 0..40 {
+            if x11_window_state(window_id)
+                .await
+                .is_some_and(|state| !state.viewable)
+            {
+                unmapped = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(unmapped, "X11 event window did not become unviewable");
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        let alive_unmapped = !task.is_finished();
+        let status = tokio::process::Command::new("xdotool")
+            .args(["windowmap", &window_arg])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await
+            .expect("xdotool windowmap");
+        assert!(status.success(), "xdotool windowmap failed");
+        let mut remapped = false;
+        for _ in 0..40 {
+            if x11_window_state(window_id)
+                .await
+                .is_some_and(|state| state.viewable)
+            {
+                remapped = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(remapped, "X11 event window did not become viewable again");
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let alive_remapped = !task.is_finished();
+        let restarts = X11_READER_RESTARTS.load(std::sync::atomic::Ordering::Relaxed);
+        crate::recorder::set_test_session(false, None, 0);
+        let stopped = tokio::time::timeout(Duration::from_secs(5), task).await;
+        let _ = client.kill().await;
+        let _ = client.wait().await;
+        assert!(alive_unmapped, "event detection stopped while window was unmapped");
+        assert!(alive_remapped, "event detection did not resume after remap");
+        assert!(
+            restarts > before,
+            "event detection did not reopen the window reader after unmap/remap"
+        );
+        match stopped {
+            Ok(Ok(Ok(()))) => {}
+            Ok(Ok(Err(e))) => panic!("event detection failed after unmap/remap: {e}"),
+            other => panic!("event detection did not stop cleanly: {other:?}"),
+        }
+        println!(
+            "x11_unmap_event alive_unmapped={alive_unmapped} alive_remapped={alive_remapped} restarts={} viewable_before={} viewable_unmapped={unmapped} viewable_remapped={remapped} window={window_id:#x}",
+            restarts - before,
+            initial.viewable
         );
     }
 }
