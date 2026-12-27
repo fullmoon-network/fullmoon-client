@@ -675,6 +675,7 @@ const ko = {
     backgroundBlur: "쇼츠 배경 블러",
     shortsPreset: "9:16 쇼츠 프리셋",
     volume: "볼륨",
+    fade: "페이드",
     fadeIn: "페이드 인",
     fadeOut: "페이드 아웃",
     normalize: "오디오 노멀라이즈",

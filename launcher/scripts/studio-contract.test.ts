@@ -433,6 +433,36 @@ test("E3: shorts background blur mirrors media transport and clip fades", () => 
   assert.ok(!preview.includes("muted loop playsInline"));
 });
 
+test("E3: fade controls are available for every visual clip kind", () => {
+  const visualClips = [
+    model.blankClip({ id: "image-fade", kind: "image", duration: 5, fadeIn: 0.8, fadeOut: 0.8 }),
+    { ...model.makeTextClip(0, "Caption fade"), fadeIn: 0.8, fadeOut: 0.8 },
+    { ...model.makeStickerClip(0, "♥"), fadeIn: 0.8, fadeOut: 0.8 },
+  ];
+  for (const clip of visualClips) {
+    const siblings = [clip];
+    assert.equal(model.transformAt(clip, 0, siblings).opacity, 0);
+    assert.ok(Math.abs(model.transformAt(clip, 0.4, siblings).opacity - 0.5) < 1e-6);
+    assert.equal(model.transformAt(clip, 1, siblings).opacity, 1);
+    assert.ok(Math.abs(model.transformAt(clip, clip.duration - 0.4, siblings).opacity - 0.5) < 1e-6);
+    assert.equal(model.transformAt(clip, clip.duration, siblings).opacity, 0);
+  }
+
+  // Fade is one shared clip property: expose a single section in Effects for
+  // media, image, text, sticker and audio instead of hiding it behind Audio.
+  const effectsStart = inspector.indexOf('{tab === "effects"');
+  const audioStart = inspector.indexOf('{tab === "audio"');
+  const graphicStart = inspector.indexOf('{tab === "graphic"');
+  assert.ok(effectsStart >= 0 && audioStart > effectsStart && graphicStart > audioStart);
+  const effectsTab = inspector.slice(effectsStart, audioStart);
+  const audioTab = inspector.slice(audioStart, graphicStart);
+  assert.ok(effectsTab.includes('title={t("studio.fade")}'));
+  assert.equal((effectsTab.match(/label=\{t\("studio\.fadeIn"\)\}/g) || []).length, 1);
+  assert.equal((effectsTab.match(/label=\{t\("studio\.fadeOut"\)\}/g) || []).length, 1);
+  assert.ok(!audioTab.includes("studio.fadeIn"));
+  assert.ok(!audioTab.includes("studio.fadeOut"));
+});
+
 /* ───────────────────────── E3: universal effects ───────────────────────── */
 
 test("E3: keyframes ease linearly vs ease-in-out and hold endpoints", () => {
@@ -885,6 +915,7 @@ test("i18n: every Studio key exists in both Korean and English with identical sh
     "studio.trackSticker",
     "studio.trackAudio",
     "studio.lowSpec",
+    "studio.fade",
     "studio.previewScale",
     "studio.split",
     "studio.snap",

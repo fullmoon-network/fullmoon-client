@@ -398,6 +398,11 @@ export function StudioInspector(props: StudioInspectorProps) {
               </div>
             </Section>
 
+            <Section title={t("studio.fade")} icon={<Icon name="clock" size={14} />}>
+              <RangeRow label={t("studio.fadeIn")} value={clip.fadeIn} min={0} max={5} step={0.05} format={(v) => `${v.toFixed(2)}s`} onChange={(v) => update({ fadeIn: v })} />
+              <RangeRow label={t("studio.fadeOut")} value={clip.fadeOut} min={0} max={5} step={0.05} format={(v) => `${v.toFixed(2)}s`} onChange={(v) => update({ fadeOut: v })} />
+            </Section>
+
             <Section title={t("studio.colorGrade")} icon={<Icon name="palette" size={14} />}>
               <div className="studio-color-grid">
                 {COLOR_PRESETS.map((preset) => (
@@ -440,8 +445,6 @@ export function StudioInspector(props: StudioInspectorProps) {
           <>
             <Section title={t("studio.audioTab")} icon={<Icon name="volume" size={14} />}>
               <RangeRow label={t("studio.volume")} value={clip.volume} min={0} max={2} format={(v) => `${Math.round(v * 100)}%`} onChange={(v) => update({ volume: v })} />
-              <RangeRow label={t("studio.fadeIn")} value={clip.fadeIn} min={0} max={5} step={0.05} format={(v) => `${v.toFixed(2)}s`} onChange={(v) => update({ fadeIn: v })} />
-              <RangeRow label={t("studio.fadeOut")} value={clip.fadeOut} min={0} max={5} step={0.05} format={(v) => `${v.toFixed(2)}s`} onChange={(v) => update({ fadeOut: v })} />
             </Section>
             <Section title={t("studio.normalize")} icon={<Icon name="signal" size={14} />}>
               <ToggleRow label={t("studio.normalize")} hint={t("studio.normalizeHint")} checked={clip.normalize} onChange={(enabled) => onEffect(clip.id, { type: "normalize", enabled })} />

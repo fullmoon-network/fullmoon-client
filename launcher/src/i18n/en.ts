@@ -677,6 +677,7 @@ const en: Dict = {
     backgroundBlur: "Shorts background blur",
     shortsPreset: "9:16 Shorts preset",
     volume: "Volume",
+    fade: "Fade",
     fadeIn: "Fade in",
     fadeOut: "Fade out",
     normalize: "Audio normalize",
