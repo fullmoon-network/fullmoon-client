@@ -7,6 +7,7 @@ import {
   type PreviewTargetSample,
 } from "../studio/previewSync.ts";
 import { CHROMA_SQUARE_TABLE, chromaKeyMatrix, chromaKeyRamp, type ChromaKeyRamp } from "../studio/chroma.ts";
+import { webAudioRouteKeepsMediaClock } from "../studio/mediaProbe.ts";
 import { Icon } from "../components/Icon";
 import { useT } from "../i18n";
 import {
@@ -465,6 +466,10 @@ function PreviewAudio({
   useEffect(() => {
     const el = audio.current;
     if (!el) return;
+    /* WebKitGTK freezes HTMLMediaElement.currentTime once the element is
+     * routed through MediaElementAudioSourceNode, so preview audio there has
+     * to stay on the native element volume path and keep a live media clock. */
+    if (!webAudioRouteKeepsMediaClock()) return;
     const ctx = previewAudioContext();
     if (!ctx) return;
     try {

@@ -27,3 +27,18 @@ export function mediaElementHasAudio(el: HTMLMediaElement): boolean {
   }
   return true;
 }
+
+/** WebKitGTK (the Tauri Linux webview) reports a bogus HTMLMediaElement
+ * currentTime — it jumps about 1.3 s ahead and then stalls — as soon as the
+ * element is attached to a MediaElementAudioSourceNode, which collapses the
+ * paired-audio preview clock. Keep those builds on the native element volume
+ * path (gain clamped to 1) and only take the WebAudio gain graph where the
+ * media clock stays intact. */
+export function webAudioRouteKeepsMediaClock(userAgent?: string): boolean {
+  const ua = userAgent ?? (typeof navigator !== "undefined" ? navigator.userAgent : "");
+  if (!ua) return true;
+  const appleWebKit = /AppleWebKit\//.test(ua);
+  const chromium = /Chrome\/|Chromium\/|HeadlessChrome\//.test(ua);
+  const linux = /Linux/.test(ua);
+  return !(appleWebKit && linux && !chromium);
+}

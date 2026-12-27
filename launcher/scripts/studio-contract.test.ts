@@ -16,7 +16,7 @@ import test from "node:test";
 import en from "../src/i18n/en.ts";
 import ko from "../src/i18n/ko.ts";
 import * as model from "../src/studio/model.ts";
-import { mediaElementHasAudio } from "../src/studio/mediaProbe.ts";
+import { mediaElementHasAudio, webAudioRouteKeepsMediaClock } from "../src/studio/mediaProbe.ts";
 import type { StudioAsset } from "../src/studio/types.ts";
 import * as chroma from "../src/studio/chroma.ts";
 import * as cache from "../src/studio/cache.ts";
@@ -1585,4 +1585,31 @@ test("theme: studio.css carries explicit dark and light token sets", () => {
   assert.match(timeline, /const ROW_H = 40/);
   assert.match(timeline, /index \* ROW_H/);
   assert.match(studioCss, /\.studio-lane/);
+});
+
+test("E3: WebKitGTK preview audio stays on the native element clock", () => {
+  // WebKitGTK 2.54.3 (Tauri Linux webview) jumps currentTime ~1.3 s ahead and
+  // then stalls at 2.042 s once the element is routed through
+  // MediaElementAudioSourceNode, which collapses preview A/V sync.
+  assert.equal(
+    webAudioRouteKeepsMediaClock(
+      "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/60.5 Safari/605.1.15",
+    ),
+    false,
+  );
+  // Chromium and macOS Safari keep the WebAudio gain graph (gain > 1).
+  assert.equal(
+    webAudioRouteKeepsMediaClock(
+      "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/159.0.0.0 Safari/537.36",
+    ),
+    true,
+  );
+  assert.equal(
+    webAudioRouteKeepsMediaClock(
+      "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15",
+    ),
+    true,
+  );
+  assert.equal(webAudioRouteKeepsMediaClock(""), true);
+  assert.ok(preview.includes("if (!webAudioRouteKeepsMediaClock()) return;"));
 });
