@@ -458,6 +458,10 @@ test("E3: shorts background blur mirrors media transport and clip fades", () => 
   assert.ok(preview.includes("const bgOpacity = 0.82 * transitionAlpha(clip, siblings, localTime);"));
   assert.ok(preview.includes("style={{ opacity: bgOpacity }}"));
   assert.doesNotMatch(studioCss, /\.studio-layer-bg \{[^}]*opacity:/);
+  // Preview CSS grade and Rust background-blur filter must use the same numbers.
+  assert.match(studioCss, /\.studio-layer-bg \{[^}]*filter: blur\(24px\) saturate\(1\.15\);/);
+  assert.ok(studioRs.includes("boxblur=24:2,eq=saturation=1.15,format=rgba,colorchannelmixer=aa=0.8200"));
+  assert.ok(!studioRs.includes("eq=brightness=-0.10:saturation=1.06"));
 
   // The background <video> mounts later on 9:16, so the effect must retrigger
   // and seek/rate-sync it alongside the foreground media element.

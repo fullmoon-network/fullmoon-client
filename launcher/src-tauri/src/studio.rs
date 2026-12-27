@@ -2217,7 +2217,7 @@ impl<'a> RenderGraph<'a> {
             self.parts
                 .push(format!("[{base_label}]split=2[{bg_raw}][{fg_raw}]"));
             let bg_chain = format!(
-                "[{bg_raw}]scale={}:{}:force_original_aspect_ratio=increase,crop={}:{},boxblur=24:2,eq=brightness=-0.10:saturation=1.06,format=rgba,colorchannelmixer=aa=0.8200,setpts=PTS+{:.4}/TB{}",
+                "[{bg_raw}]scale={}:{}:force_original_aspect_ratio=increase,crop={}:{},boxblur=24:2,eq=saturation=1.15,format=rgba,colorchannelmixer=aa=0.8200,setpts=PTS+{:.4}/TB{}",
                 self.width,
                 self.height,
                 self.width,
@@ -4301,6 +4301,7 @@ mod tests {
             "alphaextract,format=gray,format=rgba",
             "maskedmerge=planes=15",
             "boxblur=24:2",
+            "eq=saturation=1.15",
             "drawtext=",
             "expansion=none",
             "asplit=2[voicesc",
