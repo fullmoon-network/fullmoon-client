@@ -689,12 +689,96 @@ pub fn capture_args(target: &CaptureTarget) -> Vec<String> {
     args
 }
 
+#[cfg(target_os = "linux")]
+async fn select_linux_target(
+    pid: u32,
+    kind: GameKind,
+) -> Result<(
+    CaptureTarget,
+    Option<(
+        crate::wayland_capture::WaylandCapture,
+        crate::wayland_capture::OwnedFrame,
+    )>,
+)> {
+    let display = std::env::var("DISPLAY").ok();
+    let wayland_env = std::env::var_os("WAYLAND_DISPLAY").is_some();
+    if display.is_none() && !wayland_env {
+        return Err(Error::Invalid(
+            "no supported Linux screen capture backend".into(),
+        ));
+    }
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let mut next_wayland_probe = Instant::now();
+    loop {
+        if let Some(display) = &display {
+            if let Some(window_id) = crate::recorder::xreplay_window(pid, kind) {
+                return Ok((
+                    CaptureTarget::X11 {
+                        display: display.clone(),
+                        window_id,
+                    },
+                    None,
+                ));
+            }
+        }
+        if wayland_env && Instant::now() >= next_wayland_probe {
+            let view =
+                tokio::task::spawn_blocking(move || crate::wayland_capture::sway_view_for_pid(pid))
+                    .await
+                    .unwrap_or(crate::wayland_capture::SwayView::Unavailable);
+            if view.capture_ready(display.is_some())
+                && crate::wayland_capture::WaylandCapture::available()
+            {
+                if let Ok(mut capture) =
+                    crate::wayland_capture::WaylandCapture::connect_for_pid(pid)
+                {
+                    if let Ok(first) = capture.capture_owned() {
+                        let info = first.info;
+                        return Ok((
+                            CaptureTarget::Wayland {
+                                width: info.width,
+                                height: info.height,
+                                format: info.format,
+                            },
+                            Some((capture, first)),
+                        ));
+                    }
+                }
+            }
+            next_wayland_probe = Instant::now() + Duration::from_millis(500);
+        }
+        if Instant::now() >= deadline {
+            if wayland_env {
+                if let Ok(mut capture) =
+                    crate::wayland_capture::WaylandCapture::connect_for_pid(pid)
+                {
+                    if let Ok(first) = capture.capture_owned() {
+                        let info = first.info;
+                        return Ok((
+                            CaptureTarget::Wayland {
+                                width: info.width,
+                                height: info.height,
+                                format: info.format,
+                            },
+                            Some((capture, first)),
+                        ));
+                    }
+                }
+            }
+            return Err(Error::Invalid(
+                "no supported Linux screen capture backend".into(),
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
 pub async fn run(pid: u32, kind: GameKind) -> Result<()> {
     if kind != GameKind::Pubg {
         return Ok(());
     }
     #[cfg(target_os = "linux")]
-    let mut initial_wayland = None;
+    let initial_wayland;
     let target = loop {
         if !crate::recorder::playing() || crate::recorder::game_kind() != Some(GameKind::Pubg) {
             return Ok(());
@@ -702,31 +786,9 @@ pub async fn run(pid: u32, kind: GameKind) -> Result<()> {
         if crate::recorder::state() == 2 {
             #[cfg(target_os = "linux")]
             {
-                if std::env::var_os("DISPLAY").is_some() {
-                    if let Some(window_id) = crate::recorder::xreplay_window(pid, kind) {
-                        if let Ok(display) = std::env::var("DISPLAY") {
-                            break CaptureTarget::X11 { display, window_id };
-                        }
-                    }
-                }
-                if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-                    if let Ok(mut capture) =
-                        crate::wayland_capture::WaylandCapture::connect_for_pid(pid)
-                    {
-                        if let Ok(first) = capture.capture_owned() {
-                            let info = first.info;
-                            initial_wayland = Some((capture, first));
-                            break CaptureTarget::Wayland {
-                                width: info.width,
-                                height: info.height,
-                                format: info.format,
-                            };
-                        }
-                    }
-                }
-                return Err(Error::Invalid(
-                    "no supported Linux screen capture backend".into(),
-                ));
+                let (target, first) = select_linux_target(pid, kind).await?;
+                initial_wayland = first;
+                break target;
             }
             #[cfg(not(target_os = "linux"))]
             {
@@ -1473,6 +1535,55 @@ mod tests {
             "wayland_event_frames frames={} bytes_each={} mean_rgb={mean:.2} max_frame_diff={max_diff:.2}",
             frames.len(),
             FRAME_BYTES
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs a 2-output sway/Wayland session and a delayed weston-simple-shm"]
+    async fn real_wayland_delayed_event_target() {
+        assert!(std::env::var_os("WAYLAND_DISPLAY").is_some());
+        let expected = std::env::var("CAPTURE_OUTPUT").expect("CAPTURE_OUTPUT");
+        let background = std::env::var("CAPTURE_BACKGROUND").expect("CAPTURE_BACKGROUND");
+        let mut client = tokio::process::Command::new("sh")
+            .args(["-c", "sleep 1.5; exec weston-simple-shm"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("delayed weston-simple-shm");
+        let pid = client.id().unwrap_or(0);
+        let started = Instant::now();
+        let selected = select_linux_target(pid, GameKind::Pubg).await;
+        let ready_ms = started.elapsed().as_millis();
+        let _ = client.kill().await;
+        let _ = client.wait().await;
+        let (target, initial) = selected.expect("delayed Wayland event target");
+        let CaptureTarget::Wayland { width, height, .. } = target else {
+            panic!("expected Wayland event target");
+        };
+        let first_output = crate::wayland_capture::WaylandCapture::connect()
+            .ok()
+            .and_then(|capture| capture.output_name().map(str::to_owned));
+        assert_ne!(
+            first_output.as_deref(),
+            Some(expected.as_str()),
+            "delayed view target must not already be the first output"
+        );
+        let (capture, first) = initial.expect("initial Wayland frame");
+        assert_eq!(capture.output_name(), Some(expected.as_str()));
+        let (b, g, r) = crate::wayland_capture::corner_bgr(&first);
+        match background.as_str() {
+            "red" => assert!(r > b + 80, "event target is not red: b={b} g={g} r={r}"),
+            "blue" => assert!(b > r + 80, "event target is not blue: b={b} g={g} r={r}"),
+            other => panic!("unknown CAPTURE_BACKGROUND {other}"),
+        }
+        assert!(
+            ready_ms >= 1200 && ready_ms < 6000,
+            "event target did not wait for the delayed view: {ready_ms}ms"
+        );
+        println!(
+            "wayland_delayed_event_target ready_ms={ready_ms} output={expected} width={width} height={height} bgr={b},{g},{r}"
         );
     }
 }

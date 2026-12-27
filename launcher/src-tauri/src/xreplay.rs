@@ -305,12 +305,7 @@ async fn select_backend(pid: u32, kind: GameKind) -> Result<RecordBackend> {
         }
         if wayland_env && Instant::now() >= next_wayland_probe {
             let view = sway_view_for_pid(pid).await;
-            let ready = match view {
-                crate::wayland_capture::SwayView::Found { native: true, .. } => true,
-                crate::wayland_capture::SwayView::Found { native: false, .. } => display.is_none(),
-                crate::wayland_capture::SwayView::Missing => false,
-                crate::wayland_capture::SwayView::Unavailable => display.is_none(),
-            };
+            let ready = view.capture_ready(display.is_some());
             if ready && crate::wayland_capture::WaylandCapture::available() {
                 return Ok(RecordBackend::Wayland);
             }

@@ -259,6 +259,21 @@ pub(crate) enum SwayView {
     Unavailable,
 }
 
+impl SwayView {
+    /// Whether a capture backend may start without risking the wrong output.
+    /// Native Wayland views need to be mapped before output selection; XWayland
+    /// views stay on X11 whenever an X server is available, and a compositor
+    /// without sway IPC falls back to its first output.
+    pub(crate) fn capture_ready(&self, display_present: bool) -> bool {
+        match self {
+            Self::Found { native: true, .. } => true,
+            Self::Found { native: false, .. } => !display_present,
+            Self::Missing => false,
+            Self::Unavailable => !display_present,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ViewMatch {
     output: String,
@@ -794,6 +809,26 @@ mod tests {
         });
         assert_eq!(output_for_pid(&tree, 222).as_deref(), Some("HEADLESS-2"));
         assert_eq!(output_for_pid(&tree, 999), None);
+    }
+
+    #[test]
+    fn sway_view_capture_ready_requires_a_mapped_native_view_or_no_x11() {
+        let native = SwayView::Found {
+            output: "HEADLESS-1".into(),
+            native: true,
+        };
+        let xwayland = SwayView::Found {
+            output: "HEADLESS-1".into(),
+            native: false,
+        };
+        assert!(native.capture_ready(false));
+        assert!(native.capture_ready(true));
+        assert!(!xwayland.capture_ready(true));
+        assert!(xwayland.capture_ready(false));
+        assert!(!SwayView::Missing.capture_ready(false));
+        assert!(!SwayView::Missing.capture_ready(true));
+        assert!(SwayView::Unavailable.capture_ready(false));
+        assert!(!SwayView::Unavailable.capture_ready(true));
     }
 
     #[test]
