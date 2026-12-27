@@ -131,19 +131,29 @@
 - 게이트: `cargo test` 124 passed / 0 failed / 12 ignored (6.69 s), `cargo build --features custom-protocol` 성공(22.07 s). 프론트엔드 변경은 없어 기존 `npm test` 58/58·`npm run build` 결과를 유지한다.
 - 한계: Xvfb와 격리 PulseAudio null sink에서 실제 8초 MP4 오디오를 재생한 경계이며, 실제 PUBG/Proton/BattlEye 라이브 경기 출력·다중 출력 장치 전환·Windows/macOS 오디오·오디오 품질 청취는 미검증이다. `pactl`/Pulse 호환 서버가 없는 환경은 영상 전용으로 폴백한다.
 
+### 3.8 Wayland 지원 — sway/wlroots wlr-screencopy 캡처 (기록·이벤트 프레임)
+
+증거: `/mnt/ssd120/evidence/fullmoon-pubg/wayland-probe/{run-1798352317/{capture-test.log,event-test.log,ffprobe.json,wayland-capture.mp4},cargo-test.log,cargo-build.log,start_sway_only.sh,run_wayland_measure.sh,probe_once.sh}`
+
+- 발견: Linux `xreplay`와 PUBG 이벤트 감지는 X11 `_NET_WM_PID`+`x11grab`만 지원했고, 순수 Wayland에서는 창을 찾지 못하면 대기하거나 Linux에서도 `gdigrab` 폴백을 시도했다. sway headless 환경에서 `xdg-desktop-portal-wlr` ScreenCast는 DRM render node 권한/DMA-BUF 부재로 `Start` response=2로 거부됐지만, compositor의 `zwlr_screencopy_manager_v1`은 `wl_shm` XRGB8888 프레임을 제공했다.
+- 수정: `launcher/src-tauri/src/wayland_capture.rs`에 wlr-screencopy 클라이언트를 추가해 `wl_shm` XRGB8888/ARGB8888을 `poll` 3초 타임아웃과 row-padding 제거로 FFmpeg rawvideo(`bgr0`/`bgra`)에 공급한다. `xreplay::select_backend`는 X11 창을 8초 우선 탐색하고 없으면 Wayland 출력 캡처로 전환하며, 백엔드가 없으면 무한 대기 대신 오류로 반환한다. 레코딩은 30fps rawvideo→기존 libx264·1초 GOP·Pulse 오디오 경로를 그대로 거치고, PUBG 이벤트 감지는 3Hz rawvideo→640×360 RGB24로 프로덕션 `capture_args`와 `Vision` 분석 루프를 재사용한다. Linux의 `gdigrab` 폴백은 제거했다.
+- 실측(sway 1.10.1 headless + `WLR_RENDERER=pixman`, `weston-simple-shm` 실제 Wayland 클라이언트를 프로덕션 `recorder::xreplay::tests::real_wayland_capture` 경로로 6초 녹화): `wayland-capture.mp4` `5,112,549 B`, `6.000 s`, H.264 `1280×720` `30/1` `180 frames`, closed segments `6`, 4fps 디코딩 샘플 `24 frames`, luma 평균 `135.61`, 최대 프레임 차이 `32.41`. ignored 이벤트 테스트 `pubg_events::tests::real_wayland_event_frames`는 640×360 RGB24 프레임 `6/6`(각 `691,200 B`), 평균 RGB `136.57`, 최대 프레임 차이 `54.50`을 확인했다. 이미지 직접 열람 없이 `ffprobe`·디코딩 픽셀 통계만 사용했다.
+- 게이트: `cargo test` **129 passed / 0 failed / 14 ignored** (5.27 s), `cargo build --features custom-protocol` 성공(15.03 s). 프론트엔드 변경은 없어 기존 `npm test` 58/58·`npm run build`를 유지한다.
+- 한계: sway/wlroots의 `zwlr_screencopy_manager_v1` 경로만 구현·실측했다. GNOME/KDE 등 xdg-desktop-portal ScreenCast 기반 Wayland, 실제 GPU(DRM render node), XWayland 혼합 세션, PUBG/Proton/BattlEye 실제 Wayland 경기, Wayland 게임 FPS 영향은 미검증이다. Wayland 캡처는 창 단위가 아니라 첫 번째 출력 전체를 읽는다.
+
 ## 4. 최종 테스트/빌드 게이트
 
 | 게이트 | 결과 | 증거 |
 |---|---|---|
-| `cargo test` (workdir `launcher/src-tauri`, `CARGO_TARGET_DIR=/mnt/ssd240/build/cargo-target/fullmoon-pubg`) | **124 passed / 0 failed / 12 ignored**, exit 0 (테스트 6.69 s) | `/mnt/ssd120/evidence/fullmoon-pubg/linux-audio/cargo-test.log` |
-| `cargo build --features custom-protocol` | **성공**, dev profile 22.07 s, Tauri 실창 검증 바이너리 | `/mnt/ssd120/evidence/fullmoon-pubg/linux-audio/cargo-build.log` |
+| `cargo test` (workdir `launcher/src-tauri`, `CARGO_TARGET_DIR=/mnt/ssd240/build/cargo-target/fullmoon-pubg`) | **129 passed / 0 failed / 14 ignored**, exit 0 (테스트 5.27 s) | `/mnt/ssd120/evidence/fullmoon-pubg/wayland-probe/cargo-test.log` |
+| `cargo build --features custom-protocol` | **성공**, dev profile 15.03 s, Tauri 실창 검증 바이너리 | `/mnt/ssd120/evidence/fullmoon-pubg/wayland-probe/cargo-build.log` |
 | `npm test && npm run build` (workdir `launcher`, Node v22.16.0, 순차) | **58 tests / 58 pass / 0 fail / 0 skipped + build 성공** (81 modules, 1.84 s), exit 0 | `/mnt/ssd120/evidence/fullmoon-pubg/preview-proxy/npm-gate.log` |
 | headless Chromium UI E2E | **40 screens / 124 checks / 0 errors** | `/mnt/ssd120/evidence/fullmoon-pubg/final3-ui.log`, `ui/report.json` |
 
 - 빌드 산출물: `dist/index.html` 1.25 kB(gzip 0.70), CSS 92.45 kB(15.77), JS 본번들 327.95 kB(106.36), 부가 청크 0.13/1.41/13.35 kB.
 - 참고: `npm test`는 `--experimental-strip-types`를 사용하므로 Node ≥22가 필요하다. 이 환경의 기본 `/usr/bin/node`는 v20.19.2여서 실패하며, `/opt/node22/bin` (v22.16.0)을 PATH 앞에 두고 실행해 통과시켰다.
-- `cargo test`의 12개 ignored는 기존의 실기/네트워크/키링 opt-in 테스트와 PUBG 벤치마크·E2E, 미리보기 프록시·Linux 오디오 실클립 테스트다. 그중 PUBG 관련 `measure_accuracy_and_cpu`와 `real_pubg_multipart`는 위 3.1/3.3, `real_preview_proxy`는 위 3.6, `real_linux_audio_capture`는 위 3.7 증거로 별도 실행 검증했다.
-- 초기 56-test 로그(`final-npm-*`, `final-npm-gate.log`)는 select 회귀 테스트 추가 전 기록이고, 57-test 로그(`native-theme-npm-gate.log`/`native-theme-cargo-gate.log`)는 미리보기 프록시 회귀 테스트 추가 전 기록이다. 현재 기준은 `npm test` 58개·`cargo test` 124개이며 `preview-proxy/npm-gate.log`/`linux-audio/cargo-test.log` 및 위 3.5~3.7이 최종이다.
+- `cargo test`의 14개 ignored는 기존의 실기/네트워크/키링 opt-in 테스트와 PUBG 벤치마크·E2E, 미리보기 프록시·Linux 오디오·Wayland 실클립 테스트다. 그중 PUBG 관련 `measure_accuracy_and_cpu`와 `real_pubg_multipart`는 위 3.1/3.3, `real_preview_proxy`는 위 3.6, `real_linux_audio_capture`는 위 3.7, `real_wayland_capture`/`real_wayland_event_frames`는 위 3.8 증거로 별도 실행 검증했다.
+- 초기 56-test 로그(`final-npm-*`, `final-npm-gate.log`)는 select 회귀 테스트 추가 전 기록이고, 57-test 로그(`native-theme-npm-gate.log`/`native-theme-cargo-gate.log`)는 미리보기 프록시 회귀 테스트 추가 전 기록이다. 현재 기준은 `npm test` 58개·`cargo test` 129개이며 `preview-proxy/npm-gate.log`/`wayland-probe/cargo-test.log` 및 위 3.5~3.8이 최종이다.
 
 ## 5. 증거 파일 목록 (`/mnt/ssd120/evidence/fullmoon-pubg/`)
 
@@ -162,6 +172,7 @@
 - `pubg-e2e-result.json`, `pubg-e2e-cargo.log`, `pubg-e2e-server.mjs`, `pubg-e2e-server.log`, `upload-e2e/request.json` — 실제 SNS v2 검증기를 붙인 PUBG 멀티파트 E2E
 - `preview-proxy/{before-analysis.json,real-proxy.log,cargo-test.log,cargo-build.log,npm-gate.log,analyze.py}` — 미리보기 프록시 수정 전 픽셀 통계, CLI 실클립 프록시 실측, 최종 게이트
 - `linux-audio/{run2/{test.log,analysis.json},run3/{test.log,analysis.json,audio-capture.mp4},run_capture.sh,analyze_capture.py,cargo-test.log,cargo-build.log}` — Linux CPU 오디오 수정 전 무음 진단과 수정 후 Pulse monitor AAC 실측, 최종 cargo 게이트
+- `wayland-probe/{run-1798352317/{capture-test.log,event-test.log,ffprobe.json,wayland-capture.mp4},cargo-test.log,cargo-build.log,start_sway_only.sh,run_wayland_measure.sh,probe_once.sh}` — sway/wlroots wlr-screencopy 실제 Wayland 클라이언트 녹화·이벤트 프레임 실측, 최종 cargo 게이트
 - `tauri-app/run9/{probe_preview.sh,probe.log,cache-cold.txt,cold-analysis.json,warm-analysis.json,cold-settled-analysis.json,warm-settled-analysis.json,cold-loaded.png,warm-loaded.png}` — 최종 Tauri WebKitGTK 미리보기 cold/warm 픽셀 통계 실측
 - `tauri-app/run4/editor-settled.png` — 미리보기 수정 전 프레임 미렌더링 기준 캡처
 - `final-cargo-test.log`, `final-npm-test.log`, `final-npm-gate.log`, `cargo-test.log`, `npm-test.log`, `npm-build.log`, `check.log` — 이전 회차 로그(현재 기준 수치는 위 최종 로그 사용)
@@ -174,3 +185,4 @@
 - UI E2E 40화면은 headless Chromium + MockCore다. 패키징 Tauri WebKitGTK 실창은 클립 편집기 select 닫힘·팝업 테마와 캐시 Blob 프록시 미리보기 재생의 두 경계만 검증했으며, 오디오 청취·시킹 프레임 정확도·전체 화면·Windows/macOS WebView 실측은 아니다.
 - 리플레이 파일과 현재 경기의 매칭은 최신 로컬 리플레이 파일 기준이며, 실제 PUBG 리플레이 파일 생성 시점/여러 경기 연속 플레이에 대한 실기 검증은 미검증이다.
 - Linux CPU 경로 출력 오디오는 Xvfb + 격리 PulseAudio null sink에서 실제 8초 MP4를 재생해 검증했으며, 실제 PUBG/Proton/BattlEye 라이브 경기 출력·다중 출력 전환·Windows/macOS 오디오는 미검증이다.
+- Wayland 캡처는 sway/wlroots `zwlr_screencopy_manager_v1`만 구현·실측했으며, GNOME/KDE xdg-desktop-portal ScreenCast, 실제 GPU DRM render node, XWayland 혼합 세션, PUBG/Proton/BattlEye 실제 Wayland 경기·Wayland 게임 FPS는 미검증이다. 이 호스트에서는 `xdg-desktop-portal-wlr` ScreenCast가 render node 권한/DMA-BUF 부재로 `Start` response=2로 거부됐다. Wayland 캡처는 창 단위가 아니라 첫 번째 출력 전체를 읽는다.

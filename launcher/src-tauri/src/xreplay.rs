@@ -1,5 +1,6 @@
 //! XComposite needs pixmap import, absent on software EGL. Capture only the
-//! launched game's X11 window instead, plus the PulseAudio default sink
+//! launched game's X11 window, or the whole compositor output through
+//! wlr-screencopy on sway/wlroots Wayland, plus the PulseAudio default sink
 //! monitor when available, and store closed one-second GOPs in RAM.
 use crate::{
     clips,
@@ -12,11 +13,15 @@ use std::{
     os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
     process::Stdio,
-    sync::Arc,
-    time::Duration,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    process::Child,
     sync::Mutex,
 };
 use x11rb::{
@@ -167,21 +172,7 @@ async fn pulse_monitor(ffmpeg: &Path) -> Option<String> {
         .map(|sink| format!("{sink}.monitor"))
 }
 
-fn record_args(display: &str, window: u32, monitor: Option<&str>) -> Vec<String> {
-    let window = window.to_string();
-    let mut args: Vec<String> = vec![
-        "-v".into(),
-        "error".into(),
-        "-y".into(),
-        "-f".into(),
-        "x11grab".into(),
-        "-framerate".into(),
-        "30".into(),
-        "-window_id".into(),
-        window,
-        "-i".into(),
-        display.to_owned(),
-    ];
+fn append_audio_and_output_args(args: &mut Vec<String>, monitor: Option<&str>) {
     if let Some(monitor) = monitor {
         args.extend(["-f", "pulse", "-i", monitor].into_iter().map(String::from));
     }
@@ -238,36 +229,101 @@ fn record_args(display: &str, window: u32, monitor: Option<&str>) -> Vec<String>
         .into_iter()
         .map(String::from),
     );
+}
+
+fn record_args(display: &str, window: u32, monitor: Option<&str>) -> Vec<String> {
+    let window = window.to_string();
+    let mut args: Vec<String> = vec![
+        "-v".into(),
+        "error".into(),
+        "-y".into(),
+        "-f".into(),
+        "x11grab".into(),
+        "-framerate".into(),
+        "30".into(),
+        "-window_id".into(),
+        window,
+        "-i".into(),
+        display.to_owned(),
+    ];
+    append_audio_and_output_args(&mut args, monitor);
     args
 }
 
-pub async fn record(pid: u32, kind: GameKind) -> Result<()> {
-    let id = loop {
-        if let Ok(Some(id)) = tokio::task::spawn_blocking(move || window_for(pid, kind)).await {
-            break id;
+fn record_args_wayland(
+    info: crate::wayland_capture::FrameInfo,
+    monitor: Option<&str>,
+) -> Vec<String> {
+    let mut args: Vec<String> = vec![
+        "-v".into(),
+        "error".into(),
+        "-y".into(),
+        "-f".into(),
+        "rawvideo".into(),
+        "-pix_fmt".into(),
+        info.format.ffmpeg_name().into(),
+        "-s".into(),
+        format!("{}x{}", info.width, info.height),
+        "-framerate".into(),
+        WAYLAND_FPS.to_string(),
+        "-i".into(),
+        "pipe:0".into(),
+    ];
+    append_audio_and_output_args(&mut args, monitor);
+    args
+}
+
+const X11_WINDOW_WAIT: Duration = Duration::from_secs(8);
+const WAYLAND_FPS: u32 = 30;
+
+enum RecordBackend {
+    X11 { display: String, window: u32 },
+    Wayland,
+}
+
+async fn select_backend(pid: u32, kind: GameKind) -> Result<RecordBackend> {
+    let wayland_env = std::env::var_os("WAYLAND_DISPLAY").is_some();
+    if let Ok(display) = std::env::var("DISPLAY") {
+        let deadline = Instant::now() + X11_WINDOW_WAIT;
+        loop {
+            if let Ok(Some(window)) =
+                tokio::task::spawn_blocking(move || window_for(pid, kind)).await
+            {
+                return Ok(RecordBackend::X11 {
+                    display: display.clone(),
+                    window,
+                });
+            }
+            if Instant::now() >= deadline {
+                if wayland_env && crate::wayland_capture::WaylandCapture::available() {
+                    return Ok(RecordBackend::Wayland);
+                }
+                return Err(Error::Invalid(
+                    "X11 window or Wayland wlr-screencopy output required".into(),
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
         }
-        tokio::time::sleep(Duration::from_secs(1)).await;
-    };
-    let display = std::env::var("DISPLAY").map_err(|_| Error::Invalid("X11 required".into()))?;
-    let dir = PathBuf::from("/dev/shm").join(format!("fullmoon-{}", uuid::Uuid::new_v4()));
-    std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
-    let scratch = Scratch(dir);
-    let exe = clips::tool_for(&clips::load_settings().await, "ffmpeg");
-    let monitor = pulse_monitor(&exe).await;
-    if monitor.is_none() {
-        eprintln!("[clips] linux audio capture unavailable; recording video only");
     }
-    let mut child = performance::background(&exe)
-        .current_dir(&scratch.0)
-        .args(record_args(&display, id, monitor.as_deref()))
-        .stdout(Stdio::piped())
-        .spawn()?;
-    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    if wayland_env && crate::wayland_capture::WaylandCapture::available() {
+        return Ok(RecordBackend::Wayland);
+    }
+    Err(Error::Invalid(
+        "X11 window or Wayland wlr-screencopy output required".into(),
+    ))
+}
+
+async fn collect_segments(child: &mut Child, dir: &Path) -> Result<()> {
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| Error::Invalid("segment list pipe".into()))?;
+    let mut lines = BufReader::new(stdout).lines();
     while let Some(name) = lines.next_line().await? {
         if !matches!(name.as_str(), "0.ts" | "1.ts" | "2.ts" | "3.ts") {
             break;
         }
-        let data = tokio::fs::read(scratch.0.join(name)).await?;
+        let data = tokio::fs::read(dir.join(name)).await?;
         if data.is_empty() {
             continue;
         }
@@ -278,7 +334,106 @@ pub async fn record(pid: u32, kind: GameKind) -> Result<()> {
         gop.push_back(Arc::new(data));
         super::STATE.store(2, super::SeqCst);
     }
+    Ok(())
+}
+
+pub async fn record(pid: u32, kind: GameKind) -> Result<()> {
+    let exe = clips::tool_for(&clips::load_settings().await, "ffmpeg");
+    let monitor = pulse_monitor(&exe).await;
+    if monitor.is_none() {
+        eprintln!("[clips] linux audio capture unavailable; recording video only");
+    }
+    match select_backend(pid, kind).await? {
+        RecordBackend::X11 { display, window } => {
+            record_x11(&exe, &display, window, monitor.as_deref()).await
+        }
+        RecordBackend::Wayland => record_wayland(&exe, monitor.as_deref()).await,
+    }
+}
+
+async fn record_x11(
+    exe: &Path,
+    display: &str,
+    window: u32,
+    monitor: Option<&str>,
+) -> Result<()> {
+    let dir = PathBuf::from("/dev/shm").join(format!("fullmoon-{}", uuid::Uuid::new_v4()));
+    std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+    let scratch = Scratch(dir);
+    let mut child = performance::background(exe)
+        .current_dir(&scratch.0)
+        .args(record_args(display, window, monitor))
+        .stdout(Stdio::piped())
+        .spawn()?;
+    collect_segments(&mut child, &scratch.0).await?;
     Err(Error::Invalid("window capture ended".into()))
+}
+
+async fn record_wayland(exe: &Path, monitor: Option<&str>) -> Result<()> {
+    let mut capture = crate::wayland_capture::WaylandCapture::connect()?;
+    let first = capture.capture_owned()?;
+    let dir = PathBuf::from("/dev/shm").join(format!("fullmoon-{}", uuid::Uuid::new_v4()));
+    std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+    let scratch = Scratch(dir);
+    let mut child = performance::background(exe)
+        .current_dir(&scratch.0)
+        .args(record_args_wayland(first.info, monitor))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| Error::Invalid("Wayland video pipe".into()))?;
+    crate::wayland_capture::write_packed_async(&mut stdin, first.info, &first.data).await?;
+    let info = first.info;
+    let handle = tokio::runtime::Handle::current();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_worker = stop.clone();
+    let pump = tokio::task::spawn_blocking(move || -> Result<()> {
+        let mut sink = stdin;
+        let interval = Duration::from_nanos(1_000_000_000 / WAYLAND_FPS as u64);
+        let mut next = Instant::now() + interval;
+        loop {
+            let now = Instant::now();
+            if next > now {
+                std::thread::sleep(next - now);
+            }
+            if stop_worker.load(Ordering::Relaxed) {
+                break;
+            }
+            let frame = capture.capture()?;
+            if frame.info != info {
+                return Err(Error::Invalid(
+                    "Wayland output changed during capture".into(),
+                ));
+            }
+            handle
+                .block_on(crate::wayland_capture::write_packed_async(
+                    &mut sink,
+                    frame.info,
+                    frame.data(),
+                ))
+                .map_err(|e| Error::Invalid(format!("Wayland video pipe: {e}")))?;
+            next += interval;
+            if next < Instant::now() {
+                next = Instant::now();
+            }
+        }
+        Ok(())
+    });
+    let collected = collect_segments(&mut child, &scratch.0).await;
+    stop.store(true, Ordering::Relaxed);
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+    match pump.await {
+        Ok(Err(e)) => Err(e),
+        Err(e) => Err(Error::Invalid(format!("Wayland capture worker: {e}"))),
+        Ok(Ok(())) => {
+            collected?;
+            Err(Error::Invalid("Wayland screen capture ended".into()))
+        }
+    }
 }
 
 pub async fn save() -> Result<Option<PathBuf>> {
@@ -362,6 +517,129 @@ mod tests {
         assert_eq!(value(&args, "-ar"), Some("48000"));
         assert_eq!(value(&args, "-ac"), Some("2"));
         assert!(!args.iter().any(|arg| arg == "-an"));
+    }
+
+    #[test]
+    fn wayland_capture_uses_rawvideo_and_stays_video_only_without_pulse() {
+        let args = record_args_wayland(
+            crate::wayland_capture::FrameInfo {
+                width: 1280,
+                height: 720,
+                stride: 5120,
+                format: crate::wayland_capture::PixelFormat::Bgr0,
+            },
+            None,
+        );
+        assert_eq!(value(&args, "-f"), Some("rawvideo"));
+        assert_eq!(value(&args, "-pix_fmt"), Some("bgr0"));
+        assert_eq!(value(&args, "-s"), Some("1280x720"));
+        assert_eq!(value(&args, "-framerate"), Some("30"));
+        assert_eq!(value(&args, "-i"), Some("pipe:0"));
+        assert!(args.iter().any(|arg| arg == "-an"));
+        assert!(!args.iter().any(|arg| arg == "x11grab"));
+    }
+
+    #[test]
+    fn wayland_capture_muxes_the_pulse_monitor_as_aac() {
+        let args = record_args_wayland(
+            crate::wayland_capture::FrameInfo {
+                width: 1280,
+                height: 720,
+                stride: 5120,
+                format: crate::wayland_capture::PixelFormat::Bgr0,
+            },
+            Some("fmnull.monitor"),
+        );
+        assert!(args.windows(4).any(|w| {
+            w[0] == "-f" && w[1] == "pulse" && w[2] == "-i" && w[3] == "fmnull.monitor"
+        }));
+        assert_eq!(value(&args, "-c:a"), Some("aac"));
+        assert_eq!(value(&args, "-b:a"), Some("128k"));
+        assert_eq!(value(&args, "-ar"), Some("48000"));
+        assert_eq!(value(&args, "-ac"), Some("2"));
+        assert!(!args.iter().any(|arg| arg == "-an"));
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a running sway/Wayland session and weston-simple-shm"]
+    async fn real_wayland_capture() {
+        assert!(std::env::var_os("FULLMOON_DATA_ROOT").is_some());
+        assert!(std::env::var_os("WAYLAND_DISPLAY").is_some());
+        let out = PathBuf::from(std::env::var("CAPTURE_OUT").expect("CAPTURE_OUT"));
+        let ffmpeg = clips::tool_for(&clips::load_settings().await, "ffmpeg");
+        let mut client = tokio::process::Command::new("weston-simple-shm")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("weston-simple-shm");
+        tokio::time::sleep(Duration::from_millis(700)).await;
+
+        paths::ensure_dir(&paths::obs_dir().join("inbox"))
+            .await
+            .unwrap();
+        clear().await;
+        let pid = client.id().unwrap_or(0);
+        let capture = tokio::spawn(record(pid, GameKind::Pubg));
+        for _ in 0..80 {
+            if GOP.lock().await.len() >= 6 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        let segments = GOP.lock().await.len();
+        assert!(
+            segments >= 6,
+            "Wayland capture produced only {segments} closed segments"
+        );
+        let saved = save().await.unwrap().unwrap();
+        capture.abort();
+        let _ = capture.await;
+        let _ = client.kill().await;
+        let _ = client.wait().await;
+        if let Some(parent) = out.parent() {
+            paths::ensure_dir(parent).await.unwrap();
+        }
+        tokio::fs::copy(&saved, &out).await.unwrap();
+        let bytes = tokio::fs::metadata(&out).await.unwrap().len();
+        let decoded = tokio::process::Command::new(&ffmpeg)
+            .args(["-v", "error", "-i"])
+            .arg(&out)
+            .args(["-vf", "fps=4,scale=160:90", "-f", "rawvideo", "-pix_fmt", "gray", "-"])
+            .output()
+            .await
+            .expect("decode Wayland clip");
+        assert!(
+            decoded.status.success(),
+            "Wayland clip could not be decoded: {}",
+            String::from_utf8_lossy(&decoded.stderr)
+        );
+        let frame_len = 160 * 90;
+        let frames: Vec<&[u8]> = decoded.stdout.chunks_exact(frame_len).collect();
+        assert!(frames.len() >= 4, "too few decoded frames: {}", frames.len());
+        let mean =
+            decoded.stdout.iter().map(|&b| b as u64).sum::<u64>() as f64 / decoded.stdout.len() as f64;
+        let max_diff = frames
+            .windows(2)
+            .map(|pair| {
+                pair[0]
+                    .iter()
+                    .zip(pair[1])
+                    .map(|(&a, &b)| (a as i32 - b as i32).unsigned_abs())
+                    .sum::<u32>() as f64
+                    / frame_len as f64
+            })
+            .fold(0.0f64, f64::max);
+        assert!(mean > 1.0, "Wayland clip is black (mean={mean:.2})");
+        assert!(
+            max_diff > 0.5,
+            "Wayland clip has no moving frames (max_diff={max_diff:.2})"
+        );
+        println!(
+            "wayland_capture bytes={bytes} segments={segments} frames={} mean_luma={mean:.2} max_frame_diff={max_diff:.2} path={}",
+            frames.len(),
+            out.display()
+        );
     }
 
     #[tokio::test]

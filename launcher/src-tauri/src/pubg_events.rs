@@ -15,7 +15,10 @@ use std::{
     collections::{HashMap, VecDeque},
     path::Path,
     process::Stdio,
-    sync::{LazyLock, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, LazyLock, Mutex,
+    },
     time::{Duration, Instant},
 };
 use tauri::{AppHandle, Emitter};
@@ -590,8 +593,15 @@ pub enum CaptureTarget {
         display: String,
         window_id: u32,
     },
+    #[cfg(not(target_os = "linux"))]
     Gdi {
         title: Option<String>,
+    },
+    #[cfg(target_os = "linux")]
+    Wayland {
+        width: u32,
+        height: u32,
+        format: crate::wayland_capture::PixelFormat,
     },
 }
 
@@ -599,7 +609,10 @@ impl CaptureTarget {
     pub fn label(&self) -> &'static str {
         match self {
             Self::X11 { .. } => "x11grab",
+            #[cfg(not(target_os = "linux"))]
             Self::Gdi { .. } => "gdigrab",
+            #[cfg(target_os = "linux")]
+            Self::Wayland { .. } => "wlr-screencopy",
         }
     }
 }
@@ -633,6 +646,7 @@ pub fn capture_args(target: &CaptureTarget) -> Vec<String> {
                 display.clone(),
             ]);
         }
+        #[cfg(not(target_os = "linux"))]
         CaptureTarget::Gdi { title } => {
             args.extend([
                 "gdigrab".into(),
@@ -645,6 +659,20 @@ pub fn capture_args(target: &CaptureTarget) -> Vec<String> {
                     .as_ref()
                     .map(|t| format!("title={t}"))
                     .unwrap_or_else(|| "desktop".into()),
+            ]);
+        }
+        #[cfg(target_os = "linux")]
+        CaptureTarget::Wayland { width, height, format } => {
+            args.extend([
+                "rawvideo".into(),
+                "-pix_fmt".into(),
+                format.ffmpeg_name().into(),
+                "-s".into(),
+                format!("{width}x{height}"),
+                "-framerate".into(),
+                SAMPLE_HZ.to_string(),
+                "-i".into(),
+                "pipe:0".into(),
             ]);
         }
     }
@@ -665,19 +693,42 @@ pub async fn run(pid: u32, kind: GameKind) -> Result<()> {
     if kind != GameKind::Pubg {
         return Ok(());
     }
+    #[cfg(target_os = "linux")]
+    let mut initial_wayland = None;
     let target = loop {
         if !crate::recorder::playing() || crate::recorder::game_kind() != Some(GameKind::Pubg) {
             return Ok(());
         }
         if crate::recorder::state() == 2 {
             #[cfg(target_os = "linux")]
-            if let Some(window_id) = crate::recorder::xreplay_window(pid, kind) {
-                let display = std::env::var("DISPLAY")
-                    .map_err(|_| Error::Invalid("screen capture unavailable".into()))?;
-                break CaptureTarget::X11 { display, window_id };
+            {
+                if std::env::var_os("DISPLAY").is_some() {
+                    if let Some(window_id) = crate::recorder::xreplay_window(pid, kind) {
+                        if let Ok(display) = std::env::var("DISPLAY") {
+                            break CaptureTarget::X11 { display, window_id };
+                        }
+                    }
+                }
+                if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+                    if let Ok(mut capture) = crate::wayland_capture::WaylandCapture::connect() {
+                        if let Ok(first) = capture.capture_owned() {
+                            let info = first.info;
+                            initial_wayland = Some((capture, first));
+                            break CaptureTarget::Wayland {
+                                width: info.width,
+                                height: info.height,
+                                format: info.format,
+                            };
+                        }
+                    }
+                }
+                return Err(Error::Invalid(
+                    "no supported Linux screen capture backend".into(),
+                ));
             }
-            let title = crate::game::detect(kind).and_then(|game| game.title);
-            if cfg!(windows) || title.is_some() {
+            #[cfg(not(target_os = "linux"))]
+            {
+                let title = crate::game::detect(kind).and_then(|game| game.title);
                 break CaptureTarget::Gdi { title };
             }
         }
@@ -687,10 +738,93 @@ pub async fn run(pid: u32, kind: GameKind) -> Result<()> {
     let settings = clips::load_settings().await;
     let ffmpeg = clips::tool_for(&settings, "ffmpeg");
     eprintln!("[clips] pubg detector: {}", target.label());
-    run_target(&ffmpeg, &target).await
+    #[cfg(target_os = "linux")]
+    {
+        run_target(&ffmpeg, &target, initial_wayland).await
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        run_target(&ffmpeg, &target).await
+    }
 }
 
+#[cfg(target_os = "linux")]
+async fn run_target(
+    exe: &Path,
+    target: &CaptureTarget,
+    initial_wayland: Option<(
+        crate::wayland_capture::WaylandCapture,
+        crate::wayland_capture::OwnedFrame,
+    )>,
+) -> Result<()> {
+    if matches!(target, CaptureTarget::Wayland { .. }) {
+        return run_wayland_target(exe, target, initial_wayland).await;
+    }
+    run_screen_target(exe, target).await
+}
+
+#[cfg(not(target_os = "linux"))]
 async fn run_target(exe: &Path, target: &CaptureTarget) -> Result<()> {
+    run_screen_target(exe, target).await
+}
+
+async fn analyse_stream(stdout: &mut tokio::process::ChildStdout) {
+    let mut vision = Vision::new();
+    let mut frame = vec![0u8; FRAME_BYTES];
+    loop {
+        let read = tokio::time::timeout(
+            Duration::from_secs(5),
+            stdout.read_exact(&mut frame),
+        )
+        .await;
+        if !matches!(read, Ok(Ok(_))) {
+            break;
+        }
+        if !crate::recorder::playing() || crate::recorder::state() != 2 {
+            break;
+        }
+        let now = Instant::now();
+        let frame_ref = Frame {
+            width: FRAME_W,
+            height: FRAME_H,
+            rgb: &frame,
+        };
+        for detection in vision.analyze(&frame_ref, now) {
+            let _ = push_detection(now, &detection);
+        }
+        let settings = clips::load_settings().await;
+        let due = TRACK.lock().unwrap().pending_due();
+        if let Some(due) = due {
+            if due <= now {
+                if settings.automatic && settings.enabled {
+                    let saved_at = Instant::now();
+                    let result = clips::save_clip().await;
+                    match result {
+                        Ok(clip) => {
+                            TRACK.lock().unwrap().saved(saved_at);
+                            if let Some(app) = APP.lock().unwrap().clone() {
+                                let _ = app.emit("clips://saved", clip);
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!("[clips] pubg auto save: {e}");
+                            // A manual save or export is using the save
+                            // slot; try again on the next frame instead of
+                            // losing the burst.
+                            if !e.to_string().contains("busy") {
+                                TRACK.lock().unwrap().dismiss_due();
+                            }
+                        }
+                    }
+                } else {
+                    TRACK.lock().unwrap().dismiss_due();
+                }
+            }
+        }
+    }
+}
+
+async fn run_screen_target(exe: &Path, target: &CaptureTarget) -> Result<()> {
     let mut failures = 0u32;
     loop {
         // Wait for the replay buffer to be recording before reading screen
@@ -713,66 +847,153 @@ async fn run_target(exe: &Path, target: &CaptureTarget) -> Result<()> {
         let mut child = command
             .spawn()
             .map_err(|e| Error::Invalid(format!("screen capture could not start: {e}")))?;
-        let mut stdout = child.stdout.take().ok_or_else(|| Error::Invalid("capture pipe".into()))?;
-        let mut vision = Vision::new();
-        let mut frame = vec![0u8; FRAME_BYTES];
-        loop {
-            let read = tokio::time::timeout(
-                Duration::from_secs(5),
-                stdout.read_exact(&mut frame),
-            )
-            .await;
-            if !matches!(read, Ok(Ok(_))) {
-                break;
-            }
-            if !crate::recorder::playing() || crate::recorder::state() != 2 {
-                break;
-            }
-            let now = Instant::now();
-            let frame_ref = Frame {
-                width: FRAME_W,
-                height: FRAME_H,
-                rgb: &frame,
-            };
-            for detection in vision.analyze(&frame_ref, now) {
-                let _ = push_detection(now, &detection);
-            }
-            let settings = clips::load_settings().await;
-            let due = TRACK.lock().unwrap().pending_due();
-            if let Some(due) = due {
-                if due <= now {
-                    if settings.automatic && settings.enabled {
-                        let saved_at = Instant::now();
-                        let result = clips::save_clip().await;
-                        match result {
-                            Ok(clip) => {
-                                TRACK.lock().unwrap().saved(saved_at);
-                                if let Some(app) = APP.lock().unwrap().clone() {
-                                    let _ = app.emit("clips://saved", clip);
-                                }
-                            }
-                            Err(e) => {
-                                eprintln!("[clips] pubg auto save: {e}");
-                                // A manual save or export is using the save
-                                // slot; try again on the next frame instead of
-                                // losing the burst.
-                                if !e.to_string().contains("busy") {
-                                    TRACK.lock().unwrap().dismiss_due();
-                                }
-                            }
-                        }
-                    } else {
-                        TRACK.lock().unwrap().dismiss_due();
-                    }
-                }
-            }
-        }
+        let mut stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| Error::Invalid("capture pipe".into()))?;
+        analyse_stream(&mut stdout).await;
         let _ = child.kill().await;
         let _ = child.wait().await;
         if !crate::recorder::playing() || crate::recorder::game_kind() != Some(GameKind::Pubg) {
             return Ok(());
         }
         // Losing the capture state (a manual pause) is not a failure.
+        if crate::recorder::state() != 2 {
+            continue;
+        }
+        failures = if spawned_at.elapsed() > Duration::from_secs(20) {
+            1
+        } else {
+            failures.saturating_add(1)
+        };
+        if failures >= 5 {
+            return Err(Error::Invalid("screen event detector stopped".into()));
+        }
+        tokio::time::sleep(Duration::from_millis(600)).await;
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn run_wayland_target(
+    exe: &Path,
+    target: &CaptureTarget,
+    mut initial_wayland: Option<(
+        crate::wayland_capture::WaylandCapture,
+        crate::wayland_capture::OwnedFrame,
+    )>,
+) -> Result<()> {
+    let CaptureTarget::Wayland {
+        width,
+        height,
+        format,
+    } = target
+    else {
+        return Err(Error::Invalid("Wayland capture target expected".into()));
+    };
+    let mut failures = 0u32;
+    loop {
+        while crate::recorder::playing()
+            && crate::recorder::game_kind() == Some(GameKind::Pubg)
+            && crate::recorder::state() != 2
+        {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        if !crate::recorder::playing() || crate::recorder::game_kind() != Some(GameKind::Pubg) {
+            return Ok(());
+        }
+        let (mut capture, first) = match initial_wayland.take() {
+            Some(capture) => capture,
+            None => {
+                let mut capture = crate::wayland_capture::WaylandCapture::connect()?;
+                let first = capture.capture_owned()?;
+                (capture, first)
+            }
+        };
+        if first.info.width != *width
+            || first.info.height != *height
+            || first.info.format != *format
+        {
+            return Err(Error::Invalid(
+                "Wayland output changed while event detection was starting".into(),
+            ));
+        }
+        let spawned_at = Instant::now();
+        let mut command = performance::background(exe);
+        command
+            .args(capture_args(target))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut child = command
+            .spawn()
+            .map_err(|e| Error::Invalid(format!("screen capture could not start: {e}")))?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| Error::Invalid("Wayland capture pipe".into()))?;
+        let mut stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| Error::Invalid("capture pipe".into()))?;
+        let handle = tokio::runtime::Handle::current();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_worker = stop.clone();
+        let info = first.info;
+        let pump = tokio::task::spawn_blocking(move || -> Result<()> {
+            let mut sink = stdin;
+            handle
+                .block_on(crate::wayland_capture::write_packed_async(
+                    &mut sink,
+                    info,
+                    &first.data,
+                ))
+                .map_err(|e| Error::Invalid(format!("Wayland capture pipe: {e}")))?;
+            let interval = Duration::from_millis(1000 / SAMPLE_HZ as u64);
+            let mut next = Instant::now() + interval;
+            loop {
+                let now = Instant::now();
+                if next > now {
+                    std::thread::sleep(next - now);
+                }
+                if stop_worker.load(Ordering::Relaxed)
+                    || !crate::recorder::playing()
+                    || crate::recorder::state() != 2
+                {
+                    break;
+                }
+                let frame = capture.capture()?;
+                if frame.info != info {
+                    return Err(Error::Invalid(
+                        "Wayland output changed during event detection".into(),
+                    ));
+                }
+                handle
+                    .block_on(crate::wayland_capture::write_packed_async(
+                        &mut sink,
+                        frame.info,
+                        frame.data(),
+                    ))
+                    .map_err(|e| Error::Invalid(format!("Wayland capture pipe: {e}")))?;
+                next += interval;
+                if next < Instant::now() {
+                    next = Instant::now();
+                }
+            }
+            Ok(())
+        });
+        analyse_stream(&mut stdout).await;
+        stop.store(true, Ordering::Relaxed);
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        if let Err(e) = match pump.await {
+            Ok(result) => result,
+            Err(e) => Err(Error::Invalid(format!("Wayland frame pump: {e}"))),
+        } {
+            eprintln!("[clips] pubg wayland capture: {e}");
+        }
+        if !crate::recorder::playing() || crate::recorder::game_kind() != Some(GameKind::Pubg) {
+            return Ok(());
+        }
         if crate::recorder::state() != 2 {
             continue;
         }
@@ -1117,12 +1338,133 @@ mod tests {
         assert!(x11.windows(2).any(|w| w[0] == "x11grab" && w[1] == "-framerate"));
         assert!(x11.windows(2).any(|w| w[0] == "-framerate" && w[1] == "3"));
         assert!(x11.iter().all(|a| !a.contains("game_capture") && !a.contains("inject")));
-        let gdi = capture_args(&CaptureTarget::Gdi {
-            title: Some("PUBG: BATTLEGROUNDS".into()),
+        #[cfg(not(target_os = "linux"))]
+        {
+            let gdi = capture_args(&CaptureTarget::Gdi {
+                title: Some("PUBG: BATTLEGROUNDS".into()),
+            });
+            assert!(gdi.iter().any(|a| a == "gdigrab"));
+            assert!(gdi.iter().any(|a| a == "title=PUBG: BATTLEGROUNDS"));
+            assert!(gdi.iter().any(|a| a == "rawvideo"));
+            assert!(gdi
+                .iter()
+                .all(|a| !a.contains("game_capture") && !a.contains("d3d11")));
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let wayland = capture_args(&CaptureTarget::Wayland {
+                width: 1280,
+                height: 720,
+                format: crate::wayland_capture::PixelFormat::Bgr0,
+            });
+            assert!(wayland.windows(2).any(|w| w[0] == "-f" && w[1] == "rawvideo"));
+            assert!(wayland.windows(2).any(|w| w[0] == "-pix_fmt" && w[1] == "bgr0"));
+            assert!(wayland.windows(2).any(|w| w[0] == "-s" && w[1] == "1280x720"));
+            assert!(wayland.windows(2).any(|w| w[0] == "-i" && w[1] == "pipe:0"));
+            assert!(wayland.iter().any(|a| a == "rgb24"));
+            assert!(wayland
+                .iter()
+                .all(|a| !a.contains("game_capture") && !a.contains("inject")));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs a running sway/Wayland session and weston-simple-shm"]
+    async fn real_wayland_event_frames() {
+        assert!(std::env::var_os("WAYLAND_DISPLAY").is_some());
+        let ffmpeg = clips::tool_for(&clips::load_settings().await, "ffmpeg");
+        let mut client = tokio::process::Command::new("weston-simple-shm")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("weston-simple-shm");
+        tokio::time::sleep(Duration::from_millis(700)).await;
+
+        let mut capture =
+            crate::wayland_capture::WaylandCapture::connect().expect("Wayland capture");
+        let first = capture.capture_owned().expect("first Wayland frame");
+        let target = CaptureTarget::Wayland {
+            width: first.info.width,
+            height: first.info.height,
+            format: first.info.format,
+        };
+        let mut command = performance::background(&ffmpeg);
+        command
+            .args(capture_args(&target))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut child = command.spawn().expect("event frame reader");
+        let stdin = child.stdin.take().expect("event pipe");
+        let mut stdout = child.stdout.take().expect("event stdout");
+        let handle = tokio::runtime::Handle::current();
+        let info = first.info;
+        let pump = tokio::task::spawn_blocking(move || -> std::result::Result<(), String> {
+            let mut sink = stdin;
+            handle
+                .block_on(crate::wayland_capture::write_packed_async(
+                    &mut sink,
+                    info,
+                    &first.data,
+                ))
+                .map_err(|e| e.to_string())?;
+            for _ in 0..8 {
+                std::thread::sleep(Duration::from_millis(333));
+                let frame = capture.capture().map_err(|e| e.to_string())?;
+                handle
+                    .block_on(crate::wayland_capture::write_packed_async(
+                        &mut sink,
+                        frame.info,
+                        frame.data(),
+                    ))
+                    .map_err(|e| e.to_string())?;
+            }
+            Ok(())
         });
-        assert!(gdi.iter().any(|a| a == "gdigrab"));
-        assert!(gdi.iter().any(|a| a == "title=PUBG: BATTLEGROUNDS"));
-        assert!(gdi.iter().any(|a| a == "rawvideo"));
-        assert!(gdi.iter().all(|a| !a.contains("game_capture") && !a.contains("d3d11")));
+
+        let mut frames = Vec::new();
+        let mut frame = vec![0u8; FRAME_BYTES];
+        for _ in 0..6 {
+            tokio::time::timeout(Duration::from_secs(10), stdout.read_exact(&mut frame))
+                .await
+                .expect("event frame timeout")
+                .expect("event frame read");
+            frames.push(frame.clone());
+        }
+        pump.await.expect("pump thread").expect("pump");
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        let _ = client.kill().await;
+        let _ = client.wait().await;
+
+        let mean = frames
+            .iter()
+            .flat_map(|f| f.iter())
+            .map(|&b| b as u64)
+            .sum::<u64>() as f64
+            / (frames.len() * FRAME_BYTES) as f64;
+        let max_diff = frames
+            .windows(2)
+            .map(|pair| {
+                pair[0]
+                    .iter()
+                    .zip(&pair[1])
+                    .map(|(&a, &b)| (a as i32 - b as i32).unsigned_abs())
+                    .sum::<u32>() as f64
+                    / FRAME_BYTES as f64
+            })
+            .fold(0.0f64, f64::max);
+        assert!(mean > 1.0, "Wayland event frames are black (mean={mean:.2})");
+        assert!(
+            max_diff > 0.5,
+            "Wayland event frames are static (max_diff={max_diff:.2})"
+        );
+        println!(
+            "wayland_event_frames frames={} bytes_each={} mean_rgb={mean:.2} max_frame_diff={max_diff:.2}",
+            frames.len(),
+            FRAME_BYTES
+        );
     }
 }

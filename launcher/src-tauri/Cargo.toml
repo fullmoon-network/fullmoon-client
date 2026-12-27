@@ -51,3 +51,7 @@ strip = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 x11rb = "0.13"
+wayland-client = "0.31"
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+memmap2 = "0.9"
+libc = "0.2"

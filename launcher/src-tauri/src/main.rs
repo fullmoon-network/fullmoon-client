@@ -38,6 +38,8 @@ mod social;
 mod state;
 mod store;
 mod version;
+#[cfg(target_os = "linux")]
+mod wayland_capture;
 
 use tauri::Manager;
 
