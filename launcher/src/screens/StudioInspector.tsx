@@ -369,6 +369,7 @@ export function StudioInspector(props: StudioInspectorProps) {
                     </label>
                   </div>
                   <RangeRow label={t("studio.similarity")} value={clip.chromaKey.similarity} min={0.02} max={0.8} onChange={(v) => update({ chromaKey: { ...clip.chromaKey, similarity: v } })} />
+                  <RangeRow label={t("studio.chromaBlend")} value={clip.chromaKey.blend} min={0.01} max={0.5} onChange={(v) => update({ chromaKey: { ...clip.chromaKey, blend: v } })} />
                 </div>
               )}
             </Section>

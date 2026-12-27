@@ -644,6 +644,7 @@ const ko = {
     chromaHint: "지정한 색을 투명하게 지워요",
     keyColor: "키 색상",
     similarity: "유사도",
+    chromaBlend: "엣지 블렌드",
     blend: "블렌드 모드",
     blendNormal: "표준",
     blendScreen: "스크린",

@@ -1,5 +1,6 @@
 import { memo, useEffect, useMemo, useRef, type CSSProperties, type ReactNode } from "react";
 import { usePlayhead, type PlayheadClock } from "../studio/playhead.ts";
+import { CHROMA_SQUARE_TABLE, chromaKeyMatrix, chromaKeyRamp, type ChromaKeyRamp } from "../studio/chroma.ts";
 import { Icon } from "../components/Icon";
 import { useT } from "../i18n";
 import {
@@ -38,47 +39,33 @@ function hexToHue(hex: string): number {
   return h < 0 ? h + 360 : h;
 }
 
-/* CSS/SVG cannot call FFmpeg's chromakey filter, so the preview derives an
- * equivalent YUV-chroma distance mask. R/G carry |U-Ukey|+|V-Vkey| after the
- * two component transfers, and the table maps that distance to alpha using
- * the same similarity/blend pair as the Rust render graph. */
-function chromaKeyMatrix(color: string): string {
-  const [r, g, b] = hexToRgb01(color);
-  const uKey = -0.168736 * r - 0.331264 * g + 0.5 * b + 0.5;
-  const vKey = 0.5 * r - 0.418688 * g - 0.081312 * b + 0.5;
-  return `-0.168736 -0.331264 0.5 0 ${(1 - uKey).toFixed(6)} 0.5 -0.418688 -0.081312 0 ${(1 - vKey).toFixed(6)} 0 0 0 0 0 0 0 0 0 1`;
-}
-
-function chromaKeyRamp(similarity: number, blend: number): string {
-  const threshold = Math.min(0.8, Math.max(0.01, similarity));
-  const feather = Math.max(0.001, Math.min(1, blend));
-  const values: string[] = [];
-  for (let i = 0; i <= 32; i++) {
-    const distance = i / 32;
-    values.push(Math.min(1, Math.max(0, (distance - threshold) / feather)).toFixed(4));
-  }
-  return values.join(" ");
-}
-
 function chromaFilterId(clip: StudioClip): string {
   return `studio-chroma-${clip.id.replace(/[^a-zA-Z0-9_-]/g, "-")}`;
 }
 
-function ChromaKeyFilter({ id, matrix, ramp }: { id: string; matrix: string; ramp: string }) {
+/* Preview implementation of FFmpeg's chromakey filter: limited-range chroma
+ * delta, Euclidean distance, neighbourhood mean, then the same similarity/blend
+ * alpha ramp the Rust render graph passes to chromakey. feConvolveMatrix drops
+ * a 640x360 video to ~8 fps in Chromium, so the 3x3 box mean is approximated
+ * with the accelerated 1px Gaussian blur instead. */
+function ChromaKeyFilter({ id, matrix, ramp }: { id: string; matrix: string; ramp: ChromaKeyRamp }) {
   return (
     <svg width="0" height="0" aria-hidden focusable="false" style={{ position: "absolute", pointerEvents: "none" }}>
       <defs>
         <filter id={id} colorInterpolationFilters="sRGB" x="-10%" y="-10%" width="120%" height="120%">
-          <feColorMatrix in="SourceGraphic" type="matrix" values={matrix} result="delta" />
-          <feComponentTransfer in="delta" result="abs">
-            <feFuncR type="table" tableValues="0.5 0 0.5" />
-            <feFuncG type="table" tableValues="0.5 0 0.5" />
+          <feColorMatrix in="SourceGraphic" type="matrix" values={matrix} result="encoded" />
+          <feComponentTransfer in="encoded" result="squared">
+            <feFuncR type="table" tableValues={CHROMA_SQUARE_TABLE} />
+            <feFuncG type="table" tableValues={CHROMA_SQUARE_TABLE} />
+            <feFuncB type="linear" slope="0" intercept="0" />
           </feComponentTransfer>
-          <feColorMatrix in="abs" type="matrix" values="1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1" result="absU" />
-          <feColorMatrix in="abs" type="matrix" values="0 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1" result="absV" />
-          <feComposite in="absU" in2="absV" operator="arithmetic" k1="0" k2="1" k3="1" k4="0" result="distance" />
-          <feComponentTransfer in="distance" result="keyAlpha">
-            <feFuncR type="table" tableValues={ramp} />
+          <feColorMatrix in="squared" type="matrix" values="1 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1" result="distanceSq" />
+          <feComponentTransfer in="distanceSq" result="distance">
+            <feFuncR type="gamma" amplitude="1" exponent="0.5" offset="0" />
+          </feComponentTransfer>
+          <feGaussianBlur in="distance" stdDeviation="1" result="average" />
+          <feComponentTransfer in="average" result="keyAlpha">
+            <feFuncR type="linear" slope={ramp.slope} intercept={ramp.intercept} />
           </feComponentTransfer>
           <feColorMatrix in="keyAlpha" type="matrix" values="0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1 0 0 0 0" result="mask" />
           <feComposite in="SourceGraphic" in2="mask" operator="in" />
@@ -224,7 +211,7 @@ const PreviewMedia = memo(function PreviewMedia({
   const chromaActive = clip.chromaKey.enabled && (clip.kind === "media" || clip.kind === "image");
   const chromaFilter = chromaActive ? chromaFilterId(clip) : null;
   const chromaMatrix = chromaActive ? chromaKeyMatrix(clip.chromaKey.color) : "";
-  const chromaRamp = chromaActive ? chromaKeyRamp(clip.chromaKey.similarity, clip.chromaKey.blend) : "";
+  const chromaRamp = chromaActive ? chromaKeyRamp(clip.chromaKey.similarity, clip.chromaKey.blend) : null;
   const mediaStyle: CSSProperties = {
     objectFit: clip.fit,
     filter: chromaFilter ? `url(#${chromaFilter})` : undefined,

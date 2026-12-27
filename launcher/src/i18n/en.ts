@@ -646,6 +646,7 @@ const en: Dict = {
     chromaHint: "Make the chosen colour transparent",
     keyColor: "Key colour",
     similarity: "Similarity",
+    chromaBlend: "Edge blend",
     blend: "Blend mode",
     blendNormal: "Normal",
     blendScreen: "Screen",

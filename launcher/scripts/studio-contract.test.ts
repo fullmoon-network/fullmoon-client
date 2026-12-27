@@ -16,6 +16,7 @@ import test from "node:test";
 import en from "../src/i18n/en.ts";
 import ko from "../src/i18n/ko.ts";
 import * as model from "../src/studio/model.ts";
+import * as chroma from "../src/studio/chroma.ts";
 import * as cache from "../src/studio/cache.ts";
 import { createPlayheadClock } from "../src/studio/playhead.ts";
 
@@ -422,21 +423,64 @@ test("E3: preview alpha honors explicit fades and matches render max semantics",
 });
 
 test("E3: chroma key preview masks keyed pixels instead of only showing a badge", () => {
-  assert.ok(preview.includes("function chromaKeyMatrix("));
-  assert.ok(preview.includes("function chromaKeyRamp("));
+  assert.ok(preview.includes("chromaKeyMatrix(clip.chromaKey.color)"));
+  assert.ok(preview.includes("chromaKeyRamp(clip.chromaKey.similarity, clip.chromaKey.blend)"));
   assert.ok(preview.includes("<ChromaKeyFilter id={chromaFilter} matrix={chromaMatrix} ramp={chromaRamp} />"));
   assert.ok(preview.includes('colorInterpolationFilters="sRGB"'));
-  assert.ok(preview.includes('result="distance"'));
+  assert.ok(preview.includes('result="squared"'));
+  assert.ok(preview.includes('result="distanceSq"'));
+  assert.ok(preview.includes('exponent="0.5"'));
+  assert.ok(preview.includes('<feGaussianBlur in="distance" stdDeviation="1" result="average" />'));
+  assert.ok(preview.includes("CHROMA_SQUARE_TABLE"));
+  assert.ok(preview.includes('slope={ramp.slope}'));
   assert.ok(preview.includes('operator="in"'));
   assert.ok(preview.includes('const chromaActive = clip.chromaKey.enabled && (clip.kind === "media" || clip.kind === "image");'));
   assert.ok(preview.includes("filter: chromaFilter ? `url(#${chromaFilter})` : undefined"));
   assert.ok(preview.includes("style={mediaStyle}"));
+  // Both chroma controls are editable and keep the export's similarity/blend pair.
+  assert.ok(inspector.includes('t("studio.similarity")'));
+  assert.ok(inspector.includes('t("studio.chromaBlend")'));
+  assert.ok(inspector.includes("chromaKey: { ...clip.chromaKey, blend: v }"));
   // The blurred background copy stays unkeyed, matching the Rust split.
   const bgStart = preview.indexOf("clip.backgroundBlur");
   assert.ok(bgStart >= 0);
   const bgBlock = preview.slice(bgStart, bgStart + 900);
   assert.ok(!bgBlock.includes("mediaStyle"));
   assert.ok(studioCss.includes(".studio-key-badge"));
+});
+
+test("E3: chroma key preview matches FFmpeg limited-range Euclidean keying", () => {
+  assert.deepEqual(chroma.ffmpegChromaKeyUV("#00FF00"), [44, 21]);
+  assert.deepEqual(chroma.ffmpegChromaKeyUV("#0000FF"), [255, 107]);
+  const matrix = chroma.chromaKeyMatrix("#00FF00").split(/\s+/).map(Number);
+  const apply = (rgb: [number, number, number]) => {
+    const c = rgb.map((v) => v / 255);
+    return [0, 5].map((row) =>
+      Math.min(1, Math.max(0, matrix[row] * c[0] + matrix[row + 1] * c[1] + matrix[row + 2] * c[2] + matrix[row + 3] + matrix[row + 4])),
+    );
+  };
+  // Matrix encodes 0.5 + dU/2 and 0.5 + dV/2 using limited-range coefficients.
+  const green = apply([0, 255, 0]);
+  assert.ok(Math.abs(green[0] - 0.51920965) < 1e-6);
+  assert.ok(Math.abs(green[1] - 0.5259098) < 1e-6);
+  const yellow = apply([255, 255, 0]);
+  assert.ok(Math.abs(yellow[0] - 0.445098) < 1e-6);
+  assert.ok(Math.abs(yellow[1] - 0.7455176) < 1e-6);
+  // Table maps encoded x -> 0.5 * (2x - 1)^2, so the sum is distance^2.
+  const square = chroma.CHROMA_SQUARE_TABLE.split(" ").map(Number);
+  assert.equal(square.length, 129);
+  assert.ok(Math.abs(square[0] - 0.5) < 1e-6);
+  assert.ok(Math.abs(square[64]) < 1e-6);
+  assert.ok(Math.abs(square[128] - 0.5) < 1e-6);
+  const at = (x: number) => {
+    const p = x * 128, i = Math.floor(p), f = p - i;
+    return square[i] * (1 - f) + square[Math.min(128, i + 1)] * f;
+  };
+  const diff = (enc: number[]) => Math.sqrt(at(enc[0]) + at(enc[1]));
+  assert.ok(Math.abs(diff(yellow) - Math.hypot(28 / 255, 125.214 / 255) / Math.SQRT2) < 0.002);
+  assert.ok(Math.abs(diff(green) - Math.hypot(0.0384193, 0.0518196) / Math.SQRT2) < 0.002);
+  assert.deepEqual(chroma.chromaKeyRamp(0.28, 0.08), { slope: "12.5000000", intercept: "-3.5000000" });
+  assert.deepEqual(chroma.chromaKeyRamp(2, 0), { slope: "10000.0000000", intercept: "-8000.0000000" });
 });
 
 test("E3: shorts background blur mirrors media transport and clip fades", () => {

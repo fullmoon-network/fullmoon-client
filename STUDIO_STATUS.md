@@ -4,7 +4,7 @@
 - 브랜치: `feat/clips-studio` (base: `e8a6996`)
 - 증거(레포 밖): `/mnt/ssd120/evidence/fullmoon-studio/`
 - 빌드/스크래치(레포 밖): `CARGO_TARGET_DIR=/mnt/ssd240/build/cargo-target/fullmoon-studio`(직전 워밍 캐시를 시드해 전체 `cargo test` 실행), `FULLMOON_STUDIO_SCRATCH=/mnt/ssd120/build/fullmoon-studio/test-tmp`
-- 최종 실측: 2026-12-27 05:53~14:53 KST (Linux, FFmpeg 7.1.5, Node v22.16.0, Chrome headless shell 159.0.8154.112, Intel Haswell iGPU VA-API)
+- 최종 실측: 2026-12-27 05:53~18:17 KST (Linux, FFmpeg 7.1.5, Node v22.16.0, Chrome headless shell 159.0.8154.112 / Playwright Chromium 1243, Intel Haswell iGPU VA-API)
 
 ## 요구사항 체크리스트 (모두 실측 통과 항목만 체크)
 
@@ -16,7 +16,7 @@
 - [x] **프리뷰 페이드 인/아웃** — 실제 2.0s 320×320 H.264(blob·readyState 4)에 fadeIn/Out 0.8s를 UI로 설정해 seek 0.2/0.4/0.8/1.2/1.6/1.8s에서 opacity **1.000×6 → 0.25/0.50/1.00/1.00/0.50/0.25**으로 수정; Rust `clip_fades` max/clamp 의미와 일치, 페이드 중 하위 레이어 컬링 방지 — 계약 테스트 1개 추가
 - [x] **전체 클립 페이드 컨트롤** — Inspector의 Fade in/out을 Audio 전용에서 Effects 공용 섹션으로 이동해 video·image·text·sticker·audio에 노출; 실제 4종 0.8s fade로 seek opacity **0.25/0.50/1.00/1.00/0.50/0.25**, 오류 0 — 계약 테스트 1개 추가
 - [x] **프레임 스텝·정지 스크럽 비디오 동기화** — 60fps 프로젝트에서 Next frame 6회(누적 0.100s) 후 main currentTime **0.000 고정 → 0.017/0.033/0.050/0.067/0.083/0.100s** 즉시 추종, Prev 2회 0.083/0.067, 9:16 bg 0.067→0.083 일치, 오류 0 — 계약 테스트 1개 추가
-- [x] **프리뷰 크로마키** — 실제 640×360 H.264 영상과 같은 프레임 PNG(blob·readyState 4)에서 UI Chroma key ON 시 초록 비율 **0.8069→0.0000(영상) / 0.8066→0.0006(이미지)**, 피사체 non-dark **0.9973→0.1931/0.1927**, OFF 재전환 시 0.8069/0.8066 복원, media filter `url("#studio-chroma-…")`, 오류 0 — 계약 테스트 1개 추가
+- [x] **프리뷰 크로마키** — 실제 640×360 H.264 영상과 같은 프레임 PNG(blob·readyState 4)에서 UI Chroma key ON 시 초록 비율 **0.8069→0.0000(영상) / 0.8066→0.0000(이미지)**, 피사체 non-dark **0.9973→0.1927/0.1921**, OFF 재전환 시 0.8069/0.8066 복원, media filter `url("#studio-chroma-…")`, 오류 0; FFmpeg 96×96 그리드 5조합 평균 Δ **6.83/4.78/6.66/3.77/1.50**(기존 56.37/28.04/93.00/143.59/2.94), Inspector `Edge blend` 추가 — 계약 테스트 1개 추가(기존 1개 갱신)
 - [x] **J/K/L 2×·4×·역재생 미리보기** — 실제 640×360 30fps H.264 5.0s에서 forward 1×/2×/4× playbackRate **1/2/4**, 4× currentTime 보정 **4→0회**·readyState **1→4**, 클립 2××셔틀 4×의 8× 반영(**4→8**), 역재생 currentTime **-0.20/-0.40/-0.53s** 추종, 6모드 **60.0fps·최대 16.8ms·>50ms 0**·오류 0 — 계약 테스트 1개 추가
 - [x] **Shorts 배경 블러 다중 레이어·동영상 일치** — preview의 bg `z-index:0`/fg `z-index:1` 묶음이 클립별 Rust overlay 순서(bg→fg)와 어긋나 상위 클립의 blur 배경이 하위 클립 fg를 덮지 못하던 문제를 z-index 제거(DOM 순서)로 수정; 2클립(상단 동영상/이미지+하단 cover) 실측 채널 Δ 141→4(이미지)·5(동영상), 오류 0 — 계약 단언 3개 추가
 - [x] **Shorts 배경 블러 색보정 preview/export 일치** — preview CSS `saturate(1.15)`와 export `eq=brightness=-0.10:saturation=1.06` 불일치를 Rust `boxblur=24:2,eq=saturation=1.15`로 정합; 4색 실측 채널 평균 Δ **33.58→2.42**(최대 47→6), alpha 0.82 동일 — 계약 단언 3개·Rust plan 단언 추가
@@ -34,14 +34,14 @@
 - [x] **1080p·25MB·장시간 상한 실측 + 불가능 상한 즉시 거부** — UI `discord-25mb` 요청(1080p30·12s·25MB·10Mbps) GPU **15,458,170 B**·15.9s(소프트웨어 2-pass 15,134,669 B·40.2s, SSIM **0.996800**), 1080p·30s·25MB **24,301,641 B**, 720p·30s·8MB **7,692,569 B** — 모두 `h264_vaapi` 단일 패스; 300s 타임라인에 8MB 상한처럼 80kbps 바닥으로도 못 맞추는 요청은 인코딩 전 즉시 오류(`cap_video_budget_kbps`)
 - [ ] Windows/macOS 패키징·실측, NVENC/AMF/QSV/VideoToolbox·VA-API HEVC/AV1 가속 실측 (미검증)
 
-## 최종 테스트 · 빌드 (2026-12-27 13:50 KST)
+## 최종 테스트 · 빌드 (2026-12-27 18:17 KST)
 
 | 항목 | 결과 | 로그 |
 |---|---|---|
-| `npm test` | **87 passed / 0 failed** (studio 계약 31개 포함) | `shuttle-rate-npm-test.log` |
-| `npm run build` | 통과 (`tsc --noEmit` + vite build, index 456.07 kB / gzip 143.91 kB) | `shuttle-rate-npm-build.log` |
-| `cargo test` (전체) | **112 passed / 0 failed / 14 ignored** | `cargo-test-full.log` |
-| `cargo test studio::tests` | 10 passed / 0 failed / 6 ignored(FFmpeg/VA-API 실측) | `hd-cargo-unit.log` |
+| `npm test` | **89 passed / 0 failed** (studio 계약 33개 포함) | `chroma-parity-npm-test.log` |
+| `npm run build` | 통과 (`tsc --noEmit` + vite build, index 458.60 kB / gzip 144.80 kB) | `chroma-parity-npm-build.log` |
+| `cargo test` (전체) | **112 passed / 0 failed / 14 ignored** (Rust 무변경, 기존 로그) | `cargo-test-full.log` |
+| `cargo test studio::tests` | 10 passed / 0 failed / 6 ignored(FFmpeg/VA-API 실측, 기존 로그) | `hd-cargo-unit.log` |
 
 실행 예:
 ```bash
@@ -207,6 +207,7 @@ E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 �
 
 ## 프리뷰 크로마키 실측 (2026-12-27 13:16~13:37 KST)
 
+- **후속 갱신**: 2026-12-27 17:20~18:17 KST 경계에서 FFmpeg limited-range Euclidean 필터로 교체했다(아래 `프리뷰 크로마키 FFmpeg 정합 실측` 참조). 이 절의 13:37 수치는 초기 구현 이력이다.
 - **수정(fix-first)**: Inspector의 Chroma key 토글은 `.has-key`와 `KEY` 배지만 추가하고 실제 `<video>`/`<img>`에는 키잉을 걸지 않아 초록 화면이 그대로 남았다. SVG `feColorMatrix`·`feComponentTransfer`·`feComposite`로 YUV 크로마 거리(|U-Ukey|+|V-Vkey|) 마스크를 계산해 `similarity`/`blend`와 같은 임계값으로 알파를 만들고, 미디어 요소에 `filter: url(#…)`를 적용했다. 9:16 배경 블러 복사본은 Rust 렌더처럼 키잉하지 않는다.
 - **수정 전 재현**: production preview(`http://127.0.0.1:5932`, 1600×1000)에 실제 `fixtures/green.mp4`(640×360 H.264, 4.0s)와 `fixtures/green.png`를 업로드하고 Chroma key를 켰다. `mediaFilter`는 `none`, `KEY` 배지 1개만 생기고 스테이지 초록 비율은 **0.8069→0.8056**, non-dark 0.9973 그대로, 오류 0(`chroma-key-before.json`).
 - **수정 후**: 영상은 `filter: url("#studio-chroma-…")` 적용 뒤 초록 비율 **0.8069→0.0000**, non-dark **0.9973→0.1931**(피사체 보존), 이미지도 **0.8066→0.0006**, non-dark **0.9973→0.1927**, OFF 재전환 시 각각 **0.8069/0.8066**로 복원, readyState 4, JS/콘솔 오류 **0**(`chroma-key-summary.json`, `chroma-key-image-summary.json`).
@@ -261,12 +262,21 @@ E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 �
 - **회귀 방지**: 계약 테스트에 `.studio-layer-bg`·`.studio-preview-layer` z-index 부재와 preview 소스의 bg→fg 선언 순서 단언 추가. `npm test` **88 passed / 0 failed**, `npm run build` 통과(index 457.86 kB / gzip 144.55 kB), 단일 클립 배경 색보정 재측정 Δ 평균 **2.42**·최대 **6** 유지, stress 재생 **60.0fps 3/3회·레이어 1·최대 16.8ms·>50ms 0·오류 0**, fit 회귀 contain 0.699 / cover 1.000·pass true(`blur-multilayer-npm-test.log`, `blur-multilayer-npm-build.log`, `blur-grade-summary.json`, `play-cull-summary.json`, `chroma-key-fit-regression.json`).
 - 한계(정직): 2클립 정지 프레임(이미지·2s H.264)에서만 픽셀을 비교했다. 3개 이상 레이어·키프레임 transform/opacity가 겹치는 blur 배경·긴 동영상의 재생 중 색보정·블렌드 모드 조합은 미검증이다.
 
+## 프리뷰 크로마키 FFmpeg 정합 실측 (2026-12-27 17:20~18:17 KST)
+
+- **수정(fix-first)**: 기존 프리뷰는 full-range 계열 행렬 + Manhattan 거리(|dU|+|dV|) + 33샘플 ramp라 Rust/FFmpeg `chromakey`와 수학적으로 달랐고, `blend`도 UI에서 편집할 수 없었다. 공용 `launcher/src/studio/chroma.ts`에 FFmpeg 7.1 `vf_chromakey.c`의 fixed-point `RGB_TO_U/RGB_TO_V` 키 UV, limited-range BT.601 UV, 픽셀별 유클리드 거리 `sqrt((dU²+dV²)/(2·255²))`, 3×3 이웃 평균, `(거리−similarity)/blend` ramp를 옮겼다. SVG 필터는 `feColorMatrix→square table→sum→sqrt→Gaussian(stdDeviation=1)→linear ramp→alpha mask→in`으로 교체하고 Inspector에 `Edge blend` 슬라이더를 추가했다.
+- **FFmpeg 정합(96×96 RGB 그리드, 5조합)**: 평균 Δ(0–255) **6.83/4.78/6.66/3.77/1.50**(#00FF00 0.28/0.08, #0000FF 0.20/0.12, #FF00FF 0.35/0.05, #00FFFF 0.40/0.20, #00FF00 0.15/0.02), 기존 **56.37/28.04/93.00/143.59/2.94**; 최대 Δ **101/67/150/33/218**(기존 255×5), within-4 **0.753/0.746/0.824/0.619/0.985**(기존 0.642/0.730/0.540/0.117/0.982). 5개 조합 모두 평균 Δ가 감소했다.
+- **실제 미디어**: 640×360 H.264 `green.mp4`와 같은 프레임 `green.png`에서 초록 비율 **0.8069→0.0000 / 0.8066→0.0000**, 피사체 non-dark **0.9973→0.1927 / 0.1921**, OFF 재전환 시 초록 비율 0.8069/0.8066 복원·readyState 4(영상)·오류 0. contain/cover 회귀 contain 0.699 / cover 1.000·pass true.
+- **성능·회귀**: 새 페이지에서 실제 앱 Play 3회 **43.3/43.6/43.7fps**·최대 50–50.1ms·readyState 4·오류 0(Chrome 159 headless에서도 43.4/43.7/43.7fps로 재현). 같은 페이지 연속 5회(각 2s)에서는 **39.2/38.2/59.5/60.0/60.0fps**로 약 4초 뒤 60fps에 도달했다. 크로마키 없는 64트랙 stress 재생은 **60.0fps 3/3**·최대 16.8ms·>50ms 0·레이어 1·오류 0 유지. `npm test` **89 passed / 0 failed**(studio 계약 33개), `npm run build` 통과(index 458.60 kB / gzip 144.80 kB). Rust 무변경으로 cargo 재실행 없음(기존 112/0/14 ignored).
+- **회귀 방지**: 기존 `E3: chroma key preview masks keyed pixels instead of only showing a badge` 테스트를 새 필터 구조·`Edge blend` UI에 맞게 갱신하고, FFmpeg limited-range Euclidean 행렬·129-entry square table·ramp 상수를 검증하는 `E3: chroma key preview matches FFmpeg limited-range Euclidean keying` 계약 테스트를 추가했다.
+- 한계(정직): Chromium에서 `feConvolveMatrix`가 640×360 영상을 ~8fps로 떨어뜨려 3×3 평균을 `feGaussianBlur stdDeviation=1`로 근사했다. SVG 중간 채널 정밀도와 Gaussian 커널 차이로 그리드 최대 Δ 33~218이 남으며 FFmpeg과 픽셀 완전 등가는 아니다. 첫 크로마 재생은 워밍업 동안 38~44fps로 시작해 약 4초 뒤 60fps가 된다. 96×96 그리드 5조합·640×360 녹색 영상/이미지·16:9에서만 실측했고, 임의 키 색·전체 similarity/blend 조합·4K/알파 영상·다중 레이어·장시간 재생 안정성은 미검증이다.
+
 ## 알려진 한계 (정직)
 
 - **GPU 인코더**: Linux Intel VA-API H.264만 실측했다(uncapped: SSIM 0.996168·5.6s vs CPU 2-pass 39.2s / capped 720p: SSIM 0.988005 / capped 1080p 25MB: SSIM 0.996800·15.9s vs 소프트웨어 2-pass 40.2s). NVENC/AMF/QSV/VideoToolbox와 VA-API HEVC/AV1는 미검증이며, 상한 GPU 경로는 단일 패스 VBR(재시도 1회)이고 초과 시에만 소프트웨어 2-pass로 폴백한다.
 - **브라우저 프리뷰 소재**: 64트랙 성능 벤치는 mock placeholder로 측정했지만, fit 경계는 실제 320×320 H.264 MP4를 UI 파일 입력으로 업로드(`blob:`, `readyState=4`)해 브라우저 디코딩과 픽셀 경계를 실측했다. 실제 대용량 미디어의 프리뷰 디코딩/스크럽 성능과 알파/투명 영상은 여전히 미검증이며, FFmpeg 렌더 경로는 별도 실클립으로 검증했다.
 - **프리뷰 그래픽**: 자막 2줄·좌측 정렬 1개와 ♥ 스티커 1개를 16:9에서 실측했다. 9:16·키프레임/회전·블렌드·모든 프리셋 조합은 미검증이다.
-- **프리뷰 크로마키**: 실제 640×360 H.264와 같은 프레임 PNG에서 기본 0.28/0.08으로 초록 키를 실측했다. 임의 키 색·similarity/blend 전 범위의 FFmpeg 픽셀 등가성, 4K·알파 영상, 다중 레이어·재생 중 FPS는 미검증이다.
+- **프리뷰 크로마키**: FFmpeg limited-range Euclidean 거리·3×3 평균·similarity/blend ramp를 적용해 96×96 그리드 5조합에서 평균 Δ **6.83/4.78/6.66/3.77/1.50**(기존 56.37/28.04/93.00/143.59/2.94)로 줄였고, 실제 640×360 H.264/PNG에서 초록 비율 0.8069/0.8066→0.0000, non-dark 0.9973→0.1927/0.1921을 실측했다. 다만 3×3 평균은 `feConvolveMatrix`(~8fps) 대신 Gaussian `stdDeviation=1` 근사이고 SVG 중간 정밀도·커널 차이로 최대 Δ 33~218이 남는다. 첫 재생은 43fps 내외에서 시작해 약 4초 뒤 60fps가 되며, 임의 키 색·전체 파라미터 조합·4K/알파 영상·다중 레이어·장시간 FPS는 미검증이다.
 - **프리뷰 페이드**: 실제 H.264·정지 이미지·자막·스티커에서 0.8s fadeIn/Out의 seek opacity를 실측했고 Inspector Effects 탭에서 모든 클립 종류가 편집할 수 있다. 재생 중 다중 페이드 레이어·2×/4×·역재생은 미검증이며, 오디오 페이드는 아래 오디오 항목에서 gain으로 실측했다.
 - **프리뷰 오디오**: 실제 48kHz stereo PCM WAV 8.0s/4.0s 2클립에서 재생·1×/2×/4× 셔틀·정지/seek·fade gain·ducking을 실측했다. 클립 gain >1은 GainNode로 적용되며(실측 0.5/1/2→peak 0.125/0.250/0.500), 압축 포맷(별도 허용목록 실측에서 m4a/aac/flac/ogg/oga readyState 4·재생 확인) 중 셔틀·페이드·더킹 조합, 영상 내 오디오 트랙, 3개 이상 동시 재생, 실제 출력 장치 지연은 미검증이다.
 - **배경 블러**: 실제 H.264 1개·9:16에서 배경 비디오 시간/rate/play 동기화와 fade opacity를, 단색 PNG 4종에서 CSS/Rust 색보정·alpha를 실측했다(채널 평균 Δ 2.42·최대 6, blur 엣지 평균 Δ 2.46). CSS Gaussian `blur(24px)`와 `boxblur=24:2` 커널의 완전 등가성, 2×/4×·역재생, 3개 이상 레이어·재생 중 동영상 배경 색보정·블렌드 조합은 미검증이다.
@@ -283,4 +293,5 @@ E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 �
 - VA-API 실측: `vaapi-harness/run.sh`, `vaapi-run.log`, `vaapi-cargo.log`, `vaapi-fallback-cargo.log`, `vaapi-capped-harness/run.sh`, `vaapi-capped-run.log`, `capped-cargo-unit.log`, `vaapi-hd-harness/run.sh`, `vaapi-hd-run.log`, `hd-cargo-unit.log`, `outputs/vaapi-*`
 - FFmpeg 실측: `cargo-render-multitrack.log`, `cargo-render-presets.log`, `outputs/`(mp4·ffprobe.json·filter.txt·png), `fixtures/`, `preset-render-root/`, `render-root/`
 - 시각/성능: `studio-evidence-summary.json`, `studio-evidence-prod.log`, `screenshots/*.png`(10장), `bench/studio-timeline-bench.json`, `bench/studio-contrast.json`, `play-cull-summary.json`, `play-cull-evidence.log`, `fit-preview-summary.json`, `fit-preview-evidence.log`, `fixtures/fit-square.mp4`, `graphic-preview-before.json`, `graphic-preview-summary.json`, `graphic-preview-evidence.log`, `graphic-preview-play.json`, `graphic-preview-fit-regression.json`, `fade-preview-before.json`, `fade-preview-summary.json`, `fade-preview-evidence.log`, `fade-preview-play.json`, `fade-preview-fit-regression.json`, `blur-preview-before.json`, `blur-preview-summary.json`, `blur-preview-evidence.log`, `blur-preview-play.json`, `blur-preview-fit-regression.json`, `fade-visual-before.json`, `fade-visual-summary.json`, `fade-visual-evidence.log`, `fade-visual-play.json`, `fade-visual-fit-regression.json`, `frame-step-before.json`, `frame-step-summary.json`, `frame-step-evidence.log`, `frame-step-play.json`, `frame-step-fit-regression.json`, `fixtures/green.mp4`, `fixtures/green.png`, `chroma-key-before.json`, `chroma-key-summary.json`, `chroma-key-image-summary.json`, `chroma-key-evidence.log`, `chroma-key-image-evidence.log`, `chroma-key-play.json`, `chroma-key-fit-regression.json`, `audio-preview-before.json`, `audio-preview-summary.json`, `audio-preview-play.json`, `audio-preview-stress.json`, `audio-preview-fit-regression.json`, `media-allowlist-before.json`, `media-allowlist-summary.json`, `audio-gain-before.json`, `audio-gain-summary.json`, `audio-gain-audio-regression.json`, `fixtures/sine025-4s.wav`, `blur-grade-before.json`, `blur-grade-summary.json`, `fixtures/solid-{1..4}.png`, `blur-multilayer-before.json`, `blur-multilayer-summary.json`, `blur-multilayer-video-summary.json`, `fixtures/solid-video.mp4`, `fixtures/music.{m4a,aac,flac,ogg,oga}`, `fixtures/green.{gif,bmp}`
+- 크로마키 정합: `chroma-parity-npm-test.log`, `chroma-parity-npm-build.log`, `chroma-key-parity-summary.json`, `chroma-parity-green-video.json`, `chroma-parity-green-image.json`, `chroma-key-play-summary.json`, `chroma-key-play-fast-summary.json`, `chroma-key-warm-summary.json`, `chroma-key-fit-regression.json`, `play-cull-summary.json`
 - 실험/디버그: `experiments/` (증거 전용, 저장소에 포함하지 않음)
