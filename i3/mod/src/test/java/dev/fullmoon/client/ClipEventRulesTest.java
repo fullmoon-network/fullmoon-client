@@ -39,6 +39,36 @@ final class ClipEventRulesTest {
     }
 
     @Test
+    void knockbackFallKillStillCounts() {
+        // 26.1.2 CombatTracker.getFallMessage: death.fell.assist "%1$s was doomed to fall by %2$s"
+        // and death.fell.finish "%1$s fell too far and was finished by %2$s" name the victim
+        // first and the killer second, and add .item when the killer holds a renamed item.
+        assertEquals("kill", ClipEventRules.fromMessage("death.fell.assist", PVP, ME, 20f));
+        assertEquals("kill", ClipEventRules.fromMessage("death.fell.assist.item", PVP_ITEM, ME, 20f));
+        assertEquals("clutch", ClipEventRules.fromMessage("death.fell.finish", PVP, ME, 4f));
+        assertEquals("kill", ClipEventRules.fromMessage("death.fell.finish.item", PVP_ITEM, ME, 4.5f));
+        Object[] teamArgs = { team("Player825"), team(ME) };
+        assertEquals("kill", ClipEventRules.fromMessage("death.fell.assist", teamArgs, ME, DISPLAY, 20f));
+        assertEquals("kill", ClipEventRules.fromMessage("death.fell.finish", teamArgs, ME, DISPLAY, 20f));
+    }
+
+    @Test
+    void fallWithoutAKillerIsNotAKill() {
+        assertNull(ClipEventRules.fromMessage("death.fell.assist", I_DIED, ME, 20f));
+        assertNull(ClipEventRules.fromMessage("death.fell.finish", I_DIED, ME, 0f));
+        assertNull(ClipEventRules.fromMessage("death.fell.finish", OTHER_KILL, ME, 20f));
+        assertNull(ClipEventRules.fromMessage(
+            "death.fell.assist", new Object[] { name(ME), name(ME) }, ME, 20f));
+        assertNull(ClipEventRules.fromMessage(
+            "death.fell.accident.generic", new Object[] { name("Player825") }, ME, 20f));
+        assertNull(ClipEventRules.fromMessage(
+            "death.fell.killer", new Object[] { name("Player825") }, ME, 20f));
+        assertNull(ClipEventRules.fromMessage(
+            "death.fell.assist.item", new Object[] { name("Player825") }, ME, 20f));
+        assertFalse(ClipEventRules.isFellByKill("death.fell.accident.generic"));
+    }
+
+    @Test
     void lowHealthKillIsClutchAndBoundaryIsFour() {
         assertEquals("clutch", ClipEventRules.fromMessage("death.attack.player", PVP, ME, 4f));
         assertEquals("kill", ClipEventRules.fromMessage("death.attack.player", PVP, ME, 4.5f));

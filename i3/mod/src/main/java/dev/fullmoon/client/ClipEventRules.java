@@ -27,12 +27,28 @@ public final class ClipEventRules {
         if (key.startsWith("chat.type.advancement.")) {
             return matches(args, 0, me, displayName) ? "advancement" : null;
         }
-        if (key.startsWith("death.attack.")) {
+        if (key.startsWith("death.attack.") || isFellByKill(key)) {
             if (matches(args, 0, me, displayName)) return null;
             if (!matches(args, 1, me, displayName)) return null;
             return health <= 4 ? "clutch" : "kill";
         }
         return null;
+    }
+
+    /**
+     * Knockback kills: an arrow, trident or melee hit that knocks somebody off a ledge is not
+     * announced as {@code death.attack.*}. 26.1.2 {@code CombatTracker.getFallMessage} uses
+     * {@code death.fell.assist} ("%1$s was doomed to fall by %2$s") or {@code death.fell.finish}
+     * ("%1$s fell too far and was finished by %2$s") with the same victim-then-killer argument
+     * order, plus a {@code .item} variant when the killer's held item has a custom name.
+     * {@code death.fell.accident.*} and {@code death.fell.killer} never name a killer.
+     */
+    static boolean isFellByKill(String key) {
+        return switch (key) {
+            case "death.fell.assist", "death.fell.assist.item",
+                 "death.fell.finish", "death.fell.finish.item" -> true;
+            default -> false;
+        };
     }
 
     /** Only accepted server notices; never inspect players' free-form chat. */
