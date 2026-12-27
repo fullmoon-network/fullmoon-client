@@ -196,6 +196,30 @@ export function virtualClipWindow(
   return clips.filter((clip) => clip.start + clip.duration >= lo && clip.start <= hi);
 }
 
+/** Ruler ticks are culled to the visible time window like track rows and
+ *  clips. A one hour timeline spans thousands of seconds, so mounting every
+ *  tick would defeat the timeline virtualization and re-render thousands of
+ *  spans on every scroll or zoom change. */
+export function virtualRulerTicks(
+  viewStartSec: number,
+  viewEndSec: number,
+  tickStep: number,
+  laneLengthSec: number,
+  overscanSec = 1,
+): Array<{ at: number; major: boolean }> {
+  const step = Math.max(1, Math.round(tickStep || 1));
+  const limit = Math.max(0, laneLengthSec);
+  if (!Number.isFinite(viewStartSec) || !Number.isFinite(viewEndSec) || limit <= 0) return [];
+  const lo = Math.max(0, Math.floor((viewStartSec - overscanSec) / step) * step);
+  const hi = Math.min(limit, Math.ceil((viewEndSec + overscanSec) / step) * step);
+  const majorEvery = Math.max(1, Math.round(10 / step));
+  const ticks: Array<{ at: number; major: boolean }> = [];
+  for (let at = lo; at <= hi; at += step) {
+    ticks.push({ at, major: at === 0 || at % majorEvery === 0 });
+  }
+  return ticks;
+}
+
 /** Rolling frame-time meter used by Studio and the benchmark harness. Avoids
  *  storing unbounded samples in long editing sessions. */
 export class FrameMeter {

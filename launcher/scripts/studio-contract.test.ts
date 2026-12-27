@@ -1412,6 +1412,23 @@ test("E2: proxy cost ladder, timeline virtualization and frame meter", () => {
   const culled = cache.virtualClipWindow(clips, 100, 120, 2);
   assert.ok(culled.length > 0 && culled.length < 30, `clip culling failed: ${culled.length}`);
 
+  // A one hour timeline (3602 s) has 3602 ticks at max zoom; only the visible
+  // window may mount, otherwise every scroll/zoom re-renders thousands of spans.
+  const rulerWide = cache.virtualRulerTicks(0, 27, 1, 3602, 2);
+  assert.ok(rulerWide.length > 0 && rulerWide.length <= 32, `ruler ticks must be viewport-culled, got ${rulerWide.length}`);
+  assert.equal(rulerWide[0].at, 0);
+  assert.equal(rulerWide[0].major, true);
+  const rulerFar = cache.virtualRulerTicks(3590, 3602, 1, 3602, 2);
+  assert.ok(rulerFar.length > 0 && rulerFar.length <= 20);
+  assert.ok(rulerFar.every((t) => t.at >= 3588 && t.at <= 3602));
+  const rulerDefault = cache.virtualRulerTicks(1200, 1227, 2, 3602, 2);
+  assert.ok(rulerDefault.length <= 20);
+  assert.ok(rulerDefault.every((t) => t.at % 2 === 0 && t.at >= 1198 && t.at <= 1230));
+  assert.ok(rulerDefault.some((t) => t.major && t.at % 10 === 0));
+  assert.equal(cache.virtualRulerTicks(0, 10, 2, 0).length, 0);
+  assert.ok(timeline.includes("virtualRulerTicks(viewStart, viewEnd, tickStep, laneLength, 2)"));
+  assert.ok(!timeline.includes("tickCount"));
+
   const meter = new cache.FrameMeter(4);
   [0, 16, 32, 48, 64, 80].forEach((t) => meter.tick(t));
   const summary = meter.summary();

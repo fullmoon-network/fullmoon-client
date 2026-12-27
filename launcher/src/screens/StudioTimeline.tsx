@@ -15,6 +15,7 @@ import {
   studioFrameCache,
   studioPeakCache,
   virtualClipWindow,
+  virtualRulerTicks,
   virtualTrackWindow,
 } from "../studio/cache.ts";
 import {
@@ -679,10 +680,9 @@ export function StudioTimeline(props: StudioTimelineProps) {
   }, [project.tracks, selectedClipId]);
 
   const tickStep = pps >= 85 ? 1 : pps >= 42 ? 2 : pps >= 22 ? 5 : 10;
-  const tickCount = Math.floor(laneLength / tickStep) + 1;
   const ticks = useMemo(
-    () => Array.from({ length: Math.max(1, tickCount) }, (_, i) => ({ at: i * tickStep, major: i === 0 || i % Math.max(1, Math.round(10 / tickStep)) === 0 })),
-    [tickCount, tickStep],
+    () => virtualRulerTicks(viewStart, viewEnd, tickStep, laneLength, 2),
+    [viewStart, viewEnd, tickStep, laneLength],
   );
   const guideViewX = drag?.guide != null ? drag.guide * pps - viewport.left : null;
 
