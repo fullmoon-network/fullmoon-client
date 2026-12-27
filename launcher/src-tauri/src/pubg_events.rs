@@ -698,17 +698,6 @@ pub fn capture_args(target: &CaptureTarget) -> Vec<String> {
 }
 
 #[cfg(target_os = "linux")]
-async fn sway_x11_window_for_pid(pid: u32) -> Option<u32> {
-    tokio::task::spawn_blocking(move || {
-        let window = crate::wayland_capture::sway_x11_window_for_pid(pid)?;
-        crate::recorder::xreplay_window_state(window).map(|_| window)
-    })
-    .await
-    .ok()
-    .flatten()
-}
-
-#[cfg(target_os = "linux")]
 async fn select_linux_target(
     pid: u32,
     kind: GameKind,
@@ -753,7 +742,7 @@ async fn select_linux_target(
                 ..
             } = &view
             {
-                if let Some(window_id) = sway_x11_window_for_pid(pid).await {
+                if let Some(window_id) = crate::recorder::xreplay_sway_window(pid).await {
                     if let Some(display) = &display {
                         return Ok((
                             CaptureTarget::X11 {
@@ -1341,6 +1330,61 @@ async fn run_wayland_target(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_sway_x11_entries_for_pid(pid: u32) -> Option<Vec<(u32, u64)>> {
+        fn collect(node: &serde_json::Value, pid: u32, out: &mut Vec<(u32, u64)>) {
+            if node.get("pid").and_then(serde_json::Value::as_u64) == Some(pid as u64) {
+                let window = node
+                    .get("window")
+                    .and_then(serde_json::Value::as_u64)
+                    .and_then(|value| u32::try_from(value).ok());
+                let id = node.get("id").and_then(serde_json::Value::as_u64);
+                if let (Some(window), Some(id)) = (window, id) {
+                    if window != 0 && !out.iter().any(|(known, _)| *known == window) {
+                        out.push((window, id));
+                    }
+                }
+            }
+            for key in ["nodes", "floating_nodes"] {
+                if let Some(children) = node.get(key).and_then(serde_json::Value::as_array) {
+                    for child in children {
+                        collect(child, pid, out);
+                    }
+                }
+            }
+        }
+        let output = std::process::Command::new("swaymsg")
+            .args(["-t", "get_tree", "-r"])
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let tree = serde_json::from_slice::<serde_json::Value>(&output.stdout).ok()?;
+        let mut entries = Vec::new();
+        collect(&tree, pid, &mut entries);
+        Some(entries)
+    }
+
+    fn test_move_sway_window(con_id: u64, x: i32, y: i32) -> bool {
+        for command in [
+            format!("[con_id={con_id}] floating enable"),
+            format!("[con_id={con_id}] move position {x} {y}"),
+        ] {
+            let ok = std::process::Command::new("swaymsg")
+                .arg(&command)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .map(|status| status.success())
+                .unwrap_or(false);
+            if !ok {
+                return false;
+            }
+        }
+        true
+    }
 
     fn fill(frame: &mut [u8], w: usize, x: usize, y: usize, rw: usize, rh: usize, c: [u8; 3]) {
         for yy in y..(y + rh).min(frame.len() / w / 3) {
@@ -1952,6 +1996,188 @@ mod tests {
         );
         println!(
             "xwayland_dup_title_event_target ready_ms={ready_ms} window_id={window_id:#x} class=fullmoon-target"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs XWayland, one PID with two PID-less windows, and a cross-PID decoy"]
+    async fn real_xwayland_multi_window_cross_pid_decoy_event_targets_own_main() {
+        assert!(std::env::var_os("DISPLAY").is_some());
+        assert!(std::env::var_os("WAYLAND_DISPLAY").is_some());
+        let helper = std::env::var("CAPTURE_HELPER_BIN").expect("CAPTURE_HELPER_BIN");
+        let ids_dir =
+            std::path::PathBuf::from(std::env::var("CAPTURE_IDS_DIR").expect("CAPTURE_IDS_DIR"));
+        std::fs::create_dir_all(&ids_dir).unwrap();
+        let decoy_file = ids_dir.join("decoy.id");
+        let target_file = ids_dir.join("target.id");
+
+        let mut decoy = tokio::process::Command::new(&helper)
+            .args([
+                decoy_file.to_str().expect("decoy id path"),
+                "720",
+                "405",
+                "0",
+                "0",
+                "#c02020",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("cross-PID decoy helper");
+        let mut target = tokio::process::Command::new(&helper)
+            .args([
+                target_file.to_str().expect("target id path"),
+                "480",
+                "270",
+                "760",
+                "0",
+                "#2020c0",
+                "240",
+                "135",
+                "0",
+                "450",
+                "#20c020",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("same-PID two-window helper");
+        let decoy_pid = decoy.id().unwrap_or(0);
+        let target_pid = target.id().unwrap_or(0);
+
+        let mut ready = None;
+        for _ in 0..80 {
+            let decoy_file = decoy_file.clone();
+            let target_file = target_file.clone();
+            let ids = tokio::task::spawn_blocking(move || {
+                let decoy_ids: Vec<u32> = std::fs::read_to_string(&decoy_file)
+                    .ok()?
+                    .split_whitespace()
+                    .filter_map(|part| part.parse().ok())
+                    .collect();
+                let target_ids: Vec<u32> = std::fs::read_to_string(&target_file)
+                    .ok()?
+                    .split_whitespace()
+                    .filter_map(|part| part.parse().ok())
+                    .collect();
+                if decoy_ids.len() != 1 || target_ids.len() != 2 {
+                    return None;
+                }
+                let decoy_window = decoy_ids[0];
+                let main_window = target_ids[0];
+                let overlay_window = target_ids[1];
+                if crate::recorder::xreplay_window(decoy_pid, GameKind::Pubg).is_some()
+                    || crate::recorder::xreplay_window(target_pid, GameKind::Pubg).is_some()
+                {
+                    return None;
+                }
+                let decoy_entries = test_sway_x11_entries_for_pid(decoy_pid)?;
+                let target_entries = test_sway_x11_entries_for_pid(target_pid)?;
+                if decoy_entries.len() != 1 || target_entries.len() != 2 {
+                    return None;
+                }
+                if decoy_entries[0].0 != decoy_window
+                    || !target_entries
+                        .iter()
+                        .any(|(window, _)| *window == main_window)
+                    || !target_entries
+                        .iter()
+                        .any(|(window, _)| *window == overlay_window)
+                {
+                    return None;
+                }
+                let (decoy_w, decoy_h, decoy_viewable) =
+                    crate::recorder::xreplay_window_state(decoy_window)?;
+                let (main_w, main_h, main_viewable) =
+                    crate::recorder::xreplay_window_state(main_window)?;
+                let (overlay_w, overlay_h, overlay_viewable) =
+                    crate::recorder::xreplay_window_state(overlay_window)?;
+                if !decoy_viewable
+                    || !main_viewable
+                    || !overlay_viewable
+                    || decoy_w <= main_w
+                    || decoy_h <= main_h
+                    || main_w <= overlay_w
+                    || main_h <= overlay_h
+                {
+                    return None;
+                }
+                let decoy_con = decoy_entries[0].1;
+                let main_con = target_entries
+                    .iter()
+                    .find(|(window, _)| *window == main_window)?
+                    .1;
+                let overlay_con = target_entries
+                    .iter()
+                    .find(|(window, _)| *window == overlay_window)?
+                    .1;
+                if !test_move_sway_window(decoy_con, 0, 0)
+                    || !test_move_sway_window(overlay_con, 0, 450)
+                    || !test_move_sway_window(main_con, 760, 0)
+                {
+                    return None;
+                }
+                Some((
+                    main_window,
+                    overlay_window,
+                    decoy_window,
+                    (main_w, main_h),
+                    (overlay_w, overlay_h),
+                    (decoy_w, decoy_h),
+                ))
+            })
+            .await
+            .ok()
+            .flatten();
+            if let Some(ids) = ids {
+                ready = Some(ids);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let Some((main_window, overlay_window, decoy_window, main_size, overlay_size, decoy_size)) =
+            ready
+        else {
+            let _ = decoy.kill().await;
+            let _ = target.kill().await;
+            let _ = decoy.wait().await;
+            let _ = target.wait().await;
+            panic!("same-PID multi-window cross-PID decoy did not become ready");
+        };
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        let started = Instant::now();
+        let selected = select_linux_target(target_pid, GameKind::Pubg).await;
+        let ready_ms = started.elapsed().as_millis();
+        let _ = decoy.kill().await;
+        let _ = target.kill().await;
+        let _ = decoy.wait().await;
+        let _ = target.wait().await;
+        let (target, _) = selected.expect("same-PID multi-window cross-PID event target");
+        let CaptureTarget::X11 { window_id, .. } = target else {
+            panic!("expected X11 event target for same-PID multi-window cross-PID decoy");
+        };
+        println!(
+            "xwayland_multi_window_cross_pid_decoy_event main={main_window:#x}:{}x{} overlay={overlay_window:#x}:{}x{} decoy={decoy_window:#x}:{}x{} selected={window_id:#x} ready_ms={ready_ms}",
+            main_size.0,
+            main_size.1,
+            overlay_size.0,
+            overlay_size.1,
+            decoy_size.0,
+            decoy_size.1
+        );
+        assert_eq!(
+            window_id, main_window,
+            "event detector selected the cross-PID decoy instead of the target PID's main window"
+        );
+        assert!(
+            ready_ms < 4000,
+            "same-PID multi-window cross-PID event target waited too long: {ready_ms}ms"
         );
     }
 

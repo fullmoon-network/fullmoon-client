@@ -612,10 +612,23 @@ async fn sway_view_for_pid(pid: u32) -> crate::wayland_capture::SwayView {
         .unwrap_or(crate::wayland_capture::SwayView::Unavailable)
 }
 
-async fn sway_x11_window_for_pid(pid: u32) -> Option<u32> {
+pub(crate) async fn sway_x11_window_for_pid(pid: u32) -> Option<u32> {
     tokio::task::spawn_blocking(move || {
-        let window = crate::wayland_capture::sway_x11_window_for_pid(pid)?;
-        window_state(window).map(|_| window)
+        let mut best = None;
+        for window in crate::wayland_capture::sway_x11_windows_for_pid(pid) {
+            let Some(state) = window_state(window) else {
+                continue;
+            };
+            let candidate = (
+                u64::from(state.size.0) * u64::from(state.size.1),
+                state.viewable,
+                window,
+            );
+            if preferred_window(candidate, best) {
+                best = Some(candidate);
+            }
+        }
+        best.map(|(_, _, window)| window)
     })
     .await
     .ok()
@@ -1106,6 +1119,61 @@ mod tests {
                     .is_none()
             })
             .unwrap_or(false)
+    }
+
+    fn sway_x11_entries_for_pid(pid: u32) -> Option<Vec<(u32, u64)>> {
+        fn collect(node: &serde_json::Value, pid: u32, out: &mut Vec<(u32, u64)>) {
+            if node.get("pid").and_then(serde_json::Value::as_u64) == Some(pid as u64) {
+                let window = node
+                    .get("window")
+                    .and_then(serde_json::Value::as_u64)
+                    .and_then(|value| u32::try_from(value).ok());
+                let id = node.get("id").and_then(serde_json::Value::as_u64);
+                if let (Some(window), Some(id)) = (window, id) {
+                    if window != 0 && !out.iter().any(|(known, _)| *known == window) {
+                        out.push((window, id));
+                    }
+                }
+            }
+            for key in ["nodes", "floating_nodes"] {
+                if let Some(children) = node.get(key).and_then(serde_json::Value::as_array) {
+                    for child in children {
+                        collect(child, pid, out);
+                    }
+                }
+            }
+        }
+        let output = std::process::Command::new("swaymsg")
+            .args(["-t", "get_tree", "-r"])
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let tree = serde_json::from_slice::<serde_json::Value>(&output.stdout).ok()?;
+        let mut entries = Vec::new();
+        collect(&tree, pid, &mut entries);
+        Some(entries)
+    }
+
+    fn move_sway_window(con_id: u64, x: i32, y: i32) -> bool {
+        for command in [
+            format!("[con_id={con_id}] floating enable"),
+            format!("[con_id={con_id}] move position {x} {y}"),
+        ] {
+            let ok = std::process::Command::new("swaymsg")
+                .arg(&command)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .map(|status| status.success())
+                .unwrap_or(false);
+            if !ok {
+                return false;
+            }
+        }
+        true
     }
 
     async fn decoded_clip_background(ffmpeg: &Path, out: &Path) -> (u8, u8, u8) {
@@ -3812,6 +3880,239 @@ mod tests {
             "x11_pidless_duplicate selected={selected:#x} segments={segments} bytes={bytes} rgb={r},{g},{b} path={}",
             out.display()
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs XWayland, one PID with two PID-less windows, and a cross-PID decoy"]
+    async fn real_xwayland_multi_window_cross_pid_decoy_selects_own_main() {
+        assert!(std::env::var_os("FULLMOON_DATA_ROOT").is_some());
+        assert!(std::env::var_os("DISPLAY").is_some());
+        assert!(std::env::var_os("WAYLAND_DISPLAY").is_some());
+        let out = PathBuf::from(std::env::var("CAPTURE_OUT").expect("CAPTURE_OUT"));
+        let helper = std::env::var("CAPTURE_HELPER_BIN").expect("CAPTURE_HELPER_BIN");
+        let ids_dir = PathBuf::from(std::env::var("CAPTURE_IDS_DIR").expect("CAPTURE_IDS_DIR"));
+        paths::ensure_dir(&ids_dir).await.unwrap();
+        let decoy_file = ids_dir.join("decoy.id");
+        let target_file = ids_dir.join("target.id");
+
+        let mut decoy = tokio::process::Command::new(&helper)
+            .args([
+                decoy_file.to_str().expect("decoy id path"),
+                "720",
+                "405",
+                "0",
+                "0",
+                "#c02020",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("cross-PID decoy helper");
+        let mut target = tokio::process::Command::new(&helper)
+            .args([
+                target_file.to_str().expect("target id path"),
+                "480",
+                "270",
+                "760",
+                "0",
+                "#2020c0",
+                "240",
+                "135",
+                "0",
+                "450",
+                "#20c020",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("same-PID two-window helper");
+        let decoy_pid = decoy.id().unwrap_or(0);
+        let target_pid = target.id().unwrap_or(0);
+
+        let mut ready = None;
+        for _ in 0..80 {
+            let decoy_file = decoy_file.clone();
+            let target_file = target_file.clone();
+            let ids = tokio::task::spawn_blocking(move || {
+                let decoy_ids: Vec<u32> = std::fs::read_to_string(&decoy_file)
+                    .ok()?
+                    .split_whitespace()
+                    .filter_map(|part| part.parse().ok())
+                    .collect();
+                let target_ids: Vec<u32> = std::fs::read_to_string(&target_file)
+                    .ok()?
+                    .split_whitespace()
+                    .filter_map(|part| part.parse().ok())
+                    .collect();
+                if decoy_ids.len() != 1 || target_ids.len() != 2 {
+                    return None;
+                }
+                let decoy_window = decoy_ids[0];
+                let main_window = target_ids[0];
+                let overlay_window = target_ids[1];
+                let decoy_entries = sway_x11_entries_for_pid(decoy_pid)?;
+                let target_entries = sway_x11_entries_for_pid(target_pid)?;
+                if decoy_entries.len() != 1 || target_entries.len() != 2 {
+                    return None;
+                }
+                if decoy_entries[0].0 != decoy_window
+                    || !target_entries
+                        .iter()
+                        .any(|(window, _)| *window == main_window)
+                    || !target_entries
+                        .iter()
+                        .any(|(window, _)| *window == overlay_window)
+                {
+                    return None;
+                }
+                let listed = x11_client_list_ids()?;
+                for window in [decoy_window, main_window, overlay_window] {
+                    let state = window_state(window)?;
+                    if !state.viewable || !listed.contains(&window) || !no_net_wm_pid(window) {
+                        return None;
+                    }
+                }
+                let decoy_state = window_state(decoy_window)?;
+                let main_state = window_state(main_window)?;
+                let overlay_state = window_state(overlay_window)?;
+                if decoy_state.size.0 <= main_state.size.0
+                    || decoy_state.size.1 <= main_state.size.1
+                    || main_state.size.0 <= overlay_state.size.0
+                    || main_state.size.1 <= overlay_state.size.1
+                {
+                    return None;
+                }
+                let decoy_con = decoy_entries[0].1;
+                let main_con = target_entries
+                    .iter()
+                    .find(|(window, _)| *window == main_window)?
+                    .1;
+                let overlay_con = target_entries
+                    .iter()
+                    .find(|(window, _)| *window == overlay_window)?
+                    .1;
+                if !move_sway_window(decoy_con, 0, 0)
+                    || !move_sway_window(overlay_con, 0, 450)
+                    || !move_sway_window(main_con, 760, 0)
+                {
+                    return None;
+                }
+                Some((
+                    main_window,
+                    overlay_window,
+                    decoy_window,
+                    main_state.size,
+                    overlay_state.size,
+                    decoy_state.size,
+                ))
+            })
+            .await
+            .ok()
+            .flatten();
+            if let Some(ids) = ids {
+                ready = Some(ids);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let Some((main_window, overlay_window, decoy_window, main_size, overlay_size, decoy_size)) =
+            ready
+        else {
+            let _ = decoy.kill().await;
+            let _ = target.kill().await;
+            let _ = decoy.wait().await;
+            let _ = target.wait().await;
+            panic!("same-PID multi-window cross-PID decoy did not become ready");
+        };
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        let started = Instant::now();
+        let selected = select_backend(target_pid, GameKind::Pubg).await;
+        let ready_ms = started.elapsed().as_millis();
+        let (selected_window, capture_display) = match &selected {
+            Ok(RecordBackend::X11 { display, window }) => (Some(*window), Some(display.clone())),
+            _ => (None, None),
+        };
+
+        let mut segments = 0usize;
+        let mut alive = false;
+        let mut bytes = 0u64;
+        let mut rgb = (0u8, 0u8, 0u8);
+        let ffmpeg = clips::tool_for(&clips::load_settings().await, "ffmpeg");
+        if let (Some(window), Some(display)) = (selected_window, capture_display) {
+            paths::ensure_dir(&paths::obs_dir().join("inbox"))
+                .await
+                .unwrap();
+            clear().await;
+            let ffmpeg_for_capture = ffmpeg.clone();
+            let capture = tokio::spawn(async move {
+                let mut audio = AudioMonitor::discover(&ffmpeg_for_capture).await;
+                record_x11(
+                    &ffmpeg_for_capture,
+                    &display,
+                    window,
+                    target_pid,
+                    GameKind::Pubg,
+                    &mut audio,
+                )
+                .await
+            });
+            for _ in 0..80 {
+                if GOP.lock().await.len() >= 3 || capture.is_finished() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            segments = GOP.lock().await.len();
+            alive = !capture.is_finished();
+            let saved = if alive { save().await.unwrap() } else { None };
+            capture.abort();
+            let _ = capture.await;
+            if let Some(saved) = saved {
+                if let Some(parent) = out.parent() {
+                    paths::ensure_dir(parent).await.unwrap();
+                }
+                tokio::fs::copy(&saved, &out).await.unwrap();
+                bytes = tokio::fs::metadata(&out).await.unwrap().len();
+                rgb = decoded_clip_background(&ffmpeg, &out).await;
+            }
+        }
+        let _ = decoy.kill().await;
+        let _ = target.kill().await;
+        let _ = decoy.wait().await;
+        let _ = target.wait().await;
+
+        println!(
+            "xwayland_multi_window_cross_pid_decoy main={main_window:#x}:{}x{} overlay={overlay_window:#x}:{}x{} decoy={decoy_window:#x}:{}x{} selected={selected_window:?} ready_ms={ready_ms} segments={segments} alive={alive} bytes={bytes} rgb={},{},{}",
+            main_size.0,
+            main_size.1,
+            overlay_size.0,
+            overlay_size.1,
+            decoy_size.0,
+            decoy_size.1,
+            rgb.0,
+            rgb.1,
+            rgb.2
+        );
+        assert!(
+            matches!(selected, Ok(RecordBackend::X11 { .. })),
+            "expected X11 capture backend"
+        );
+        assert_eq!(
+            selected_window,
+            Some(main_window),
+            "selected the cross-PID decoy instead of the target PID's main window"
+        );
+        assert!(
+            alive && segments >= 3,
+            "selected window capture did not start (segments={segments})"
+        );
+        assert_clip_background("blue", rgb.0, rgb.1, rgb.2);
     }
 
     #[cfg(target_os = "linux")]

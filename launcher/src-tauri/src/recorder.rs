@@ -283,6 +283,11 @@ pub async fn xreplay_resolve_window(pid: u32, kind: GameKind) -> Option<u32> {
     xreplay::resolve_window(pid, kind).await
 }
 
+#[cfg(target_os = "linux")]
+pub async fn xreplay_sway_window(pid: u32) -> Option<u32> {
+    xreplay::sway_x11_window_for_pid(pid).await
+}
+
 #[cfg(not(target_os = "linux"))]
 pub fn xreplay_window(_pid: u32, _kind: GameKind) -> Option<u32> {
     None
