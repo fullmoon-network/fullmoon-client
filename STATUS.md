@@ -153,3 +153,9 @@
 - 수정: `wayland_capture::sway_view_in_tree`가 view 제목을 반환하고, XWayland view에서 `_NET_CLIENT_LIST`에 같은 제목의 X11 창이 유일할 때만 `xreplay::select_backend`와 `pubg_events::select_linux_target`이 그 창을 선택한다. 제목 없음/중복은 기존 PID·Wayland 폴백 유지.
 - 실측(Debian `xwayland` 24.1.6 + `libxcvt0`를 레포 밖 추출·`WLR_XWAYLAND` 지정, sway 1.10.1 headless, `xmessage` 제목 `PUBG XWayland`, `_NET_WM_PID` 부재 확인): 녹화 `ready_ms=549`·`window=0x400020`·MP4 `201,551 B`/`6.000 s`/H.264 `1280×560`·`180 frames`·24프레임 평균 luma `245.50`·`6 segments`; 이벤트 `ready_ms=550`·`window_id=0x400020`; 두 ignored 테스트 각 `1 passed/0 failed`. 이미지 열람 없이 수치만 사용했다.
 - 게이트: `cargo test` **134 passed / 0 failed / 18 ignored**(5.31 s), `cargo build --features custom-protocol` 성공(15.37 s), Node 22 `npm test` 58/58. 전 단계 pressure io avg10 최대 `15.54`·활성 대형 빌드 0. 증거 `/mnt/ssd120/evidence/fullmoon-pubg/xwayland-mixed/`.
+
+## 후속 실측: XWayland 중복 제목 창 WM_CLASS 판별 (2026-12-27 18:16~18:32 KST)
+- 대상: 3.12의 제목 기반 XWayland 창 연결은 같은 제목의 X11 창이 둘 이상이면 후보를 포기해 8초 뒤 Wayland 출력 전체 캡처로 폴백하던 경계.
+- 수정: `wayland_capture::sway_view_in_tree`가 XWayland view의 `window_properties.class/instance`를 반환하고, `xreplay::window_by_match`가 제목 일치 후보를 `(instance+class) → instance → class → 제목 단독` 순으로 좁혀 유일할 때만 창을 선택한다. 녹화·이벤트 감지가 같은 판별을 공유하며, 유일 후보가 없으면 기존 Wayland 폴백을 유지한다.
+- 실측(Xwayland 24.1.6 + sway 1.10.1 headless, 제목 `PUBG Duplicate` 공유·`-name`이 다른 `xmessage` 2개, `_NET_WM_PID` 없음·제목 중복 2건 확인): 녹화 `ready_ms=553`·`window=0x600020`·`class=fullmoon-target`·MP4 `201,809 B`/`6.000 s`/H.264 `1280×560`·`180 frames`·24프레임 평균 luma `245.44`·`6 segments`; 이벤트 `ready_ms=551`·`window_id=0x600020`·`class=fullmoon-target`; 두 ignored 테스트 각 `1 passed/0 failed`. 이미지 열람 없이 수치만 사용했다.
+- 게이트: `cargo test` **135 passed / 0 failed / 20 ignored**(5.23 s), `cargo build --features custom-protocol` 성공(17.29 s), Node 22 `npm test` 58/58. 전 단계 pressure io avg10 최대 `12.57`·활성 대형 빌드 0. 증거 `/mnt/ssd120/evidence/fullmoon-pubg/xwayland-dup-title/`.

@@ -731,11 +731,17 @@ async fn select_linux_target(
                 crate::wayland_capture::SwayView::Found {
                     native: false,
                     title: Some(title),
+                    class,
+                    instance,
                     ..
                 },
             ) = (&display, &view)
             {
-                if let Some(window_id) = crate::recorder::xreplay_window_by_title(title) {
+                if let Some(window_id) = crate::recorder::xreplay_window_by_match(
+                    title,
+                    class.as_deref(),
+                    instance.as_deref(),
+                ) {
                     return Ok((
                         CaptureTarget::X11 {
                             display: display.clone(),
@@ -1643,5 +1649,71 @@ mod tests {
             "XWayland event target waited too long: {ready_ms}ms"
         );
         println!("xwayland_event_target ready_ms={ready_ms} window_id={window_id:#x}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs a real XWayland session with duplicate-titled X11 clients without _NET_WM_PID"]
+    async fn real_xwayland_duplicate_title_event_target() {
+        assert!(std::env::var_os("DISPLAY").is_some());
+        assert!(std::env::var_os("WAYLAND_DISPLAY").is_some());
+        let spawn = |name: &str, geometry: &str, text: &str| {
+            tokio::process::Command::new("xmessage")
+                .args([
+                    "-name",
+                    name,
+                    "-title",
+                    "PUBG Duplicate",
+                    "-geometry",
+                    geometry,
+                    text,
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .kill_on_drop(true)
+                .spawn()
+                .expect("xmessage")
+        };
+        let mut decoy = spawn("fullmoon-decoy", "400x200+40+40", "decoy");
+        let mut client = spawn("fullmoon-target", "400x200+480+40", "target");
+        let pid = client.id().unwrap_or(0);
+        let started = Instant::now();
+        let selected = select_linux_target(pid, GameKind::Pubg).await;
+        let ready_ms = started.elapsed().as_millis();
+        let (target, _) = selected.expect("duplicate-title XWayland event target");
+        let CaptureTarget::X11 { window_id, .. } = target else {
+            panic!("expected X11 event target for duplicate-titled XWayland client");
+        };
+        use x11rb::protocol::xproto::ConnectionExt as _;
+        let (conn, screen) = x11rb::connect(None).expect("X11 connection");
+        let wm_class = conn
+            .get_property(
+                false,
+                window_id,
+                x11rb::protocol::xproto::AtomEnum::WM_CLASS,
+                x11rb::protocol::xproto::AtomEnum::STRING,
+                0,
+                10,
+            )
+            .unwrap()
+            .reply()
+            .unwrap();
+        let class = String::from_utf8_lossy(&wm_class.value).to_string();
+        assert!(
+            class.contains("fullmoon-target"),
+            "event detector selected the wrong duplicate-titled window: WM_CLASS={class:?}"
+        );
+        let _ = decoy.kill().await;
+        let _ = client.kill().await;
+        let _ = decoy.wait().await;
+        let _ = client.wait().await;
+        assert!(
+            ready_ms < 4000,
+            "duplicate-title XWayland event target waited too long: {ready_ms}ms"
+        );
+        println!(
+            "xwayland_dup_title_event_target ready_ms={ready_ms} window_id={window_id:#x} class=fullmoon-target"
+        );
     }
 }

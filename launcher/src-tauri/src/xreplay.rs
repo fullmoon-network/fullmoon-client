@@ -93,10 +93,22 @@ pub fn window_for(pid: u32, kind: GameKind) -> Option<u32> {
     fallback
 }
 
+/// WM_CLASS stores `instance\0class\0`. Keep the two fields separate so a
+/// duplicate title can be disambiguated against sway's window properties.
+fn split_wm_class(raw: &str) -> (Option<&str>, Option<&str>) {
+    let mut parts = raw.split('\0').filter(|part| !part.is_empty());
+    (parts.next(), parts.next())
+}
+
 /// XWayland's X11 clients do not always publish `_NET_WM_PID`. Once sway
 /// identifies the view as XWayland for the game PID, its title is a safe
-/// one-to-one fallback when exactly one X11 window carries that title.
-pub(crate) fn window_by_title(title: &str) -> Option<u32> {
+/// fallback; when several X11 windows share that title, sway's WM_CLASS
+/// instance/class narrow the choice, and only a unique match is returned.
+pub(crate) fn window_by_match(
+    title: &str,
+    class: Option<&str>,
+    instance: Option<&str>,
+) -> Option<u32> {
     let (conn, screen) = x11rb::connect(None).ok()?;
     let root = conn.setup().roots[screen].root;
     let atom = |name: &[u8]| {
@@ -119,20 +131,39 @@ pub(crate) fn window_by_title(title: &str) -> Option<u32> {
         .reply()
         .ok()?;
     let net_name = atom(b"_NET_WM_NAME")?;
-    let mut matching = Vec::new();
+    let mut titled: Vec<(u32, Option<String>, Option<String>)> = Vec::new();
     for id in list.value32()? {
         let window_title = text_property(&conn, id, net_name, AtomEnum::ANY)
             .or_else(|| text_property(&conn, id, AtomEnum::WM_NAME.into(), AtomEnum::ANY))
             .unwrap_or_default();
-        if window_title.trim_end_matches('\0') == title {
-            matching.push(id);
+        if window_title.trim_end_matches('\0') != title {
+            continue;
         }
+        let raw_class = text_property(&conn, id, AtomEnum::WM_CLASS.into(), AtomEnum::STRING)
+            .unwrap_or_default();
+        let (win_instance, win_class) = split_wm_class(&raw_class);
+        titled.push((
+            id,
+            win_instance.map(str::to_owned),
+            win_class.map(str::to_owned),
+        ));
     }
-    if matching.len() == 1 {
-        matching.pop()
-    } else {
-        None
-    }
+    let same = |got: Option<&str>, want: Option<&str>| {
+        want.is_some_and(|want| got.is_some_and(|got| got.eq_ignore_ascii_case(want)))
+    };
+    let pick = |filter: &dyn Fn(&(u32, Option<String>, Option<String>)) -> bool| {
+        let mut hits = titled.iter().filter(|entry| filter(entry));
+        match (hits.next(), hits.next()) {
+            (Some(only), None) => Some(only.0),
+            _ => None,
+        }
+    };
+    pick(&|(_, got_instance, got_class)| {
+        same(got_instance.as_deref(), instance) && same(got_class.as_deref(), class)
+    })
+    .or_else(|| pick(&|(_, got_instance, _)| same(got_instance.as_deref(), instance)))
+    .or_else(|| pick(&|(_, _, got_class)| same(got_class.as_deref(), class)))
+    .or_else(|| pick(&|_| true))
 }
 
 struct Scratch(PathBuf);
@@ -352,13 +383,19 @@ async fn select_backend(pid: u32, kind: GameKind) -> Result<RecordBackend> {
                 crate::wayland_capture::SwayView::Found {
                     native: false,
                     title: Some(title),
+                    class,
+                    instance,
                     ..
                 },
             ) = (&display, &view)
             {
                 let title = title.clone();
-                if let Ok(Some(window)) =
-                    tokio::task::spawn_blocking(move || window_by_title(&title)).await
+                let class = class.clone();
+                let instance = instance.clone();
+                if let Ok(Some(window)) = tokio::task::spawn_blocking(move || {
+                    window_by_match(&title, class.as_deref(), instance.as_deref())
+                })
+                .await
                 {
                     return Ok(RecordBackend::X11 {
                         display: display.clone(),
@@ -845,6 +882,16 @@ mod tests {
         );
     }
 
+    #[test]
+    fn wm_class_is_split_into_instance_and_class() {
+        assert_eq!(
+            split_wm_class("fullmoon-target\0Xmessage\0"),
+            (Some("fullmoon-target"), Some("Xmessage"))
+        );
+        assert_eq!(split_wm_class("only-instance"), (Some("only-instance"), None));
+        assert_eq!(split_wm_class(""), (None, None));
+    }
+
     #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore = "needs a real XWayland session and an X11 client without _NET_WM_PID"]
@@ -964,6 +1011,185 @@ mod tests {
         assert!(mean > 1.0, "XWayland window clip is black (mean={mean:.2})");
         println!(
             "xwayland_window ready_ms={ready_ms} display={display} window={window:#x} pid_property=false bytes={bytes} segments={segments} frames={} mean_luma={mean:.2} path={}",
+            frames.len(),
+            out.display()
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs a real XWayland session with duplicate-titled X11 clients without _NET_WM_PID"]
+    async fn real_xwayland_duplicate_title_window() {
+        assert!(std::env::var_os("FULLMOON_DATA_ROOT").is_some());
+        assert!(std::env::var_os("DISPLAY").is_some());
+        assert!(std::env::var_os("WAYLAND_DISPLAY").is_some());
+        let out = PathBuf::from(std::env::var("CAPTURE_OUT").expect("CAPTURE_OUT"));
+        let ffmpeg = clips::tool_for(&clips::load_settings().await, "ffmpeg");
+        let spawn = |name: &str, geometry: &str, text: &str| {
+            tokio::process::Command::new("xmessage")
+                .args([
+                    "-name",
+                    name,
+                    "-title",
+                    "PUBG Duplicate",
+                    "-geometry",
+                    geometry,
+                    text,
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .kill_on_drop(true)
+                .spawn()
+                .expect("xmessage")
+        };
+        let mut decoy = spawn("fullmoon-decoy", "400x200+40+40", "decoy");
+        let mut client = spawn("fullmoon-target", "400x200+480+40", "target");
+        let pid = client.id().unwrap_or(0);
+        let started = Instant::now();
+        let selected = select_backend(pid, GameKind::Pubg).await;
+        let ready_ms = started.elapsed().as_millis();
+        let (display, window) = match selected {
+            Ok(RecordBackend::X11 { display, window }) => (display, window),
+            _ => {
+                let _ = decoy.kill().await;
+                let _ = client.kill().await;
+                let _ = decoy.wait().await;
+                let _ = client.wait().await;
+                panic!("expected X11 window capture for duplicate-titled XWayland client");
+            }
+        };
+        assert!(
+            ready_ms < 4000,
+            "duplicate-title XWayland fallback waited too long: {ready_ms}ms"
+        );
+        let (conn, _) = x11rb::connect(None).expect("X11 connection");
+        let pid_atom = conn
+            .intern_atom(false, b"_NET_WM_PID")
+            .unwrap()
+            .reply()
+            .unwrap()
+            .atom;
+        let property = conn
+            .get_property(false, window, pid_atom, AtomEnum::ANY, 0, 1)
+            .unwrap()
+            .reply()
+            .unwrap();
+        assert!(
+            property.value32().and_then(|mut v| v.next()).is_none(),
+            "xmessage unexpectedly has _NET_WM_PID"
+        );
+        let class = text_property(&conn, window, AtomEnum::WM_CLASS.into(), AtomEnum::STRING)
+            .unwrap_or_default();
+        assert!(
+            class.contains("fullmoon-target"),
+            "selected the wrong duplicate-titled window: WM_CLASS={class:?}"
+        );
+        let client_list = conn
+            .get_property(
+                false,
+                conn.setup().roots[0].root,
+                conn.intern_atom(false, b"_NET_CLIENT_LIST")
+                    .unwrap()
+                    .reply()
+                    .unwrap()
+                    .atom,
+                AtomEnum::WINDOW,
+                0,
+                4096,
+            )
+            .unwrap()
+            .reply()
+            .unwrap();
+        let net_name = conn
+            .intern_atom(false, b"_NET_WM_NAME")
+            .unwrap()
+            .reply()
+            .unwrap()
+            .atom;
+        let duplicate_titles = client_list
+            .value32()
+            .unwrap()
+            .filter(|id| {
+                let title = text_property(&conn, *id, net_name, AtomEnum::ANY)
+                    .or_else(|| text_property(&conn, *id, AtomEnum::WM_NAME.into(), AtomEnum::ANY))
+                    .unwrap_or_default();
+                title.trim_end_matches('\0') == "PUBG Duplicate"
+            })
+            .count();
+        assert_eq!(
+            duplicate_titles, 2,
+            "expected two duplicate-titled X11 windows, saw {duplicate_titles}"
+        );
+
+        paths::ensure_dir(&paths::obs_dir().join("inbox"))
+            .await
+            .unwrap();
+        clear().await;
+        let capture = tokio::spawn(record(pid, GameKind::Pubg));
+        for _ in 0..80 {
+            if GOP.lock().await.len() >= 6 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        let segments = GOP.lock().await.len();
+        if segments < 6 {
+            capture.abort();
+            let _ = capture.await;
+            let _ = decoy.kill().await;
+            let _ = client.kill().await;
+            let _ = decoy.wait().await;
+            let _ = client.wait().await;
+            panic!("duplicate-title X11 capture produced only {segments} closed segments");
+        }
+        let saved = save().await.unwrap().unwrap();
+        capture.abort();
+        let _ = capture.await;
+        let _ = decoy.kill().await;
+        let _ = client.kill().await;
+        let _ = decoy.wait().await;
+        let _ = client.wait().await;
+        if let Some(parent) = out.parent() {
+            paths::ensure_dir(parent).await.unwrap();
+        }
+        tokio::fs::copy(&saved, &out).await.unwrap();
+        let bytes = tokio::fs::metadata(&out).await.unwrap().len();
+        let decoded = tokio::process::Command::new(&ffmpeg)
+            .args(["-v", "error", "-i"])
+            .arg(&out)
+            .args([
+                "-vf",
+                "fps=4,scale=160:90",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "gray",
+                "-",
+            ])
+            .output()
+            .await
+            .expect("decode duplicate-title clip");
+        assert!(
+            decoded.status.success(),
+            "duplicate-title clip could not be decoded: {}",
+            String::from_utf8_lossy(&decoded.stderr)
+        );
+        let frame_len = 160 * 90;
+        let frames: Vec<&[u8]> = decoded.stdout.chunks_exact(frame_len).collect();
+        assert!(
+            frames.len() >= 4,
+            "too few decoded frames: {}",
+            frames.len()
+        );
+        let mean = decoded.stdout.iter().map(|&b| b as u64).sum::<u64>() as f64
+            / decoded.stdout.len() as f64;
+        assert!(
+            mean > 1.0,
+            "duplicate-title clip is black (mean={mean:.2})"
+        );
+        println!(
+            "xwayland_dup_title ready_ms={ready_ms} display={display} window={window:#x} class=fullmoon-target pid_property=false duplicate_titles={duplicate_titles} bytes={bytes} segments={segments} frames={} mean_luma={mean:.2} path={}",
             frames.len(),
             out.display()
         );

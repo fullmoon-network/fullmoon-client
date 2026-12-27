@@ -265,8 +265,12 @@ pub fn xreplay_window(pid: u32, kind: GameKind) -> Option<u32> {
 }
 
 #[cfg(target_os = "linux")]
-pub fn xreplay_window_by_title(title: &str) -> Option<u32> {
-    xreplay::window_by_title(title)
+pub fn xreplay_window_by_match(
+    title: &str,
+    class: Option<&str>,
+    instance: Option<&str>,
+) -> Option<u32> {
+    xreplay::window_by_match(title, class, instance)
 }
 
 #[cfg(not(target_os = "linux"))]
