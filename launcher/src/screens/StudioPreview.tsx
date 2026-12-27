@@ -157,7 +157,7 @@ const PreviewMedia = memo(function PreviewMedia({
 
   let content: ReactNode;
   if (url && clip.kind === "image") {
-    content = <img className="studio-layer-media" src={url} alt="" draggable={false} />;
+    content = <img className="studio-layer-media" src={url} alt="" draggable={false} style={{ objectFit: clip.fit }} />;
   } else if (url && clip.kind === "media") {
     content = (
       <video
@@ -167,6 +167,7 @@ const PreviewMedia = memo(function PreviewMedia({
         muted
         playsInline
         preload="metadata"
+        style={{ objectFit: clip.fit }}
       />
     );
   } else {
@@ -308,7 +309,10 @@ function PreviewStage({
     () => visiblePreviewClipsAt(project, playhead, assets, assetUrls),
     [project, playhead, assets, assetUrls],
   );
-  const stageStyle = { "--stage-aspect": shorts ? "9 / 16" : "16 / 9" } as CSSProperties;
+  const stageStyle = {
+    "--stage-aspect": shorts ? "9 / 16" : "16 / 9",
+    "--stage-ratio": shorts ? "0.5625" : "1.7777778",
+  } as CSSProperties;
   return (
     <div className={`studio-stage-scroll ${shorts ? "is-shorts" : ""}`}>
       <div

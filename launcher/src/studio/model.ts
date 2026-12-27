@@ -918,7 +918,9 @@ export function visualClipsAt(project: StudioProject, time: number): ActiveVisua
  * conservative test to avoid mounting/decoding fully occluded tracks. Images
  * and non-MP4 video containers (for example alpha WebM/MOV overlays) with a
  * live preview URL are never treated as opaque; unresolved placeholders and
- * MP4 video frames are opaque. */
+ * MP4 video frames are opaque. Cover-fitted video fills the stage even when
+ * its source aspect differs; contain-fitted video only occludes when the
+ * source and stage aspect ratios match. */
 function coversPreviewStage(
   project: StudioProject,
   item: ActiveVisual,
@@ -933,9 +935,10 @@ function coversPreviewStage(
   if (hasPreviewUrl) {
     if (clip.kind === "image" || !asset || asset.width <= 0 || asset.height <= 0) return false;
     if (!asset.path.toLowerCase().endsWith(".mp4")) return false;
-    const stageAspect = project.aspect === "9:16" ? 9 / 16 : 16 / 9;
-    // <video> is rendered with object-fit: contain in the preview stage.
-    if (Math.abs(asset.width / asset.height - stageAspect) > 0.01) return false;
+    if (clip.fit === "contain") {
+      const stageAspect = project.aspect === "9:16" ? 9 / 16 : 16 / 9;
+      if (Math.abs(asset.width / asset.height - stageAspect) > 0.01) return false;
+    }
   }
   const tr = transformAt(clip, localTime, siblings);
   return (

@@ -171,6 +171,10 @@ test("Vegas feel + Movavi one-click controls are wired in the UI", () => {
   assert.match(preview, /previewScale: 1 \| 0\.5 \| 0\.25/);
   assert.match(preview, /visualClipsAt\(project, playhead\)/);
   assert.match(preview, /visiblePreviewClipsAt\(project, playhead, assets, assetUrls\)/);
+  assert.match(preview, /objectFit: clip\.fit/);
+  assert.match(preview, /--stage-ratio/);
+  assert.match(studioCss, /\.studio-stage-scroll\s*\{[^}]*container-type:\s*size/s);
+  assert.match(studioCss, /\.studio-preview-layer\.is-media \.studio-layer-media\s*\{[^}]*position:\s*absolute/s);
   assert.match(preview, /active clip range is decoded/i);
   assert.match(clipStudio, /data-studio-undo/);
   assert.match(clipStudio, /data-studio-redo/);
@@ -527,7 +531,12 @@ test("E2: occlusion culling skips fully covered preview layers conservatively", 
   assert.deepEqual(
     model.visiblePreviewClipsAt(oddVideo, 1, { "odd-video": videoAsset }, { "odd-video": "mock://square" }).map((item) => item.clip.id),
     ["lower-cull", "upper-cull"],
-    "letterboxed video must not occlude lower layers",
+    "contain-fitted video with a different aspect must not occlude lower layers",
+  );
+  assert.deepEqual(
+    model.visiblePreviewClipsAt(model.updateClip(oddVideo, "upper-cull", { fit: "cover" }), 1, { "odd-video": videoAsset }, { "odd-video": "mock://square" }).map((item) => item.clip.id),
+    ["upper-cull"],
+    "cover-fitted video fills the stage and may occlude lower layers",
   );
   const alphaImage = model.updateClip(project, "upper-cull", { kind: "image", assetId: "alpha-image" });
   const imageAsset = { ...videoAsset, id: "alpha-image", name: "badge.png", kind: "image" as const, path: "/mock/badge.png" };

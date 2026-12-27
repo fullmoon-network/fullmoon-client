@@ -447,6 +447,7 @@
   justify-content: center;
   padding: 8px 12px;
   overflow: hidden;
+  container-type: size;
   background:
     linear-gradient(45deg, rgb(0 0 0 / 0.035) 25%, transparent 25%, transparent 75%, rgb(0 0 0 / 0.035) 75%),
     linear-gradient(45deg, rgb(0 0 0 / 0.035) 25%, transparent 25%, transparent 75%, rgb(0 0 0 / 0.035) 75%),
@@ -455,11 +456,13 @@
   background-position: 0 0, 8px 8px;
 }
 .studio-stage {
+  --stage-max-w: 760px;
   position: relative;
   aspect-ratio: var(--stage-aspect, 16 / 9);
   max-width: 100%;
   max-height: 100%;
   width: min(100%, 760px);
+  width: min(100cqw, calc(100cqh * var(--stage-ratio, 1.7777778)), var(--stage-max-w));
   height: auto;
   overflow: hidden;
   border: 1px solid var(--line-strong);
@@ -467,12 +470,11 @@
   background: #070B1A;
   box-shadow: 0 14px 36px -20px rgb(0 0 0 / 0.9), inset 0 0 0 1px rgb(255 255 255 / 0.04);
 }
-.studio-stage-scale, .studio-stage.scale-full { width: min(100%, 760px); }
-.studio-stage.scale-half { width: min(88%, 560px); }
-.studio-stage.scale-quarter { width: min(70%, 400px); }
-.studio-stage-scroll.is-shorts .studio-stage { width: auto; height: min(100%, 520px); max-height: 100%; }
-.studio-stage.scale-half.is-shorts, .studio-stage-scroll.is-shorts .studio-stage.scale-half { height: min(100%, 380px); }
-.studio-stage.scale-quarter.is-shorts { height: min(100%, 270px); }
+.studio-stage.scale-half { --stage-max-w: 560px; }
+.studio-stage.scale-quarter { --stage-max-w: 400px; }
+.studio-stage-scroll.is-shorts .studio-stage { --stage-max-w: 292.5px; }
+.studio-stage-scroll.is-shorts .studio-stage.scale-half { --stage-max-w: 213.75px; }
+.studio-stage-scroll.is-shorts .studio-stage.scale-quarter { --stage-max-w: 151.875px; }
 .studio-stage-safe { position: absolute; inset: 5%; border: 1px solid rgb(255 255 255 / 0.14); pointer-events: none; z-index: 3; }
 .studio-stage-empty {
   position: absolute;
@@ -501,8 +503,8 @@
   transform-origin: center;
   overflow: visible;
 }
-.studio-preview-layer.is-media { width: 100%; height: 100%; max-width: none; max-height: none; display: grid; place-items: center; }
-.studio-preview-layer.is-media .studio-layer-media { width: 100%; height: 100%; object-fit: contain; display: block; }
+.studio-preview-layer.is-media { width: 100%; height: 100%; max-width: none; max-height: none; display: block; }
+.studio-preview-layer.is-media .studio-layer-media { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; display: block; }
 .studio-preview-layer.is-graphic { width: auto; height: auto; text-align: center; }
 .studio-preview-layer.has-key { isolation: isolate; }
 .studio-layer-fallback {

@@ -4,13 +4,14 @@
 - 브랜치: `feat/clips-studio` (base: `e8a6996`)
 - 증거(레포 밖): `/mnt/ssd120/evidence/fullmoon-studio/`
 - 빌드/스크래치(레포 밖): `CARGO_TARGET_DIR=/mnt/ssd240/build/cargo-target/fullmoon-studio`(직전 워밍 캐시를 시드해 전체 `cargo test` 실행), `FULLMOON_STUDIO_SCRATCH=/mnt/ssd120/build/fullmoon-studio/test-tmp`
-- 최종 실측: 2026-12-27 05:53~09:21 KST (Linux, FFmpeg 7.1.5, Node v22.16.0, Chrome headless shell 159.0.8154.112, Intel Haswell iGPU VA-API)
+- 최종 실측: 2026-12-27 05:53~10:09 KST (Linux, FFmpeg 7.1.5, Node v22.16.0, Chrome headless shell 159.0.8154.112, Intel Haswell iGPU VA-API)
 
 ## 요구사항 체크리스트 (모두 실측 통과 항목만 체크)
 
 - [x] **E1 트랙/프로젝트/히스토리** — 5종 트랙(video·overlay·text·sticker·audio) 무제한 추가/삭제/재정렬/잠금/뮤트/솔로, 비파괴 JSON 저장·복원(정규화 포함), bounded Undo/Redo(미래 스택 초기화) — 계약 테스트 3개 통과
 - [x] **E2 저사양 프리미티브** — LRU 캐시 상한, 프레임 캐시 키(preview scale)·inflight dedupe, 피크 캐시 상한, 480→720 프록시 비용 사다리, 트랙/클립 가상화, 프레임 미터, **React 상태 밖 60Hz 트랜스포트 클럭**, 불투명 프리뷰 레이어 오클루전 컬링 — 계약 테스트 5개 통과
 - [x] **E3 Vegas식 조작 + 범용 효과** — `S` 분할(양쪽 비파괴, sourceStart 보존), 자기 스냅, 리플 삭제, 자동 크로스페이드, 마커, 키프레임 easing(linear/ease-in-out/끝점 유지), 원클릭 효과(속도 0.25~4×·프리즈·PiP·크로마키·블렌드·블러·컬러·오디오 노멀라이즈/더킹), mute/solo 필터와 플레이헤드 로컬 디코드 윈도우 — 계약 테스트 5개 통과
+- [x] **프리뷰 contain/cover 프레임 맞춤** — 실제 320×320 H.264 MP4 업로드(blob, readyState 4) 후 16:9 스테이지 729×410·비디오 727×408, 중앙 non-dark **0.699(contain) → 1.000(cover)**, 9:16 full/half 비율 0.563, 오류 0 — 계약 단언 4개 추가
 - [x] **E4 범용 내보내기 프리셋** — YouTube 1080p60 / 4K60, Shorts·Reels 9:16(배경 블러), Discord 8MB / 25MB(2-pass 상한), Clip SNS 300MB, H.264/HEVC/AV1 코덱 오버라이드 — 계약 테스트 1개 + FFmpeg 실측 8개 케이스 통과
 - [x] **2단 UX** — 기존 간편 편집(트리밍) 유지 + `고급 편집(Studio)` 버튼으로 진입, 완성본을 기존 SNS `PublishForm`으로 연결 — 계약 테스트 1개 통과
 - [x] **범용 미디어/프로젝트 관리** — 미디어 빈 피커 + 드래그&드롭(비디오/이미지/오디오), 새 프로젝트·저장·불러오기·삭제, 자동 저장 + 복구 초안 UI — 계약 테스트 3개 통과
@@ -21,12 +22,12 @@
 - [x] **1080p·25MB·장시간 상한 실측 + 불가능 상한 즉시 거부** — UI `discord-25mb` 요청(1080p30·12s·25MB·10Mbps) GPU **15,458,170 B**·15.9s(소프트웨어 2-pass 15,134,669 B·40.2s, SSIM **0.996800**), 1080p·30s·25MB **24,301,641 B**, 720p·30s·8MB **7,692,569 B** — 모두 `h264_vaapi` 단일 패스; 300s 타임라인에 8MB 상한처럼 80kbps 바닥으로도 못 맞추는 요청은 인코딩 전 즉시 오류(`cap_video_budget_kbps`)
 - [ ] Windows/macOS 패키징·실측, NVENC/AMF/QSV/VideoToolbox·VA-API HEVC/AV1 가속 실측 (미검증)
 
-## 최종 테스트 · 빌드 (2026-12-27 09:21 KST)
+## 최종 테스트 · 빌드 (2026-12-27 10:09 KST)
 
 | 항목 | 결과 | 로그 |
 |---|---|---|
-| `npm test` | **80 passed / 0 failed** (studio 계약 24개 포함) | `play-cull-npm-test.log` |
-| `npm run build` | 통과 (`tsc --noEmit` + vite build, index 453.12 kB / gzip 142.92 kB) | `play-cull-npm-build.log` |
+| `npm test` | **80 passed / 0 failed** (studio 계약 24개 포함) | `fit-npm-test.log` |
+| `npm run build` | 통과 (`tsc --noEmit` + vite build, index 453.24 kB / gzip 142.96 kB) | `fit-npm-build.log` |
 | `cargo test` (전체) | **112 passed / 0 failed / 14 ignored** | `cargo-test-full.log` |
 | `cargo test studio::tests` | 10 passed / 0 failed / 6 ignored(FFmpeg/VA-API 실측) | `hd-cargo-unit.log` |
 
@@ -143,10 +144,19 @@ E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 �
 4. **회귀 방지** — `E2: transport clock keeps 60 Hz playhead ticks outside React state` 테스트 추가(npm 78→79), evidence 스크립트에 재생 진행/전송 버튼 상태 검증 추가
 5. **64트랙 재생 시작 히치(51.9fps)** — 프리뷰가 활성 레이어 47개를 모두 `<video>`/placeholder로 마운트해 매 프레임 합성했다. `visiblePreviewClipsAt()`이 위에서 아래로 스캔해 정상 블렌드·불투명·전체 화면(위치 0/스케일 1/회전 0/opacity≥0.999, MP4 영상은 스테이지 비율 일치) 레이어를 만나면 그 아래를 컬링한다. 미리보기 URL이 있는 이미지·WebM/MOV(알파 가능), 블렌드/크로마키/키프레임/부분 화면/반투명 레이어는 보수적으로 유지한다. 회귀 테스트 `E2: occlusion culling skips fully covered preview layers conservatively` 추가(npm 79→80)
 
+## 프리뷰 프레임 맞춤(contain/cover) 실측 (2026-12-27 10:05~10:09 KST)
+
+- **수정(fix-first)**: 두 결함이 겹쳐 있었다. (1) Inspector의 `clip.fit` 선택이 프리뷰에 반영되지 않고 `<img>`/`<video>` CSS가 항상 `object-fit: contain`이었다. (2) `.studio-preview-layer.is-media`의 CSS grid 자동 행이 정사각 미디어를 758×758로 키워 760×410 스테이지 밖으로 넘쳤고, 스테이지 자체도 `max-height` 제한 시 폭이 줄지 않아 760×410(1.854)으로 16:9가 깨졌다. 미디어 레이어를 `display:block` + 자식 `position:absolute; inset:0`으로 스테이지 박스에 고정하고, `clip.fit`을 `object-fit`에 연결했으며, 스테이지 스크롤을 size container로 만들어 `width:min(100cqw, 100cqh×ratio, max-width)`로 16:9·9:16·1/2·1/4 비율을 유지했다. 오클루전 컬링도 MP4 contain은 스테이지 비율 일치 시에만, cover는 비율과 무관하게 전체를 덮는 것으로 판정한다.
+- **실측 경로**: production preview(`http://127.0.0.1:5932`)에서 새 프로젝트 → UI 파일 입력으로 `fixtures/fit-square.mp4`(320×320 H.264, 3.3KB) 업로드(`blob:` URL) → 타임라인 추가 → 재생 후 일시정지. 이미지 열람 없이 스테이지 PNG 중앙 영역(x 10~90%, y 35~65%, 72,416픽셀)의 RGB만 계산했다.
+- **수정 전 재현**: `object-fit`은 contain이었으나 비디오 박스 **758×758**·스테이지 **760×410**, contain/cover 모두 non-dark **1.000**, 5개 x-probe 전부 `[0,255,2]` — fit 전환이 화면에 전혀 반영되지 않았다(`fit-preview-summary.json`의 최초 실패 기록은 동일 경로 재측정으로 대체).
+- **수정 후**: 스테이지 **729×410**(16:9), 비디오 **727×408**, contain non-dark **0.699**(좌우 probe `[7,11,26]`, 중앙 `[0,255,2]`) vs cover **1.000**(전 probe `[0,255,2]`), `objectFit=contain/cover`, `videoWidth/Height=320/320`, `readyState=4`, `blob=true`, JS/콘솔 오류 **0**. 9:16 전환 시 full **230.8×410.2**(ratio 0.563), 1/2 스케일 **213.8×380**(0.563), 복귀 후 stress 재생도 **60.0fps 3/3회·레이어 1·최대 16.8ms·>50ms 0**로 회귀 없음(`fit-preview-summary.json`, `fit-preview-evidence.log`, `play-cull-summary.json`).
+- **회귀 방지**: 계약에 `objectFit: clip.fit`, `--stage-ratio`, size container, absolute media 단언을 추가했고, 오클루전 테스트에 contain 비율 불일치 유지 vs cover 컬링 케이스를 추가했다. `npm test` **80 passed / 0 failed**, `npm run build` 통과(453.24 kB / gzip 142.96 kB).
+- 한계(정직): 정사각 H.264 1개 소재의 실제 브라우저 디코딩·fit 경계 실측이며, 대용량·4K·고fps 스크럽 성능과 알파 이미지/WebM·MOV 투명도는 미검증이다.
+
 ## 알려진 한계 (정직)
 
 - **GPU 인코더**: Linux Intel VA-API H.264만 실측했다(uncapped: SSIM 0.996168·5.6s vs CPU 2-pass 39.2s / capped 720p: SSIM 0.988005 / capped 1080p 25MB: SSIM 0.996800·15.9s vs 소프트웨어 2-pass 40.2s). NVENC/AMF/QSV/VideoToolbox와 VA-API HEVC/AV1는 미검증이며, 상한 GPU 경로는 단일 패스 VBR(재시도 1회)이고 초과 시에만 소프트웨어 2-pass로 폴백한다.
-- **브라우저 프리뷰 소재**: mock 코어는 파일시스템·OS 키링 대신 SVG/placeholder를 반환하므로 headless 프리뷰는 실제 비디오 디코딩이 아닌 placeholder 레이어로 측정됐다. 실제 대용량 미디어의 프리뷰 디코딩/스크럽 성능은 미검증이며, FFmpeg 렌더 경로만 실클립으로 검증했다.
+- **브라우저 프리뷰 소재**: 64트랙 성능 벤치는 mock placeholder로 측정했지만, fit 경계는 실제 320×320 H.264 MP4를 UI 파일 입력으로 업로드(`blob:`, `readyState=4`)해 브라우저 디코딩과 픽셀 경계를 실측했다. 실제 대용량 미디어의 프리뷰 디코딩/스크럽 성능과 알파/투명 영상은 여전히 미검증이며, FFmpeg 렌더 경로는 별도 실클립으로 검증했다.
 - **재생 fps**: 64트랙·256클립 stress fixture에서 불투명 오클루전 컬링 후 play **60.0fps**(3/3회, >50ms 0프레임, 최대 16.8ms)를 실측했다. 다만 이 fixture는 상단 영상 트랙이 하위 트랙을 완전히 덮는 구성이라 컬링 효과가 크다. 반투명·블렌드·키프레임·부분 화면·알파 이미지/WebM·MOV·스테이지 비율이 다른 영상이 겹치는 장면은 컬링하지 않으므로 다수 레이어가 동시에 실제 디코딩되는 최악 조건은 미검증이다.
 - **FFmpeg 실측 소재**: 4K60 0.75s~최장 30s(5s 합성 클립 반복)까지 합성 클립 기준이다. 실사 영상·수 분 이상 타임라인의 소요 시간·용량 수렴은 미검증.
 - **플랫폼**: Linux만 실측했다. Windows/macOS 패키징·실행·OS 보안 저장소 연동은 미검증.
@@ -155,8 +165,8 @@ E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 �
 
 ## 증거 경로 (`/mnt/ssd120/evidence/fullmoon-studio/`, 레포 밖)
 
-- 테스트/빌드: `npm-test.log`, `npm-build.log`, `cargo-test-full.log`, `cargo-studio-unit.log`, `cargo-test-no-run.log`, `play-cull-npm-test.log`, `play-cull-npm-build.log`
+- 테스트/빌드: `npm-test.log`, `npm-build.log`, `cargo-test-full.log`, `cargo-studio-unit.log`, `cargo-test-no-run.log`, `play-cull-npm-test.log`, `play-cull-npm-build.log`, `fit-npm-test.log`, `fit-npm-build.log`
 - VA-API 실측: `vaapi-harness/run.sh`, `vaapi-run.log`, `vaapi-cargo.log`, `vaapi-fallback-cargo.log`, `vaapi-capped-harness/run.sh`, `vaapi-capped-run.log`, `capped-cargo-unit.log`, `vaapi-hd-harness/run.sh`, `vaapi-hd-run.log`, `hd-cargo-unit.log`, `outputs/vaapi-*`
 - FFmpeg 실측: `cargo-render-multitrack.log`, `cargo-render-presets.log`, `outputs/`(mp4·ffprobe.json·filter.txt·png), `fixtures/`, `preset-render-root/`, `render-root/`
-- 시각/성능: `studio-evidence-summary.json`, `studio-evidence-prod.log`, `screenshots/*.png`(10장), `bench/studio-timeline-bench.json`, `bench/studio-contrast.json`, `play-cull-summary.json`, `play-cull-evidence.log`
+- 시각/성능: `studio-evidence-summary.json`, `studio-evidence-prod.log`, `screenshots/*.png`(10장), `bench/studio-timeline-bench.json`, `bench/studio-contrast.json`, `play-cull-summary.json`, `play-cull-evidence.log`, `fit-preview-summary.json`, `fit-preview-evidence.log`, `fixtures/fit-square.mp4`
 - 실험/디버그: `experiments/` (증거 전용, 저장소에 포함하지 않음)
