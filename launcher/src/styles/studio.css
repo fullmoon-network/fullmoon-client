@@ -492,7 +492,9 @@
 .studio-stage-empty-icon { width: 46px; height: 46px; display: grid; place-items: center; border-radius: 50%; border: 1px solid rgb(255 255 255 / 0.16); background: rgb(255 255 255 / 0.06); }
 .studio-stage-empty strong { font-size: 13px; }
 .studio-stage-empty span:last-child { font-size: 10px; color: rgb(244 246 251 / 0.58); }
-.studio-layer-bg { position: absolute; inset: -8%; z-index: 0; overflow: hidden; filter: blur(24px) saturate(1.15); transform: scale(1.08); }
+/* No z-index: each clip's blurred backdrop must paint right below its own
+ * foreground in DOM order, matching the Rust per-clip overlay order. */
+.studio-layer-bg { position: absolute; inset: -8%; overflow: hidden; filter: blur(24px) saturate(1.15); transform: scale(1.08); }
 .studio-layer-bg img, .studio-layer-bg video { width: 100%; height: 100%; object-fit: cover; display: block; }
 .studio-layer-bg-fallback { width: 100%; height: 100%; background: linear-gradient(140deg, hsl(var(--clip-hue) 48% 40%), hsl(calc(var(--clip-hue) + 35) 42% 16%)); }
 .studio-preview-layer {
@@ -500,7 +502,6 @@
   width: 82%;
   max-width: 92%;
   max-height: 92%;
-  z-index: 1;
   transform-origin: center;
   overflow: visible;
 }

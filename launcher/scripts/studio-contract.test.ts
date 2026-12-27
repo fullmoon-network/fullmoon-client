@@ -460,6 +460,11 @@ test("E3: shorts background blur mirrors media transport and clip fades", () => 
   assert.doesNotMatch(studioCss, /\.studio-layer-bg \{[^}]*opacity:/);
   // Preview CSS grade and Rust background-blur filter must use the same numbers.
   assert.match(studioCss, /\.studio-layer-bg \{[^}]*filter: blur\(24px\) saturate\(1\.15\);/);
+  // Multi-layer stacking: bg/fg pairs must interleave in DOM order like the
+  // Rust per-clip overlays, not collapse into separate z-index bands.
+  assert.doesNotMatch(studioCss, /\.studio-layer-bg \{[^}]*z-index:/);
+  assert.doesNotMatch(studioCss, /\.studio-preview-layer \{[^}]*z-index:/);
+  assert.ok(preview.indexOf('className="studio-layer-bg"') < preview.indexOf('className={`studio-preview-layer'));
   assert.ok(studioRs.includes("boxblur=24:2,eq=saturation=1.15,format=rgba,colorchannelmixer=aa=0.8200"));
   assert.ok(!studioRs.includes("eq=brightness=-0.10:saturation=1.06"));
 
