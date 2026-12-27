@@ -555,6 +555,10 @@ static TRACK: LazyLock<Mutex<Tracker>> = LazyLock::new(|| Mutex::new(Tracker::de
 static X11_READER_RESTARTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 #[cfg(all(test, target_os = "linux"))]
 static WAYLAND_READER_RESTARTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+#[cfg(all(test, target_os = "linux"))]
+static X11_WINDOW_REPLACEMENTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+#[cfg(all(test, target_os = "linux"))]
+static X11_LAST_WINDOW_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static APP: LazyLock<Mutex<Option<AppHandle>>> = LazyLock::new(|| Mutex::new(None));
 
 pub fn set_app(app: AppHandle) {
@@ -837,7 +841,7 @@ pub async fn run(pid: u32, kind: GameKind) -> Result<()> {
     }
     #[cfg(not(target_os = "linux"))]
     {
-        run_target(&ffmpeg, &target).await
+        run_target(&ffmpeg, &target, pid).await
     }
 }
 
@@ -854,12 +858,12 @@ async fn run_target(
     if matches!(target, CaptureTarget::Wayland { .. }) {
         return run_wayland_target(exe, target, pid, initial_wayland).await;
     }
-    run_screen_target(exe, target).await
+    run_screen_target(exe, target, pid).await
 }
 
 #[cfg(not(target_os = "linux"))]
-async fn run_target(exe: &Path, target: &CaptureTarget) -> Result<()> {
-    run_screen_target(exe, target).await
+async fn run_target(exe: &Path, target: &CaptureTarget, pid: u32) -> Result<()> {
+    run_screen_target(exe, target, pid).await
 }
 
 async fn analyse_stream(stdout: &mut tokio::process::ChildStdout) {
@@ -965,8 +969,9 @@ async fn wait_x11_window_change(window: u32, initial: X11WindowState) -> Option<
     }
 }
 
-async fn run_screen_target(exe: &Path, target: &CaptureTarget) -> Result<()> {
-    let window = x11_window_id(target);
+async fn run_screen_target(exe: &Path, target: &CaptureTarget, pid: u32) -> Result<()> {
+    let mut target = target.clone();
+    let mut window = x11_window_id(&target);
     let mut failures = 0u32;
     loop {
         // Wait for the replay buffer to be recording before reading screen
@@ -982,31 +987,46 @@ async fn run_screen_target(exe: &Path, target: &CaptureTarget) -> Result<()> {
         }
         let spawned_at = Instant::now();
         #[cfg(target_os = "linux")]
-        let mut initial = match window {
-            Some(window) => x11_window_state(window).await,
-            None => None,
-        };
+        let mut initial: Option<X11WindowState> = None;
         #[cfg(target_os = "linux")]
-        if let Some(window) = window {
-            while initial.is_some_and(|state| !state.viewable) {
-                eprintln!("[clips] X11 window is not viewable; waiting for event detector");
-                wait_x11_window_change(window, initial.expect("unviewable state")).await;
-                if !crate::recorder::playing()
-                    || crate::recorder::game_kind() != Some(GameKind::Pubg)
-                {
-                    return Ok(());
-                }
-                initial = x11_window_state(window).await;
+        loop {
+            if !crate::recorder::playing() || crate::recorder::game_kind() != Some(GameKind::Pubg) {
+                return Ok(());
             }
-            if initial.is_none() {
-                return Err(Error::Invalid("screen event target disappeared".into()));
+            let Some(current) = window else {
+                break;
+            };
+            if let Some(state) = x11_window_state(current).await {
+                if state.viewable {
+                    initial = Some(state);
+                    break;
+                }
+                eprintln!("[clips] X11 window is not viewable; waiting for event detector");
+                wait_x11_window_change(current, state).await;
+                continue;
+            }
+            eprintln!("[clips] X11 window disappeared; waiting for event detector replacement");
+            match crate::recorder::xreplay_resolve_window(pid, GameKind::Pubg).await {
+                Some(replacement) => {
+                    eprintln!("[clips] X11 window replacement: {replacement:#x}");
+                    #[cfg(test)]
+                    {
+                        X11_WINDOW_REPLACEMENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        X11_LAST_WINDOW_ID.store(replacement, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    if let CaptureTarget::X11 { window_id, .. } = &mut target {
+                        *window_id = replacement;
+                    }
+                    window = Some(replacement);
+                }
+                None => tokio::time::sleep(Duration::from_millis(250)).await,
             }
         }
         #[cfg(not(target_os = "linux"))]
         let initial: Option<(u16, u16)> = None;
         let mut command = performance::background(exe);
         command
-            .args(capture_args(target))
+            .args(capture_args(&target))
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
         let mut child = command
@@ -1063,6 +1083,13 @@ async fn run_screen_target(exe: &Path, target: &CaptureTarget) -> Result<()> {
                 eprintln!("[clips] X11 window is not viewable; waiting for detector to resume");
                 continue;
             }
+            #[cfg(target_os = "linux")]
+            if after.is_none() {
+                eprintln!("[clips] X11 window disappeared; reopening the detector");
+            } else {
+                eprintln!("[clips] X11 window changed size; reopening the detector");
+            }
+            #[cfg(not(target_os = "linux"))]
             eprintln!("[clips] X11 window changed size; reopening the detector");
             tokio::time::sleep(Duration::from_millis(200)).await;
             continue;
@@ -2087,7 +2114,7 @@ mod tests {
             panic!("expected X11 event target, got {}", target.label());
         };
         let before = X11_READER_RESTARTS.load(std::sync::atomic::Ordering::Relaxed);
-        let task = tokio::spawn(async move { run_screen_target(&ffmpeg, &target).await });
+        let task = tokio::spawn(async move { run_screen_target(&ffmpeg, &target, pid).await });
         tokio::time::sleep(Duration::from_millis(1200)).await;
         assert!(
             !task.is_finished(),
@@ -2175,7 +2202,7 @@ mod tests {
             .expect("X11 event window state");
         assert!(initial.viewable, "X11 event window was not viewable");
         let before = X11_READER_RESTARTS.load(std::sync::atomic::Ordering::Relaxed);
-        let task = tokio::spawn(async move { run_screen_target(&ffmpeg, &target).await });
+        let task = tokio::spawn(async move { run_screen_target(&ffmpeg, &target, pid).await });
         tokio::time::sleep(Duration::from_millis(1200)).await;
         assert!(!task.is_finished(), "event detection stopped before the unmap");
         let window_arg = format!("{window_id:#x}");
@@ -2245,6 +2272,143 @@ mod tests {
             "x11_unmap_event alive_unmapped={alive_unmapped} alive_remapped={alive_remapped} restarts={} viewable_before={} viewable_unmapped={unmapped} viewable_remapped={remapped} window={window_id:#x}",
             restarts - before,
             initial.viewable
+        );
+    }
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs an XWayland session whose X11 window can be recreated at runtime"]
+    async fn real_x11_window_recreate_keeps_event_detection() {
+        assert!(std::env::var_os("DISPLAY").is_some());
+        assert!(std::env::var_os("WAYLAND_DISPLAY").is_some());
+        let helper = std::env::var("CAPTURE_X11_RECREATE_BIN").expect("CAPTURE_X11_RECREATE_BIN");
+        let id_file = std::path::PathBuf::from(
+            std::env::var("CAPTURE_WINDOW_ID_FILE").expect("CAPTURE_WINDOW_ID_FILE"),
+        );
+        let _ = tokio::fs::remove_file(&id_file).await;
+        let ffmpeg = clips::tool_for(&clips::load_settings().await, "ffmpeg");
+        let mut client = tokio::process::Command::new(&helper)
+            .arg(&id_file)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("X11 window recreate helper");
+        let pid = client.id().unwrap_or(0);
+        let mut initial_window = None;
+        for _ in 0..60 {
+            if let Ok(text) = tokio::fs::read_to_string(&id_file).await {
+                if let Ok(id) = text.trim().parse::<u32>() {
+                    initial_window = Some(id);
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let initial_window = initial_window.expect("initial X11 window id");
+        let mut viewable = false;
+        for _ in 0..50 {
+            if x11_window_state(initial_window)
+                .await
+                .is_some_and(|state| state.viewable)
+            {
+                viewable = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(viewable, "initial recreate-test window was not viewable");
+        crate::recorder::set_test_session(true, Some(GameKind::Pubg), 2);
+        let (target, _) = select_linux_target(pid, GameKind::Pubg)
+            .await
+            .expect("X11 event target");
+        let CaptureTarget::X11 { window_id, .. } = target else {
+            panic!("expected X11 event target, got {}", target.label());
+        };
+        assert_eq!(window_id, initial_window);
+        let restarts_before = X11_READER_RESTARTS.load(std::sync::atomic::Ordering::Relaxed);
+        let replacements_before =
+            X11_WINDOW_REPLACEMENTS.load(std::sync::atomic::Ordering::Relaxed);
+        let task = tokio::spawn(async move { run_screen_target(&ffmpeg, &target, pid).await });
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        assert!(
+            !task.is_finished(),
+            "event detection stopped before the window recreate"
+        );
+        let status = tokio::process::Command::new("/usr/bin/kill")
+            .args(["-USR1", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await
+            .expect("kill -USR1");
+        assert!(status.success(), "kill -USR1 failed");
+        let mut replacement = window_id;
+        for _ in 0..60 {
+            if let Ok(text) = tokio::fs::read_to_string(&id_file).await {
+                if let Ok(id) = text.trim().parse::<u32>() {
+                    if id != window_id {
+                        replacement = id;
+                        break;
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_ne!(
+            replacement, window_id,
+            "X11 helper did not recreate its window"
+        );
+        let mut replacement_viewable = false;
+        for _ in 0..50 {
+            if x11_window_state(replacement)
+                .await
+                .is_some_and(|state| state.viewable)
+            {
+                replacement_viewable = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(
+            replacement_viewable,
+            "recreated X11 window was not viewable"
+        );
+        let mut replacements = replacements_before;
+        for _ in 0..60 {
+            replacements = X11_WINDOW_REPLACEMENTS.load(std::sync::atomic::Ordering::Relaxed);
+            if replacements > replacements_before || task.is_finished() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let alive_after = !task.is_finished();
+        let last_window = X11_LAST_WINDOW_ID.load(std::sync::atomic::Ordering::Relaxed);
+        let restarts = X11_READER_RESTARTS.load(std::sync::atomic::Ordering::Relaxed);
+        crate::recorder::set_test_session(false, None, 0);
+        let stopped = tokio::time::timeout(Duration::from_secs(5), task).await;
+        let _ = client.kill().await;
+        let _ = client.wait().await;
+        assert!(alive_after, "event detection stopped on window recreate");
+        assert!(
+            replacements > replacements_before,
+            "event detector did not resolve a replacement X11 window"
+        );
+        assert_eq!(
+            last_window, replacement,
+            "event detector did not follow the recreated X11 window"
+        );
+        match stopped {
+            Ok(Ok(Ok(()))) => {}
+            Ok(Ok(Err(e))) => panic!("event detection failed after window recreate: {e}"),
+            other => panic!("event detection did not stop cleanly: {other:?}"),
+        }
+        println!(
+            "x11_recreate_event window_before={window_id:#x} window_after={replacement:#x} replacements={} restarts={} alive_after={alive_after}",
+            replacements - replacements_before,
+            restarts - restarts_before
         );
     }
 }

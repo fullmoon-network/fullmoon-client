@@ -399,6 +399,37 @@ async fn sway_view_for_pid(pid: u32) -> crate::wayland_capture::SwayView {
         .unwrap_or(crate::wayland_capture::SwayView::Unavailable)
 }
 
+/// Resolve the current X11 window for a still-running game process. A game
+/// may destroy and recreate its top-level window when switching display
+/// modes; the PID (or sway's XWayland view metadata) lets capture follow the
+/// replacement instead of ending the recording session.
+pub(crate) async fn resolve_window(pid: u32, kind: GameKind) -> Option<u32> {
+    if let Ok(Some(window)) = tokio::task::spawn_blocking(move || window_for(pid, kind)).await {
+        return Some(window);
+    }
+    if std::env::var_os("WAYLAND_DISPLAY").is_none() {
+        return None;
+    }
+    let view = sway_view_for_pid(pid).await;
+    if let crate::wayland_capture::SwayView::Found {
+        native: false,
+        title: Some(title),
+        class,
+        instance,
+        ..
+    } = view
+    {
+        if let Ok(Some(window)) = tokio::task::spawn_blocking(move || {
+            window_by_match(&title, class.as_deref(), instance.as_deref())
+        })
+        .await
+        {
+            return Some(window);
+        }
+    }
+    None
+}
+
 async fn select_backend(pid: u32, kind: GameKind) -> Result<RecordBackend> {
     let wayland_env = std::env::var_os("WAYLAND_DISPLAY").is_some();
     let display = std::env::var("DISPLAY").ok();
@@ -492,7 +523,7 @@ pub async fn record(pid: u32, kind: GameKind) -> Result<()> {
     }
     match select_backend(pid, kind).await? {
         RecordBackend::X11 { display, window } => {
-            record_x11(&exe, &display, window, monitor.as_deref()).await
+            record_x11(&exe, &display, window, pid, kind, monitor.as_deref()).await
         }
         RecordBackend::Wayland => record_wayland(&exe, pid, monitor.as_deref()).await,
     }
@@ -501,19 +532,38 @@ pub async fn record(pid: u32, kind: GameKind) -> Result<()> {
 async fn record_x11(
     exe: &Path,
     display: &str,
-    window: u32,
+    initial_window: u32,
+    pid: u32,
+    kind: GameKind,
     monitor: Option<&str>,
 ) -> Result<()> {
     let dir = PathBuf::from("/dev/shm").join(format!("fullmoon-{}", uuid::Uuid::new_v4()));
     std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
     let _scratch = Scratch(dir.clone());
+    let mut window = initial_window;
     let mut state = tokio::task::spawn_blocking(move || window_state(window))
         .await
         .ok()
         .flatten();
     loop {
         let Some(current) = state else {
-            return Err(Error::Invalid("window capture ended".into()));
+            // A display-mode toggle can destroy and recreate the game's
+            // top-level X11 window. Rebind to the same process's new window
+            // while keeping the RAM replay buffer and scratch directory.
+            eprintln!("[clips] X11 window disappeared; waiting to resume capture");
+            let replacement = loop {
+                if let Some(window) = resolve_window(pid, kind).await {
+                    break window;
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            };
+            eprintln!("[clips] X11 window replacement: {replacement:#x}");
+            window = replacement;
+            state = tokio::task::spawn_blocking(move || window_state(window))
+                .await
+                .ok()
+                .flatten();
+            continue;
         };
         if !current.viewable {
             eprintln!("[clips] X11 window is not viewable; waiting to resume capture");
@@ -1935,6 +1985,202 @@ mod tests {
         println!(
             "x11_unmap before_segments={before} after_segments={after} bytes={bytes} alive_unmapped={alive_unmapped} alive_remapped={alive_remapped} viewable_before={} viewable_unmapped={unmapped} viewable_remapped={remapped} frames={} mean_luma={mean:.2} path={}",
             initial.viewable,
+            frames.len(),
+            out.display()
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs an XWayland session whose X11 window can be recreated at runtime"]
+    async fn real_x11_window_recreate_resume_keeps_recording() {
+        assert!(std::env::var_os("FULLMOON_DATA_ROOT").is_some());
+        assert!(std::env::var_os("DISPLAY").is_some());
+        assert!(std::env::var_os("WAYLAND_DISPLAY").is_some());
+        let out = PathBuf::from(std::env::var("CAPTURE_OUT").expect("CAPTURE_OUT"));
+        let helper = std::env::var("CAPTURE_X11_RECREATE_BIN").expect("CAPTURE_X11_RECREATE_BIN");
+        let id_file =
+            PathBuf::from(std::env::var("CAPTURE_WINDOW_ID_FILE").expect("CAPTURE_WINDOW_ID_FILE"));
+        let _ = tokio::fs::remove_file(&id_file).await;
+        let ffmpeg = clips::tool_for(&clips::load_settings().await, "ffmpeg");
+        let mut client = tokio::process::Command::new(&helper)
+            .arg(&id_file)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("X11 window recreate helper");
+        let pid = client.id().unwrap_or(0);
+        let mut initial_window = None;
+        for _ in 0..60 {
+            if let Ok(text) = tokio::fs::read_to_string(&id_file).await {
+                if let Ok(id) = text.trim().parse::<u32>() {
+                    initial_window = Some(id);
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let window = initial_window.expect("initial X11 window id");
+        let mut viewable = false;
+        for _ in 0..50 {
+            if tokio::task::spawn_blocking(move || window_state(window))
+                .await
+                .unwrap()
+                .is_some_and(|state| state.viewable)
+            {
+                viewable = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(viewable, "initial recreate-test window was not viewable");
+        paths::ensure_dir(&paths::obs_dir().join("inbox"))
+            .await
+            .unwrap();
+        clear().await;
+        let capture = tokio::spawn(record(pid, GameKind::Pubg));
+        for _ in 0..80 {
+            if GOP.lock().await.len() >= 3 || capture.is_finished() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        let before = GOP.lock().await.len();
+        if before < 3 || capture.is_finished() {
+            capture.abort();
+            let _ = capture.await;
+            let _ = client.kill().await;
+            let _ = client.wait().await;
+            panic!("X11 capture did not start before recreate (segments={before})");
+        }
+        let status = tokio::process::Command::new("/usr/bin/kill")
+            .args(["-USR1", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await
+            .expect("kill -USR1");
+        assert!(status.success(), "kill -USR1 failed");
+        let mut replacement = window;
+        for _ in 0..60 {
+            if let Ok(text) = tokio::fs::read_to_string(&id_file).await {
+                if let Ok(id) = text.trim().parse::<u32>() {
+                    if id != window {
+                        replacement = id;
+                        break;
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_ne!(
+            replacement, window,
+            "X11 helper did not recreate its window"
+        );
+        let mut replacement_viewable = false;
+        for _ in 0..50 {
+            if tokio::task::spawn_blocking(move || window_state(replacement))
+                .await
+                .unwrap()
+                .is_some_and(|state| state.viewable)
+            {
+                replacement_viewable = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(
+            replacement_viewable,
+            "recreated X11 window was not viewable"
+        );
+        let base_after_recreate = GOP.lock().await.len();
+        let mut after = base_after_recreate;
+        for _ in 0..80 {
+            after = GOP.lock().await.len();
+            if capture.is_finished() || after >= base_after_recreate + 3 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        let alive_recreated = !capture.is_finished();
+        let saved = if alive_recreated {
+            save().await.unwrap()
+        } else {
+            None
+        };
+        capture.abort();
+        let _ = capture.await;
+        let _ = client.kill().await;
+        let _ = client.wait().await;
+        assert!(
+            alive_recreated,
+            "X11 capture stopped on window recreate (segments {base_after_recreate} -> {after})"
+        );
+        assert!(
+            after >= base_after_recreate + 3,
+            "X11 capture did not add segments after window recreate ({base_after_recreate} -> {after})"
+        );
+        let saved = saved.expect("recreated clip");
+        if let Some(parent) = out.parent() {
+            paths::ensure_dir(parent).await.unwrap();
+        }
+        tokio::fs::copy(&saved, &out).await.unwrap();
+        let bytes = tokio::fs::metadata(&out).await.unwrap().len();
+        let probe = tokio::process::Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "stream=width,height,nb_frames",
+                "-of",
+                "json",
+            ])
+            .arg(&out)
+            .output()
+            .await
+            .expect("ffprobe recreated clip");
+        assert!(
+            probe.status.success(),
+            "ffprobe failed: {}",
+            String::from_utf8_lossy(&probe.stderr)
+        );
+        let decoded = tokio::process::Command::new(&ffmpeg)
+            .args(["-v", "error", "-i"])
+            .arg(&out)
+            .args([
+                "-vf",
+                "fps=4,scale=160:90",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "gray",
+                "-",
+            ])
+            .output()
+            .await
+            .expect("decode recreated X11 clip");
+        assert!(
+            decoded.status.success(),
+            "recreated X11 clip could not be decoded: {}",
+            String::from_utf8_lossy(&decoded.stderr)
+        );
+        let frame_len = 160 * 90;
+        let frames: Vec<&[u8]> = decoded.stdout.chunks_exact(frame_len).collect();
+        assert!(
+            frames.len() >= 4,
+            "too few decoded frames: {}",
+            frames.len()
+        );
+        let mean = decoded.stdout.iter().map(|&b| b as u64).sum::<u64>() as f64
+            / decoded.stdout.len() as f64;
+        assert!(mean > 1.0, "recreated X11 clip is black (mean={mean:.2})");
+        println!(
+            "x11_recreate before_segments={before} after_segments={after} window_before={window:#x} window_after={replacement:#x} bytes={bytes} frames={} mean_luma={mean:.2} path={}",
             frames.len(),
             out.display()
         );

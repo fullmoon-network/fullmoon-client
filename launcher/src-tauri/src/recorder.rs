@@ -278,6 +278,11 @@ pub fn xreplay_window_by_match(
     xreplay::window_by_match(title, class, instance)
 }
 
+#[cfg(target_os = "linux")]
+pub async fn xreplay_resolve_window(pid: u32, kind: GameKind) -> Option<u32> {
+    xreplay::resolve_window(pid, kind).await
+}
+
 #[cfg(not(target_os = "linux"))]
 pub fn xreplay_window(_pid: u32, _kind: GameKind) -> Option<u32> {
     None
