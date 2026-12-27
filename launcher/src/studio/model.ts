@@ -1001,9 +1001,20 @@ function clipAudioGain(clip: StudioClip, localTime: number, hasVoice: boolean): 
   return g * (clip.normalize ? 1.12 : 1);
 }
 
-/** Active audio clips with the per-clip gain used by the preview elements. */
-export function audioMixAt(project: StudioProject, time: number): Array<ActiveVisual & { gain: number }> {
-  const active = audioClipsAt(project, time);
+/** Active audible clips with the per-clip gain used by the preview elements.
+ * Rust's build_audio_node skips silent assets and clips at or below -80 dB
+ * before sidechain ducking, so a muted voice or an audio-less media clip must
+ * not duck the bed in the browser preview either. */
+export function audioMixAt(
+  project: StudioProject,
+  time: number,
+  assets: Record<string, StudioAsset> = {},
+): Array<ActiveVisual & { gain: number }> {
+  const active = audioClipsAt(project, time).filter(({ clip }) => {
+    if (clip.volume <= 0.0001) return false;
+    const asset = clip.assetId ? assets[clip.assetId] : undefined;
+    return !asset || asset.hasAudio;
+  });
   const hasVoice = active.some(({ clip }) => !clip.ducking);
   return active.map((item) => ({
     ...item,
@@ -1012,9 +1023,13 @@ export function audioMixAt(project: StudioProject, time: number): Array<ActiveVi
 }
 
 /** Preview audio gain incl. fades and simple ducking approximation. */
-export function audioGainAt(project: StudioProject, time: number): number {
+export function audioGainAt(
+  project: StudioProject,
+  time: number,
+  assets: Record<string, StudioAsset> = {},
+): number {
   let gain = 0;
-  for (const { gain: clipGain } of audioMixAt(project, time)) gain += clipGain;
+  for (const { gain: clipGain } of audioMixAt(project, time, assets)) gain += clipGain;
   return clamp(gain, 0, 2);
 }
 

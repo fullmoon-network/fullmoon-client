@@ -16,6 +16,7 @@ import test from "node:test";
 import en from "../src/i18n/en.ts";
 import ko from "../src/i18n/ko.ts";
 import * as model from "../src/studio/model.ts";
+import type { StudioAsset } from "../src/studio/types.ts";
 import * as chroma from "../src/studio/chroma.ts";
 import * as cache from "../src/studio/cache.ts";
 import { createPlayheadClock } from "../src/studio/playhead.ts";
@@ -624,7 +625,72 @@ test("E3: preview audio mounts active clips with fades, ducking and shuttle rate
   assert.ok(audioPreview.includes("void graph.current?.ctx.resume().catch(() => {});"));
   assert.ok(audioPreview.includes("data-audio-gain={gain.toFixed(3)}"));
   assert.ok(preview.includes("previewAudioSources = new WeakMap<HTMLAudioElement, MediaElementAudioSourceNode>()"));
-  assert.ok(preview.includes("audioMixAt(project, playhead)"));
+  assert.ok(preview.includes("audioMixAt(project, playhead, assets)"));
+  assert.ok(preview.includes("audioGainAt(project, playhead, assets)"));
+});
+
+test("E3: preview ducking ignores muted and audio-less clips like the Rust mixer", () => {
+  let project = model.createBlankProject("audio-duck-filter");
+  const audioTrack = project.tracks.find((track) => track.kind === "audio")!;
+  const videoTrack = project.tracks.find((track) => track.kind === "video")!;
+  const asset = (id: string, hasAudio: boolean, kind: StudioAsset["kind"] = "audio"): StudioAsset => ({
+    id,
+    name: id,
+    kind,
+    path: `mock://local/${id}`,
+    durationSec: 4,
+    width: kind === "video" ? 640 : 0,
+    height: kind === "video" ? 360 : 0,
+    fps: kind === "video" ? 30 : 0,
+    hasAudio,
+    sizeBytes: 0,
+  });
+  const assets: Record<string, StudioAsset> = {
+    "asset-bed": asset("asset-bed", true),
+    "asset-muted-voice": asset("asset-muted-voice", true),
+    "asset-silent-video": asset("asset-silent-video", false, "video"),
+    "asset-audible-voice": asset("asset-audible-voice", true),
+  };
+  project = model.addClip(project, audioTrack.id, {
+    ...model.blankClip({ id: "bed", start: 0, duration: 4 }),
+    kind: "audio",
+    assetId: "asset-bed",
+    sourceSpan: 4,
+    volume: 1,
+    ducking: true,
+  });
+  project = model.addClip(project, audioTrack.id, {
+    ...model.blankClip({ id: "muted-voice", start: 0, duration: 2 }),
+    kind: "audio",
+    assetId: "asset-muted-voice",
+    sourceSpan: 2,
+    volume: 0,
+  });
+  project = model.addClip(project, videoTrack.id, {
+    ...model.blankClip({ id: "silent-video", start: 0, duration: 2 }),
+    kind: "media",
+    assetId: "asset-silent-video",
+    sourceSpan: 2,
+    volume: 1,
+  });
+  const muted = model.audioMixAt(project, 1, assets);
+  assert.deepEqual(muted.map((item) => item.clip.id), ["bed"], "muted/silent clips must not mount or count as voice");
+  assert.ok(Math.abs(muted[0].gain - 1) < 1e-6, "muted voice must not duck the bed");
+  assert.ok(Math.abs(model.audioGainAt(project, 1, assets) - 1) < 1e-6);
+
+  project = model.addClip(project, audioTrack.id, {
+    ...model.blankClip({ id: "audible-voice", start: 0, duration: 2 }),
+    kind: "audio",
+    assetId: "asset-audible-voice",
+    sourceSpan: 2,
+    volume: 1,
+  });
+  const audible = model.audioMixAt(project, 1, assets);
+  const byId = Object.fromEntries(audible.map((item) => [item.clip.id, item.gain]));
+  assert.equal(audible.length, 2, "audible voice and bed mount, silent media stays excluded");
+  assert.ok(Math.abs(byId.bed - 0.28) < 1e-6, "audible voice still ducks the bed");
+  assert.ok(Math.abs(byId["audible-voice"] - 1) < 1e-6);
+  assert.ok(Math.abs(model.audioGainAt(project, 1, assets) - 1.28) < 1e-6);
 });
 
 test("E3: paused frame stepping seeks the preview video immediately", () => {

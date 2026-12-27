@@ -501,10 +501,10 @@ function TransportTimecode({
   );
 }
 
-function AudioMeter({ project, clock }: { project: StudioProject; clock: PlayheadClock }) {
+function AudioMeter({ project, assets, clock }: { project: StudioProject; assets: Record<string, StudioAsset>; clock: PlayheadClock }) {
   const { t } = useT();
   const playhead = usePlayhead(clock);
-  const gain = audioGainAt(project, playhead);
+  const gain = audioGainAt(project, playhead, assets);
   return (
     /* the meter only reads the mix; PreviewAudio applies gain through WebAudio */
     <div className="studio-audio-strip" aria-hidden>
@@ -542,7 +542,7 @@ function PreviewStage({
     () => visiblePreviewClipsAt(project, playhead, assets, assetUrls),
     [project, playhead, assets, assetUrls],
   );
-  const audio = useMemo(() => audioMixAt(project, playhead), [project, playhead]);
+  const audio = useMemo(() => audioMixAt(project, playhead, assets), [project, playhead, assets]);
   const stageStyle = {
     "--stage-aspect": shorts ? "9 / 16" : "16 / 9",
     "--stage-ratio": shorts ? "0.5625" : "1.7777778",
@@ -708,7 +708,7 @@ export function StudioPreview(props: StudioPreviewProps) {
           </button>
         </div>
       </div>
-      <AudioMeter project={project} clock={playheadClock} />
+      <AudioMeter project={project} assets={assets} clock={playheadClock} />
     </section>
   );
 }
