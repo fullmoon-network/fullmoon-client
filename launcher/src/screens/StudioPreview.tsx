@@ -195,6 +195,8 @@ const PreviewMedia = memo(function PreviewMedia({
   const target = clip.sourceStart + sourceAt;
 
   const mediaRate = previewMediaRate(clip.speed, playbackRate);
+  const reverse = playing && playbackRate < 0;
+  const signedMediaRate = reverse ? -mediaRate : mediaRate;
   const shouldPlay = playing && !frozen && playbackRate >= 0;
   const syncVideo = (el: HTMLVideoElement) => {
     // Forward playback tolerates small decode drift; with embedded audio the
@@ -207,7 +209,7 @@ const PreviewMedia = memo(function PreviewMedia({
         ? pairedAudio.currentTime
         : null;
     const now = performance.now();
-    const timelineJump = isPreviewTimelineJump(lastVideoTarget.current.get(el) ?? null, target, now, mediaRate);
+    const timelineJump = isPreviewTimelineJump(lastVideoTarget.current.get(el) ?? null, target, now, signedMediaRate);
     lastVideoTarget.current.set(el, { target, at: now });
     const lastSeekAt = lastVideoSeekAt.current.get(el);
     const decision = previewVideoSyncDecision({
@@ -218,6 +220,7 @@ const PreviewMedia = memo(function PreviewMedia({
       seeking: el.seeking,
       mediaRate,
       shouldPlay,
+      reverse,
       timelineJump,
       msSinceLastSeek: lastSeekAt === undefined ? Number.POSITIVE_INFINITY : now - lastSeekAt,
     });
@@ -243,7 +246,7 @@ const PreviewMedia = memo(function PreviewMedia({
   useEffect(() => {
     if (video.current) syncVideo(video.current);
     if (bgVideo.current) syncVideo(bgVideo.current);
-  }, [clip.backgroundBlur, clip.kind, mediaRate, shouldPlay, shorts, target, url]);
+  }, [clip.backgroundBlur, clip.kind, mediaRate, reverse, shouldPlay, shorts, target, url]);
 
   const transform = {
     left: `${50 + tr.posX * 43}%`,
@@ -312,6 +315,7 @@ const PreviewMedia = memo(function PreviewMedia({
         playsInline
         preload="metadata"
         onLoadedMetadata={(event) => syncVideo(event.currentTarget)}
+        onSeeked={(event) => syncVideo(event.currentTarget)}
         style={mediaStyle}
       />
     );
@@ -345,6 +349,7 @@ const PreviewMedia = memo(function PreviewMedia({
               playsInline
               preload="metadata"
               onLoadedMetadata={(event) => syncVideo(event.currentTarget)}
+              onSeeked={(event) => syncVideo(event.currentTarget)}
             />
           )}
           {!url && <div className="studio-layer-bg-fallback" style={{ "--clip-hue": `${hue}` } as CSSProperties} />}
@@ -415,17 +420,20 @@ function PreviewAudio({
   );
   const target = clip.sourceStart + sourceAt;
   const mediaRate = previewMediaRate(clip.speed, playbackRate);
+  const reverse = playing && playbackRate < 0;
+  const signedMediaRate = reverse ? -mediaRate : mediaRate;
   const shouldPlay = playing && !frozen && playbackRate >= 0;
   const volume = Math.min(1, Math.max(0, gain));
   const syncAudio = (el: HTMLAudioElement) => {
     const now = performance.now();
-    const timelineJump = isPreviewTimelineJump(lastAudioTarget.current, target, now, mediaRate);
+    const timelineJump = isPreviewTimelineJump(lastAudioTarget.current, target, now, signedMediaRate);
     lastAudioTarget.current = { target, at: now };
     const decision = previewAudioSyncDecision({
       target,
       currentTime: el.currentTime,
       mediaRate,
       shouldPlay,
+      reverse,
       seeking: el.seeking,
       timelineJump,
     });
@@ -492,7 +500,7 @@ function PreviewAudio({
    * playbackRate values, so reverse shuttle pauses and tracks the clock. */
   useEffect(() => {
     if (audio.current) syncAudio(audio.current);
-  }, [mediaRate, shouldPlay, target, url, volume]);
+  }, [mediaRate, reverse, shouldPlay, target, url, volume]);
 
   return (
     <audio
@@ -502,6 +510,7 @@ function PreviewAudio({
       data-studio-audio={clip.id}
       data-audio-gain={gain.toFixed(3)}
       onLoadedMetadata={(event) => syncAudio(event.currentTarget)}
+      onSeeked={(event) => syncAudio(event.currentTarget)}
       style={{ display: "none" }}
     />
   );

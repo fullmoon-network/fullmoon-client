@@ -188,9 +188,9 @@ test("E3: embedded preview video follows its paired audio clock during shuttle",
   assert.ok(preview.includes("audio[data-studio-audio=\"${escaped}\"]"));
   assert.ok(preview.includes("const pairedAudio = shouldPlay ? pairedPreviewAudioElement(clip.id) : null;"));
   assert.ok(preview.includes("pairedAudio && !pairedAudio.seeking && pairedAudio.readyState >= 2"));
-  assert.ok(preview.includes("const timelineJump = isPreviewTimelineJump(lastVideoTarget.current.get(el) ?? null, target, now, mediaRate);"));
+  assert.ok(preview.includes("const timelineJump = isPreviewTimelineJump(lastVideoTarget.current.get(el) ?? null, target, now, signedMediaRate);"));
   assert.ok(preview.includes("previewVideoSyncDecision({"));
-  assert.ok(preview.includes("const timelineJump = isPreviewTimelineJump(lastAudioTarget.current, target, now, mediaRate);"));
+  assert.ok(preview.includes("const timelineJump = isPreviewTimelineJump(lastAudioTarget.current, target, now, signedMediaRate);"));
   assert.ok(preview.includes("previewAudioSyncDecision({"));
 
   // Normal 1x/4x playback advances target at wall-clock rate; consecutive ruler
@@ -200,6 +200,11 @@ test("E3: embedded preview video follows its paired audio clock during shuttle",
   assert.equal(previewSync.isPreviewTimelineJump({ target: 3.12, at: 1100 }, 2.45, 1116, 1), true);
   assert.equal(previewSync.isPreviewTimelineJump({ target: 2, at: 1000 }, 2, 1016, 1), false);
   assert.equal(previewSync.isPreviewTimelineJump({ target: 0, at: 1000 }, 0.4, 1200, 4), false);
+  // Reverse 4x/16x moves at a negative signed rate; it must not look like a
+  // new jump every frame, while a backward ruler click still does.
+  assert.equal(previewSync.isPreviewTimelineJump({ target: 4, at: 1000 }, 3.935, 1016, -4), false);
+  assert.equal(previewSync.isPreviewTimelineJump({ target: 16, at: 1000 }, 15.733, 1016, -16), false);
+  assert.equal(previewSync.isPreviewTimelineJump({ target: 4, at: 1000 }, 2.0, 1016, -4), true);
 
   // The 720beed regression: 120 ms after the first ruler click, the second
   // click must override the in-flight 350 ms video cooldown and seek directly
@@ -212,6 +217,7 @@ test("E3: embedded preview video follows its paired audio clock during shuttle",
     seeking: true,
     mediaRate: 1,
     shouldPlay: true,
+    reverse: false,
     timelineJump: true,
     msSinceLastSeek: 120,
   });
@@ -230,6 +236,7 @@ test("E3: embedded preview video follows its paired audio clock during shuttle",
     seeking: false,
     mediaRate: 1,
     shouldPlay: true,
+    reverse: false,
     timelineJump: false,
     msSinceLastSeek: 130,
   });
@@ -242,6 +249,7 @@ test("E3: embedded preview video follows its paired audio clock during shuttle",
     currentTime: 3.12,
     mediaRate: 1,
     shouldPlay: true,
+    reverse: false,
     seeking: false,
     timelineJump: false,
   });
@@ -253,6 +261,7 @@ test("E3: embedded preview video follows its paired audio clock during shuttle",
     currentTime: 3.12,
     mediaRate: 1,
     shouldPlay: true,
+    reverse: false,
     seeking: false,
     timelineJump: false,
   });
@@ -264,6 +273,7 @@ test("E3: embedded preview video follows its paired audio clock during shuttle",
     currentTime: 3.12,
     mediaRate: 1,
     shouldPlay: true,
+    reverse: false,
     seeking: false,
     timelineJump: false,
   });
@@ -280,6 +290,7 @@ test("E3: embedded preview video follows its paired audio clock during shuttle",
     seeking: false,
     mediaRate: 1,
     shouldPlay: true,
+    reverse: false,
     timelineJump: false,
     msSinceLastSeek: 1000,
   });
@@ -298,6 +309,7 @@ test("E3: embedded preview video follows its paired audio clock during shuttle",
     seeking: false,
     mediaRate: 1,
     shouldPlay: true,
+    reverse: false,
     timelineJump: false,
     msSinceLastSeek: 600,
   });
@@ -310,6 +322,7 @@ test("E3: embedded preview video follows its paired audio clock during shuttle",
     currentTime: 2.45,
     mediaRate: 1,
     shouldPlay: true,
+    reverse: false,
     seeking: true,
     timelineJump: false,
   });
@@ -321,6 +334,7 @@ test("E3: embedded preview video follows its paired audio clock during shuttle",
     currentTime: 2.45,
     mediaRate: 1,
     shouldPlay: true,
+    reverse: false,
     seeking: true,
     timelineJump: true,
   });
@@ -336,11 +350,106 @@ test("E3: embedded preview video follows its paired audio clock during shuttle",
     seeking: false,
     mediaRate: 16,
     shouldPlay: true,
+    reverse: false,
     timelineJump: false,
     msSinceLastSeek: 400,
   });
   assert.equal(fastClock.useAudioClock, true);
   assert.equal(fastClock.seek, false);
+});
+
+test("E3: reverse shuttle coalesces seeks without losing timeline jumps", () => {
+  assert.ok(preview.includes("const reverse = playing && playbackRate < 0;"));
+  assert.ok(preview.includes("const signedMediaRate = reverse ? -mediaRate : mediaRate;"));
+  assert.ok(preview.includes("onSeeked={(event) => syncVideo(event.currentTarget)}"));
+  assert.ok(preview.includes("onSeeked={(event) => syncAudio(event.currentTarget)}"));
+
+  // While a reverse-seek is in flight, the continuously advancing reverse
+  // target must not cancel it. Otherwise Chromium never presents a frame.
+  const reverseVideoSeeking = previewSync.previewVideoSyncDecision({
+    target: 2.52,
+    audioTime: null,
+    audioSeeking: false,
+    currentTime: 2.533,
+    seeking: true,
+    mediaRate: 2,
+    shouldPlay: false,
+    reverse: true,
+    timelineJump: false,
+    msSinceLastSeek: 16,
+  });
+  assert.equal(reverseVideoSeeking.seek, false, "reverse video must wait for its in-flight seek");
+  assert.equal(reverseVideoSeeking.useAudioClock, false);
+
+  const reverseVideoReady = previewSync.previewVideoSyncDecision({
+    target: 2.5,
+    audioTime: null,
+    audioSeeking: false,
+    currentTime: 2.533,
+    seeking: false,
+    mediaRate: 2,
+    shouldPlay: false,
+    reverse: true,
+    timelineJump: false,
+    msSinceLastSeek: 80,
+  });
+  assert.equal(reverseVideoReady.seek, true, "once the prior seek lands, seek to the latest reverse target");
+
+  const reverseAudioSeeking = previewSync.previewAudioSyncDecision({
+    target: 2.52,
+    currentTime: 2.533,
+    mediaRate: 2,
+    shouldPlay: false,
+    reverse: true,
+    seeking: true,
+    timelineJump: false,
+  });
+  assert.equal(reverseAudioSeeking.seek, false, "reverse audio must also coalesce seeks");
+  assert.equal(reverseAudioSeeking.playbackRate, 2);
+
+  const reverseAudioReady = previewSync.previewAudioSyncDecision({
+    target: 2.5,
+    currentTime: 2.533,
+    mediaRate: 2,
+    shouldPlay: false,
+    reverse: true,
+    seeking: false,
+    timelineJump: false,
+  });
+  assert.equal(reverseAudioReady.seek, true);
+
+  // A ruler click while reverse playback is active is still a jump and must
+  // replace the in-flight seek immediately.
+  const reverseJump = previewSync.previewVideoSyncDecision({
+    target: 1.2,
+    audioTime: null,
+    audioSeeking: false,
+    currentTime: 2.533,
+    seeking: true,
+    mediaRate: 4,
+    shouldPlay: false,
+    reverse: true,
+    timelineJump: true,
+    msSinceLastSeek: 16,
+  });
+  assert.equal(reverseJump.seek, true);
+  assert.ok(Math.abs(reverseJump.syncTarget - 1.2) < 1e-9);
+
+  // True paused frame stepping has no running transport; the newest step must
+  // still replace a pending seek so rapid Next/Prev key presses are not lost.
+  const pausedStep = previewSync.previewVideoSyncDecision({
+    target: 0.033,
+    audioTime: null,
+    audioSeeking: false,
+    currentTime: 0.017,
+    seeking: true,
+    mediaRate: 1,
+    shouldPlay: false,
+    reverse: false,
+    timelineJump: false,
+    msSinceLastSeek: 10,
+  });
+  assert.equal(pausedStep.seek, true, "paused frame step keeps overriding an in-flight seek");
 });
 
 test("standalone project management: new/blank, save/load/delete, autosave + recovery", () => {
@@ -719,7 +828,7 @@ test("E3: shorts background blur mirrors media transport and clip fades", () => 
 
   // The background <video> mounts later on 9:16, so the effect must retrigger
   // and seek/rate-sync it alongside the foreground media element.
-  assert.ok(preview.includes("[clip.backgroundBlur, clip.kind, mediaRate, shouldPlay, shorts, target, url]"));
+  assert.ok(preview.includes("[clip.backgroundBlur, clip.kind, mediaRate, reverse, shouldPlay, shorts, target, url]"));
   assert.ok(preview.includes("if (bgVideo.current) syncVideo(bgVideo.current);"));
   assert.ok(preview.includes("onLoadedMetadata={(event) => syncVideo(event.currentTarget)}"));
   assert.match(preview, /el\.playbackRate = decision\.playbackRate/);
@@ -911,6 +1020,7 @@ test("E3: paused frame stepping seeks the preview video immediately", () => {
     seeking: false,
     mediaRate: 1,
     shouldPlay: false,
+    reverse: false,
     timelineJump: false,
     msSinceLastSeek: 1000,
   });

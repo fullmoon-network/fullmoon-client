@@ -23,18 +23,20 @@ function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
 }
 
-/** A ruler click or scrub moves source time far beyond wall-clock playback. */
+/** A ruler click or scrub moves source time far beyond wall-clock playback.
+ * signedMediaRate is negative during reverse shuttle, so normal reverse
+ * movement is not mistaken for a jump on every animation frame. */
 export function isPreviewTimelineJump(
   prev: PreviewTargetSample | null,
   target: number,
   now: number,
-  mediaRate: number,
+  signedMediaRate: number,
 ): boolean {
   if (!prev) return false;
   /* Match the transport loop's 0.1 s dt cap so a dropped frame is not
    * mistaken for a timeline jump during 2x/4x shuttle playback. */
   const elapsed = Math.min(0.1, Math.max(0, (now - prev.at) / 1000));
-  const expected = mediaRate * elapsed;
+  const expected = signedMediaRate * elapsed;
   const delta = target - prev.target;
   return Math.abs(delta) > PREVIEW_TIMELINE_JUMP_TOLERANCE &&
     Math.abs(delta - expected) > PREVIEW_TIMELINE_JUMP_TOLERANCE;
@@ -59,6 +61,8 @@ export interface PreviewAudioSyncInput {
   currentTime: number;
   mediaRate: number;
   shouldPlay: boolean;
+  /** Transport is moving backwards and the browser element is seek-driven. */
+  reverse: boolean;
   seeking: boolean;
   timelineJump: boolean;
 }
@@ -74,10 +78,13 @@ export function previewAudioSyncDecision(input: PreviewAudioSyncInput): PreviewA
     : PREVIEW_PAUSED_SYNC_TOLERANCE;
   const drift = input.target - input.currentTime;
   /* A new timeline jump must override an in-flight seek, but ordinary target
-   * advancement while seeking is not a reason to restart that seek. */
+   * advancement while seeking is not a reason to restart that seek. Reverse
+   * shuttle is seek-driven, so restarting every frame would prevent any frame
+   * from being presented. A truly paused frame step still overrides so the
+   * latest requested frame wins. */
   const seek =
     (input.timelineJump || Math.abs(drift) > tolerance) &&
-    (!input.shouldPlay || input.timelineJump || !input.seeking);
+    (input.timelineJump || !input.seeking || (!input.reverse && !input.shouldPlay));
   if (!input.shouldPlay) {
     return { seek, playbackRate: input.mediaRate };
   }
@@ -103,6 +110,8 @@ export interface PreviewVideoSyncInput {
   seeking: boolean;
   mediaRate: number;
   shouldPlay: boolean;
+  /** Transport is moving backwards and the browser element is seek-driven. */
+  reverse: boolean;
   timelineJump: boolean;
   msSinceLastSeek: number;
 }
@@ -120,6 +129,7 @@ export function previewVideoSyncDecision(input: PreviewVideoSyncInput): PreviewV
   const audioTime = input.audioTime;
   const useAudioClock =
     !input.timelineJump &&
+    !input.reverse &&
     audioTime !== null &&
     Math.abs(audioTime - input.target) <= previewAudioClockTolerance(input.mediaRate);
   const syncTarget = useAudioClock && audioTime !== null ? audioTime : input.target;
@@ -141,7 +151,7 @@ export function previewVideoSyncDecision(input: PreviewVideoSyncInput): PreviewV
   const seek =
     Math.abs(drift) > tolerance &&
     canSeek &&
-    (input.timelineJump || !input.seeking || !input.shouldPlay);
+    (input.timelineJump || !input.seeking || (!input.reverse && !input.shouldPlay));
   const nudge =
     input.shouldPlay && useAudioClock && !seek && !input.seeking
       ? clamp(
