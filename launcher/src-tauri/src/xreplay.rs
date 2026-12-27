@@ -111,9 +111,11 @@ fn preferred_window(candidate: (u64, bool, u32), current: Option<(u64, bool, u32
     let Some(current) = current else {
         return true;
     };
-    candidate.0 > current.0
-        || (candidate.0 == current.0
-            && (candidate.1 > current.1 || (candidate.1 == current.1 && candidate.2 < current.2)))
+    // A viewable window always beats a larger hidden/minimized window owned by
+    // the same process; only then rank by area and finally by the lower id.
+    (candidate.1 && !current.1)
+        || (candidate.1 == current.1
+            && (candidate.0 > current.0 || (candidate.0 == current.0 && candidate.2 < current.2)))
 }
 
 /// WM_CLASS stores `instance\0class\0`. Keep the two fields separate so a
@@ -1134,10 +1136,13 @@ mod tests {
     }
 
     #[test]
-    fn preferred_window_ranks_area_viewable_and_id_deterministically() {
+    fn preferred_window_prefers_viewable_then_area_then_id() {
         assert!(preferred_window((400, true, 2), None));
-        assert!(preferred_window((500, false, 3), Some((400, true, 2))));
+        assert!(!preferred_window((500, false, 3), Some((400, true, 2))));
+        assert!(!preferred_window((800, false, 1), Some((400, true, 2))));
         assert!(preferred_window((400, true, 1), Some((400, false, 2))));
+        assert!(preferred_window((500, false, 3), Some((400, false, 2))));
+        assert!(!preferred_window((300, false, 1), Some((400, false, 2))));
         assert!(preferred_window((400, true, 5), Some((400, true, 7))));
         assert!(!preferred_window((400, true, 9), Some((400, true, 7))));
     }
@@ -3553,6 +3558,173 @@ mod tests {
         assert_clip_background("blue", r, g, b);
         println!(
             "x11_multi_window_record selected={selected:#x} segments={before} bytes={bytes} rgb={r},{g},{b} path={}",
+            out.display()
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs X11 and a helper with a minimized larger same-PID PUBG window"]
+    async fn real_x11_minimized_larger_window_records_viewable_main() {
+        assert!(std::env::var_os("FULLMOON_DATA_ROOT").is_some());
+        assert!(std::env::var_os("DISPLAY").is_some());
+        let out = PathBuf::from(std::env::var("CAPTURE_OUT").expect("CAPTURE_OUT"));
+        let helper = std::env::var("CAPTURE_MULTI_BIN").expect("CAPTURE_MULTI_BIN");
+        let id_file =
+            PathBuf::from(std::env::var("CAPTURE_MULTI_ID_FILE").expect("CAPTURE_MULTI_ID_FILE"));
+        let _ = tokio::fs::remove_file(&id_file).await;
+        let ffmpeg = clips::tool_for(&clips::load_settings().await, "ffmpeg");
+        let mut client = tokio::process::Command::new(&helper)
+            .arg(&id_file)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("X11 hidden multi-window helper");
+        let pid = client.id().unwrap_or(0);
+        let mut ids = None;
+        for _ in 0..80 {
+            if let Ok(text) = tokio::fs::read_to_string(&id_file).await {
+                let values: Vec<u32> = text
+                    .split_whitespace()
+                    .filter_map(|part| part.parse().ok())
+                    .collect();
+                if values.len() == 2 {
+                    ids = Some((values[0], values[1]));
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let (big, main_window) = ids.expect("two X11 window ids");
+        let mut registered = false;
+        for _ in 0..80 {
+            let ready = tokio::task::spawn_blocking(move || {
+                let big_state = window_state(big)?;
+                let main_state = window_state(main_window)?;
+                let ids = x11_client_list_ids()?;
+                Some(
+                    big_state.viewable
+                        && main_state.viewable
+                        && ids.contains(&big)
+                        && ids.contains(&main_window),
+                )
+            })
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or(false);
+            if ready {
+                registered = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(
+            registered,
+            "both same-PID X11 windows were not registered as viewable"
+        );
+        let (big_state, main_state) =
+            tokio::task::spawn_blocking(move || (window_state(big), window_state(main_window)))
+                .await
+                .unwrap();
+        let big_state = big_state.expect("larger window state");
+        let main_state = main_state.expect("main window state");
+        assert!(
+            big_state.size.0 > main_state.size.0 && big_state.size.1 > main_state.size.1,
+            "hidden candidate is not larger than the main window"
+        );
+        let both_viewable = tokio::task::spawn_blocking(move || window_for(pid, GameKind::Pubg))
+            .await
+            .unwrap()
+            .expect("viewable PUBG window");
+        assert_eq!(
+            both_viewable, big,
+            "both viewable windows should still pick the larger one"
+        );
+
+        let big_arg = big.to_string();
+        let minimize = tokio::process::Command::new("xdotool")
+            .args(["windowminimize", &big_arg])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await
+            .expect("xdotool windowminimize");
+        assert!(minimize.success(), "xdotool windowminimize failed");
+        let mut minimized = false;
+        for _ in 0..60 {
+            let state = tokio::task::spawn_blocking(move || {
+                let big_state = window_state(big)?;
+                let main_state = window_state(main_window)?;
+                let ids = x11_client_list_ids()?;
+                Some((
+                    !big_state.viewable && main_state.viewable,
+                    ids.contains(&big),
+                ))
+            })
+            .await
+            .ok()
+            .flatten();
+            if let Some((hidden, listed)) = state {
+                if hidden && listed {
+                    minimized = true;
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(
+            minimized,
+            "larger window did not stay listed in _NET_CLIENT_LIST while minimized"
+        );
+
+        let selected = tokio::task::spawn_blocking(move || window_for(pid, GameKind::Pubg))
+            .await
+            .unwrap()
+            .expect("selected PUBG window");
+        println!(
+            "x11_hidden_multi_window big={big:#x}:{}x{} main={main_window:#x}:{}x{} selected={selected:#x}",
+            big_state.size.0, big_state.size.1, main_state.size.0, main_state.size.1
+        );
+        assert_eq!(
+            selected, main_window,
+            "selected the minimized larger window instead of the viewable main window"
+        );
+        paths::ensure_dir(&paths::obs_dir().join("inbox"))
+            .await
+            .unwrap();
+        clear().await;
+        let capture = tokio::spawn(record(pid, GameKind::Pubg));
+        for _ in 0..80 {
+            if GOP.lock().await.len() >= 3 || capture.is_finished() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        let segments = GOP.lock().await.len();
+        let alive = !capture.is_finished();
+        let saved = if alive { save().await.unwrap() } else { None };
+        capture.abort();
+        let _ = capture.await;
+        let _ = client.kill().await;
+        let _ = client.wait().await;
+        assert!(
+            alive && segments >= 3,
+            "hidden-window capture did not start (segments={segments})"
+        );
+        let saved = saved.expect("hidden-window clip");
+        if let Some(parent) = out.parent() {
+            paths::ensure_dir(parent).await.unwrap();
+        }
+        tokio::fs::copy(&saved, &out).await.unwrap();
+        let bytes = tokio::fs::metadata(&out).await.unwrap().len();
+        let (r, g, b) = decoded_clip_background(&ffmpeg, &out).await;
+        assert_clip_background("blue", r, g, b);
+        println!(
+            "x11_hidden_multi_window selected={selected:#x} segments={segments} bytes={bytes} rgb={r},{g},{b} path={}",
             out.display()
         );
     }
