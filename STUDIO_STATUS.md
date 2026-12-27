@@ -4,7 +4,7 @@
 - 브랜치: `feat/clips-studio` (base: `e8a6996`)
 - 증거(레포 밖): `/mnt/ssd120/evidence/fullmoon-studio/`
 - 빌드/스크래치(레포 밖): `CARGO_TARGET_DIR=/mnt/ssd240/build/cargo-target/fullmoon-studio`(직전 워밍 캐시를 시드해 전체 `cargo test` 실행), `FULLMOON_STUDIO_SCRATCH=/mnt/ssd120/build/fullmoon-studio/test-tmp`
-- 최종 실측: 2026-12-27 05:53~12:37 KST (Linux, FFmpeg 7.1.5, Node v22.16.0, Chrome headless shell 159.0.8154.112, Intel Haswell iGPU VA-API)
+- 최종 실측: 2026-12-27 05:53~13:09 KST (Linux, FFmpeg 7.1.5, Node v22.16.0, Chrome headless shell 159.0.8154.112, Intel Haswell iGPU VA-API)
 
 ## 요구사항 체크리스트 (모두 실측 통과 항목만 체크)
 
@@ -15,6 +15,7 @@
 - [x] **프리뷰 자막·스티커 그래픽** — 실제 자막 2줄·좌측 정렬(42→15.91px, 75.6×44.5)과 ♥ 스티커(148→56.06px, 71.2×76.2)를 스테이지 729.3×410.2 안에 렌더, fallback 1/1→0/0·실제 그래픽 0/0→1/1, 자막 흰 픽셀 421/3,496·스티커 금색 1,326/5,544, 오류 0 — 계약 테스트 1개 추가
 - [x] **프리뷰 페이드 인/아웃** — 실제 2.0s 320×320 H.264(blob·readyState 4)에 fadeIn/Out 0.8s를 UI로 설정해 seek 0.2/0.4/0.8/1.2/1.6/1.8s에서 opacity **1.000×6 → 0.25/0.50/1.00/1.00/0.50/0.25**으로 수정; Rust `clip_fades` max/clamp 의미와 일치, 페이드 중 하위 레이어 컬링 방지 — 계약 테스트 1개 추가
 - [x] **전체 클립 페이드 컨트롤** — Inspector의 Fade in/out을 Audio 전용에서 Effects 공용 섹션으로 이동해 video·image·text·sticker·audio에 노출; 실제 4종 0.8s fade로 seek opacity **0.25/0.50/1.00/1.00/0.50/0.25**, 오류 0 — 계약 테스트 1개 추가
+- [x] **프레임 스텝·정지 스크럽 비디오 동기화** — 60fps 프로젝트에서 Next frame 6회(누적 0.100s) 후 main currentTime **0.000 고정 → 0.017/0.033/0.050/0.067/0.083/0.100s** 즉시 추종, Prev 2회 0.083/0.067, 9:16 bg 0.067→0.083 일치, 오류 0 — 계약 테스트 1개 추가
 - [x] **Shorts/Reels 배경 블러 프리뷰** — 실제 320×320 H.264 9:16에서 배경 `<video>` 마운트 직후 currentTime 1.200=본문 1.200, seek 0.400=0.400, fadeIn 0.8s 중 opacity 0.410(본문 0.500), 재생 후 0.958=0.958·loop false·readyState 4·오류 0 — 계약 테스트 1개 추가
 - [x] **E4 범용 내보내기 프리셋** — YouTube 1080p60 / 4K60, Shorts·Reels 9:16(배경 블러), Discord 8MB / 25MB(2-pass 상한), Clip SNS 300MB, H.264/HEVC/AV1 코덱 오버라이드 — 계약 테스트 1개 + FFmpeg 실측 8개 케이스 통과
 - [x] **2단 UX** — 기존 간편 편집(트리밍) 유지 + `고급 편집(Studio)` 버튼으로 진입, 완성본을 기존 SNS `PublishForm`으로 연결 — 계약 테스트 1개 통과
@@ -26,12 +27,12 @@
 - [x] **1080p·25MB·장시간 상한 실측 + 불가능 상한 즉시 거부** — UI `discord-25mb` 요청(1080p30·12s·25MB·10Mbps) GPU **15,458,170 B**·15.9s(소프트웨어 2-pass 15,134,669 B·40.2s, SSIM **0.996800**), 1080p·30s·25MB **24,301,641 B**, 720p·30s·8MB **7,692,569 B** — 모두 `h264_vaapi` 단일 패스; 300s 타임라인에 8MB 상한처럼 80kbps 바닥으로도 못 맞추는 요청은 인코딩 전 즉시 오류(`cap_video_budget_kbps`)
 - [ ] Windows/macOS 패키징·실측, NVENC/AMF/QSV/VideoToolbox·VA-API HEVC/AV1 가속 실측 (미검증)
 
-## 최종 테스트 · 빌드 (2026-12-27 12:37 KST)
+## 최종 테스트 · 빌드 (2026-12-27 13:09 KST)
 
 | 항목 | 결과 | 로그 |
 |---|---|---|
-| `npm test` | **84 passed / 0 failed** (studio 계약 28개 포함) | `fade-visual-npm-test.log` |
-| `npm run build` | 통과 (`tsc --noEmit` + vite build, index 454.06 kB / gzip 143.19 kB) | `fade-visual-npm-build.log` |
+| `npm test` | **85 passed / 0 failed** (studio 계약 29개 포함) | `frame-step-npm-test.log` |
+| `npm run build` | 통과 (`tsc --noEmit` + vite build, index 454.08 kB / gzip 143.20 kB) | `frame-step-npm-build.log` |
 | `cargo test` (전체) | **112 passed / 0 failed / 14 ignored** | `cargo-test-full.log` |
 | `cargo test studio::tests` | 10 passed / 0 failed / 6 ignored(FFmpeg/VA-API 실측) | `hd-cargo-unit.log` |
 
@@ -189,6 +190,14 @@ E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 �
 - **회귀 방지**: 계약 테스트 `E3: fade controls are available for every visual clip kind` 추가(image/text/sticker 0.8s opacity ramp, Effects 단일 Fade 섹션, Audio 중복 제거, `studio.fade` i18n 키 단언). `npm test` **84 passed / 0 failed**, `npm run build` 통과(index 454.06 kB / gzip 143.19 kB). stress 재생 **60.0fps 3/3회·레이어 1·최대 16.8ms·>50ms 0·오류 0**(io avg10 2.25, 타 대형 빌드 0, 순차 실행), fit 회귀도 contain 0.699 / cover 1.000·9:16 full/half 0.563·pass true(io avg10 5.71)(`fade-visual-play.json`, `fade-visual-fit-regression.json`).
 - 한계(정직): 1× 일시정지 seek 6지점에서 실제 브라우저 opacity를 실측했다. 재생 중 다중 페이드, 2×/4×·역재생, 오디오 출력 페이드와 keyframe opacity 병행은 미검증이다.
 
+## 프레임 스텝 미리보기 동기화 실측 (2026-12-27 12:46~13:09 KST)
+
+- **수정(fix-first)**: `PreviewMedia`의 `syncVideo()`가 재생/정지 구분 없이 `currentTime` 허용 오차 0.18s를 적용해, 정지 상태에서 Next/Previous frame(1/60s=0.0167s)을 눌러도 `<video>`가 10프레임 이상 누적되기 전까지 제자리에 머물렀다. 이제 forward playback에서만 0.18s drift tolerance를 쓰고 paused·frozen·reverse scrub에서는 0.002s tolerance로 즉시 seek해 foreground와 9:16 background `<video>`가 같은 프레임에 안착한다.
+- **수정 전 재현**: production preview(`http://127.0.0.1:5932`, 1600×1000)에 실제 `fixtures/fit-square.mp4`(2.0s 320×320 H.264, blob·readyState 4)를 UI로 업로드하고 60fps 프로젝트에서 Next frame 6회를 실행. 타임코드는 `00:00.01/03/05/06/08/10`까지 진행했지만 main `currentTime`은 전부 **0.000**, Previous frame 2회(`00:00.08/06`)와 9:16 background도 **0.000**, 오류 0(`frame-step-before.json`).
+- **수정 후**: 같은 6회 스텝에서 main이 **0.017 / 0.033 / 0.050 / 0.067 / 0.083 / 0.100s**로 즉시 추종하고, Previous 2회는 **0.083 / 0.067s**, 9:16 전환 후 Next frame에서 main/bg 모두 **0.067 → 0.083s**, readyState 4, JS/콘솔 오류 **0**(`frame-step-summary.json`, `frame-step-evidence.log`).
+- **회귀 방지**: 계약 테스트 `E3: paused frame stepping seeks the preview video immediately` 추가(60fps step이 0.002s 초과·0.18s 미만임과 forward/scrub tolerance 분기, foreground·background `syncVideo` 호출 단언). `npm test` **85 passed / 0 failed**, `npm run build` 통과(index 454.08 kB / gzip 143.20 kB). stress 재생 **60.0fps 3/3회·레이어 1·최대 16.8ms·>50ms 0·오류 0**(io avg10 2.55, 타 대형 빌드 0, 순차 실행), fit 회귀도 contain 0.699 / cover 1.000·9:16 full/half 0.563·pass true(io avg10 6.13)(`frame-step-play.json`, `frame-step-fit-regression.json`).
+- 한계(정직): 실제 60fps H.264 1개에서 paused Next 6회·Prev 2회와 9:16 배경 동기화를 실측했다. 2×/4×·역재생 연속 재생의 fps와 4K 소재 스크럽 지연은 미검증이다.
+
 ## 알려진 한계 (정직)
 
 - **GPU 인코더**: Linux Intel VA-API H.264만 실측했다(uncapped: SSIM 0.996168·5.6s vs CPU 2-pass 39.2s / capped 720p: SSIM 0.988005 / capped 1080p 25MB: SSIM 0.996800·15.9s vs 소프트웨어 2-pass 40.2s). NVENC/AMF/QSV/VideoToolbox와 VA-API HEVC/AV1는 미검증이며, 상한 GPU 경로는 단일 패스 VBR(재시도 1회)이고 초과 시에만 소프트웨어 2-pass로 폴백한다.
@@ -196,6 +205,7 @@ E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 �
 - **프리뷰 그래픽**: 자막 2줄·좌측 정렬 1개와 ♥ 스티커 1개를 16:9에서 실측했다. 9:16·키프레임/회전·블렌드·크로마키·모든 프리셋 조합은 미검증이다.
 - **프리뷰 페이드**: 실제 H.264·정지 이미지·자막·스티커에서 0.8s fadeIn/Out의 seek opacity를 실측했고 Inspector Effects 탭에서 모든 클립 종류가 편집할 수 있다. 재생 중 다중 페이드 레이어·2×/4×·역재생·오디오 출력 페이드는 미검증이다.
 - **배경 블러**: 실제 H.264 1개·9:16에서 배경 비디오 시간/rate/play 동기화와 fade opacity를 실측했다. CSS와 FFmpeg의 블러·색보정 픽셀 등가성, 2×/4×·역재생, 정지 이미지 배경, 다중 클립 조건은 미검증이다.
+- **프레임 스텝/스크럽**: 실제 60fps H.264에서 paused Next/Prev 스텝과 9:16 배경 동기화를 실측했다. 2×/4×·역재생 연속 재생과 4K 소재 스크럽 프레임률은 미검증이다.
 - **재생 fps**: 64트랙·256클립 stress fixture에서 불투명 오클루전 컬링 후 play **60.0fps**(3/3회, >50ms 0프레임, 최대 16.8ms)를 실측했다. 다만 이 fixture는 상단 영상 트랙이 하위 트랙을 완전히 덮는 구성이라 컬링 효과가 크다. 반투명·블렌드·키프레임·부분 화면·알파 이미지/WebM·MOV·스테이지 비율이 다른 영상이 겹치는 장면은 컬링하지 않으므로 다수 레이어가 동시에 실제 디코딩되는 최악 조건은 미검증이다.
 - **FFmpeg 실측 소재**: 4K60 0.75s~최장 30s(5s 합성 클립 반복)까지 합성 클립 기준이다. 실사 영상·수 분 이상 타임라인의 소요 시간·용량 수렴은 미검증.
 - **플랫폼**: Linux만 실측했다. Windows/macOS 패키징·실행·OS 보안 저장소 연동은 미검증.
@@ -204,8 +214,8 @@ E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 �
 
 ## 증거 경로 (`/mnt/ssd120/evidence/fullmoon-studio/`, 레포 밖)
 
-- 테스트/빌드: `npm-test.log`, `npm-build.log`, `cargo-test-full.log`, `cargo-studio-unit.log`, `cargo-test-no-run.log`, `play-cull-npm-test.log`, `play-cull-npm-build.log`, `fit-npm-test.log`, `fit-npm-build.log`, `graphic-preview-npm-test.log`, `graphic-preview-npm-build.log`, `fade-preview-npm-test.log`, `fade-preview-npm-build.log`, `blur-preview-npm-test.log`, `blur-preview-npm-build.log`, `fade-visual-npm-test.log`, `fade-visual-npm-build.log`
+- 테스트/빌드: `npm-test.log`, `npm-build.log`, `cargo-test-full.log`, `cargo-studio-unit.log`, `cargo-test-no-run.log`, `play-cull-npm-test.log`, `play-cull-npm-build.log`, `fit-npm-test.log`, `fit-npm-build.log`, `graphic-preview-npm-test.log`, `graphic-preview-npm-build.log`, `fade-preview-npm-test.log`, `fade-preview-npm-build.log`, `blur-preview-npm-test.log`, `blur-preview-npm-build.log`, `fade-visual-npm-test.log`, `fade-visual-npm-build.log`, `frame-step-npm-test.log`, `frame-step-npm-build.log`
 - VA-API 실측: `vaapi-harness/run.sh`, `vaapi-run.log`, `vaapi-cargo.log`, `vaapi-fallback-cargo.log`, `vaapi-capped-harness/run.sh`, `vaapi-capped-run.log`, `capped-cargo-unit.log`, `vaapi-hd-harness/run.sh`, `vaapi-hd-run.log`, `hd-cargo-unit.log`, `outputs/vaapi-*`
 - FFmpeg 실측: `cargo-render-multitrack.log`, `cargo-render-presets.log`, `outputs/`(mp4·ffprobe.json·filter.txt·png), `fixtures/`, `preset-render-root/`, `render-root/`
-- 시각/성능: `studio-evidence-summary.json`, `studio-evidence-prod.log`, `screenshots/*.png`(10장), `bench/studio-timeline-bench.json`, `bench/studio-contrast.json`, `play-cull-summary.json`, `play-cull-evidence.log`, `fit-preview-summary.json`, `fit-preview-evidence.log`, `fixtures/fit-square.mp4`, `graphic-preview-before.json`, `graphic-preview-summary.json`, `graphic-preview-evidence.log`, `graphic-preview-play.json`, `graphic-preview-fit-regression.json`, `fade-preview-before.json`, `fade-preview-summary.json`, `fade-preview-evidence.log`, `fade-preview-play.json`, `fade-preview-fit-regression.json`, `blur-preview-before.json`, `blur-preview-summary.json`, `blur-preview-evidence.log`, `blur-preview-play.json`, `blur-preview-fit-regression.json`, `fade-visual-before.json`, `fade-visual-summary.json`, `fade-visual-evidence.log`, `fade-visual-play.json`, `fade-visual-fit-regression.json`
+- 시각/성능: `studio-evidence-summary.json`, `studio-evidence-prod.log`, `screenshots/*.png`(10장), `bench/studio-timeline-bench.json`, `bench/studio-contrast.json`, `play-cull-summary.json`, `play-cull-evidence.log`, `fit-preview-summary.json`, `fit-preview-evidence.log`, `fixtures/fit-square.mp4`, `graphic-preview-before.json`, `graphic-preview-summary.json`, `graphic-preview-evidence.log`, `graphic-preview-play.json`, `graphic-preview-fit-regression.json`, `fade-preview-before.json`, `fade-preview-summary.json`, `fade-preview-evidence.log`, `fade-preview-play.json`, `fade-preview-fit-regression.json`, `blur-preview-before.json`, `blur-preview-summary.json`, `blur-preview-evidence.log`, `blur-preview-play.json`, `blur-preview-fit-regression.json`, `fade-visual-before.json`, `fade-visual-summary.json`, `fade-visual-evidence.log`, `fade-visual-play.json`, `fade-visual-fit-regression.json`, `frame-step-before.json`, `frame-step-summary.json`, `frame-step-evidence.log`, `frame-step-play.json`, `frame-step-fit-regression.json`
 - 실험/디버그: `experiments/` (증거 전용, 저장소에 포함하지 않음)

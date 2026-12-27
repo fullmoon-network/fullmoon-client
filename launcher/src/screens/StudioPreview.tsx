@@ -130,7 +130,10 @@ const PreviewMedia = memo(function PreviewMedia({
   const mediaRate = Math.min(4, Math.max(0.25, clip.speed * playbackRate));
   const shouldPlay = playing && !frozen && playbackRate >= 0;
   const syncVideo = (el: HTMLVideoElement) => {
-    if (Math.abs(el.currentTime - target) > 0.18) {
+    // Forward playback tolerates small drift to stay decode-friendly; paused
+    // scrubbing and frame stepping must land on the requested frame at once.
+    const tolerance = shouldPlay ? 0.18 : 0.002;
+    if (Math.abs(el.currentTime - target) > tolerance) {
       try {
         el.currentTime = target;
       } catch {

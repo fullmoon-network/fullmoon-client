@@ -429,7 +429,8 @@ test("E3: shorts background blur mirrors media transport and clip fades", () => 
   assert.ok(preview.includes("if (bgVideo.current) syncVideo(bgVideo.current);"));
   assert.ok(preview.includes("onLoadedMetadata={(event) => syncVideo(event.currentTarget)}"));
   assert.match(preview, /el\.playbackRate = mediaRate/);
-  assert.match(preview, /if \(Math\.abs\(el\.currentTime - target\) > 0\.18\)/);
+  assert.ok(preview.includes("const tolerance = shouldPlay ? 0.18 : 0.002;"));
+  assert.match(preview, /Math\.abs\(el\.currentTime - target\) > tolerance/);
   assert.ok(!preview.includes("muted loop playsInline"));
 });
 
@@ -461,6 +462,16 @@ test("E3: fade controls are available for every visual clip kind", () => {
   assert.equal((effectsTab.match(/label=\{t\("studio\.fadeOut"\)\}/g) || []).length, 1);
   assert.ok(!audioTab.includes("studio.fadeIn"));
   assert.ok(!audioTab.includes("studio.fadeOut"));
+});
+
+test("E3: paused frame stepping seeks the preview video immediately", () => {
+  const project = model.createBlankProject("frame-step");
+  const step = 1 / project.fps;
+  assert.ok(step > 0.002 && step < 0.18, "frame step must need the scrubbing tolerance path");
+  assert.ok(preview.includes("const tolerance = shouldPlay ? 0.18 : 0.002;"));
+  assert.ok(preview.includes("Math.abs(el.currentTime - target) > tolerance"));
+  assert.ok(preview.includes("if (video.current) syncVideo(video.current);"));
+  assert.ok(preview.includes("if (bgVideo.current) syncVideo(bgVideo.current);"));
 });
 
 /* ───────────────────────── E3: universal effects ───────────────────────── */
