@@ -2143,6 +2143,12 @@ struct RenderGraph<'a> {
     used_audio: bool,
 }
 
+/// Shorts/Reels background blur mirrors the editor preview: the CSS layer
+/// bleeds 8% past the stage (`inset: -8%`) for a 1.16x centered cover crop, and
+/// its blur radius is proportional to the stage short side (24px at 1080px).
+const BG_BLUR_ZOOM: f64 = 1.16;
+const BG_BLUR_RADIUS_AT_1080: f64 = 24.0;
+
 impl<'a> RenderGraph<'a> {
     fn new(job_dir: &'a Path, width: u32, height: u32, fps: u32, total: f64) -> Self {
         let mut graph = Self {
@@ -2416,12 +2422,22 @@ impl<'a> RenderGraph<'a> {
             let fg_raw = self.label("fgraw");
             self.parts
                 .push(format!("[{base_label}]split=2[{bg_raw}][{fg_raw}]"));
+            // Same geometry as the preview's `inset: -8%` bleed (1.16x cover
+            // crop) and the same normalized blur: boxblur=24:2 at a 1080px
+            // short side, scaled with the canvas like the CSS cqw blur.
+            let short_side = self.width.min(self.height) as f64;
+            let blur_radius = (BG_BLUR_RADIUS_AT_1080 * short_side / 1080.0)
+                .round()
+                .max(1.0) as u32;
+            let blur_w = (self.width as f64 * BG_BLUR_ZOOM).round().max(1.0) as u32;
+            let blur_h = (self.height as f64 * BG_BLUR_ZOOM).round().max(1.0) as u32;
             let bg_chain = format!(
-                "[{bg_raw}]scale={}:{}:force_original_aspect_ratio=increase,crop={}:{},boxblur=24:2,eq=saturation=1.15,format=rgba,colorchannelmixer=aa=0.8200,setpts=PTS+{:.4}/TB{}",
+                "[{bg_raw}]scale={}:{}:force_original_aspect_ratio=increase,crop={}:{},boxblur={}:2,eq=saturation=1.15,format=rgba,colorchannelmixer=aa=0.8200,setpts=PTS+{:.4}/TB{}",
+                blur_w,
+                blur_h,
                 self.width,
                 self.height,
-                self.width,
-                self.height,
+                blur_radius,
                 clip.start,
                 self.fade_suffix(clip, siblings)
             );
@@ -4538,7 +4554,8 @@ mod tests {
             "c3_mode=lighten",
             "alphaextract,format=gray,format=gbrap",
             "maskedmerge=planes=15",
-            "boxblur=24:2",
+            "scale=1485:835:force_original_aspect_ratio=increase,crop=1280:720",
+            "boxblur=16:2",
             "eq=saturation=1.15",
             "drawtext=",
             "expansion=none",
@@ -4554,6 +4571,47 @@ mod tests {
         assert!(plan.flags.blur && plan.flags.blend && plan.flags.audio);
         assert!(script.contains("[vout]") && script.contains("[aout]"));
         assert!(!script.contains("label used more than once"));
+        let _ = std::fs::remove_dir_all(&job);
+    }
+
+    #[test]
+    fn background_blur_normalizes_zoom_and_radius_to_canvas() {
+        let job = scratch_dir("blur-normalize-job");
+        let mut resolved = HashMap::new();
+        resolved.insert(
+            "vid".into(),
+            ResolvedMedia {
+                path: PathBuf::from("/tmp/vid.mp4"),
+                kind: StudioAssetKind::Video,
+                duration_sec: 6.0,
+                has_audio: false,
+            },
+        );
+        for (w, h, radius, zw, zh) in [
+            (1080u32, 1920u32, 24u32, 1253u32, 2227u32),
+            (720, 1280, 16, 835, 1485),
+            (1280, 720, 16, 1485, 835),
+        ] {
+            let mut project = base_project("blur", w, h, 30);
+            let mut main = video_clip("main", Some("vid"), 0.0, 4.0);
+            main.background_blur = true;
+            project.tracks = vec![StudioTrack {
+                id: "video".into(),
+                kind: StudioTrackKind::Video,
+                name: "Video".into(),
+                clips: vec![main],
+                ..StudioTrack::default()
+            }];
+            let plan = build_render_plan(&project, &resolved, &job, w, h, 30, 4.0).unwrap();
+            let needle = format!(
+                "scale={zw}:{zh}:force_original_aspect_ratio=increase,crop={w}:{h},boxblur={radius}:2,eq=saturation=1.15"
+            );
+            assert!(
+                plan.script.contains(&needle),
+                "canvas {w}x{h} blur chain missing `{needle}`:\n{}",
+                plan.script
+            );
+        }
         let _ = std::fs::remove_dir_all(&job);
     }
 
@@ -5180,7 +5238,8 @@ mod tests {
             "maskedmerge=planes=15",
             "drawtext=",
             "sidechaincompress=",
-            "boxblur=24:2",
+            "scale=742:418:force_original_aspect_ratio=increase,crop=640:360",
+            "boxblur=8:2",
         ] {
             assert!(graph.contains(needle), "real render graph missing {needle}");
         }

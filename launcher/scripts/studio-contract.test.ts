@@ -565,14 +565,19 @@ test("E3: shorts background blur mirrors media transport and clip fades", () => 
   assert.ok(preview.includes("const bgOpacity = 0.82 * transitionAlpha(clip, siblings, localTime);"));
   assert.ok(preview.includes("style={{ opacity: bgOpacity }}"));
   assert.doesNotMatch(studioCss, /\.studio-layer-bg \{[^}]*opacity:/);
-  // Preview CSS grade and Rust background-blur filter must use the same numbers.
-  assert.match(studioCss, /\.studio-layer-bg \{[^}]*filter: blur\(24px\) saturate\(1\.15\);/);
+  // Preview blur radius is normalized to the stage short side (24px at 1080px)
+  // and the bleed box (inset -8% = 1.16x zoom) matches the Rust cover crop.
+  assert.ok(studioCss.includes("filter: blur(calc(0.0185185 * min(100cqw, calc(100cqw / var(--stage-ratio, 1.7777778))))) saturate(1.15);"));
+  assert.doesNotMatch(studioCss, /\.studio-layer-bg \{[^}]*transform:/);
   // Multi-layer stacking: bg/fg pairs must interleave in DOM order like the
   // Rust per-clip overlays, not collapse into separate z-index bands.
   assert.doesNotMatch(studioCss, /\.studio-layer-bg \{[^}]*z-index:/);
   assert.doesNotMatch(studioCss, /\.studio-preview-layer \{[^}]*z-index:/);
   assert.ok(preview.indexOf('className="studio-layer-bg"') < preview.indexOf('className={`studio-preview-layer'));
-  assert.ok(studioRs.includes("boxblur=24:2,eq=saturation=1.15,format=rgba,colorchannelmixer=aa=0.8200"));
+  assert.ok(studioRs.includes("const BG_BLUR_ZOOM: f64 = 1.16;"));
+  assert.ok(studioRs.includes("const BG_BLUR_RADIUS_AT_1080: f64 = 24.0;"));
+  assert.ok(studioRs.includes("boxblur={}:2,eq=saturation=1.15,format=rgba,colorchannelmixer=aa=0.8200"));
+  assert.ok(studioRs.includes("self.width.min(self.height) as f64"));
   assert.ok(!studioRs.includes("eq=brightness=-0.10:saturation=1.06"));
 
   // The background <video> mounts later on 9:16, so the effect must retrigger
@@ -1239,7 +1244,7 @@ test("Rust render: every universal effect has a real FFmpeg filter path", () => 
     "sendcmd=f=opacity-",
     "rotate=angle=",
     "colorbalance=",
-    "boxblur=24:2",
+    "boxblur={}:2",
     "maskedmerge=planes=15",
     "alphaextract,format=gray,format=gbrap",
     "c3_mode=lighten",

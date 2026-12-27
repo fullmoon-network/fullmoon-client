@@ -494,7 +494,8 @@
 .studio-stage-empty span:last-child { font-size: 10px; color: rgb(244 246 251 / 0.58); }
 /* No z-index: each clip's blurred backdrop must paint right below its own
  * foreground in DOM order, matching the Rust per-clip overlay order. */
-.studio-layer-bg { position: absolute; inset: -8%; overflow: hidden; filter: blur(24px) saturate(1.15); transform: scale(1.08); }
+/* 1.16x centered bleed (inset -8%) matches Rust's cover crop; blur is 1.85185% of the stage short side (24px at 1080px), matching boxblur=24:2 on a 1080px render. */
+.studio-layer-bg { position: absolute; inset: -8%; overflow: hidden; filter: blur(calc(0.0185185 * min(100cqw, calc(100cqw / var(--stage-ratio, 1.7777778))))) saturate(1.15); }
 .studio-layer-bg img, .studio-layer-bg video { width: 100%; height: 100%; object-fit: cover; display: block; }
 .studio-layer-bg-fallback { width: 100%; height: 100%; background: linear-gradient(140deg, hsl(var(--clip-hue) 48% 40%), hsl(calc(var(--clip-hue) + 35) 42% 16%)); }
 .studio-preview-layer {
