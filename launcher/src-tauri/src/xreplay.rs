@@ -2615,4 +2615,111 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs a 2-output sway session and two native Wayland windows from one PID"]
+    async fn real_wayland_multi_window_records_main() {
+        assert!(std::env::var_os("FULLMOON_DATA_ROOT").is_some());
+        assert!(std::env::var_os("WAYLAND_DISPLAY").is_some());
+        let out = PathBuf::from(std::env::var("CAPTURE_OUT").expect("CAPTURE_OUT"));
+        let helper = std::env::var("CAPTURE_MULTI_BIN").expect("CAPTURE_MULTI_BIN");
+        let ready_file = PathBuf::from(
+            std::env::var("CAPTURE_MULTI_READY_FILE").expect("CAPTURE_MULTI_READY_FILE"),
+        );
+        let _ = tokio::fs::remove_file(&ready_file).await;
+        let ffmpeg = clips::tool_for(&clips::load_settings().await, "ffmpeg");
+        let mut client = tokio::process::Command::new(&helper)
+            .arg(&ready_file)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("Wayland multi-window helper");
+        let pid = client.id().unwrap_or(0);
+        let mut ready = false;
+        for _ in 0..80 {
+            if let Ok(text) = tokio::fs::read_to_string(&ready_file).await {
+                if text.trim().parse::<u32>().ok() == Some(pid) {
+                    ready = true;
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(ready, "Wayland multi-window helper did not become ready");
+        let mut view_areas = Vec::new();
+        for _ in 0..80 {
+            view_areas = tokio::task::spawn_blocking(move || {
+                crate::wayland_capture::sway_view_areas_for_pid(pid)
+            })
+            .await
+            .unwrap_or_default();
+            if view_areas.len() >= 2 && view_areas.iter().any(|(_, area)| *area > 0) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(
+            view_areas.len() >= 2,
+            "expected two native Wayland views, got {view_areas:?}"
+        );
+        let mut sorted = view_areas.clone();
+        sorted.sort_by_key(|(_, area)| *area);
+        let (overlay_output, overlay_area) = sorted[0].clone();
+        let (main_output, main_area) = sorted[sorted.len() - 1].clone();
+        assert_ne!(
+            overlay_output, main_output,
+            "multi-window views did not land on separate outputs: {view_areas:?}"
+        );
+        let selected_output = tokio::task::spawn_blocking(move || {
+            crate::wayland_capture::WaylandCapture::connect_for_pid(pid)
+                .ok()
+                .and_then(|capture| capture.output_name().map(str::to_owned))
+        })
+        .await
+        .unwrap()
+        .expect("selected Wayland output");
+        println!(
+            "wayland_multi_window selected_output={selected_output} overlay_output={overlay_output}:area={overlay_area} main_output={main_output}:area={main_area}"
+        );
+        assert_eq!(
+            selected_output, main_output,
+            "selected the smaller overlay output instead of the largest window output"
+        );
+        paths::ensure_dir(&paths::obs_dir().join("inbox"))
+            .await
+            .unwrap();
+        clear().await;
+        let capture = tokio::spawn(record(pid, GameKind::Pubg));
+        for _ in 0..80 {
+            if GOP.lock().await.len() >= 3 || capture.is_finished() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        let before = GOP.lock().await.len();
+        let alive = !capture.is_finished();
+        let saved = if alive { save().await.unwrap() } else { None };
+        capture.abort();
+        let _ = capture.await;
+        let _ = client.kill().await;
+        let _ = client.wait().await;
+        assert!(
+            alive && before >= 3,
+            "multi-window Wayland capture did not start (segments={before})"
+        );
+        let saved = saved.expect("multi-window Wayland clip");
+        if let Some(parent) = out.parent() {
+            paths::ensure_dir(parent).await.unwrap();
+        }
+        tokio::fs::copy(&saved, &out).await.unwrap();
+        let bytes = tokio::fs::metadata(&out).await.unwrap().len();
+        let (r, g, b) = decoded_clip_background(&ffmpeg, &out).await;
+        assert_clip_background("blue", r, g, b);
+        println!(
+            "wayland_multi_window_record selected_output={selected_output} segments={before} bytes={bytes} rgb={r},{g},{b} path={}",
+            out.display()
+        );
+    }
 }

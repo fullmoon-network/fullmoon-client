@@ -2594,4 +2594,110 @@ mod tests {
             restarts - restarts_before
         );
     }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs a 2-output sway session and two native Wayland windows from one PID"]
+    async fn real_wayland_multi_window_event_targets_main() {
+        assert!(std::env::var_os("WAYLAND_DISPLAY").is_some());
+        let helper = std::env::var("CAPTURE_MULTI_BIN").expect("CAPTURE_MULTI_BIN");
+        let ready_file = std::path::PathBuf::from(
+            std::env::var("CAPTURE_MULTI_READY_FILE").expect("CAPTURE_MULTI_READY_FILE"),
+        );
+        let _ = tokio::fs::remove_file(&ready_file).await;
+        let ffmpeg = clips::tool_for(&clips::load_settings().await, "ffmpeg");
+        let mut client = tokio::process::Command::new(&helper)
+            .arg(&ready_file)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("Wayland multi-window helper");
+        let pid = client.id().unwrap_or(0);
+        let mut ready = false;
+        for _ in 0..80 {
+            if let Ok(text) = tokio::fs::read_to_string(&ready_file).await {
+                if text.trim().parse::<u32>().ok() == Some(pid) {
+                    ready = true;
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(ready, "Wayland multi-window helper did not become ready");
+        let mut view_areas = Vec::new();
+        for _ in 0..80 {
+            view_areas = tokio::task::spawn_blocking(move || {
+                crate::wayland_capture::sway_view_areas_for_pid(pid)
+            })
+            .await
+            .unwrap_or_default();
+            if view_areas.len() >= 2 && view_areas.iter().any(|(_, area)| *area > 0) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(
+            view_areas.len() >= 2,
+            "expected two native Wayland views, got {view_areas:?}"
+        );
+        let mut sorted = view_areas.clone();
+        sorted.sort_by_key(|(_, area)| *area);
+        let (overlay_output, overlay_area) = sorted[0].clone();
+        let (main_output, main_area) = sorted[sorted.len() - 1].clone();
+        assert_ne!(
+            overlay_output, main_output,
+            "multi-window views did not land on separate outputs: {view_areas:?}"
+        );
+        let selected_output = tokio::task::spawn_blocking(move || {
+            crate::wayland_capture::WaylandCapture::connect_for_pid(pid)
+                .ok()
+                .and_then(|capture| capture.output_name().map(str::to_owned))
+        })
+        .await
+        .unwrap()
+        .expect("selected Wayland output");
+        assert_eq!(
+            selected_output, main_output,
+            "event detector selected the smaller overlay output"
+        );
+        crate::recorder::set_test_session(true, Some(GameKind::Pubg), 2);
+        let (target, first) = select_linux_target(pid, GameKind::Pubg)
+            .await
+            .expect("multi-window Wayland event target");
+        assert!(
+            matches!(target, CaptureTarget::Wayland { .. }),
+            "expected Wayland target, got {}",
+            target.label()
+        );
+        let restarts_before = WAYLAND_READER_RESTARTS.load(std::sync::atomic::Ordering::Relaxed);
+        let task =
+            tokio::spawn(async move { run_wayland_target(&ffmpeg, &target, pid, first).await });
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        let alive_after = !task.is_finished();
+        let restarts = WAYLAND_READER_RESTARTS.load(std::sync::atomic::Ordering::Relaxed);
+        crate::recorder::set_test_session(false, None, 0);
+        let stopped = tokio::time::timeout(Duration::from_secs(5), task).await;
+        let _ = client.kill().await;
+        let _ = client.wait().await;
+        assert!(
+            alive_after,
+            "event detection stopped on the selected main Wayland output"
+        );
+        assert_eq!(
+            restarts, restarts_before,
+            "event detector unexpectedly reconnected"
+        );
+        match stopped {
+            Ok(Ok(Ok(()))) => {}
+            Ok(Ok(Err(e))) => panic!("event detection failed on multi-window Wayland target: {e}"),
+            other => panic!("event detection did not stop cleanly: {other:?}"),
+        }
+        println!(
+            "wayland_multi_window_event selected_output={selected_output} overlay_output={overlay_output}:area={overlay_area} main_output={main_output}:area={main_area} restarts={} alive_after={alive_after}",
+            restarts - restarts_before
+        );
+    }
+
 }

@@ -287,14 +287,17 @@ struct ViewMatch {
     title: Option<String>,
     class: Option<String>,
     instance: Option<String>,
+    area: u64,
+    id: Option<u64>,
 }
 
-fn find_view_for_pid(
+fn collect_views_for_pid(
     node: &serde_json::Value,
     pid: u32,
     inherited_output: Option<&str>,
     visible_only: bool,
-) -> Option<ViewMatch> {
+    views: &mut Vec<ViewMatch>,
+) {
     let output = node
         .get("output")
         .and_then(serde_json::Value::as_str)
@@ -307,7 +310,16 @@ fn find_view_for_pid(
                 .unwrap_or(true))
     {
         if let Some(output) = output {
-            return Some(ViewMatch {
+            let rect = node.get("rect");
+            let width = rect
+                .and_then(|rect| rect.get("width"))
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            let height = rect
+                .and_then(|rect| rect.get("height"))
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            views.push(ViewMatch {
                 output: output.to_owned(),
                 shell: node
                     .get("shell")
@@ -327,19 +339,51 @@ fn find_view_for_pid(
                     .and_then(serde_json::Value::as_str)
                     .filter(|value| !value.is_empty())
                     .map(str::to_owned),
+                area: width.saturating_mul(height),
+                id: node.get("id").and_then(serde_json::Value::as_u64),
             });
         }
     }
     for key in ["nodes", "floating_nodes"] {
         if let Some(children) = node.get(key).and_then(serde_json::Value::as_array) {
             for child in children {
-                if let Some(found) = find_view_for_pid(child, pid, output, visible_only) {
-                    return Some(found);
-                }
+                collect_views_for_pid(child, pid, output, visible_only, views);
             }
         }
     }
-    None
+}
+
+fn preferred_view(candidate: &ViewMatch, current: &ViewMatch) -> bool {
+    candidate.area > current.area
+        || (candidate.area == current.area
+            && match (candidate.id, current.id) {
+                (Some(candidate), Some(current)) => candidate < current,
+                _ => false,
+            })
+}
+
+fn best_view(views: Vec<ViewMatch>) -> Option<ViewMatch> {
+    let mut best = None;
+    for view in views {
+        if best
+            .as_ref()
+            .map_or(true, |current| preferred_view(&view, current))
+        {
+            best = Some(view);
+        }
+    }
+    best
+}
+
+fn find_view_for_pid(
+    node: &serde_json::Value,
+    pid: u32,
+    inherited_output: Option<&str>,
+    visible_only: bool,
+) -> Option<ViewMatch> {
+    let mut views = Vec::new();
+    collect_views_for_pid(node, pid, inherited_output, visible_only, &mut views);
+    best_view(views)
 }
 
 fn view_for_pid(tree: &serde_json::Value, pid: u32) -> Option<ViewMatch> {
@@ -351,6 +395,27 @@ fn view_for_pid(tree: &serde_json::Value, pid: u32) -> Option<ViewMatch> {
 #[cfg(test)]
 pub(crate) fn output_for_pid(tree: &serde_json::Value, pid: u32) -> Option<String> {
     view_for_pid(tree, pid).map(|view| view.output)
+}
+
+#[cfg(test)]
+pub(crate) fn sway_view_areas_for_pid(pid: u32) -> Vec<(String, u64)> {
+    let Ok(output) = Command::new("swaymsg")
+        .args(["-t", "get_tree", "-r"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return Vec::new();
+    };
+    let Ok(tree) = serde_json::from_slice::<serde_json::Value>(&output.stdout) else {
+        return Vec::new();
+    };
+    let mut views = Vec::new();
+    collect_views_for_pid(&tree, pid, None, true, &mut views);
+    views
+        .into_iter()
+        .map(|view| (view.output, view.area))
+        .collect()
 }
 
 pub(crate) fn sway_view_in_tree(tree: &serde_json::Value, pid: u32) -> SwayView {
@@ -823,6 +888,60 @@ mod tests {
         reader.read_to_end(&mut out).await.unwrap();
         task.await.unwrap();
         assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn sway_view_selects_largest_visible_view_for_same_pid() {
+        let tree = serde_json::json!({
+            "type": "root",
+            "nodes": [
+                {
+                    "type": "output",
+                    "name": "HEADLESS-2",
+                    "nodes": [{
+                        "type": "workspace",
+                        "output": "HEADLESS-2",
+                        "floating_nodes": [{
+                            "type": "con",
+                            "id": 8,
+                            "pid": 222,
+                            "visible": true,
+                            "shell": "xdg_shell",
+                            "name": "PUBG Overlay",
+                            "rect": { "width": 120, "height": 80 }
+                        }]
+                    }]
+                },
+                {
+                    "type": "output",
+                    "name": "HEADLESS-1",
+                    "nodes": [{
+                        "type": "workspace",
+                        "output": "HEADLESS-1",
+                        "floating_nodes": [{
+                            "type": "con",
+                            "id": 7,
+                            "pid": 222,
+                            "visible": true,
+                            "shell": "xdg_shell",
+                            "name": "PUBG Main",
+                            "rect": { "width": 640, "height": 360 }
+                        }]
+                    }]
+                }
+            ]
+        });
+        assert_eq!(
+            sway_view_in_tree(&tree, 222),
+            SwayView::Found {
+                output: "HEADLESS-1".into(),
+                native: true,
+                title: Some("PUBG Main".into()),
+                class: None,
+                instance: None
+            }
+        );
+        assert_eq!(output_for_pid(&tree, 222).as_deref(), Some("HEADLESS-1"));
     }
 
     #[test]
