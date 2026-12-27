@@ -14,7 +14,7 @@
 | 경로 | 사용하는 정보/API | 안전성 경계 |
 |---|---|---|
 | `launcher/src-tauri/src/game.rs` | Linux `/proc/<pid>/comm`, `/proc/<pid>/cmdline`; Windows `CreateToolhelp32Snapshot`(ToolHelp) + `EnumWindows`/`GetWindowTextW`/`GetWindowThreadProcessId`/`IsWindowVisible` | 프로세스 이름·명령줄·창 제목만 조회한다. `OpenProcess`, `ReadProcessMemory`, `WriteProcessMemory`, `VirtualAllocEx`, `CreateRemoteThread`, `SetWindowsHookEx`, `ptrace`, `process_vm_readv`, `/proc/<pid>/mem` 호출 없음 |
-| `launcher/src-tauri/src/recorder.rs` | PUBG 프로필: Windows OBS `monitor_capture`(OS 디스플레이 캡처), macOS `screen_capture`, Linux `xcomposite_input`; Linux CPU 경로는 `xreplay`의 `ffmpeg x11grab` | PUBG는 `game_capture`(그래픽 후킹/주입 경로)를 사용하지 않는다. 테스트 `game_profiles_choose_non_invasive_pubg_capture`가 `kind != "game_capture"`를 강제한다 |
+| `launcher/src-tauri/src/recorder.rs` | PUBG 프로필: Windows OBS `monitor_capture`(OS 디스플레이 캡처), macOS `screen_capture`, Linux `xcomposite_input`; Linux CPU 경로는 `xreplay`의 `ffmpeg x11grab` + Pulse 기본 출력 monitor AAC(가능 시) | PUBG는 `game_capture`(그래픽 후킹/주입 경로)를 사용하지 않는다. 테스트 `game_profiles_choose_non_invasive_pubg_capture`가 `kind != "game_capture"`를 강제한다 |
 | `launcher/src-tauri/src/pubg_events.rs` | ffmpeg 외부 화면 읽기: Linux `x11grab -framerate 3 -window_id …`, Windows `gdigrab -framerate 3 title=…`; 640×360 rgb24 3 Hz, 1 thread, 1 filter thread, 2 ROI 분석 | 게임 프로세스에 접속/주입/후킹하지 않는다. 테스트 `capture_paths_are_os_screen_readers_only`가 `game_capture`·`inject`·`d3d11` 부재를 검증한다 |
 | `launcher/src-tauri/src/pubg_replay.rs` | PUBG가 로컬에 기록한 `.replay`/`.rofl`/`.json` 파일을 최대 head 4 MiB + tail 1 MiB만 읽어 JSON/key-value 메타데이터 파싱 | 실행 중인 게임 프로세스를 열지 않는다. 파일 시스템 I/O만 수행한다 |
 | `launcher/src-tauri/Cargo.toml` | Windows 전용 `windows-sys` feature에 `Win32_System_Diagnostics_ToolHelp`, `Win32_UI_WindowsAndMessaging`만 추가 | 메모리/프로세스 조작 feature나 새 FFI 크레이트 없음 |
@@ -121,19 +121,29 @@
 - 게이트: `cargo test` 121 passed / 0 failed / 11 ignored (5.20 s), `cargo build --features custom-protocol` 성공(13.22 s), `npm test` 58/58 + `npm run build` 성공.
 - 한계: Xvfb Linux WebKitGTK 2.54.3 실창 1경계이며 Windows/macOS 실기, 오디오 청취 품질, 시킹 중 정확한 프레임 동기화는 미검증이다. 프록시는 첫 요청 시 FFmpeg로 생성하므로 cold 로드가 warm보다 느리다.
 
+### 3.7 Linux CPU 경로 출력 오디오 — 무음 → Pulse 기본 출력 monitor AAC 캡처
+
+증거: `/mnt/ssd120/evidence/fullmoon-pubg/linux-audio/run3/{analysis.json,test.log,audio-capture.mp4}`, `/mnt/ssd120/evidence/fullmoon-pubg/linux-audio/run2/{test.log,analysis.json}` (수정 전 무음 진단), `/mnt/ssd120/evidence/fullmoon-pubg/linux-audio/{cargo-test.log,cargo-build.log,run_capture.sh,analyze_capture.py}`
+
+- 발견: Linux CPU 폴백 `xreplay`가 FFmpeg `x11grab` 영상만 기록하고 `-an`으로 오디오를 버려 클립이 무음이었다. 첫 수정 실측(run2)에서는 재생 명령이 출력 URL 없이 종료되어 AAC 트랙은 생성됐지만 PCM RMS `0.0`(전체 무음)임을 수치로 확인했다. 재발 방지를 위해 ignored 실측 테스트가 재생 종료 상태와 디코딩 PCM RMS를 검증하도록 강화했다.
+- 수정: `launcher/src-tauri/src/xreplay.rs`에서 `pactl get-default-sink`(구버전 fallback `pactl info`, `LC_ALL=C`)와 FFmpeg Pulse demuxer 지원을 확인한 뒤 기본 출력 sink의 `.monitor`만 `-f pulse -i`로 캡처한다(마이크 소스 미사용). 영상은 기존 `x11grab` 30 fps → 1280×720 이하 libx264 `ultrafast`·2 threads·1초 GOP RAM 세그먼트를 유지하고, 오디오는 AAC `128k`/48 kHz stereo로 mux한다. Pulse 서버·도구·FFmpeg demuxer가 없으면 `linux audio capture unavailable; recording video only` 로그 후 기존 `-an` 영상 전용으로 폴백한다.
+- 실측(프로덕션 `xreplay::record` → `save` 경로, Xvfb + xfwm4 + 격리 PulseAudio null sink에서 실제 H.264/AAC 8초 클립 재생): `bytes=744102`, 전체 `6.0225 s`, 영상 H.264 `1124×720` 180프레임 `6.000 s`, 오디오 AAC 48 kHz 2ch `6.0225 s`, 디코딩 PCM RMS `1847.3`(`-24.98 dBFS`), 지배 주파수 `440 Hz`(원본 `-21.08 dBFS`·`440 Hz`), 250ms 블록 `loud=10 / silent=12`, 스트림 중간 20ms 무음 `0`·최대 `0 ms`, 오디오/영상 길이 차 `0.0225 s`. Pulse monitor가 유휴인 상태에서도 `idle_segments=2`로 캡처가 멈추지 않았고, 실측 테스트가 최종 `segments=6`과 PCM RMS `1847.3`을 검증했다. 이미지 직접 열람 없이 `ffprobe`/PCM 수치만 사용했다.
+- 게이트: `cargo test` 124 passed / 0 failed / 12 ignored (6.69 s), `cargo build --features custom-protocol` 성공(22.07 s). 프론트엔드 변경은 없어 기존 `npm test` 58/58·`npm run build` 결과를 유지한다.
+- 한계: Xvfb와 격리 PulseAudio null sink에서 실제 8초 MP4 오디오를 재생한 경계이며, 실제 PUBG/Proton/BattlEye 라이브 경기 출력·다중 출력 장치 전환·Windows/macOS 오디오·오디오 품질 청취는 미검증이다. `pactl`/Pulse 호환 서버가 없는 환경은 영상 전용으로 폴백한다.
+
 ## 4. 최종 테스트/빌드 게이트
 
 | 게이트 | 결과 | 증거 |
 |---|---|---|
-| `cargo test` (workdir `launcher/src-tauri`, `CARGO_TARGET_DIR=/mnt/ssd240/build/cargo-target/fullmoon-pubg`) | **121 passed / 0 failed / 11 ignored**, exit 0 (테스트 5.20 s) | `/mnt/ssd120/evidence/fullmoon-pubg/preview-proxy/cargo-test.log` |
-| `cargo build --features custom-protocol` | **성공**, dev profile 13.22 s, Tauri 실창 검증 바이너리 | `/mnt/ssd120/evidence/fullmoon-pubg/preview-proxy/cargo-build.log` |
+| `cargo test` (workdir `launcher/src-tauri`, `CARGO_TARGET_DIR=/mnt/ssd240/build/cargo-target/fullmoon-pubg`) | **124 passed / 0 failed / 12 ignored**, exit 0 (테스트 6.69 s) | `/mnt/ssd120/evidence/fullmoon-pubg/linux-audio/cargo-test.log` |
+| `cargo build --features custom-protocol` | **성공**, dev profile 22.07 s, Tauri 실창 검증 바이너리 | `/mnt/ssd120/evidence/fullmoon-pubg/linux-audio/cargo-build.log` |
 | `npm test && npm run build` (workdir `launcher`, Node v22.16.0, 순차) | **58 tests / 58 pass / 0 fail / 0 skipped + build 성공** (81 modules, 1.84 s), exit 0 | `/mnt/ssd120/evidence/fullmoon-pubg/preview-proxy/npm-gate.log` |
 | headless Chromium UI E2E | **40 screens / 124 checks / 0 errors** | `/mnt/ssd120/evidence/fullmoon-pubg/final3-ui.log`, `ui/report.json` |
 
 - 빌드 산출물: `dist/index.html` 1.25 kB(gzip 0.70), CSS 92.45 kB(15.77), JS 본번들 327.95 kB(106.36), 부가 청크 0.13/1.41/13.35 kB.
 - 참고: `npm test`는 `--experimental-strip-types`를 사용하므로 Node ≥22가 필요하다. 이 환경의 기본 `/usr/bin/node`는 v20.19.2여서 실패하며, `/opt/node22/bin` (v22.16.0)을 PATH 앞에 두고 실행해 통과시켰다.
-- `cargo test`의 11개 ignored는 기존의 실기/네트워크/키링 opt-in 테스트와 PUBG 벤치마크·E2E, 미리보기 프록시 실클립 테스트다. 그중 PUBG 관련 `measure_accuracy_and_cpu`와 `real_pubg_multipart`는 위 3.1/3.3, `real_preview_proxy`는 위 3.6 증거로 별도 실행 검증했다.
-- 초기 56-test 로그(`final-npm-*`, `final-npm-gate.log`)는 select 회귀 테스트 추가 전 기록이고, 57-test 로그(`native-theme-npm-gate.log`/`native-theme-cargo-gate.log`)는 미리보기 프록시 회귀 테스트 추가 전 기록이다. 현재 기준은 `npm test` 58개·`cargo test` 121개이며 `preview-proxy/npm-gate.log`/`preview-proxy/cargo-test.log` 및 위 3.5~3.6이 최종이다.
+- `cargo test`의 12개 ignored는 기존의 실기/네트워크/키링 opt-in 테스트와 PUBG 벤치마크·E2E, 미리보기 프록시·Linux 오디오 실클립 테스트다. 그중 PUBG 관련 `measure_accuracy_and_cpu`와 `real_pubg_multipart`는 위 3.1/3.3, `real_preview_proxy`는 위 3.6, `real_linux_audio_capture`는 위 3.7 증거로 별도 실행 검증했다.
+- 초기 56-test 로그(`final-npm-*`, `final-npm-gate.log`)는 select 회귀 테스트 추가 전 기록이고, 57-test 로그(`native-theme-npm-gate.log`/`native-theme-cargo-gate.log`)는 미리보기 프록시 회귀 테스트 추가 전 기록이다. 현재 기준은 `npm test` 58개·`cargo test` 124개이며 `preview-proxy/npm-gate.log`/`linux-audio/cargo-test.log` 및 위 3.5~3.7이 최종이다.
 
 ## 5. 증거 파일 목록 (`/mnt/ssd120/evidence/fullmoon-pubg/`)
 
@@ -151,6 +161,7 @@
 - `pubg-screen-reader-cpu.json`, `measure_screen_reader.py` — X11grab 화면 리더 CPU 실측 JSON과 스크립트
 - `pubg-e2e-result.json`, `pubg-e2e-cargo.log`, `pubg-e2e-server.mjs`, `pubg-e2e-server.log`, `upload-e2e/request.json` — 실제 SNS v2 검증기를 붙인 PUBG 멀티파트 E2E
 - `preview-proxy/{before-analysis.json,real-proxy.log,cargo-test.log,cargo-build.log,npm-gate.log,analyze.py}` — 미리보기 프록시 수정 전 픽셀 통계, CLI 실클립 프록시 실측, 최종 게이트
+- `linux-audio/{run2/{test.log,analysis.json},run3/{test.log,analysis.json,audio-capture.mp4},run_capture.sh,analyze_capture.py,cargo-test.log,cargo-build.log}` — Linux CPU 오디오 수정 전 무음 진단과 수정 후 Pulse monitor AAC 실측, 최종 cargo 게이트
 - `tauri-app/run9/{probe_preview.sh,probe.log,cache-cold.txt,cold-analysis.json,warm-analysis.json,cold-settled-analysis.json,warm-settled-analysis.json,cold-loaded.png,warm-loaded.png}` — 최종 Tauri WebKitGTK 미리보기 cold/warm 픽셀 통계 실측
 - `tauri-app/run4/editor-settled.png` — 미리보기 수정 전 프레임 미렌더링 기준 캡처
 - `final-cargo-test.log`, `final-npm-test.log`, `final-npm-gate.log`, `cargo-test.log`, `npm-test.log`, `npm-build.log`, `check.log` — 이전 회차 로그(현재 기준 수치는 위 최종 로그 사용)
@@ -162,3 +173,4 @@
 - 실제 Oracle `fullmoon.ink` 업로드, DB 저장, 실제 Discord webhook 전송은 미검증이다(순수 v2 검증기 + 로컬 HTTP E2E까지만 검증).
 - UI E2E 40화면은 headless Chromium + MockCore다. 패키징 Tauri WebKitGTK 실창은 클립 편집기 select 닫힘·팝업 테마와 캐시 Blob 프록시 미리보기 재생의 두 경계만 검증했으며, 오디오 청취·시킹 프레임 정확도·전체 화면·Windows/macOS WebView 실측은 아니다.
 - 리플레이 파일과 현재 경기의 매칭은 최신 로컬 리플레이 파일 기준이며, 실제 PUBG 리플레이 파일 생성 시점/여러 경기 연속 플레이에 대한 실기 검증은 미검증이다.
+- Linux CPU 경로 출력 오디오는 Xvfb + 격리 PulseAudio null sink에서 실제 8초 MP4를 재생해 검증했으며, 실제 PUBG/Proton/BattlEye 라이브 경기 출력·다중 출력 전환·Windows/macOS 오디오는 미검증이다.
