@@ -553,6 +553,8 @@ impl Tracker {
 static TRACK: LazyLock<Mutex<Tracker>> = LazyLock::new(|| Mutex::new(Tracker::default()));
 #[cfg(test)]
 static X11_READER_RESTARTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+#[cfg(all(test, target_os = "linux"))]
+static WAYLAND_READER_RESTARTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static APP: LazyLock<Mutex<Option<AppHandle>>> = LazyLock::new(|| Mutex::new(None));
 
 pub fn set_app(app: AppHandle) {
@@ -1078,6 +1080,12 @@ async fn run_screen_target(exe: &Path, target: &CaptureTarget) -> Result<()> {
 }
 
 #[cfg(target_os = "linux")]
+enum WaylandReaderExit {
+    Changed,
+    Unavailable(String),
+}
+
+#[cfg(target_os = "linux")]
 async fn run_wayland_target(
     exe: &Path,
     target: &CaptureTarget,
@@ -1102,15 +1110,42 @@ async fn run_wayland_target(
             return Ok(());
         }
         let (mut capture, first) = match initial_wayland.take() {
-            Some(capture) => capture,
+            Some(pair) => pair,
             None => {
-                let mut capture = crate::wayland_capture::WaylandCapture::connect_for_pid(pid)?;
-                let first = capture.capture_owned()?;
-                (capture, first)
+                let connected = tokio::task::spawn_blocking(move || {
+                    crate::wayland_capture::WaylandCapture::connect_and_capture(pid)
+                })
+                .await;
+                match connected {
+                    Ok(Ok(pair)) => {
+                        #[cfg(test)]
+                        WAYLAND_READER_RESTARTS
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        pair
+                    }
+                    Ok(Err(e)) => {
+                        eprintln!(
+                            "[clips] Wayland output unavailable; waiting for event detector: {e}"
+                        );
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                        continue;
+                    }
+                    Err(e) => {
+                        return Err(Error::Invalid(format!("Wayland reconnect worker: {e}")));
+                    }
+                }
             }
         };
-        // Follow output mode changes: rebuild the frame reader for the new
-        // geometry instead of ending event detection.
+        if !crate::recorder::playing() || crate::recorder::game_kind() != Some(GameKind::Pubg) {
+            return Ok(());
+        }
+        if crate::recorder::state() != 2 {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            continue;
+        }
+        // Follow output mode changes and output disable/enable: rebuild the
+        // frame reader when the geometry changes or a fresh screencopy
+        // connection becomes available instead of ending event detection.
         let info = first.info;
         let current = CaptureTarget::Wayland {
             width: info.width,
@@ -1138,63 +1173,94 @@ async fn run_wayland_target(
         let handle = tokio::runtime::Handle::current();
         let stop = Arc::new(AtomicBool::new(false));
         let stop_worker = stop.clone();
-        let pump = tokio::task::spawn_blocking(move || -> Result<()> {
-            let mut sink = stdin;
-            handle
-                .block_on(crate::wayland_capture::write_packed_async(
-                    &mut sink,
-                    info,
-                    &first.data,
-                ))
-                .map_err(|e| Error::Invalid(format!("Wayland capture pipe: {e}")))?;
-            let interval = Duration::from_millis(1000 / SAMPLE_HZ as u64);
-            let mut next = Instant::now() + interval;
-            loop {
-                let now = Instant::now();
-                if next > now {
-                    std::thread::sleep(next - now);
-                }
-                if stop_worker.load(Ordering::Relaxed)
-                    || !crate::recorder::playing()
-                    || crate::recorder::state() != 2
-                {
-                    break;
-                }
-                let frame = capture.capture()?;
-                if frame.info != info {
-                    return Err(Error::Invalid(
-                        "Wayland output changed during event detection".into(),
-                    ));
-                }
+        let pump =
+            tokio::task::spawn_blocking(move || -> Result<Option<WaylandReaderExit>> {
+                let mut sink = stdin;
                 handle
                     .block_on(crate::wayland_capture::write_packed_async(
                         &mut sink,
-                        frame.info,
-                        frame.data(),
+                        info,
+                        &first.data,
                     ))
                     .map_err(|e| Error::Invalid(format!("Wayland capture pipe: {e}")))?;
-                next += interval;
-                if next < Instant::now() {
-                    next = Instant::now();
+                let interval = Duration::from_millis(1000 / SAMPLE_HZ as u64);
+                let mut next = Instant::now() + interval;
+                loop {
+                    let now = Instant::now();
+                    if next > now {
+                        std::thread::sleep(next - now);
+                    }
+                    if stop_worker.load(Ordering::Relaxed)
+                        || !crate::recorder::playing()
+                        || crate::recorder::state() != 2
+                    {
+                        break;
+                    }
+                    let frame = match capture.capture() {
+                        Ok(frame) => frame,
+                        Err(e) => {
+                            if stop_worker.load(Ordering::Relaxed)
+                                || !crate::recorder::playing()
+                                || crate::recorder::state() != 2
+                            {
+                                break;
+                            }
+                            return Ok(Some(WaylandReaderExit::Unavailable(e.to_string())));
+                        }
+                    };
+                    if frame.info != info {
+                        return Ok(Some(WaylandReaderExit::Changed));
+                    }
+                    handle
+                        .block_on(crate::wayland_capture::write_packed_async(
+                            &mut sink,
+                            frame.info,
+                            frame.data(),
+                        ))
+                        .map_err(|e| Error::Invalid(format!("Wayland capture pipe: {e}")))?;
+                    next += interval;
+                    if next < Instant::now() {
+                        next = Instant::now();
+                    }
                 }
-            }
-            Ok(())
-        });
+                Ok(None)
+            });
         analyse_stream(&mut stdout).await;
         stop.store(true, Ordering::Relaxed);
         let _ = child.kill().await;
         let _ = child.wait().await;
-        if let Err(e) = match pump.await {
-            Ok(result) => result,
-            Err(e) => Err(Error::Invalid(format!("Wayland frame pump: {e}"))),
-        } {
-            eprintln!("[clips] pubg wayland capture: {e}");
-        }
+        let pump_result = pump.await;
         if !crate::recorder::playing() || crate::recorder::game_kind() != Some(GameKind::Pubg) {
             return Ok(());
         }
         if crate::recorder::state() != 2 {
             continue;
+        }
+        let outcome = match pump_result {
+            Ok(Ok(outcome)) => outcome,
+            Ok(Err(e)) => {
+                eprintln!("[clips] pubg wayland capture: {e}");
+                None
+            }
+            Err(e) => {
+                eprintln!("[clips] pubg wayland frame pump: {e}");
+                None
+            }
+        };
+        match outcome {
+            Some(WaylandReaderExit::Changed) => {
+                eprintln!("[clips] Wayland output changed; reopening the event detector");
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                continue;
+            }
+            Some(WaylandReaderExit::Unavailable(reason)) => {
+                eprintln!(
+                    "[clips] Wayland output unavailable; waiting for event detector to resume: {reason}"
+                );
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                continue;
+            }
+            None => {}
         }
         failures = if spawned_at.elapsed() > Duration::from_secs(20) {
             1
@@ -1887,6 +1953,105 @@ mod tests {
             other => panic!("event detection did not stop cleanly: {other:?}"),
         }
         println!("wayland_resize_event alive_after_resize={alive} output={output}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs a sway headless output that can be disabled at runtime"]
+    async fn real_wayland_output_disable_keeps_event_detection() {
+        assert!(std::env::var_os("WAYLAND_DISPLAY").is_some());
+        let output = std::env::var("CAPTURE_OUTPUT").unwrap_or_else(|_| "HEADLESS-1".to_string());
+        let ffmpeg = clips::tool_for(&clips::load_settings().await, "ffmpeg");
+        let mut client = tokio::process::Command::new("weston-simple-shm")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("weston-simple-shm");
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        let pid = client.id().unwrap_or(0);
+        crate::recorder::set_test_session(true, Some(GameKind::Pubg), 2);
+        let (target, first) = select_linux_target(pid, GameKind::Pubg)
+            .await
+            .expect("Wayland event target");
+        assert!(
+            matches!(target, CaptureTarget::Wayland { .. }),
+            "expected Wayland target, got {}",
+            target.label()
+        );
+        let before = WAYLAND_READER_RESTARTS.load(std::sync::atomic::Ordering::Relaxed);
+        let task = tokio::spawn(async move {
+            run_wayland_target(&ffmpeg, &target, pid, first).await
+        });
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        assert!(
+            !task.is_finished(),
+            "event detection stopped before the output disable"
+        );
+        let disabled = tokio::process::Command::new("swaymsg")
+            .args(["--", "output", &output, "disable"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await
+            .expect("swaymsg disable");
+        let disabled_ok = disabled.success();
+        tokio::time::sleep(Duration::from_millis(3500)).await;
+        let alive_disabled = !task.is_finished();
+        let enabled = tokio::process::Command::new("swaymsg")
+            .args(["--", "output", &output, "enable"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await
+            .expect("swaymsg enable");
+        let enabled_ok = enabled.success();
+        let mut restarts = before;
+        for _ in 0..60 {
+            restarts = WAYLAND_READER_RESTARTS.load(std::sync::atomic::Ordering::Relaxed);
+            if restarts > before || task.is_finished() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        let alive_resumed = !task.is_finished();
+        crate::recorder::set_test_session(false, None, 0);
+        let stopped = tokio::time::timeout(Duration::from_secs(5), task).await;
+        let _ = client.kill().await;
+        let _ = client.wait().await;
+        let _ = tokio::process::Command::new("swaymsg")
+            .args(["--", "output", &output, "mode", "--custom", "1024x576"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
+        assert!(disabled_ok, "swaymsg output disable failed");
+        assert!(enabled_ok, "swaymsg output enable failed");
+        assert!(
+            alive_disabled,
+            "Wayland event detection stopped while output was disabled"
+        );
+        assert!(
+            alive_resumed,
+            "Wayland event detection stopped after output was re-enabled"
+        );
+        assert!(
+            restarts > before,
+            "Wayland event detector did not reconnect after output re-enable"
+        );
+        match stopped {
+            Ok(Ok(Ok(()))) => {}
+            Ok(Ok(Err(e))) => panic!("event detection failed after output disable: {e}"),
+            other => panic!("event detection did not stop cleanly: {other:?}"),
+        }
+        println!(
+            "wayland_disable_event alive_disabled={alive_disabled} alive_resumed={alive_resumed} restarts={} output={output}",
+            restarts - before
+        );
     }
 
     #[cfg(target_os = "linux")]

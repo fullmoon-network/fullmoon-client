@@ -717,6 +717,15 @@ impl WaylandCapture {
             data: frame.data.to_vec(),
         })
     }
+
+    /// Reconnect to a restored output and grab its first frame. A screencopy
+    /// connection that observed a disabled output remains unusable, so callers
+    /// wait for this fresh connection instead of keeping the old one.
+    pub fn connect_and_capture(pid: u32) -> Result<(Self, OwnedFrame)> {
+        let mut capture = Self::connect_for_pid(pid)?;
+        let first = capture.capture_owned()?;
+        Ok((capture, first))
+    }
 }
 
 impl Drop for WaylandCapture {
