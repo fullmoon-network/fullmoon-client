@@ -4,7 +4,7 @@
 - 브랜치: `feat/clips-studio` (base: `e8a6996`)
 - 증거(레포 밖): `/mnt/ssd120/evidence/fullmoon-studio/`
 - 빌드/스크래치(레포 밖): `CARGO_TARGET_DIR=/mnt/ssd240/build/cargo-target/fullmoon-studio`(직전 워밍 캐시를 시드해 전체 `cargo test` 실행), `FULLMOON_STUDIO_SCRATCH=/mnt/ssd120/build/fullmoon-studio/test-tmp`
-- 최종 실측: 2026-12-27 05:53~13:37 KST (Linux, FFmpeg 7.1.5, Node v22.16.0, Chrome headless shell 159.0.8154.112, Intel Haswell iGPU VA-API)
+- 최종 실측: 2026-12-27 05:53~13:50 KST (Linux, FFmpeg 7.1.5, Node v22.16.0, Chrome headless shell 159.0.8154.112, Intel Haswell iGPU VA-API)
 
 ## 요구사항 체크리스트 (모두 실측 통과 항목만 체크)
 
@@ -17,6 +17,7 @@
 - [x] **전체 클립 페이드 컨트롤** — Inspector의 Fade in/out을 Audio 전용에서 Effects 공용 섹션으로 이동해 video·image·text·sticker·audio에 노출; 실제 4종 0.8s fade로 seek opacity **0.25/0.50/1.00/1.00/0.50/0.25**, 오류 0 — 계약 테스트 1개 추가
 - [x] **프레임 스텝·정지 스크럽 비디오 동기화** — 60fps 프로젝트에서 Next frame 6회(누적 0.100s) 후 main currentTime **0.000 고정 → 0.017/0.033/0.050/0.067/0.083/0.100s** 즉시 추종, Prev 2회 0.083/0.067, 9:16 bg 0.067→0.083 일치, 오류 0 — 계약 테스트 1개 추가
 - [x] **프리뷰 크로마키** — 실제 640×360 H.264 영상과 같은 프레임 PNG(blob·readyState 4)에서 UI Chroma key ON 시 초록 비율 **0.8069→0.0000(영상) / 0.8066→0.0006(이미지)**, 피사체 non-dark **0.9973→0.1931/0.1927**, OFF 재전환 시 0.8069/0.8066 복원, media filter `url("#studio-chroma-…")`, 오류 0 — 계약 테스트 1개 추가
+- [x] **J/K/L 2×·4×·역재생 미리보기** — 실제 640×360 30fps H.264 5.0s에서 forward 1×/2×/4× playbackRate **1/2/4**, 4× currentTime 보정 **4→0회**·readyState **1→4**, 클립 2××셔틀 4×의 8× 반영(**4→8**), 역재생 currentTime **-0.20/-0.40/-0.53s** 추종, 6모드 **60.0fps·최대 16.8ms·>50ms 0**·오류 0 — 계약 테스트 1개 추가
 - [x] **Shorts/Reels 배경 블러 프리뷰** — 실제 320×320 H.264 9:16에서 배경 `<video>` 마운트 직후 currentTime 1.200=본문 1.200, seek 0.400=0.400, fadeIn 0.8s 중 opacity 0.410(본문 0.500), 재생 후 0.958=0.958·loop false·readyState 4·오류 0 — 계약 테스트 1개 추가
 - [x] **E4 범용 내보내기 프리셋** — YouTube 1080p60 / 4K60, Shorts·Reels 9:16(배경 블러), Discord 8MB / 25MB(2-pass 상한), Clip SNS 300MB, H.264/HEVC/AV1 코덱 오버라이드 — 계약 테스트 1개 + FFmpeg 실측 8개 케이스 통과
 - [x] **2단 UX** — 기존 간편 편집(트리밍) 유지 + `고급 편집(Studio)` 버튼으로 진입, 완성본을 기존 SNS `PublishForm`으로 연결 — 계약 테스트 1개 통과
@@ -28,12 +29,12 @@
 - [x] **1080p·25MB·장시간 상한 실측 + 불가능 상한 즉시 거부** — UI `discord-25mb` 요청(1080p30·12s·25MB·10Mbps) GPU **15,458,170 B**·15.9s(소프트웨어 2-pass 15,134,669 B·40.2s, SSIM **0.996800**), 1080p·30s·25MB **24,301,641 B**, 720p·30s·8MB **7,692,569 B** — 모두 `h264_vaapi` 단일 패스; 300s 타임라인에 8MB 상한처럼 80kbps 바닥으로도 못 맞추는 요청은 인코딩 전 즉시 오류(`cap_video_budget_kbps`)
 - [ ] Windows/macOS 패키징·실측, NVENC/AMF/QSV/VideoToolbox·VA-API HEVC/AV1 가속 실측 (미검증)
 
-## 최종 테스트 · 빌드 (2026-12-27 13:37 KST)
+## 최종 테스트 · 빌드 (2026-12-27 13:50 KST)
 
 | 항목 | 결과 | 로그 |
 |---|---|---|
-| `npm test` | **86 passed / 0 failed** (studio 계약 30개 포함) | `chroma-key-npm-test.log` |
-| `npm run build` | 통과 (`tsc --noEmit` + vite build, index 456.02 kB / gzip 143.89 kB) | `chroma-key-npm-build.log` |
+| `npm test` | **87 passed / 0 failed** (studio 계약 31개 포함) | `shuttle-rate-npm-test.log` |
+| `npm run build` | 통과 (`tsc --noEmit` + vite build, index 456.07 kB / gzip 143.91 kB) | `shuttle-rate-npm-build.log` |
 | `cargo test` (전체) | **112 passed / 0 failed / 14 ignored** | `cargo-test-full.log` |
 | `cargo test studio::tests` | 10 passed / 0 failed / 6 ignored(FFmpeg/VA-API 실측) | `hd-cargo-unit.log` |
 
@@ -204,8 +205,16 @@ E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 �
 - **수정(fix-first)**: Inspector의 Chroma key 토글은 `.has-key`와 `KEY` 배지만 추가하고 실제 `<video>`/`<img>`에는 키잉을 걸지 않아 초록 화면이 그대로 남았다. SVG `feColorMatrix`·`feComponentTransfer`·`feComposite`로 YUV 크로마 거리(|U-Ukey|+|V-Vkey|) 마스크를 계산해 `similarity`/`blend`와 같은 임계값으로 알파를 만들고, 미디어 요소에 `filter: url(#…)`를 적용했다. 9:16 배경 블러 복사본은 Rust 렌더처럼 키잉하지 않는다.
 - **수정 전 재현**: production preview(`http://127.0.0.1:5932`, 1600×1000)에 실제 `fixtures/green.mp4`(640×360 H.264, 4.0s)와 `fixtures/green.png`를 업로드하고 Chroma key를 켰다. `mediaFilter`는 `none`, `KEY` 배지 1개만 생기고 스테이지 초록 비율은 **0.8069→0.8056**, non-dark 0.9973 그대로, 오류 0(`chroma-key-before.json`).
 - **수정 후**: 영상은 `filter: url("#studio-chroma-…")` 적용 뒤 초록 비율 **0.8069→0.0000**, non-dark **0.9973→0.1931**(피사체 보존), 이미지도 **0.8066→0.0006**, non-dark **0.9973→0.1927**, OFF 재전환 시 각각 **0.8069/0.8066**로 복원, readyState 4, JS/콘솔 오류 **0**(`chroma-key-summary.json`, `chroma-key-image-summary.json`).
-- **회귀 방지**: 계약 테스트 `E3: chroma key preview masks keyed pixels instead of only showing a badge` 추가(행렬·거리 마스크·`operator="in"`·미디어 filter 연결·배경 블러 비키잉 단언). `npm test` **86 passed / 0 failed**, `npm run build` 통과(index 456.02 kB / gzip 143.89 kB). stress 재생 **60.0fps 3/3회·레이어 1·최대 16.8ms·>50ms 0·오류 0**, fit 회귀 contain 0.699 / cover 1.000·9:16 full/half 0.563·pass true (`chroma-key-play.json`, `chroma-key-fit-regression.json`).
+- **회귀 방지**: 계약 테스트 `E3: chroma key preview masks keyed pixels instead of only showing a badge` 추가(행렬·거리 마스크·`operator="in"`·미디어 filter 연결·배경 블러 비키잉 단언). `npm test` **86 passed / 0 failed**, `npm run build` 통과(index 456.02 kB / gzip 143.89 kB). stress 재생 **60.0fps 3/3회·레이어 1·최대 16.8ms·>50ms 0·오류 0**, fit 회귀 contain 0.699 / cover 1.000·9:16 full/half 0.563·pass true (`chroma-key-play.json`, `chroma-key-fit-regression.json`, `fixtures/clip_a.mp4`, `shuttle-rate-before.json`, `shuttle-rate-summary.json`, `shuttle-rate-evidence.log`, `shuttle-fps-summary.json`, `shuttle-fps-evidence.log`, `shuttle-rate-play.json`, `shuttle-rate-fit-regression.json`).
 - 한계(정직): 실제 640×360 H.264 1개와 같은 프레임 PNG에서 기본 similarity 0.28/blend 0.08만 실측했다. 임의 키 색과 모든 similarity/blend 조합의 FFmpeg 픽셀 등가성, 4K·알파 영상, 다중 레이어·재생 중 FPS는 미검증이다.
+
+## J/K/L 2×·4×·역재생 미리보기 실측 (2026-12-27 13:31~13:50 KST)
+
+- **수정(fix-first)**: `PreviewMedia`의 `mediaRate`가 `clip.speed × playbackRate`를 4×에서 잘라 2× 클립×4× 셔틀(8×)·4××4×(16×)에서 셔틀 속도가 무시됐다. Chromium이 지원하는 16× 상한까지 계산하는 `previewMediaRate()`를 `model.ts`에 추가해 1×/2×/4× forward와 클립 2××셔틀 4×에서 `playbackRate`가 1/2/4/8로 맞게 설정되게 했다. 역재생은 Chromium이 음수 playbackRate를 지원하지 않아 0.002s tolerance의 seek 추종을 유지한다.
+- **수정 전 재현**: production preview(`http://127.0.0.1:5932`, 1600×1000)에 실제 `fixtures/clip_a.mp4`(640×360, 30fps, 5.0s)를 업로드하고 J/K/L 셔틀을 실행. forward 4×에서 200ms 동안 `currentTime` setter 4회·readyState 1, 클립 2××셔틀 4×에서 요청 8×인데 `playbackRate`는 **4**, currentTime 보정 6회/200ms, 오류 0(`shuttle-rate-before.json`).
+- **수정 후**: forward 1×/2×/4×의 `playbackRate`가 **1/2/4**, 4×에서 `currentTime` setter **0회**·readyState 4, source 오차 **-0.069s**. 클립 2××셔틀 4×는 `playbackRate` **8**(요청 8×), source 오차 **-0.122s**(디코더 보정 6회/200ms). 역재생 1×/2×/4×는 currentTime이 **-0.20/-0.40/-0.53s** 추종(오차 0.009/0.001/0.004s), forward 1×/2×/4×·reverse 1×/2×/4× 6모드 모두 **60.0fps·최대 16.8ms·>50ms 0**·오류 0(`shuttle-rate-summary.json`, `shuttle-fps-summary.json`).
+- **회귀 방지**: 계약 테스트 `E3: shuttle rate multiplies with clip speed up to the browser 16x ceiling` 추가(1/2/4×·2×4×8×·4×4×16×·0.25×4×1× clamp, 미디어 rate 연결). `npm test` **87 passed / 0 failed**, `npm run build` 통과(index 456.07 kB / gzip 143.91 kB). stress 재생 **60.0fps 3/3회·레이어 1·최대 16.8ms·>50ms 0·오류 0**, fit 회귀 contain 0.699 / cover 1.000·9:16 full/half 0.563·pass true(`shuttle-rate-play.json`, `shuttle-rate-fit-regression.json`).
+- 한계(정직): 실제 30fps 640×360 H.264 1개에서 1×/2×/4× forward·reverse와 클립 2××셔틀 4×(8×)를 실측했다. 4× 클립×4× 셔틀(16×)과 4K 소재 스크럽 프레임률, 다중 레이어 동시 셔틀은 미검증이다.
 
 ## 알려진 한계 (정직)
 
@@ -215,7 +224,7 @@ E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 �
 - **프리뷰 크로마키**: 실제 640×360 H.264와 같은 프레임 PNG에서 기본 0.28/0.08으로 초록 키를 실측했다. 임의 키 색·similarity/blend 전 범위의 FFmpeg 픽셀 등가성, 4K·알파 영상, 다중 레이어·재생 중 FPS는 미검증이다.
 - **프리뷰 페이드**: 실제 H.264·정지 이미지·자막·스티커에서 0.8s fadeIn/Out의 seek opacity를 실측했고 Inspector Effects 탭에서 모든 클립 종류가 편집할 수 있다. 재생 중 다중 페이드 레이어·2×/4×·역재생·오디오 출력 페이드는 미검증이다.
 - **배경 블러**: 실제 H.264 1개·9:16에서 배경 비디오 시간/rate/play 동기화와 fade opacity를 실측했다. CSS와 FFmpeg의 블러·색보정 픽셀 등가성, 2×/4×·역재생, 정지 이미지 배경, 다중 클립 조건은 미검증이다.
-- **프레임 스텝/스크럽**: 실제 60fps H.264에서 paused Next/Prev 스텝과 9:16 배경 동기화를 실측했다. 2×/4×·역재생 연속 재생과 4K 소재 스크럽 프레임률은 미검증이다.
+- **프레임 스텝/스크럽**: 실제 60fps H.264에서 paused Next/Prev 스텝·9:16 배경 동기화를, 30fps H.264에서 1×/2×/4× forward·reverse 60fps 셔틀을 실측했다. 4× 클립×4× 셔틀(16×)과 4K 소재 스크럽 프레임률은 미검증이다.
 - **재생 fps**: 64트랙·256클립 stress fixture에서 불투명 오클루전 컬링 후 play **60.0fps**(3/3회, >50ms 0프레임, 최대 16.8ms)를 실측했다. 다만 이 fixture는 상단 영상 트랙이 하위 트랙을 완전히 덮는 구성이라 컬링 효과가 크다. 반투명·블렌드·키프레임·부분 화면·알파 이미지/WebM·MOV·스테이지 비율이 다른 영상이 겹치는 장면은 컬링하지 않으므로 다수 레이어가 동시에 실제 디코딩되는 최악 조건은 미검증이다.
 - **FFmpeg 실측 소재**: 4K60 0.75s~최장 30s(5s 합성 클립 반복)까지 합성 클립 기준이다. 실사 영상·수 분 이상 타임라인의 소요 시간·용량 수렴은 미검증.
 - **플랫폼**: Linux만 실측했다. Windows/macOS 패키징·실행·OS 보안 저장소 연동은 미검증.
@@ -224,7 +233,7 @@ E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 �
 
 ## 증거 경로 (`/mnt/ssd120/evidence/fullmoon-studio/`, 레포 밖)
 
-- 테스트/빌드: `npm-test.log`, `npm-build.log`, `cargo-test-full.log`, `cargo-studio-unit.log`, `cargo-test-no-run.log`, `play-cull-npm-test.log`, `play-cull-npm-build.log`, `fit-npm-test.log`, `fit-npm-build.log`, `graphic-preview-npm-test.log`, `graphic-preview-npm-build.log`, `fade-preview-npm-test.log`, `fade-preview-npm-build.log`, `blur-preview-npm-test.log`, `blur-preview-npm-build.log`, `fade-visual-npm-test.log`, `fade-visual-npm-build.log`, `frame-step-npm-test.log`, `frame-step-npm-build.log`, `chroma-key-npm-test.log`, `chroma-key-npm-build.log`
+- 테스트/빌드: `npm-test.log`, `npm-build.log`, `cargo-test-full.log`, `cargo-studio-unit.log`, `cargo-test-no-run.log`, `play-cull-npm-test.log`, `play-cull-npm-build.log`, `fit-npm-test.log`, `fit-npm-build.log`, `graphic-preview-npm-test.log`, `graphic-preview-npm-build.log`, `fade-preview-npm-test.log`, `fade-preview-npm-build.log`, `blur-preview-npm-test.log`, `blur-preview-npm-build.log`, `fade-visual-npm-test.log`, `fade-visual-npm-build.log`, `frame-step-npm-test.log`, `frame-step-npm-build.log`, `chroma-key-npm-test.log`, `chroma-key-npm-build.log`, `shuttle-rate-npm-test.log`, `shuttle-rate-npm-build.log`
 - VA-API 실측: `vaapi-harness/run.sh`, `vaapi-run.log`, `vaapi-cargo.log`, `vaapi-fallback-cargo.log`, `vaapi-capped-harness/run.sh`, `vaapi-capped-run.log`, `capped-cargo-unit.log`, `vaapi-hd-harness/run.sh`, `vaapi-hd-run.log`, `hd-cargo-unit.log`, `outputs/vaapi-*`
 - FFmpeg 실측: `cargo-render-multitrack.log`, `cargo-render-presets.log`, `outputs/`(mp4·ffprobe.json·filter.txt·png), `fixtures/`, `preset-render-root/`, `render-root/`
 - 시각/성능: `studio-evidence-summary.json`, `studio-evidence-prod.log`, `screenshots/*.png`(10장), `bench/studio-timeline-bench.json`, `bench/studio-contrast.json`, `play-cull-summary.json`, `play-cull-evidence.log`, `fit-preview-summary.json`, `fit-preview-evidence.log`, `fixtures/fit-square.mp4`, `graphic-preview-before.json`, `graphic-preview-summary.json`, `graphic-preview-evidence.log`, `graphic-preview-play.json`, `graphic-preview-fit-regression.json`, `fade-preview-before.json`, `fade-preview-summary.json`, `fade-preview-evidence.log`, `fade-preview-play.json`, `fade-preview-fit-regression.json`, `blur-preview-before.json`, `blur-preview-summary.json`, `blur-preview-evidence.log`, `blur-preview-play.json`, `blur-preview-fit-regression.json`, `fade-visual-before.json`, `fade-visual-summary.json`, `fade-visual-evidence.log`, `fade-visual-play.json`, `fade-visual-fit-regression.json`, `frame-step-before.json`, `frame-step-summary.json`, `frame-step-evidence.log`, `frame-step-play.json`, `frame-step-fit-regression.json`, `fixtures/green.mp4`, `fixtures/green.png`, `chroma-key-before.json`, `chroma-key-summary.json`, `chroma-key-image-summary.json`, `chroma-key-evidence.log`, `chroma-key-image-evidence.log`, `chroma-key-play.json`, `chroma-key-fit-regression.json`

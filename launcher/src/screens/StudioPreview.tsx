@@ -5,6 +5,7 @@ import { useT } from "../i18n";
 import {
   COLOR_PRESETS,
   audioGainAt,
+  previewMediaRate,
   transformAt,
   transitionAlpha,
   visiblePreviewClipsAt,
@@ -179,7 +180,7 @@ const PreviewMedia = memo(function PreviewMedia({
   );
   const target = clip.sourceStart + sourceAt;
 
-  const mediaRate = Math.min(4, Math.max(0.25, clip.speed * playbackRate));
+  const mediaRate = previewMediaRate(clip.speed, playbackRate);
   const shouldPlay = playing && !frozen && playbackRate >= 0;
   const syncVideo = (el: HTMLVideoElement) => {
     // Forward playback tolerates small drift to stay decode-friendly; paused

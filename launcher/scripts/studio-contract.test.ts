@@ -482,6 +482,19 @@ test("E3: fade controls are available for every visual clip kind", () => {
   assert.ok(!audioTab.includes("studio.fadeOut"));
 });
 
+test("E3: shuttle rate multiplies with clip speed up to the browser 16x ceiling", () => {
+  assert.equal(model.previewMediaRate(1, 1), 1);
+  assert.equal(model.previewMediaRate(1, 2), 2);
+  assert.equal(model.previewMediaRate(1, 4), 4);
+  assert.equal(model.previewMediaRate(2, 4), 8);
+  assert.equal(model.previewMediaRate(4, 4), 16);
+  assert.equal(model.previewMediaRate(0.25, -4), 1);
+  assert.equal(model.previewMediaRate(4, 0), 0.25);
+  assert.equal(model.previewMediaRate(4, -4), 16);
+  assert.ok(preview.includes("const mediaRate = previewMediaRate(clip.speed, playbackRate);"));
+  assert.ok(preview.includes("const shouldPlay = playing && !frozen && playbackRate >= 0;"));
+});
+
 test("E3: paused frame stepping seeks the preview video immediately", () => {
   const project = model.createBlankProject("frame-step");
   const step = 1 / project.fps;

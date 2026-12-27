@@ -818,6 +818,12 @@ export function normalizeProject(project: StudioProject): StudioProject {
   return next;
 }
 
+/** Chromium accepts 0.0625x..16x; clip speed and J/K/L shuttle multiply. */
+export const PREVIEW_MAX_MEDIA_RATE = 16;
+export function previewMediaRate(clipSpeed: number, playbackRate: number): number {
+  return Math.min(PREVIEW_MAX_MEDIA_RATE, Math.max(0.25, clipSpeed * Math.abs(playbackRate)));
+}
+
 export function transformAt(clip: StudioClip, localTime: number, siblingClips: StudioClip[] = []): StudioTransform {
   let base: StudioTransform = {
     posX: clip.posX,
