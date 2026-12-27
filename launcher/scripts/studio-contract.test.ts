@@ -16,6 +16,7 @@ import test from "node:test";
 import en from "../src/i18n/en.ts";
 import ko from "../src/i18n/ko.ts";
 import * as model from "../src/studio/model.ts";
+import { mediaElementHasAudio } from "../src/studio/mediaProbe.ts";
 import type { StudioAsset } from "../src/studio/types.ts";
 import * as chroma from "../src/studio/chroma.ts";
 import * as cache from "../src/studio/cache.ts";
@@ -142,6 +143,43 @@ test("media bin accepts universal video/image/audio formats via picker and drag&
   assert.match(clipStudio, /importNativePaths/);
   assert.match(clipStudio, /data-studio-import/);
   assert.match(clipStudio, /data-studio-asset=/);
+});
+
+test("E3: browser media import detects embedded audio tracks", () => {
+  const fake = (value: Record<string, unknown>) => value as unknown as HTMLMediaElement;
+  assert.equal(mediaElementHasAudio(fake({ mozHasAudio: true })), true);
+  assert.equal(mediaElementHasAudio(fake({ mozHasAudio: false })), false);
+  assert.equal(mediaElementHasAudio(fake({ audioTracks: { length: 1 } })), true);
+  assert.equal(mediaElementHasAudio(fake({ audioTracks: { length: 0 } })), false);
+  let stopped = 0;
+  assert.equal(
+    mediaElementHasAudio(
+      fake({
+        captureStream: () => ({
+          getAudioTracks: () => [{}],
+          getTracks: () => [{ stop: () => { stopped += 1; } }],
+        }),
+      }),
+    ),
+    true,
+    "Chromium captureStream audio track means the video has audio",
+  );
+  assert.equal(
+    mediaElementHasAudio(
+      fake({
+        captureStream: () => ({
+          getAudioTracks: () => [],
+          getTracks: () => [{ stop: () => { stopped += 1; } }],
+        }),
+      }),
+    ),
+    false,
+    "video-only captureStream must not mark a silent video as audible",
+  );
+  assert.equal(stopped, 2, "capture stream tracks are released after probing");
+  assert.equal(mediaElementHasAudio(fake({})), true, "unsupported hosts keep the conservative audio fallback");
+  assert.ok(mediaTs.includes("hasAudio = meta.hasAudio"));
+  assert.ok(mediaTs.includes('kind === "audio" ? true : mediaElementHasAudio(el)'));
 });
 
 test("standalone project management: new/blank, save/load/delete, autosave + recovery", () => {
