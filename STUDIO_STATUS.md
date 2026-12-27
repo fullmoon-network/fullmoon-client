@@ -4,12 +4,12 @@
 - 브랜치: `feat/clips-studio` (base: `e8a6996`)
 - 증거(레포 밖): `/mnt/ssd120/evidence/fullmoon-studio/`
 - 빌드/스크래치(레포 밖): `CARGO_TARGET_DIR=/mnt/ssd240/build/cargo-target/fullmoon-studio`(직전 워밍 캐시를 시드해 전체 `cargo test` 실행), `FULLMOON_STUDIO_SCRATCH=/mnt/ssd120/build/fullmoon-studio/test-tmp`
-- 최종 실측: 2026-12-27 05:53~08:11 KST (Linux, FFmpeg 7.1.5, Node v22.16.0, Chrome headless shell 159.0.8154.112, Intel Haswell iGPU VA-API)
+- 최종 실측: 2026-12-27 05:53~09:21 KST (Linux, FFmpeg 7.1.5, Node v22.16.0, Chrome headless shell 159.0.8154.112, Intel Haswell iGPU VA-API)
 
 ## 요구사항 체크리스트 (모두 실측 통과 항목만 체크)
 
 - [x] **E1 트랙/프로젝트/히스토리** — 5종 트랙(video·overlay·text·sticker·audio) 무제한 추가/삭제/재정렬/잠금/뮤트/솔로, 비파괴 JSON 저장·복원(정규화 포함), bounded Undo/Redo(미래 스택 초기화) — 계약 테스트 3개 통과
-- [x] **E2 저사양 프리미티브** — LRU 캐시 상한, 프레임 캐시 키(preview scale)·inflight dedupe, 피크 캐시 상한, 480→720 프록시 비용 사다리, 트랙/클립 가상화, 프레임 미터, **React 상태 밖 60Hz 트랜스포트 클럭** — 계약 테스트 4개 통과
+- [x] **E2 저사양 프리미티브** — LRU 캐시 상한, 프레임 캐시 키(preview scale)·inflight dedupe, 피크 캐시 상한, 480→720 프록시 비용 사다리, 트랙/클립 가상화, 프레임 미터, **React 상태 밖 60Hz 트랜스포트 클럭**, 불투명 프리뷰 레이어 오클루전 컬링 — 계약 테스트 5개 통과
 - [x] **E3 Vegas식 조작 + 범용 효과** — `S` 분할(양쪽 비파괴, sourceStart 보존), 자기 스냅, 리플 삭제, 자동 크로스페이드, 마커, 키프레임 easing(linear/ease-in-out/끝점 유지), 원클릭 효과(속도 0.25~4×·프리즈·PiP·크로마키·블렌드·블러·컬러·오디오 노멀라이즈/더킹), mute/solo 필터와 플레이헤드 로컬 디코드 윈도우 — 계약 테스트 5개 통과
 - [x] **E4 범용 내보내기 프리셋** — YouTube 1080p60 / 4K60, Shorts·Reels 9:16(배경 블러), Discord 8MB / 25MB(2-pass 상한), Clip SNS 300MB, H.264/HEVC/AV1 코덱 오버라이드 — 계약 테스트 1개 + FFmpeg 실측 8개 케이스 통과
 - [x] **2단 UX** — 기존 간편 편집(트리밍) 유지 + `고급 편집(Studio)` 버튼으로 진입, 완성본을 기존 SNS `PublishForm`으로 연결 — 계약 테스트 1개 통과
@@ -21,12 +21,12 @@
 - [x] **1080p·25MB·장시간 상한 실측 + 불가능 상한 즉시 거부** — UI `discord-25mb` 요청(1080p30·12s·25MB·10Mbps) GPU **15,458,170 B**·15.9s(소프트웨어 2-pass 15,134,669 B·40.2s, SSIM **0.996800**), 1080p·30s·25MB **24,301,641 B**, 720p·30s·8MB **7,692,569 B** — 모두 `h264_vaapi` 단일 패스; 300s 타임라인에 8MB 상한처럼 80kbps 바닥으로도 못 맞추는 요청은 인코딩 전 즉시 오류(`cap_video_budget_kbps`)
 - [ ] Windows/macOS 패키징·실측, NVENC/AMF/QSV/VideoToolbox·VA-API HEVC/AV1 가속 실측 (미검증)
 
-## 최종 테스트 · 빌드 (2026-12-27 08:11 KST)
+## 최종 테스트 · 빌드 (2026-12-27 09:21 KST)
 
 | 항목 | 결과 | 로그 |
 |---|---|---|
-| `npm test` | **79 passed / 0 failed** (studio 계약 23개 포함) | `npm-test.log` |
-| `npm run build` | 통과 (`tsc --noEmit` + vite build, index 452.42 kB / gzip 142.67 kB) | `npm-build.log` |
+| `npm test` | **80 passed / 0 failed** (studio 계약 24개 포함) | `play-cull-npm-test.log` |
+| `npm run build` | 통과 (`tsc --noEmit` + vite build, index 453.12 kB / gzip 142.92 kB) | `play-cull-npm-build.log` |
 | `cargo test` (전체) | **112 passed / 0 failed / 14 ignored** | `cargo-test-full.log` |
 | `cargo test studio::tests` | 10 passed / 0 failed / 6 ignored(FFmpeg/VA-API 실측) | `hd-cargo-unit.log` |
 
@@ -126,10 +126,11 @@ E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 �
 |---|---|---|---|---|---|
 | idle | **60.0** | 16.66ms | 16.7ms | 16.8ms | 0 |
 | scroll | **59.6** | 16.78ms | 16.7ms | 16.8ms | 0 |
-| play | **51.9** | 19.27ms | 16.8ms | 99.9ms | 3 |
+| play | **60.0** (3/3회) | 16.67ms | 16.7ms | 16.8ms | 0 |
 | zoom(연속 편집) | **59.9** | 16.69ms | 16.7ms | 16.8ms | 0 |
 
 - 가상화: DOM에 8/64 트랙 행 · 24개 클립만 렌더(전체 1420 노드)
+- 프리뷰 오클루전 컬링: 0.7s 시점의 47개 활성 레이어 중 완전히 가려지는 46개를 마운트하지 않아 프리뷰 DOM 레이어가 47→**1**로 감소. 이전 재생 51.9fps·p99 99.9ms·>50ms 3프레임 → 최종 빌드 3회 실측 60.0/60.0/60.0fps·최대 16.8ms·>50ms 0프레임(`play-cull-summary.json`, `play-cull-evidence.log`, io avg10 3.33·타 빌드 0). 동일 measureRaf 구간(250ms 워밍업+2500ms)으로 재측정했으며 idle/scroll/zoom 행은 직전 전체 벤치마크 값을 유지했다.
 - 재생 검증(이번 보강): 재생 클릭 후 2.71s 동안 타임코드 `00:00.00 → 00:02.71`, 버튼 `재생 → 일시 정지`, 플레이헤드 `translateX(119.526px)` 이동 확인. 미달 시 evidence 스크립트가 `errors`에 기록한다
 - 액션 지연: low-spec 토글 38.6ms, 트랙 추가 42.0ms, JS heap 30.0MB(사용)/40.8MB(할당)
 - 측정 환경: 공유 호스트 loadavg ~3, `/proc/pressure/io` avg10 3.4 (타 레인 빌드 없을 때 순차 실행)
@@ -140,12 +141,13 @@ E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 �
 2. **첫 rAF 틱에서 즉시 정지** — 커밋 시점 `performance.now()`가 첫 rAF 타임스탬프(프레임 시작 시각)보다 클 수 있어 `dt < 0` → `next <= 0` 분기로 재생이 0초에 멈췄다(간헐 재현). `dt`를 0 이상으로 클램프하고 정지 분기를 진행 방향(`rate > 0` / `rate < 0`)으로 제한.
 3. **재생 중 60Hz 전체 리렌더 제거** — 플레이헤드를 React state에서 꺼내 `src/studio/playhead.ts`(useSyncExternalStore)로 분리. `StudioPreview`는 리프 구독자(`PreviewStage`·`TransportTimecode`·`ActiveClipsBadge`·`AudioMeter`)만 갱신하고, `PreviewMedia`는 `memo`로 키프레임/전환/비디오/프리즈 클립만 tick마다 리렌더한다. 플레이헤드 라인/룰러 커서는 `left` 대신 `transform: translateX` + `will-change`로 합성. (실제 재생이 되지 않던 이전 46fps 측정은 폐기 — 수정 후 31.4fps → 51.9fps로 개선)
 4. **회귀 방지** — `E2: transport clock keeps 60 Hz playhead ticks outside React state` 테스트 추가(npm 78→79), evidence 스크립트에 재생 진행/전송 버튼 상태 검증 추가
+5. **64트랙 재생 시작 히치(51.9fps)** — 프리뷰가 활성 레이어 47개를 모두 `<video>`/placeholder로 마운트해 매 프레임 합성했다. `visiblePreviewClipsAt()`이 위에서 아래로 스캔해 정상 블렌드·불투명·전체 화면(위치 0/스케일 1/회전 0/opacity≥0.999, MP4 영상은 스테이지 비율 일치) 레이어를 만나면 그 아래를 컬링한다. 미리보기 URL이 있는 이미지·WebM/MOV(알파 가능), 블렌드/크로마키/키프레임/부분 화면/반투명 레이어는 보수적으로 유지한다. 회귀 테스트 `E2: occlusion culling skips fully covered preview layers conservatively` 추가(npm 79→80)
 
 ## 알려진 한계 (정직)
 
 - **GPU 인코더**: Linux Intel VA-API H.264만 실측했다(uncapped: SSIM 0.996168·5.6s vs CPU 2-pass 39.2s / capped 720p: SSIM 0.988005 / capped 1080p 25MB: SSIM 0.996800·15.9s vs 소프트웨어 2-pass 40.2s). NVENC/AMF/QSV/VideoToolbox와 VA-API HEVC/AV1는 미검증이며, 상한 GPU 경로는 단일 패스 VBR(재시도 1회)이고 초과 시에만 소프트웨어 2-pass로 폴백한다.
 - **브라우저 프리뷰 소재**: mock 코어는 파일시스템·OS 키링 대신 SVG/placeholder를 반환하므로 headless 프리뷰는 실제 비디오 디코딩이 아닌 placeholder 레이어로 측정됐다. 실제 대용량 미디어의 프리뷰 디코딩/스크럽 성능은 미검증이며, FFmpeg 렌더 경로만 실클립으로 검증했다.
-- **재생 fps**: 64트랙·256클립 스트레스에서 play 51.9fps(idle/scroll/zoom 60fps). 정적 레이어 memo 이후에도 48개 동시 레이어와 리프 텍스트/미터 갱신이 남아 p99 스파이크(1회 150ms)가 있다. 일반 규모 프로젝트에서는 더 여유로울 것으로 보지만 별도 실측은 하지 않았다.
+- **재생 fps**: 64트랙·256클립 stress fixture에서 불투명 오클루전 컬링 후 play **60.0fps**(3/3회, >50ms 0프레임, 최대 16.8ms)를 실측했다. 다만 이 fixture는 상단 영상 트랙이 하위 트랙을 완전히 덮는 구성이라 컬링 효과가 크다. 반투명·블렌드·키프레임·부분 화면·알파 이미지/WebM·MOV·스테이지 비율이 다른 영상이 겹치는 장면은 컬링하지 않으므로 다수 레이어가 동시에 실제 디코딩되는 최악 조건은 미검증이다.
 - **FFmpeg 실측 소재**: 4K60 0.75s~최장 30s(5s 합성 클립 반복)까지 합성 클립 기준이다. 실사 영상·수 분 이상 타임라인의 소요 시간·용량 수렴은 미검증.
 - **플랫폼**: Linux만 실측했다. Windows/macOS 패키징·실행·OS 보안 저장소 연동은 미검증.
 - **프로젝트 저장/복구**: 브라우저 실측은 mock localStorage 기반이며, Rust 프로젝트/복구 저장소는 단위 테스트(`project_recovery_list_delete_roundtrip`)로만 검증했다.
@@ -153,8 +155,8 @@ E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 �
 
 ## 증거 경로 (`/mnt/ssd120/evidence/fullmoon-studio/`, 레포 밖)
 
-- 테스트/빌드: `npm-test.log`, `npm-build.log`, `cargo-test-full.log`, `cargo-studio-unit.log`, `cargo-test-no-run.log`
+- 테스트/빌드: `npm-test.log`, `npm-build.log`, `cargo-test-full.log`, `cargo-studio-unit.log`, `cargo-test-no-run.log`, `play-cull-npm-test.log`, `play-cull-npm-build.log`
 - VA-API 실측: `vaapi-harness/run.sh`, `vaapi-run.log`, `vaapi-cargo.log`, `vaapi-fallback-cargo.log`, `vaapi-capped-harness/run.sh`, `vaapi-capped-run.log`, `capped-cargo-unit.log`, `vaapi-hd-harness/run.sh`, `vaapi-hd-run.log`, `hd-cargo-unit.log`, `outputs/vaapi-*`
 - FFmpeg 실측: `cargo-render-multitrack.log`, `cargo-render-presets.log`, `outputs/`(mp4·ffprobe.json·filter.txt·png), `fixtures/`, `preset-render-root/`, `render-root/`
-- 시각/성능: `studio-evidence-summary.json`, `studio-evidence-prod.log`, `screenshots/*.png`(10장), `bench/studio-timeline-bench.json`, `bench/studio-contrast.json`
+- 시각/성능: `studio-evidence-summary.json`, `studio-evidence-prod.log`, `screenshots/*.png`(10장), `bench/studio-timeline-bench.json`, `bench/studio-contrast.json`, `play-cull-summary.json`, `play-cull-evidence.log`
 - 실험/디버그: `experiments/` (증거 전용, 저장소에 포함하지 않음)

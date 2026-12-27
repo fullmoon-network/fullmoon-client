@@ -6,6 +6,7 @@ import {
   COLOR_PRESETS,
   audioGainAt,
   transformAt,
+  visiblePreviewClipsAt,
   visualClipsAt,
 } from "../studio/model.ts";
 import type { StudioAsset, StudioClip, StudioProject } from "../studio/types.ts";
@@ -303,7 +304,10 @@ function PreviewStage({
 }) {
   const { t } = useT();
   const playhead = usePlayhead(clock);
-  const active = useMemo(() => visualClipsAt(project, playhead), [project, playhead]);
+  const active = useMemo(
+    () => visiblePreviewClipsAt(project, playhead, assets, assetUrls),
+    [project, playhead, assets, assetUrls],
+  );
   const stageStyle = { "--stage-aspect": shorts ? "9 / 16" : "16 / 9" } as CSSProperties;
   return (
     <div className={`studio-stage-scroll ${shorts ? "is-shorts" : ""}`}>

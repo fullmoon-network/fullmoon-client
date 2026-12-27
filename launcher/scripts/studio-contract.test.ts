@@ -170,6 +170,7 @@ test("Vegas feel + Movavi one-click controls are wired in the UI", () => {
   assert.match(timeline, /studioFrameCache/);
   assert.match(preview, /previewScale: 1 \| 0\.5 \| 0\.25/);
   assert.match(preview, /visualClipsAt\(project, playhead\)/);
+  assert.match(preview, /visiblePreviewClipsAt\(project, playhead, assets, assetUrls\)/);
   assert.match(preview, /active clip range is decoded/i);
   assert.match(clipStudio, /data-studio-undo/);
   assert.match(clipStudio, /data-studio-redo/);
@@ -479,6 +480,69 @@ test("E2: transport clock keeps 60 Hz playhead ticks outside React state", () =>
   clock.set(1);
   assert.equal(wakeups, 2, "unsubscribed listeners are dropped");
   assert.equal(clock.get(), 1);
+});
+
+test("E2: occlusion culling skips fully covered preview layers conservatively", () => {
+  const stress = model.createStressProject(64, 4);
+  const stressAssets = Object.fromEntries(stress.assets.map((asset) => [asset.id, asset]));
+  const allActive = model.visualClipsAt(stress, 0.7);
+  const visible = model.visiblePreviewClipsAt(stress, 0.7, stressAssets, {});
+  assert.ok(allActive.length >= 40, `expected dense stress stack, got ${allActive.length}`);
+  assert.equal(visible.length, 1, "only the top opaque full-frame video should mount");
+  assert.deepEqual(visible.map((item) => item.clip.id), ["stress-c-0-0"]);
+
+  let project = model.createBlankProject("cull");
+  project = model.addTrack(project, "video");
+  const videos = project.tracks.filter((track) => track.kind === "video");
+  const upperTrack = videos[0];
+  const lowerTrack = videos[1];
+  project = model.addClip(project, lowerTrack.id, model.blankClip({ id: "lower-cull", start: 0, duration: 5 }));
+  project = model.addClip(project, upperTrack.id, model.blankClip({ id: "upper-cull", start: 0, duration: 5 }));
+  assert.deepEqual(
+    model.visiblePreviewClipsAt(project, 1, {}, {}).map((item) => item.clip.id),
+    ["upper-cull"],
+    "opaque normal-blend full-frame video hides the lower track",
+  );
+
+  const retainsLower = (patch: Partial<ReturnType<typeof model.blankClip>>) => {
+    const next = model.updateClip(project, "upper-cull", patch);
+    return model.visiblePreviewClipsAt(next, 1, {}, {}).map((item) => item.clip.id);
+  };
+  assert.deepEqual(retainsLower({ opacity: 0.5 }), ["lower-cull", "upper-cull"]);
+  assert.deepEqual(retainsLower({ scale: 0.5 }), ["lower-cull", "upper-cull"]);
+  assert.deepEqual(retainsLower({ blend: "screen" }), ["lower-cull", "upper-cull"]);
+  assert.deepEqual(
+    retainsLower({ chromaKey: { enabled: true, color: "#00FF00", similarity: 0.28, blend: 0.08 } }),
+    ["lower-cull", "upper-cull"],
+  );
+  assert.deepEqual(
+    retainsLower({
+      keyframes: [{ id: "k", at: 0, posX: 0, posY: 0, scale: 1, rotation: 0, opacity: 0.4, easing: "linear" }],
+    }),
+    ["lower-cull", "upper-cull"],
+  );
+
+  const oddVideo = model.updateClip(project, "upper-cull", { assetId: "odd-video" });
+  const videoAsset = { id: "odd-video", name: "square.mp4", kind: "video" as const, path: "/mock/square.mp4", durationSec: 10, width: 1080, height: 1080, fps: 30, hasAudio: false, sizeBytes: 1 };
+  assert.deepEqual(
+    model.visiblePreviewClipsAt(oddVideo, 1, { "odd-video": videoAsset }, { "odd-video": "mock://square" }).map((item) => item.clip.id),
+    ["lower-cull", "upper-cull"],
+    "letterboxed video must not occlude lower layers",
+  );
+  const alphaImage = model.updateClip(project, "upper-cull", { kind: "image", assetId: "alpha-image" });
+  const imageAsset = { ...videoAsset, id: "alpha-image", name: "badge.png", kind: "image" as const, path: "/mock/badge.png" };
+  assert.deepEqual(
+    model.visiblePreviewClipsAt(alphaImage, 1, { "alpha-image": imageAsset }, { "alpha-image": "mock://badge" }).map((item) => item.clip.id),
+    ["lower-cull", "upper-cull"],
+    "images with preview URLs may carry alpha and must not occlude",
+  );
+  const alphaVideo = model.updateClip(project, "upper-cull", { assetId: "alpha-video" });
+  const webmAsset = { ...videoAsset, id: "alpha-video", name: "overlay.webm", path: "/mock/overlay.webm" };
+  assert.deepEqual(
+    model.visiblePreviewClipsAt(alphaVideo, 1, { "alpha-video": webmAsset }, { "alpha-video": "mock://overlay" }).map((item) => item.clip.id),
+    ["lower-cull", "upper-cull"],
+    "WebM/MOV overlays may carry alpha and must not occlude",
+  );
 });
 
 test("E2: LRU cache bounds memory and reports hit/miss/eviction stats", () => {

@@ -913,6 +913,60 @@ export function visualClipsAt(project: StudioProject, time: number): ActiveVisua
   return active;
 }
 
+/** True when a normal-blend visual layer is guaranteed to hide everything
+ * below it for the whole viewport at this instant. Preview rendering uses this
+ * conservative test to avoid mounting/decoding fully occluded tracks. Images
+ * and non-MP4 video containers (for example alpha WebM/MOV overlays) with a
+ * live preview URL are never treated as opaque; unresolved placeholders and
+ * MP4 video frames are opaque. */
+function coversPreviewStage(
+  project: StudioProject,
+  item: ActiveVisual,
+  assets: Record<string, StudioAsset>,
+  previewUrls: Record<string, string>,
+): boolean {
+  const { clip, localTime, siblings } = item;
+  if (clip.kind !== "media" && clip.kind !== "image") return false;
+  if (clip.blend !== "normal" || clip.chromaKey.enabled) return false;
+  const asset = clip.assetId ? assets[clip.assetId] : undefined;
+  const hasPreviewUrl = Boolean(asset?.url || (clip.assetId && previewUrls[clip.assetId]));
+  if (hasPreviewUrl) {
+    if (clip.kind === "image" || !asset || asset.width <= 0 || asset.height <= 0) return false;
+    if (!asset.path.toLowerCase().endsWith(".mp4")) return false;
+    const stageAspect = project.aspect === "9:16" ? 9 / 16 : 16 / 9;
+    // <video> is rendered with object-fit: contain in the preview stage.
+    if (Math.abs(asset.width / asset.height - stageAspect) > 0.01) return false;
+  }
+  const tr = transformAt(clip, localTime, siblings);
+  return (
+    tr.opacity >= 0.999 &&
+    Math.abs(tr.posX) < 1e-4 &&
+    Math.abs(tr.posY) < 1e-4 &&
+    Math.abs(tr.scale - 1) < 1e-4 &&
+    Math.abs(tr.rotation) < 1e-4
+  );
+}
+
+/** Active visual layers after conservative opaque-occlusion culling, still in
+ * bottom-to-top draw order. A full-frame opaque normal-blend layer makes every
+ * lower track invisible, so a 64-track project only mounts the layers that can
+ * actually contribute pixels. */
+export function visiblePreviewClipsAt(
+  project: StudioProject,
+  time: number,
+  assets: Record<string, StudioAsset>,
+  previewUrls: Record<string, string> = {},
+): ActiveVisual[] {
+  const active = visualClipsAt(project, time);
+  const visible: ActiveVisual[] = [];
+  for (let i = active.length - 1; i >= 0; i--) {
+    const item = active[i];
+    visible.push(item);
+    if (coversPreviewStage(project, item, assets, previewUrls)) break;
+  }
+  return visible.reverse();
+}
+
 export function audioClipsAt(project: StudioProject, time: number): ActiveVisual[] {
   const soloAny = project.tracks.some((t) => t.solo);
   const active: ActiveVisual[] = [];
