@@ -420,6 +420,10 @@ fn modified(path: &Path) -> SystemTime {
         .unwrap_or(SystemTime::UNIX_EPOCH)
 }
 
+fn sort_candidates(files: &mut [PathBuf]) {
+    files.sort_by(|a, b| modified(b).cmp(&modified(a)).then_with(|| a.cmp(b)));
+}
+
 fn latest_in(dirs: &[PathBuf]) -> Option<PathBuf> {
     let mut files = Vec::new();
     for dir in dirs {
@@ -433,7 +437,7 @@ fn latest_in(dirs: &[PathBuf]) -> Option<PathBuf> {
             }
         }
     }
-    files.sort_by_key(|path| std::cmp::Reverse(modified(path)));
+    sort_candidates(&mut files);
     files.into_iter().next()
 }
 
@@ -538,9 +542,19 @@ mod tests {
         assert_eq!(meta.match_id.as_deref(), Some("m-u16"));
     }
 
+    fn set_modified(path: &Path, secs: u64) {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(secs))
+            .unwrap();
+    }
+
     #[test]
     fn key_value_and_sidecar_files_are_supported() {
-        let meta = parse_replay_bytes(b"MapName=Taego\nGameMode=squad-fpp\nKills=2\nWinPlace=9\n").unwrap();
+        let meta = parse_replay_bytes(b"MapName=Taego\nGameMode=squad-fpp\nKills=2\nWinPlace=9\n")
+            .unwrap();
         assert_eq!(meta.map.as_deref(), Some("Taego"));
         assert_eq!(meta.game_mode.as_deref(), Some("squad-fpp"));
         assert_eq!(meta.kills, Some(2));
@@ -555,7 +569,36 @@ mod tests {
             br#"{"mapName":"Rondo","gameMode":"solo","kills":5,"rank":1,"totalPlayers":100}"#,
         )
         .unwrap();
+        // Explicit timestamps avoid depending on the filesystem's mtime
+        // resolution when the two files are written back-to-back.
+        set_modified(&file, 1_700_000_000);
+        set_modified(&json, 1_700_000_010);
         let loaded = load_latest_blocking(&[dir.clone()]).expect("latest replay");
+        assert_eq!(loaded.map.as_deref(), Some("Rondo"));
+        assert_eq!(loaded.match_id.as_deref(), Some("match-abc"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn equal_timestamps_break_ties_by_path_deterministically() {
+        let dir = scratch("tiebreak");
+        let replay = dir.join("match-abc.replay");
+        let json = dir.join("match-abc.json");
+        std::fs::write(&replay, b"RREC\x00opaque").unwrap();
+        std::fs::write(
+            &json,
+            br#"{"mapName":"Rondo","gameMode":"solo","kills":5,"rank":1,"totalPlayers":100}"#,
+        )
+        .unwrap();
+        set_modified(&replay, 1_700_000_100);
+        set_modified(&json, 1_700_000_100);
+
+        for order in [[&replay, &json], [&json, &replay]] {
+            let mut files: Vec<PathBuf> = order.iter().map(|path| (*path).clone()).collect();
+            sort_candidates(&mut files);
+            assert_eq!(files.first(), Some(&json));
+        }
+        let loaded = load_latest_blocking(&[dir.clone()]).expect("tiebreak replay");
         assert_eq!(loaded.map.as_deref(), Some("Rondo"));
         assert_eq!(loaded.match_id.as_deref(), Some("match-abc"));
         let _ = std::fs::remove_dir_all(&dir);

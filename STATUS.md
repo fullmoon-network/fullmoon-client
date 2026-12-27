@@ -141,4 +141,9 @@
 - 대상: `pubg_events::run`이 `recorder::state() == 2`가 되자마자 `WaylandCapture::connect_for_pid`를 호출해, 게임 창이 아직 매핑되지 않았으면 다중 출력에서 첫 출력을 이벤트 감지 대상으로 굳히던 경계. 녹화 경로(`xreplay::select_backend`)의 준비 대기가 이벤트 감지에는 적용되지 않았다.
 - 수정: `SwayView::capture_ready`로 네이티브 Wayland view 매핑·XWayland/혼합 세션·sway 외 폴백 조건을 공유하고, `pubg_events::select_linux_target`이 최대 8초 동안 view를 기다린 뒤 올바른 출력으로 이벤트 프레임을 시작한다. XWayland는 X11 창을 우선하고, 기존 첫 출력 폴백은 유지한다.
 - 실측(sway 1.10.1 headless 2출력: 첫 출력 `HEADLESS-2` 800×600, 대상 `HEADLESS-1` 1024×576 빨강; `sleep 1.5; exec weston-simple-shm`로 매핑 지연, 프로덕션 ignored `real_wayland_delayed_event_target`): 순수 Wayland `ready_ms=1632`, `DISPLAY=:99` Xvfb 혼합 `ready_ms=1637`; 두 회차 모두 `HEADLESS-1`(1024×576)·코너 BGR `32,32,192`·테스트 `1 passed/0 failed`(1.63/1.64 s). 이미지 직접 열람 없이 수치만 사용했다.
-- 게이트: `cargo test` **133 passed / 0 failed / 16 ignored** (5.31 s), `cargo build --features custom-protocol` 성공(15.21 s). 프론트엔드 변경은 없어 기존 `npm test` 58/58·`npm run build` 결과를 유지한다. 첫 전체 `cargo test`에서 기존 `pubg_replay` mtime 동률 간헐 실패 1회 후 재실행 통과(해당 코드 미수정).
+- 게이트: `cargo test` **133 passed / 0 failed / 16 ignored** (5.31 s), `cargo build --features custom-protocol` 성공(15.21 s). 프론트엔드 변경은 없어 기존 `npm test` 58/58·`npm run build` 결과를 유지한다. 첫 전체 `cargo test`에서 기존 `pubg_replay` mtime 동률 간헐 실패 1회 후 재실행 통과(해당 코드 미수정, 3.11에서 결정적 tie-breaker로 해결).
+
+## 후속 실측: PUBG 리플레이 최신 선택 결정성 (2026-12-27 17:42~17:50 KST)
+- 대상: `pubg_replay::latest_in`이 mtime만으로 정렬해 같은 mtime의 `.replay`/`.json` sidecar에서 `read_dir` 순서에 따라 선택이 달라지던 경계. `key_value_and_sidecar_files_are_supported`가 파일시스템 mtime 해상도에 따라 간헐 실패했다.
+- 수정: `sort_candidates`에 `mtime desc` 뒤 `path asc` 결정적 2차 tie-breaker를 추가하고, 테스트는 `File::set_modified`로 명시적 mtime을 설정하며 동일 mtime에서 입력 순서를 뒤집어도 JSON sidecar가 결정적으로 선택되는 회귀 테스트를 추가했다.
+- 실측: `pubg_replay::tests` 10회 연속 모두 `6 passed / 0 failed`, 전체 `cargo test` **134 passed / 0 failed / 16 ignored**(5.28 s), `cargo build --features custom-protocol` 성공(19.57 s), Node 22 `npm test` 58/58. 증거 `/mnt/ssd120/evidence/fullmoon-pubg/pubg-replay-tiebreak/`.
