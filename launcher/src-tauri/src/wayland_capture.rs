@@ -283,6 +283,7 @@ impl SwayView {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ViewMatch {
     output: String,
+    rect: (i64, i64, i64, i64),
     shell: Option<String>,
     title: Option<String>,
     class: Option<String>,
@@ -319,8 +320,17 @@ fn collect_views_for_pid(
                 .and_then(|rect| rect.get("height"))
                 .and_then(serde_json::Value::as_u64)
                 .unwrap_or(0);
+            let x = rect
+                .and_then(|rect| rect.get("x"))
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(0);
+            let y = rect
+                .and_then(|rect| rect.get("y"))
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(0);
             views.push(ViewMatch {
                 output: output.to_owned(),
+                rect: (x, y, width as i64, height as i64),
                 shell: node
                     .get("shell")
                     .and_then(serde_json::Value::as_str)
@@ -395,6 +405,40 @@ fn view_for_pid(tree: &serde_json::Value, pid: u32) -> Option<ViewMatch> {
 #[cfg(test)]
 pub(crate) fn output_for_pid(tree: &serde_json::Value, pid: u32) -> Option<String> {
     view_for_pid(tree, pid).map(|view| view.output)
+}
+
+/// Sway layout metadata for `pid`'s visible view: the output connector name
+/// and the view's layout rect `(x, y, width, height)`.
+pub(crate) fn sway_view_layout_in_tree(
+    tree: &serde_json::Value,
+    pid: u32,
+) -> Option<(String, (i64, i64, i64, i64))> {
+    view_for_pid(tree, pid).map(|view| (view.output, view.rect))
+}
+
+/// Fraction of `output_name`'s logical rect covered by the view. Both sway
+/// rects are logical layout coordinates, so the fraction is independent of the
+/// output's scale and of the screencopy buffer's pixel size.
+pub(crate) fn view_fraction_in_output(
+    view_rect: (i64, i64, i64, i64),
+    view_output: &str,
+    output_name: &str,
+    output_rect: (i64, i64, i64, i64),
+) -> Option<(f64, f64, f64, f64)> {
+    if view_output != output_name
+        || view_rect.2 <= 0
+        || view_rect.3 <= 0
+        || output_rect.2 <= 0
+        || output_rect.3 <= 0
+    {
+        return None;
+    }
+    Some((
+        (view_rect.0 - output_rect.0) as f64 / output_rect.2 as f64,
+        (view_rect.1 - output_rect.1) as f64 / output_rect.3 as f64,
+        view_rect.2 as f64 / output_rect.2 as f64,
+        view_rect.3 as f64 / output_rect.3 as f64,
+    ))
 }
 
 #[cfg(test)]
@@ -481,20 +525,18 @@ pub(crate) fn sway_x11_window_for_pid(pid: u32) -> Option<u32> {
     }
 }
 
-pub(crate) fn sway_view_for_pid(pid: u32) -> SwayView {
-    let Ok(mut child) = Command::new("swaymsg")
-        .args(["-t", "get_tree", "-r"])
+fn sway_command_bytes(args: &[&str]) -> Option<Vec<u8>> {
+    let mut child = Command::new("swaymsg")
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-    else {
-        return SwayView::Unavailable;
-    };
+        .ok()?;
     let Some(mut stdout) = child.stdout.take() else {
         let _ = child.kill();
         let _ = child.wait();
-        return SwayView::Unavailable;
+        return None;
     };
     let reader = std::thread::spawn(move || {
         let mut bytes = Vec::new();
@@ -515,16 +557,49 @@ pub(crate) fn sway_view_for_pid(pid: u32) -> SwayView {
         }
     };
     let bytes = reader.join().ok().flatten();
-    let Some(status) = status else {
-        return SwayView::Unavailable;
-    };
+    let status = status?;
     if !status.success() {
-        return SwayView::Unavailable;
+        return None;
     }
-    let Some(bytes) = bytes else {
-        return SwayView::Unavailable;
-    };
-    let Ok(tree) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+    bytes
+}
+
+fn sway_tree() -> Option<serde_json::Value> {
+    let bytes = sway_command_bytes(&["-t", "get_tree", "-r"])?;
+    serde_json::from_slice::<serde_json::Value>(&bytes).ok()
+}
+
+fn sway_output_rects() -> Option<Vec<(String, (i64, i64, i64, i64))>> {
+    let bytes = sway_command_bytes(&["-t", "get_outputs", "-r"])?;
+    let outputs = serde_json::from_slice::<serde_json::Value>(&bytes).ok()?;
+    let mut rects = Vec::new();
+    for output in outputs.as_array()? {
+        let name = output.get("name").and_then(serde_json::Value::as_str)?;
+        let rect = output.get("rect")?;
+        let x = rect.get("x").and_then(serde_json::Value::as_i64)?;
+        let y = rect.get("y").and_then(serde_json::Value::as_i64)?;
+        let width = rect.get("width").and_then(serde_json::Value::as_i64)?;
+        let height = rect.get("height").and_then(serde_json::Value::as_i64)?;
+        rects.push((name.to_owned(), (x, y, width, height)));
+    }
+    Some(rects)
+}
+
+/// Fraction of the captured output occupied by `pid`'s view, or `None` when
+/// sway cannot attribute the view to that output (first-output fallback).
+pub(crate) fn sway_content_fraction_for_pid(
+    pid: u32,
+    output_name: &str,
+) -> Option<(f64, f64, f64, f64)> {
+    let tree = sway_tree()?;
+    let (view_output, view_rect) = sway_view_layout_in_tree(&tree, pid)?;
+    let outputs = sway_output_rects()?;
+    let (_, output_rect) = outputs.into_iter().find(|(name, _)| name == output_name)?;
+    view_fraction_in_output(view_rect, &view_output, output_name, output_rect)
+}
+
+pub(crate) fn sway_view_for_pid(pid: u32) -> SwayView {
+    let Some(tree) = sway_tree() else {
         return SwayView::Unavailable;
     };
     sway_view_in_tree(&tree, pid)
@@ -1144,5 +1219,67 @@ mod tests {
         assert!(write_packed_async(&mut writer, info, &[0; 15])
             .await
             .is_err());
+    }
+
+    #[test]
+    fn view_fraction_in_output_uses_sway_logical_rects() {
+        // 1280x720 mode at scale 2 is 640x360 logical at x=1600. A 480x270
+        // window at global (1760, 90) covers (160, 90) inside that output.
+        let fraction = view_fraction_in_output(
+            (1760, 90, 480, 270),
+            "HEADLESS-2",
+            "HEADLESS-2",
+            (1600, 0, 640, 360),
+        )
+        .expect("matching output and non-empty rects");
+        assert!((fraction.0 - 0.25).abs() < 1e-9);
+        assert!((fraction.1 - 0.25).abs() < 1e-9);
+        assert!((fraction.2 - 0.75).abs() < 1e-9);
+        assert!((fraction.3 - 0.75).abs() < 1e-9);
+        assert!(view_fraction_in_output(
+            (1760, 90, 480, 270),
+            "HEADLESS-2",
+            "HEADLESS-1",
+            (0, 0, 1600, 900),
+        )
+        .is_none());
+        assert!(view_fraction_in_output(
+            (0, 0, 0, 270),
+            "HEADLESS-2",
+            "HEADLESS-2",
+            (1600, 0, 640, 360),
+        )
+        .is_none());
+        assert!(view_fraction_in_output(
+            (1760, 90, 480, 270),
+            "HEADLESS-2",
+            "HEADLESS-2",
+            (1600, 0, 0, 360),
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn sway_view_layout_keeps_rect_and_output() {
+        let tree = serde_json::json!({
+            "type": "root",
+            "nodes": [{
+                "type": "workspace",
+                "output": "HEADLESS-2",
+                "nodes": [{
+                    "type": "con",
+                    "pid": 222,
+                    "visible": true,
+                    "shell": "xdg_shell",
+                    "name": "PUBG ROI",
+                    "rect": {"x": 1760, "y": 90, "width": 480, "height": 270}
+                }]
+            }]
+        });
+        assert_eq!(
+            sway_view_layout_in_tree(&tree, 222),
+            Some(("HEADLESS-2".to_string(), (1760, 90, 480, 270)))
+        );
+        assert_eq!(sway_view_layout_in_tree(&tree, 999), None);
     }
 }

@@ -121,6 +121,9 @@ pub struct Vision {
     feed_last_emit: Option<Instant>,
     center_state: Option<EventKind>,
     center_quiet: u8,
+    /// Output-canonical rect occupied by the game window. `None` means the
+    /// frame is the window itself (X11) or the view/output mapping is unknown.
+    content: Option<Rect>,
 }
 
 impl Default for Vision {
@@ -129,7 +132,7 @@ impl Default for Vision {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Rect {
     x: usize,
     y: usize,
@@ -151,6 +154,44 @@ const CENTER_ROI: Rect = Rect {
     h: 54,
 };
 
+/// Map a canonical 320x180 ROI into the part of the captured output covered by
+/// the game window (`content`, also canonical). Wayland captures the whole
+/// output, so a window on a differently sized, offset or scaled monitor does
+/// not line up with the 16:9 PUBG HUD anchors unless the ROI follows the view.
+fn map_roi(roi: Rect, content: Rect) -> Option<Rect> {
+    let map_x = |value: usize| content.x as f64 + value as f64 * content.w as f64 / CANON_W as f64;
+    let map_y = |value: usize| content.y as f64 + value as f64 * content.h as f64 / CANON_H as f64;
+    let x0 = map_x(roi.x).round() as i64;
+    let y0 = map_y(roi.y).round() as i64;
+    let x1 = map_x(roi.x + roi.w).round() as i64;
+    let y1 = map_y(roi.y + roi.h).round() as i64;
+    if x0 < 0 || y0 < 0 || x1 > CANON_W as i64 || y1 > CANON_H as i64 || x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    Some(Rect {
+        x: x0 as usize,
+        y: y0 as usize,
+        w: (x1 - x0) as usize,
+        h: (y1 - y0) as usize,
+    })
+}
+
+/// Convert sway's output-relative window fraction into the detector's
+/// canonical 320x180 space, clipped to the visible output.
+fn canonical_content_rect(fraction: (f64, f64, f64, f64)) -> Option<Rect> {
+    let clamp = |value: f64, limit: usize| value.clamp(0.0, limit as f64).round() as usize;
+    let x0 = clamp(fraction.0 * CANON_W as f64, CANON_W);
+    let y0 = clamp(fraction.1 * CANON_H as f64, CANON_H);
+    let x1 = clamp((fraction.0 + fraction.2) * CANON_W as f64, CANON_W);
+    let y1 = clamp((fraction.1 + fraction.3) * CANON_H as f64, CANON_H);
+    (x1 > x0 && y1 > y0).then(|| Rect {
+        x: x0,
+        y: y0,
+        w: x1 - x0,
+        h: y1 - y0,
+    })
+}
+
 fn luma(r: u8, g: u8, b: u8) -> u8 {
     ((77u32 * r as u32 + 150u32 * g as u32 + 29u32 * b as u32) >> 8) as u8
 }
@@ -170,6 +211,10 @@ fn classify(r: u8, g: u8, b: u8) -> (bool, bool, bool, bool, bool) {
 
 impl Vision {
     pub fn new() -> Self {
+        Self::with_content(None)
+    }
+
+    fn with_content(content: Option<Rect>) -> Self {
         Self {
             previous: vec![0; CANON_W * CANON_H],
             luma: vec![0; CANON_W * CANON_H],
@@ -180,7 +225,16 @@ impl Vision {
             feed_last_emit: None,
             center_state: None,
             center_quiet: 0,
+            content,
         }
+    }
+
+    fn set_content(&mut self, content: Option<Rect>) -> bool {
+        if self.content == content {
+            return false;
+        }
+        self.content = content;
+        true
     }
 
     fn sample_canonical(&mut self, frame: &Frame) -> Option<()> {
@@ -304,8 +358,15 @@ impl Vision {
         if self.sample_canonical(frame).is_none() {
             return Vec::new();
         }
-        let feed = self.feature(frame, FEED_ROI, self.frames > 0);
-        let center = self.feature(frame, CENTER_ROI, self.frames > 0);
+        let (feed_roi, center_roi) = match self.content {
+            Some(content) => match (map_roi(FEED_ROI, content), map_roi(CENTER_ROI, content)) {
+                (Some(feed), Some(center)) => (feed, center),
+                _ => return Vec::new(),
+            },
+            None => (FEED_ROI, CENTER_ROI),
+        };
+        let feed = self.feature(frame, feed_roi, self.frames > 0);
+        let center = self.feature(frame, center_roi, self.frames > 0);
         let cur_luma = self.luma.iter().map(|&v| v as u64).sum::<u64>() as f32
             / (CANON_W * CANON_H) as f32;
         let global_delta = cur_luma - self.baseline.global_luma;
@@ -876,7 +937,10 @@ async fn run_target(exe: &Path, target: &CaptureTarget, pid: u32) -> Result<()> 
     run_screen_target(exe, target, pid).await
 }
 
-async fn analyse_stream(stdout: &mut tokio::process::ChildStdout) {
+async fn analyse_stream(
+    stdout: &mut tokio::process::ChildStdout,
+    content: Option<Arc<Mutex<Option<Rect>>>>,
+) {
     let mut vision = Vision::new();
     let mut frame = vec![0u8; FRAME_BYTES];
     loop {
@@ -890,6 +954,14 @@ async fn analyse_stream(stdout: &mut tokio::process::ChildStdout) {
         }
         if !crate::recorder::playing() || crate::recorder::state() != 2 {
             break;
+        }
+        if let Some(shared) = &content {
+            let current = *shared.lock().unwrap();
+            if vision.set_content(current) {
+                // Re-seed the moving baseline for the new window region instead
+                // of treating the ROI shift itself as a HUD change.
+                vision = Vision::with_content(current);
+            }
         }
         let now = Instant::now();
         let frame_ref = Frame {
@@ -1049,18 +1121,18 @@ async fn run_screen_target(exe: &Path, target: &CaptureTarget, pid: u32) -> Resu
         #[cfg(target_os = "linux")]
         let changed = match (window, initial) {
             (Some(window), Some(state)) => tokio::select! {
-                _ = analyse_stream(&mut stdout) => false,
+                _ = analyse_stream(&mut stdout, None) => false,
                 _ = wait_x11_window_change(window, state) => true,
             },
             _ => {
-                analyse_stream(&mut stdout).await;
+                analyse_stream(&mut stdout, None).await;
                 false
             }
         };
         #[cfg(not(target_os = "linux"))]
         let changed = {
             let _ = initial;
-            analyse_stream(&mut stdout).await;
+            analyse_stream(&mut stdout, None).await;
             false
         };
         let _ = child.kill().await;
@@ -1191,6 +1263,18 @@ async fn run_wayland_target(
             height: info.height,
             format: info.format,
         };
+        let output_name = capture.output_name().map(str::to_owned);
+        let initial_content = match output_name.clone() {
+            Some(name) => tokio::task::spawn_blocking(move || {
+                crate::wayland_capture::sway_content_fraction_for_pid(pid, &name)
+            })
+            .await
+            .ok()
+            .flatten()
+            .and_then(canonical_content_rect),
+            None => None,
+        };
+        let content = Arc::new(Mutex::new(initial_content));
         let spawned_at = Instant::now();
         let mut command = performance::background(exe);
         command
@@ -1212,6 +1296,8 @@ async fn run_wayland_target(
         let handle = tokio::runtime::Handle::current();
         let stop = Arc::new(AtomicBool::new(false));
         let stop_worker = stop.clone();
+        let content_worker = content.clone();
+        let output_worker = output_name.clone();
         let pump =
             tokio::task::spawn_blocking(move || -> Result<Option<WaylandReaderExit>> {
                 let mut sink = stdin;
@@ -1240,6 +1326,15 @@ async fn run_wayland_target(
                         next_output_check = Instant::now() + Duration::from_secs(1);
                         if !capture.output_matches_pid(pid) {
                             return Ok(Some(WaylandReaderExit::OutputChanged));
+                        }
+                        let fraction = output_worker.as_deref().and_then(|name| {
+                            crate::wayland_capture::sway_content_fraction_for_pid(pid, name)
+                        });
+                        // Keep the last known window rect when sway IPC is
+                        // transiently unavailable instead of re-seeding the
+                        // baseline against the whole output.
+                        if let Some(rect) = fraction.and_then(canonical_content_rect) {
+                            *content_worker.lock().unwrap() = Some(rect);
                         }
                     }
                     let frame = match capture.capture() {
@@ -1271,7 +1366,7 @@ async fn run_wayland_target(
                 }
                 Ok(None)
             });
-        analyse_stream(&mut stdout).await;
+        analyse_stream(&mut stdout, Some(content.clone())).await;
         stop.store(true, Ordering::Relaxed);
         let _ = child.kill().await;
         let _ = child.wait().await;
@@ -1592,6 +1687,217 @@ mod tests {
             let quiet = neutral(w, h, 9);
             assert!(analyze_once(w, h, &warm, Some(&quiet)).is_empty(), "{w}x{h} neutral scene must stay quiet");
         }
+    }
+
+    fn fill_scaled(
+        frame: &mut [u8],
+        w: usize,
+        content: Rect,
+        x: f64,
+        y: f64,
+        rw: f64,
+        rh: f64,
+        c: [u8; 3],
+    ) {
+        let sx = content.w as f64 / CANON_W as f64;
+        let sy = content.h as f64 / CANON_H as f64;
+        let x0 = (content.x as f64 + x * sx).round() as usize;
+        let y0 = (content.y as f64 + y * sy).round() as usize;
+        let x1 = (content.x as f64 + (x + rw) * sx).round() as usize;
+        let y1 = (content.y as f64 + (y + rh) * sy).round() as usize;
+        if x1 > x0 && y1 > y0 {
+            fill(frame, w, x0, y0, x1 - x0, y1 - y0, c);
+        }
+    }
+
+    fn text_scaled(
+        frame: &mut [u8],
+        w: usize,
+        content: Rect,
+        x: f64,
+        y: f64,
+        px: f64,
+        value: &str,
+        c: [u8; 3],
+    ) {
+        let mut cx = x;
+        for ch in value.chars() {
+            for (gy, row) in glyph(ch).iter().enumerate() {
+                for gx in 0..5 {
+                    if row[gx] != 0 {
+                        fill_scaled(
+                            frame,
+                            w,
+                            content,
+                            cx + gx as f64 * px,
+                            y + gy as f64 * px,
+                            px,
+                            px,
+                            c,
+                        );
+                    }
+                }
+            }
+            cx += 6.0 * px;
+        }
+    }
+
+    fn with_window_killfeed(w: usize, h: usize, content: Rect, headshot: bool) -> Vec<u8> {
+        let mut f = neutral(w, h, 3);
+        fill(
+            &mut f,
+            w,
+            content.x,
+            content.y,
+            content.w,
+            content.h,
+            [18, 24, 34],
+        );
+        fill_scaled(&mut f, w, content, 208.0, 4.0, 108.0, 42.0, [8, 12, 18]);
+        let white = [245, 245, 245];
+        text_scaled(&mut f, w, content, 216.0, 9.0, 1.0, "ALPHA", white);
+        text_scaled(&mut f, w, content, 268.0, 9.0, 1.0, "BETA", white);
+        if headshot {
+            fill_scaled(&mut f, w, content, 252.0, 8.0, 5.0, 8.0, [255, 190, 55]);
+        }
+        text_scaled(&mut f, w, content, 222.0, 23.0, 1.0, "GAMMA", white);
+        text_scaled(&mut f, w, content, 276.0, 23.0, 1.0, "DELTA", white);
+        f
+    }
+
+    #[test]
+    fn canonical_content_rect_tracks_output_offset_and_scale() {
+        // Sway HEADLESS-2: 1280x720 at scale 2 => 640x360 logical at (1600, 0).
+        // A native Wayland 480x270 window at global (1760, 90) covers the
+        // right-bottom three quarters of that output.
+        let fraction = crate::wayland_capture::view_fraction_in_output(
+            (1760, 90, 480, 270),
+            "HEADLESS-2",
+            "HEADLESS-2",
+            (1600, 0, 640, 360),
+        )
+        .expect("view fraction");
+        assert_eq!(
+            canonical_content_rect(fraction),
+            Some(Rect {
+                x: 80,
+                y: 45,
+                w: 240,
+                h: 135
+            })
+        );
+        // A view on another output has no mapping for the captured one.
+        assert!(crate::wayland_capture::view_fraction_in_output(
+            (1760, 90, 480, 270),
+            "HEADLESS-2",
+            "HEADLESS-1",
+            (0, 0, 1600, 900),
+        )
+        .is_none());
+        // Partly off-screen content is clipped to the visible canonical frame.
+        let clipped = canonical_content_rect((-0.125, 0.5, 0.5, 0.75)).unwrap();
+        assert_eq!(
+            clipped,
+            Rect {
+                x: 0,
+                y: 90,
+                w: 120,
+                h: 90
+            }
+        );
+    }
+
+    #[test]
+    fn map_roi_maps_hud_anchors_inside_window_content() {
+        let content = Rect {
+            x: 80,
+            y: 45,
+            w: 240,
+            h: 135,
+        };
+        let feed = map_roi(FEED_ROI, content).unwrap();
+        assert_eq!(
+            feed,
+            Rect {
+                x: 239,
+                y: 47,
+                w: 80,
+                h: 37
+            }
+        );
+        let center = map_roi(CENTER_ROI, content).unwrap();
+        assert_eq!(
+            center,
+            Rect {
+                x: 139,
+                y: 90,
+                w: 123,
+                h: 41
+            }
+        );
+        // A window too small to contain the HUD anchor collapses and is skipped.
+        assert!(map_roi(
+            FEED_ROI,
+            Rect {
+                x: 80,
+                y: 45,
+                w: 1,
+                h: 1
+            }
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn vision_maps_feed_roi_into_window_content_rect() {
+        let content = Rect {
+            x: 80,
+            y: 45,
+            w: 240,
+            h: 135,
+        };
+        let base = neutral(320, 180, 3);
+        let warm = [base.clone(), base.clone()];
+        let event = with_window_killfeed(320, 180, content, true);
+        fn frame_size(bytes: &[u8]) -> Frame<'_> {
+            Frame {
+                width: 320,
+                height: 180,
+                rgb: bytes,
+            }
+        }
+        let now = Instant::now();
+        // Whole-output ROIs (the pre-fix behaviour) miss the window feed.
+        let mut plain = Vision::new();
+        for f in &warm {
+            let _ = plain.analyze(&frame_size(f), now);
+        }
+        let unmapped: Vec<EventKind> = plain
+            .analyze(&frame_size(&event), now)
+            .into_iter()
+            .map(|d| d.kind)
+            .collect();
+        assert!(
+            unmapped.is_empty(),
+            "whole-output ROIs must not fire from the shifted window: {unmapped:?}"
+        );
+        // Window-relative ROIs detect the headshot + kill in the same frame.
+        let mut mapped = Vision::with_content(Some(content));
+        for f in &warm {
+            let _ = mapped.analyze(&frame_size(f), now);
+        }
+        let mut kinds = Vec::new();
+        for _ in 0..3 {
+            for d in mapped.analyze(&frame_size(&event), now) {
+                if !kinds.contains(&d.kind) {
+                    kinds.push(d.kind);
+                }
+            }
+        }
+        assert!(
+            kinds.contains(&EventKind::Headshot) && kinds.contains(&EventKind::Kill),
+            "mapped window ROIs did not detect the headshot kill feed: {kinds:?}"
+        );
     }
 
     /// Ground-truth accuracy (14 event cases across 1080p/1440p + quiet
@@ -3040,6 +3346,133 @@ mod tests {
         println!(
             "wayland_multi_window_event selected_output={selected_output} overlay_output={overlay_output}:area={overlay_area} main_output={main_output}:area={main_area} restarts={} alive_after={alive_after}",
             restarts - restarts_before
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs two sway headless outputs with an offset/scaled output and a native Wayland HUD window"]
+    async fn real_wayland_offset_scaled_window_roi_detects_kill() {
+        assert!(std::env::var_os("WAYLAND_DISPLAY").is_some());
+        assert!(
+            std::env::var_os("DISPLAY").is_none(),
+            "this measurement targets native Wayland output capture"
+        );
+        let helper = std::env::var("CAPTURE_ROI_BIN").expect("CAPTURE_ROI_BIN");
+        let ready_file = std::path::PathBuf::from(
+            std::env::var("CAPTURE_ROI_READY_FILE").expect("CAPTURE_ROI_READY_FILE"),
+        );
+        let go_file = std::path::PathBuf::from(
+            std::env::var("CAPTURE_ROI_GO_FILE").expect("CAPTURE_ROI_GO_FILE"),
+        );
+        let output = std::env::var("CAPTURE_OUTPUT").unwrap_or_else(|_| "HEADLESS-2".to_string());
+        let _ = std::fs::remove_file(&ready_file);
+        let _ = std::fs::remove_file(&go_file);
+        let mut client = tokio::process::Command::new(&helper)
+            .args([
+                ready_file.to_str().expect("ready file"),
+                go_file.to_str().expect("go file"),
+                "480",
+                "270",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("Wayland ROI window helper");
+        let pid = client.id().unwrap_or(0);
+        let mut ready = false;
+        for _ in 0..80 {
+            if let Ok(text) = tokio::fs::read_to_string(&ready_file).await {
+                if text.trim().parse::<u32>().ok() == Some(pid) {
+                    ready = true;
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(ready, "Wayland ROI window helper did not become ready");
+        let output_for_view = output.clone();
+        let mut placed = false;
+        for _ in 0..80 {
+            let view =
+                tokio::task::spawn_blocking(move || crate::wayland_capture::sway_view_for_pid(pid))
+                    .await
+                    .unwrap_or(crate::wayland_capture::SwayView::Unavailable);
+            if let crate::wayland_capture::SwayView::Found {
+                output: view_output,
+                native: true,
+                ..
+            } = view
+            {
+                if view_output == output_for_view {
+                    placed = true;
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(placed, "Wayland ROI window did not land on {output}");
+        tokio::time::sleep(Duration::from_millis(400)).await;
+
+        reset_session();
+        crate::recorder::set_test_session(true, Some(GameKind::Pubg), 2);
+        let started = Instant::now();
+        let (target, first) = select_linux_target(pid, GameKind::Pubg)
+            .await
+            .expect("Wayland output event target");
+        let select_ms = started.elapsed().as_millis();
+        let (width, height) = match &target {
+            CaptureTarget::Wayland { width, height, .. } => (*width, *height),
+            other => panic!("expected Wayland output target, got {}", other.label()),
+        };
+        assert!(
+            (width as f64 / height as f64 - 16.0 / 9.0).abs() < 0.01,
+            "unexpected Wayland capture aspect {width}x{height}"
+        );
+        let fraction = crate::wayland_capture::sway_content_fraction_for_pid(pid, &output);
+        println!(
+            "wayland_offset_scaled_roi_map output={output} fraction={fraction:?} content={:?}",
+            fraction.and_then(canonical_content_rect)
+        );
+        let ffmpeg = clips::tool_for(&clips::load_settings().await, "ffmpeg");
+        let task =
+            tokio::spawn(async move { run_wayland_target(&ffmpeg, &target, pid, first).await });
+        tokio::time::sleep(Duration::from_millis(1600)).await;
+        tokio::fs::write(&go_file, b"go\n").await.unwrap();
+        let mut detected: Option<&'static str> = None;
+        for _ in 0..40 {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            if let Some(kind) = TRACK
+                .lock()
+                .unwrap()
+                .events
+                .iter()
+                .map(|event| event.kind.as_str())
+                .find(|kind| matches!(*kind, "kill" | "headshot" | "knock"))
+            {
+                detected = Some(kind);
+                break;
+            }
+        }
+        let elapsed_ms = started.elapsed().as_millis();
+        crate::recorder::set_test_session(false, None, 0);
+        let stopped = tokio::time::timeout(Duration::from_secs(5), task).await;
+        let _ = client.kill().await;
+        let _ = client.wait().await;
+        let _ = std::fs::remove_file(&go_file);
+        match stopped {
+            Ok(Ok(Ok(()))) => {}
+            Ok(Ok(Err(e))) => panic!("Wayland ROI event detector failed: {e}"),
+            other => panic!("Wayland ROI event detector did not stop cleanly: {other:?}"),
+        }
+        assert!(
+            detected.is_some(),
+            "no kill-feed event detected inside the offset/scaled output window"
+        );
+        println!(
+            "wayland_offset_scaled_roi_event output={output} target={width}x{height} select_ms={select_ms} detected={detected:?} elapsed_ms={elapsed_ms}"
         );
     }
 
