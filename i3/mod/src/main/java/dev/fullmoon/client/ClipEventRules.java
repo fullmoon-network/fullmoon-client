@@ -1,5 +1,8 @@
 package dev.fullmoon.client;
 
+import java.util.LinkedHashSet;
+import java.util.Set;
+
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.chat.contents.PlainTextContents;
 
@@ -23,13 +26,32 @@ public final class ClipEventRules {
      */
     public static String fromMessage(
         String key, Object[] args, String me, String displayName, float health) {
+        if (me == null) return null;
+        Set<String> aliases = new LinkedHashSet<>();
+        addAlias(aliases, displayName);
+        return fromMessageWithAliases(key, args, me, aliases, health);
+    }
+
+    /**
+     * Same as {@link #fromMessage(String, Object[], String, String, float)} plus every alias the
+     * client knows for this player. A nickname plugin can advertise its nickname through the
+     * player-list display name, while the death message uses that nickname instead of the profile
+     * name. Without a client-known alias an arbitrary nickname stays unmatched.
+     */
+    public static String fromMessageWithAliases(
+        String key, Object[] args, String me, Set<String> aliases, float health) {
         if (key == null || args == null || me == null) return null;
+        Set<String> names = new LinkedHashSet<>();
+        addAlias(names, me);
+        if (aliases != null) {
+            for (String alias : aliases) addAlias(names, alias);
+        }
         if (key.startsWith("chat.type.advancement.")) {
-            return matches(args, 0, me, displayName) ? "advancement" : null;
+            return matches(args, 0, names) ? "advancement" : null;
         }
         if (key.startsWith("death.attack.") || isFellByKill(key)) {
-            if (matches(args, 0, me, displayName)) return null;
-            if (!matches(args, 1, me, displayName)) return null;
+            if (matches(args, 0, names)) return null;
+            if (!matches(args, 1, names)) return null;
             return health <= 4 ? "clutch" : "kill";
         }
         return null;
@@ -65,37 +87,52 @@ public final class ClipEventRules {
     }
 
     static boolean matches(Object[] args, int slot, String name) {
-        return matches(args, slot, name, "");
+        if (name == null) return false;
+        Set<String> aliases = new LinkedHashSet<>();
+        addAlias(aliases, name);
+        return matches(args, slot, aliases);
     }
 
     static boolean matches(Object[] args, int slot, String name, String displayName) {
-        if (args == null || args.length <= slot) return false;
-        return names(args[slot], name, displayName);
+        if (name == null) return false;
+        Set<String> aliases = new LinkedHashSet<>();
+        addAlias(aliases, name);
+        addAlias(aliases, displayName);
+        return matches(args, slot, aliases);
+    }
+
+    static boolean matches(Object[] args, int slot, Set<String> aliases) {
+        if (args == null || args.length <= slot || aliases == null || aliases.isEmpty()) return false;
+        return names(args[slot], aliases);
     }
 
     /**
-     * True when the argument names this player: the profile name, the client's own display name
-     * (team prefix, suffix and colour included), or one plain-text leaf of the argument. The
-     * death message is built from {@code Player.getDisplayName()}, so a team-formatted killer is
-     * a component of prefix + name + suffix whose string is no longer the profile name.
+     * Adds a full player-name component string as an alias. Its leaves are deliberately not
+     * promoted: a shared team prefix or rank decoration must never become a match key on its own.
      */
-    private static boolean names(Object arg, String name, String displayName) {
-        if (name.equals(arg)) return true;
-        if (!(arg instanceof Component component)) return false;
-        String text = component.getString();
-        if (name.equals(text)) return true;
-        if (displayName != null && !displayName.isEmpty() && displayName.equals(text)) return true;
-        return hasLeaf(component, name);
+    static void collectAliases(Component component, Set<String> out) {
+        if (component == null || out == null) return;
+        addAlias(out, component.getString());
     }
 
-    private static boolean hasLeaf(Component component, String name) {
+    private static boolean names(Object arg, Set<String> aliases) {
+        if (arg instanceof String text) return aliases.contains(text);
+        return arg instanceof Component component && containsName(component, aliases);
+    }
+
+    private static boolean containsName(Component component, Set<String> aliases) {
+        if (aliases.contains(component.getString())) return true;
         if (component.getContents() instanceof PlainTextContents plain
-            && name.equals(plain.text())) {
+            && aliases.contains(plain.text())) {
             return true;
         }
         for (Component sibling : component.getSiblings()) {
-            if (hasLeaf(sibling, name)) return true;
+            if (containsName(sibling, aliases)) return true;
         }
         return false;
+    }
+
+    private static void addAlias(Set<String> out, String alias) {
+        if (alias != null && !alias.isBlank()) out.add(alias);
     }
 }

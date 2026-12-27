@@ -5,6 +5,9 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.util.LinkedHashSet;
+import java.util.Set;
+
 import net.minecraft.network.chat.Component;
 
 import org.junit.jupiter.api.Test;
@@ -35,6 +38,7 @@ final class ClipEventRulesTest {
         assertEquals("kill", ClipEventRules.fromMessage("death.attack.player", PVP, ME, 20f));
         assertEquals("kill", ClipEventRules.fromMessage("death.attack.player.item", PVP_ITEM, ME, 5f));
         assertEquals("kill", ClipEventRules.fromMessage("death.attack.arrow", PVP, ME, 12f));
+        assertEquals("kill", ClipEventRules.fromMessage("death.attack.arrow.item", PVP_ITEM, ME, 12f));
         assertEquals("kill", ClipEventRules.fromMessage("death.attack.mace_smash", PVP, ME, 8f));
     }
 
@@ -155,6 +159,51 @@ final class ClipEventRulesTest {
         // "닉네임" is this player, so the message is not treated as a kill.
         Object[] args = { name("Player825"), name("닉네임") };
         assertNull(ClipEventRules.fromMessage("death.attack.player", args, ME, DISPLAY, 20f));
+    }
+
+    @Test
+    void aClientKnownTabListNicknameCountsAsMe() {
+        // A nickname plugin can send the nickname through the player-list display name. The
+        // death message then carries that nickname instead of the profile name, and the client
+        // knows it belongs to this player.
+        Set<String> aliases = Set.of("NightOwl", "[VIP] NightOwl");
+        Object[] nickname = { name("Player825"), name("NightOwl") };
+        assertEquals("kill", ClipEventRules.fromMessageWithAliases(
+            "death.attack.player", nickname, ME, aliases, 20f));
+        Object[] decorated = {
+            team("Player825"),
+            Component.empty().append(Component.literal("[VIP] ")).append(Component.literal("NightOwl"))
+        };
+        assertEquals("clutch", ClipEventRules.fromMessageWithAliases(
+            "death.attack.player", decorated, ME, aliases, 4f));
+        // A shared rank prefix alone must not turn another player's decorated name into me.
+        Object[] otherSamePrefix = {
+            team("Player825"),
+            Component.empty().append(Component.literal("[VIP] ")).append(Component.literal("Player999"))
+        };
+        assertNull(ClipEventRules.fromMessageWithAliases(
+            "death.attack.player", otherSamePrefix, ME, aliases, 20f));
+        // The same alias identifies me as the victim, so self-kills and somebody else's kill
+        // still do not count.
+        assertNull(ClipEventRules.fromMessageWithAliases(
+            "death.attack.player", new Object[] { name("NightOwl"), name("Player999") }, ME, aliases, 20f));
+        assertNull(ClipEventRules.fromMessageWithAliases(
+            "death.attack.player", new Object[] { name("Player825"), name("Player999") }, ME, aliases, 20f));
+        // Without aliases the nickname remains unknown, preserving the old strict boundary.
+        assertNull(ClipEventRules.fromMessageWithAliases(
+            "death.attack.player", nickname, ME, null, 20f));
+    }
+
+    @Test
+    void aliasesKeepOnlyTheFullComponentString() {
+        Set<String> aliases = new LinkedHashSet<>();
+        ClipEventRules.collectAliases(Component.empty()
+            .append(Component.literal("[VIP] "))
+            .append(Component.literal("NightOwl")), aliases);
+        assertTrue(aliases.contains("[VIP] NightOwl"));
+        assertFalse(aliases.contains("[VIP] "));
+        assertFalse(aliases.contains("NightOwl"));
+        assertFalse(aliases.contains(""));
     }
 
     @Test

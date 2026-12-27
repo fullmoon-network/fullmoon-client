@@ -6,6 +6,8 @@ import java.net.DatagramSocket;
 import java.net.InetAddress;
 import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
+import java.util.LinkedHashSet;
+import java.util.Set;
 import java.util.concurrent.ArrayBlockingQueue;
 
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
@@ -43,9 +45,16 @@ public final class ClipEvents {
         ClientReceiveMessageEvents.GAME.register((message, overlay) -> {
             var player = Minecraft.getInstance().player;
             if (player == null || !(message.getContents() instanceof TranslatableContents tr)) return;
-            String kind = ClipEventRules.fromMessage(
-                tr.getKey(), tr.getArgs(), player.getName().getString(),
-                player.getDisplayName().getString(), player.getHealth());
+            Set<String> aliases = new LinkedHashSet<>();
+            ClipEventRules.collectAliases(player.getName(), aliases);
+            ClipEventRules.collectAliases(player.getDisplayName(), aliases);
+            var connection = Minecraft.getInstance().getConnection();
+            if (connection != null) {
+                var info = connection.getPlayerInfo(player.getUUID());
+                if (info != null) ClipEventRules.collectAliases(info.getTabListDisplayName(), aliases);
+            }
+            String kind = ClipEventRules.fromMessageWithAliases(
+                tr.getKey(), tr.getArgs(), player.getName().getString(), aliases, player.getHealth());
             if (kind != null) OUT.offer(kind);
         });
     }
