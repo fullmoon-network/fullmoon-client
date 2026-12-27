@@ -5,6 +5,7 @@ import { useT } from "../i18n";
 import {
   COLOR_PRESETS,
   audioGainAt,
+  audioMixAt,
   previewMediaRate,
   transformAt,
   transitionAlpha,
@@ -324,6 +325,70 @@ const PreviewMedia = memo(function PreviewMedia({
   );
 }, previewMediaEqual);
 
+function PreviewAudio({
+  clip,
+  localTime,
+  gain,
+  url,
+  playing,
+  playbackRate,
+}: {
+  clip: StudioClip;
+  localTime: number;
+  gain: number;
+  url: string;
+  playing: boolean;
+  playbackRate: number;
+}) {
+  const audio = useRef<HTMLAudioElement>(null);
+  const base = baseDuration(clip);
+  const frozen = clip.freeze > 0 && localTime >= base;
+  const sourceAt = Math.min(
+    Math.max(0, clip.sourceSpan - 0.04),
+    Math.max(0, Math.min(localTime, base) * clip.speed),
+  );
+  const target = clip.sourceStart + sourceAt;
+  const mediaRate = previewMediaRate(clip.speed, playbackRate);
+  const shouldPlay = playing && !frozen && playbackRate >= 0;
+  const volume = Math.min(1, Math.max(0, gain));
+  const syncAudio = (el: HTMLAudioElement) => {
+    const tolerance = shouldPlay ? 0.08 : 0.002;
+    if (Math.abs(el.currentTime - target) > tolerance) {
+      try {
+        el.currentTime = target;
+      } catch {
+        /* metadata still loading */
+      }
+    }
+    el.volume = volume;
+    if (shouldPlay) {
+      el.playbackRate = mediaRate;
+      void el.play().catch(() => {});
+    } else {
+      el.pause();
+    }
+  };
+
+  /* Audio has no drawable layer, but it follows the same source-time seek,
+   * forward rate and reverse-seek rules as video. Chromium rejects negative
+   * playbackRate values, so reverse shuttle pauses and tracks the clock. */
+  useEffect(() => {
+    if (audio.current) syncAudio(audio.current);
+  }, [mediaRate, shouldPlay, target, url, volume]);
+
+  return (
+    <audio
+      ref={audio}
+      src={url}
+      preload="auto"
+      data-studio-audio={clip.id}
+      data-audio-gain={volume.toFixed(3)}
+      onLoadedMetadata={(event) => syncAudio(event.currentTarget)}
+      style={{ display: "none" }}
+    />
+  );
+}
+
 export interface StudioPreviewProps {
   project: StudioProject;
   assets: Record<string, StudioAsset>;
@@ -422,6 +487,7 @@ function PreviewStage({
     () => visiblePreviewClipsAt(project, playhead, assets, assetUrls),
     [project, playhead, assets, assetUrls],
   );
+  const audio = useMemo(() => audioMixAt(project, playhead), [project, playhead]);
   const stageStyle = {
     "--stage-aspect": shorts ? "9 / 16" : "16 / 9",
     "--stage-ratio": shorts ? "0.5625" : "1.7777778",
@@ -437,6 +503,22 @@ function PreviewStage({
         }}
       >
         <div className="studio-stage-safe" aria-hidden />
+        {audio.map(({ clip, localTime, gain }) => {
+          const asset = clip.assetId ? assets[clip.assetId] : undefined;
+          const url = clip.assetId ? assetUrls[clip.assetId] : undefined;
+          if (!url || asset?.hasAudio === false || clip.volume <= 0) return null;
+          return (
+            <PreviewAudio
+              key={clip.id}
+              clip={clip}
+              localTime={localTime}
+              gain={gain}
+              url={url}
+              playing={playing}
+              playbackRate={playbackRate}
+            />
+          );
+        })}
         {active.length === 0 ? (
           <div className="studio-stage-empty">
             <span className="studio-stage-empty-icon"><Icon name="film" size={28} /></span>

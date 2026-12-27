@@ -993,20 +993,28 @@ export function audioClipsAt(project: StudioProject, time: number): ActiveVisual
   return active;
 }
 
-/** Preview audio gain incl. fades and simple ducking approximation. */
-export function audioGainAt(project: StudioProject, time: number): number {
-  const soloAny = project.tracks.some((t) => t.solo);
+function clipAudioGain(clip: StudioClip, localTime: number, hasVoice: boolean): number {
+  let g = clip.volume;
+  if (clip.fadeIn > 0) g *= clamp(localTime / clip.fadeIn, 0, 1);
+  if (clip.fadeOut > 0) g *= clamp((clip.duration - localTime) / clip.fadeOut, 0, 1);
+  if (clip.ducking && hasVoice) g *= 0.28;
+  return g * (clip.normalize ? 1.12 : 1);
+}
+
+/** Active audio clips with the per-clip gain used by the preview elements. */
+export function audioMixAt(project: StudioProject, time: number): Array<ActiveVisual & { gain: number }> {
   const active = audioClipsAt(project, time);
   const hasVoice = active.some(({ clip }) => !clip.ducking);
+  return active.map((item) => ({
+    ...item,
+    gain: clipAudioGain(item.clip, item.localTime, hasVoice),
+  }));
+}
+
+/** Preview audio gain incl. fades and simple ducking approximation. */
+export function audioGainAt(project: StudioProject, time: number): number {
   let gain = 0;
-  for (const { clip, localTime } of active) {
-    let g = clip.volume;
-    if (clip.fadeIn > 0) g *= clamp(localTime / clip.fadeIn, 0, 1);
-    if (clip.fadeOut > 0) g *= clamp((clip.duration - localTime) / clip.fadeOut, 0, 1);
-    if (clip.ducking && hasVoice) g *= 0.28;
-    gain += g * (clip.normalize ? 1.12 : 1);
-  }
-  void soloAny;
+  for (const { gain: clipGain } of audioMixAt(project, time)) gain += clipGain;
   return clamp(gain, 0, 2);
 }
 

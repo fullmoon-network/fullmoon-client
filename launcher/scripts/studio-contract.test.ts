@@ -495,6 +495,50 @@ test("E3: shuttle rate multiplies with clip speed up to the browser 16x ceiling"
   assert.ok(preview.includes("const shouldPlay = playing && !frozen && playbackRate >= 0;"));
 });
 
+test("E3: preview audio mounts active clips with fades, ducking and shuttle rate", () => {
+  let project = model.createBlankProject("audio-preview");
+  const audioTrack = project.tracks.find((track) => track.kind === "audio")!;
+  project = model.addClip(project, audioTrack.id, {
+    ...model.blankClip({ id: "music", start: 0, duration: 4, fadeIn: 1, fadeOut: 1 }),
+    kind: "audio",
+    assetId: "asset-music",
+    sourceSpan: 4,
+    volume: 1,
+    ducking: true,
+  });
+  const fading = model.audioMixAt(project, 0.5);
+  assert.equal(fading.length, 1);
+  assert.ok(Math.abs(fading[0].gain - 0.5) < 1e-6, "fade-in should halve the preview element gain");
+  assert.ok(Math.abs(model.audioMixAt(project, 2)[0].gain - 1) < 1e-6);
+  assert.ok(Math.abs(model.audioMixAt(project, 3.5)[0].gain - 0.5) < 1e-6, "fade-out should taper the preview gain");
+
+  project = model.addClip(project, audioTrack.id, {
+    ...model.blankClip({ id: "voice", start: 0, duration: 2 }),
+    kind: "audio",
+    assetId: "asset-voice",
+    sourceSpan: 2,
+    volume: 1,
+  });
+  const mixed = model.audioMixAt(project, 1);
+  const byId = Object.fromEntries(mixed.map((item) => [item.clip.id, item.gain]));
+  assert.ok(Math.abs(byId.music - 0.28) < 1e-6, "ducking bed should drop to 28% under voice");
+  assert.ok(Math.abs(byId.voice - 1) < 1e-6);
+  assert.ok(Math.abs(model.audioGainAt(project, 1) - 1.28) < 1e-6);
+  assert.equal(model.audioMixAt(project, 1.75).length, 2, "both elements stay mounted until their clips end");
+
+  const audioStart = preview.indexOf("function PreviewAudio");
+  const audioEnd = preview.indexOf("export interface StudioPreviewProps");
+  assert.ok(audioStart > 0 && audioEnd > audioStart, "PreviewAudio component missing");
+  const audioPreview = preview.slice(audioStart, audioEnd);
+  assert.ok(audioPreview.includes("<audio"));
+  assert.ok(audioPreview.includes("data-studio-audio={clip.id}"));
+  assert.ok(audioPreview.includes("const mediaRate = previewMediaRate(clip.speed, playbackRate);"));
+  assert.ok(audioPreview.includes("const shouldPlay = playing && !frozen && playbackRate >= 0;"));
+  assert.ok(audioPreview.includes("el.volume = volume;"));
+  assert.ok(audioPreview.includes("el.currentTime = target;"));
+  assert.ok(preview.includes("audioMixAt(project, playhead)"));
+});
+
 test("E3: paused frame stepping seeks the preview video immediately", () => {
   const project = model.createBlankProject("frame-step");
   const step = 1 / project.fps;
