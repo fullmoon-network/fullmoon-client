@@ -2457,6 +2457,14 @@ impl<'a> RenderGraph<'a> {
                 ",rotate=angle='{angle_expr}':ow={diag}:oh={diag}:fillcolor=none"
             ));
         }
+        // Captions and stickers expose the same color presets as media in the
+        // Inspector, and the preview applies the CSS filter to their graphic
+        // layer. Grade the RGBA text layer with the media chain so exports
+        // match instead of silently dropping the preset.
+        let grade = color_grade_chain(clip.color_preset);
+        if !grade.is_empty() {
+            chain.push_str(&grade);
+        }
         chain.push_str(",setsar=1");
         let fades = self.fade_suffix(clip, siblings);
         if !fades.is_empty() {
@@ -4319,6 +4327,89 @@ mod tests {
         let _ = std::fs::remove_dir_all(&job);
     }
 
+    #[test]
+    fn graphic_color_presets_grade_captions_and_stickers_in_export() {
+        let job = scratch_dir("graphic-grade-job");
+        let resolved = HashMap::new();
+        let script_for = |project: &StudioProject| -> String {
+            build_render_plan(project, &resolved, &job, 1080, 1920, 30, 2.0)
+                .unwrap()
+                .script
+        };
+        let graphic_part = |script: &str| -> String {
+            script
+                .split(';')
+                .find(|part| part.contains("drawtext="))
+                .expect("graphic layer missing")
+                .to_string()
+        };
+
+        // 9:16 caption with keyframed rotation, Screen blend and the Vivid
+        // preset: the preview applies the CSS filter to `.studio-preview-layer`,
+        // so the exported drawtext layer must carry the grade before setsar/fade.
+        let mut caption = text_clip("caption", 0.0, 2.0);
+        caption.color_preset = StudioColorPreset::Vivid;
+        caption.rotation = 12.0;
+        caption.blend = StudioBlend::Screen;
+        caption.keyframes = vec![
+            keyframe("c1", 0.0, -0.1, 0.3, 0.9, -8.0, 1.0, StudioEasing::Linear),
+            keyframe("c2", 2.0, 0.1, 0.3, 1.1, 8.0, 0.8, StudioEasing::EaseInOut),
+        ];
+        let mut project = base_project("graphic-grade", 1080, 1920, 30);
+        project.aspect = "9:16".into();
+        project.tracks.push(StudioTrack {
+            id: "t-text".into(),
+            kind: StudioTrackKind::Text,
+            name: "Captions".into(),
+            clips: vec![caption],
+            ..StudioTrack::default()
+        });
+        let script = script_for(&project);
+        let part = graphic_part(&script);
+        assert!(part.contains("s=1080x1920"), "9:16 graphic canvas missing: {part}");
+        assert!(part.contains("rotate=angle='"), "keyframe rotation missing: {part}");
+        let drawtext_at = part.find("drawtext=").unwrap();
+        let grade_at = part
+            .find("eq=contrast=1.12:saturation=1.45:brightness=0.01")
+            .unwrap_or_else(|| panic!("vivid grade missing from caption chain: {part}"));
+        assert!(drawtext_at < grade_at && grade_at < part.find(",setsar=1").unwrap());
+        assert!(script.contains("c0_mode=screen"), "caption blend missing: {script}");
+        assert!(script.contains("maskedmerge=planes=15"), "alpha mask missing: {script}");
+
+        // Sticker Mono uses hue=s=0 + contrast, without colorbalance.
+        let mut sticker = sticker_clip("sticker", 0.0, 2.0);
+        sticker.color_preset = StudioColorPreset::Mono;
+        let mut project = base_project("graphic-mono", 1080, 1920, 30);
+        project.tracks.push(StudioTrack {
+            id: "t-sticker".into(),
+            kind: StudioTrackKind::Sticker,
+            name: "Stickers".into(),
+            clips: vec![sticker],
+            ..StudioTrack::default()
+        });
+        let part = graphic_part(&script_for(&project));
+        assert!(part.contains("hue=s=0,eq=contrast=1.12"), "mono sticker grade missing: {part}");
+        assert!(!part.contains("colorbalance="));
+
+        // None must stay an ungraded drawtext layer.
+        let plain = text_clip("plain", 0.0, 2.0);
+        let mut project = base_project("graphic-none", 1080, 1920, 30);
+        project.tracks.push(StudioTrack {
+            id: "t-plain".into(),
+            kind: StudioTrackKind::Text,
+            name: "Captions".into(),
+            clips: vec![plain],
+            ..StudioTrack::default()
+        });
+        let part = graphic_part(&script_for(&project));
+        assert!(
+            !part.contains("eq=contrast=") && !part.contains("hue=s=0"),
+            "none preset must not grade: {part}"
+        );
+
+        let _ = std::fs::remove_dir_all(&job);
+    }
+
     // ── real FFmpeg evidence harness ─────────────────────────
 
     fn ensure_fixtures(dir: &Path) {
@@ -4484,6 +4575,10 @@ mod tests {
 
         let mut caption = text_clip("caption", 0.25, 3.7);
         caption.text.as_mut().unwrap().content = "Fullmoon Clip Studio\n멀티트랙 테스트".into();
+        // Red caption under Mono proves the text-layer grade reaches the real
+        // FFmpeg render (previously the preset was preview-only).
+        caption.text.as_mut().unwrap().color = "#FF4D4D".into();
+        caption.color_preset = StudioColorPreset::Mono;
         caption.pos_y = 0.72;
         caption.keyframes = vec![
             keyframe("cap-k1", 0.0, -0.18, 0.68, 0.85, -2.0, 0.1, StudioEasing::EaseInOut),

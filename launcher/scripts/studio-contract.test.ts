@@ -887,6 +887,31 @@ test("E3: caption and sticker clips render their actual graphics in preview", ()
   assert.ok(studioCss.includes(".studio-sticker {"));
 });
 
+test("E3: caption and sticker color presets apply in preview and FFmpeg text layers", () => {
+  // Preview: the shared `.studio-preview-layer` style applies the CSS preset
+  // filter to every visual kind, captions and stickers included.
+  const transformStart = preview.indexOf("const transform = {");
+  const transformEnd = preview.indexOf("const hue = hexToHue", transformStart);
+  assert.ok(transformStart >= 0 && transformEnd > transformStart);
+  const transformBlock = preview.slice(transformStart, transformEnd);
+  assert.ok(transformBlock.includes("filter: previewFilter(clip) || undefined"));
+  assert.ok(preview.includes('className={`studio-preview-layer ${clip.kind === "media" || clip.kind === "image" ? "is-media" : "is-graphic"}'));
+  assert.ok(preview.includes("COLOR_PRESETS.find((p) => p.id === clip.colorPreset)"));
+
+  // Export: build_text_layer shares the media grade chain, after rotation and
+  // before setsar/fade/blend, so the preset is no longer preview-only.
+  const textStart = studioRs.indexOf("fn build_text_layer(");
+  const textEnd = studioRs.indexOf("fn finalize(", textStart);
+  assert.ok(textStart >= 0 && textEnd > textStart);
+  const textLayer = studioRs.slice(textStart, textEnd);
+  const gradeAt = textLayer.indexOf("color_grade_chain(clip.color_preset)");
+  assert.ok(gradeAt > textLayer.indexOf("rotate=angle="), "text grade must follow rotation");
+  assert.ok(gradeAt < textLayer.indexOf(",setsar=1"), "text grade must precede setsar/fade");
+  for (const preset of ["Warm", "Cool", "Vivid", "Mono", "Cinematic"]) {
+    assert.ok(studioRs.includes(`StudioColorPreset::${preset} =>`), `missing ${preset} grade mapping`);
+  }
+});
+
 /* ───────────────────────── E2: low-spec primitives ───────────────────────── */
 
 test("E2: transport clock keeps 60 Hz playhead ticks outside React state", () => {
