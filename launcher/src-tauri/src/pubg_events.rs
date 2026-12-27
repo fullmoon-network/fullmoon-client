@@ -710,7 +710,9 @@ pub async fn run(pid: u32, kind: GameKind) -> Result<()> {
                     }
                 }
                 if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-                    if let Ok(mut capture) = crate::wayland_capture::WaylandCapture::connect() {
+                    if let Ok(mut capture) =
+                        crate::wayland_capture::WaylandCapture::connect_for_pid(pid)
+                    {
                         if let Ok(first) = capture.capture_owned() {
                             let info = first.info;
                             initial_wayland = Some((capture, first));
@@ -740,7 +742,7 @@ pub async fn run(pid: u32, kind: GameKind) -> Result<()> {
     eprintln!("[clips] pubg detector: {}", target.label());
     #[cfg(target_os = "linux")]
     {
-        run_target(&ffmpeg, &target, initial_wayland).await
+        run_target(&ffmpeg, &target, pid, initial_wayland).await
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -752,13 +754,14 @@ pub async fn run(pid: u32, kind: GameKind) -> Result<()> {
 async fn run_target(
     exe: &Path,
     target: &CaptureTarget,
+    pid: u32,
     initial_wayland: Option<(
         crate::wayland_capture::WaylandCapture,
         crate::wayland_capture::OwnedFrame,
     )>,
 ) -> Result<()> {
     if matches!(target, CaptureTarget::Wayland { .. }) {
-        return run_wayland_target(exe, target, initial_wayland).await;
+        return run_wayland_target(exe, target, pid, initial_wayland).await;
     }
     run_screen_target(exe, target).await
 }
@@ -877,6 +880,7 @@ async fn run_screen_target(exe: &Path, target: &CaptureTarget) -> Result<()> {
 async fn run_wayland_target(
     exe: &Path,
     target: &CaptureTarget,
+    pid: u32,
     mut initial_wayland: Option<(
         crate::wayland_capture::WaylandCapture,
         crate::wayland_capture::OwnedFrame,
@@ -904,7 +908,7 @@ async fn run_wayland_target(
         let (mut capture, first) = match initial_wayland.take() {
             Some(capture) => capture,
             None => {
-                let mut capture = crate::wayland_capture::WaylandCapture::connect()?;
+                let mut capture = crate::wayland_capture::WaylandCapture::connect_for_pid(pid)?;
                 let first = capture.capture_owned()?;
                 (capture, first)
             }
@@ -1382,8 +1386,12 @@ mod tests {
             .expect("weston-simple-shm");
         tokio::time::sleep(Duration::from_millis(700)).await;
 
+        let pid = client.id().unwrap_or(0);
+        if let Ok(expected_output) = std::env::var("CAPTURE_OUTPUT") {
+            crate::wayland_capture::place_test_client_on_output(pid, &expected_output).await;
+        }
         let mut capture =
-            crate::wayland_capture::WaylandCapture::connect().expect("Wayland capture");
+            crate::wayland_capture::WaylandCapture::connect_for_pid(pid).expect("Wayland capture");
         let first = capture.capture_owned().expect("first Wayland frame");
         let target = CaptureTarget::Wayland {
             width: first.info.width,

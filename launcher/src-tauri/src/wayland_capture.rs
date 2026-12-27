@@ -7,10 +7,11 @@ use crate::error::{Error, Result};
 use memmap2::MmapMut;
 use std::{
     fs::{File, OpenOptions},
-    io,
+    io::{self, Read},
     os::fd::{AsFd, AsRawFd},
     os::unix::fs::OpenOptionsExt,
     path::PathBuf,
+    process::{Command, Stdio},
     time::{Duration, Instant},
 };
 use tokio::io::AsyncWriteExt;
@@ -27,6 +28,7 @@ use wayland_protocols_wlr::screencopy::v1::client::{
 
 const BYTES_PER_PIXEL: usize = 4;
 const FRAME_WAIT: Duration = Duration::from_secs(3);
+const SWAY_LOOKUP_WAIT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PixelFormat {
@@ -95,10 +97,24 @@ impl Captured<'_> {
 }
 
 #[derive(Default)]
+struct OutputState {
+    name: Option<String>,
+}
+
+#[derive(Default)]
 struct State {
     buffer: Option<(wl_shm::Format, u32, u32, u32)>,
     ready: bool,
     failed: bool,
+    outputs: Vec<OutputState>,
+}
+
+impl State {
+    fn reset_frame(&mut self) {
+        self.buffer = None;
+        self.ready = false;
+        self.failed = false;
+    }
 }
 
 impl Dispatch<ZwlrScreencopyFrameV1, ()> for State {
@@ -141,8 +157,24 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
     }
 }
 
+impl Dispatch<wl_output::WlOutput, usize> for State {
+    fn event(
+        state: &mut Self,
+        _: &wl_output::WlOutput,
+        event: wl_output::Event,
+        index: &usize,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_output::Event::Name { name } = event {
+            if let Some(output) = state.outputs.get_mut(*index) {
+                output.name = Some(name);
+            }
+        }
+    }
+}
+
 delegate_noop!(State: ignore ZwlrScreencopyManagerV1);
-delegate_noop!(State: ignore wl_output::WlOutput);
 delegate_noop!(State: ignore wl_shm::WlShm);
 delegate_noop!(State: ignore wl_shm_pool::WlShmPool);
 delegate_noop!(State: ignore wl_buffer::WlBuffer);
@@ -210,6 +242,8 @@ pub struct WaylandCapture {
     shm: wl_shm::WlShm,
     manager: ZwlrScreencopyManagerV1,
     output: wl_output::WlOutput,
+    output_version: u32,
+    output_name: Option<String>,
     state: State,
     buffer: Option<ShmBuffer>,
 }
@@ -218,13 +252,191 @@ fn wayland_error(context: &str, error: impl std::fmt::Display) -> Error {
     Error::Invalid(format!("Wayland screen capture {context}: {error}"))
 }
 
+fn find_output_for_pid(
+    node: &serde_json::Value,
+    pid: u32,
+    inherited_output: Option<&str>,
+    visible_only: bool,
+) -> Option<String> {
+    let output = node
+        .get("output")
+        .and_then(serde_json::Value::as_str)
+        .or(inherited_output);
+    if node.get("pid").and_then(serde_json::Value::as_u64) == Some(pid as u64)
+        && (!visible_only
+            || node
+                .get("visible")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(true))
+    {
+        if let Some(output) = output {
+            return Some(output.to_owned());
+        }
+    }
+    for key in ["nodes", "floating_nodes"] {
+        if let Some(children) = node.get(key).and_then(serde_json::Value::as_array) {
+            for child in children {
+                if let Some(found) = find_output_for_pid(child, pid, output, visible_only) {
+                    return Some(found);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Sway's IPC tree exposes both each view's PID and its workspace output. This
+/// is compositor metadata only; it never reads the game process.
+pub(crate) fn output_for_pid(tree: &serde_json::Value, pid: u32) -> Option<String> {
+    find_output_for_pid(tree, pid, None, true)
+        .or_else(|| find_output_for_pid(tree, pid, None, false))
+}
+
+fn sway_output_for_pid(pid: u32) -> Option<String> {
+    let mut child = Command::new("swaymsg")
+        .args(["-t", "get_tree", "-r"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        stdout.read_to_end(&mut bytes).ok().map(|_| bytes)
+    });
+    let deadline = Instant::now() + SWAY_LOOKUP_WAIT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    let bytes = reader.join().ok().flatten();
+    if !status?.success() {
+        return None;
+    }
+    let tree: serde_json::Value = serde_json::from_slice(&bytes?).ok()?;
+    output_for_pid(&tree, pid)
+}
+
+#[cfg(test)]
+pub(crate) fn corner_bgr(frame: &OwnedFrame) -> (u8, u8, u8) {
+    let width = frame.info.width as usize;
+    let height = frame.info.height as usize;
+    let stride = frame.info.stride as usize;
+    let edge = 16usize.min(width).min(height);
+    let mut sums = [0u64; 3];
+    for y in (height - edge)..height {
+        for x in (width - edge)..width {
+            let offset = y * stride + x * 4;
+            for channel in 0..3 {
+                sums[channel] += frame.data[offset + channel] as u64;
+            }
+        }
+    }
+    let count = (edge * edge) as u64;
+    (
+        (sums[0] / count) as u8,
+        (sums[1] / count) as u8,
+        (sums[2] / count) as u8,
+    )
+}
+
+#[cfg(test)]
+pub(crate) async fn place_test_client_on_output(pid: u32, output: &str) {
+    let mut moved = false;
+    for _ in 0..30 {
+        let status = tokio::process::Command::new("swaymsg")
+            .arg(format!("[pid={pid}] move container to output {output}"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
+        if matches!(status, Ok(status) if status.success()) {
+            moved = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(moved, "could not move pid {pid} to {output}");
+    let first_output = WaylandCapture::connect()
+        .ok()
+        .and_then(|capture| capture.output_name().map(str::to_owned));
+    assert_ne!(
+        first_output.as_deref(),
+        Some(output),
+        "test target output must not already be the default first output"
+    );
+    let mut selected = false;
+    for _ in 0..30 {
+        if let Ok(mut capture) = WaylandCapture::connect_for_pid(pid) {
+            if capture.output_name() == Some(output) {
+                let frame = capture
+                    .capture_owned()
+                    .expect("Wayland target output frame");
+                let (b, g, r) = corner_bgr(&frame);
+                println!(
+                    "wayland_output_selected output={output} size={}x{} b={b} g={g} r={r}",
+                    frame.info.width, frame.info.height
+                );
+                if let Ok(background) = std::env::var("CAPTURE_BACKGROUND") {
+                    match background.as_str() {
+                        "red" => assert!(
+                            r > b + 80,
+                            "selected Wayland output is not red: b={b} g={g} r={r}"
+                        ),
+                        "blue" => assert!(
+                            b > r + 80,
+                            "selected Wayland output is not blue: b={b} g={g} r={r}"
+                        ),
+                        other => panic!("unknown CAPTURE_BACKGROUND {other}"),
+                    }
+                }
+                selected = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(selected, "Wayland connector did not select output {output}");
+}
+
+fn select_output_index(outputs: &[OutputState], preferred: Option<&str>) -> usize {
+    preferred
+        .and_then(|name| {
+            outputs
+                .iter()
+                .position(|output| output.name.as_deref() == Some(name))
+        })
+        .unwrap_or(0)
+}
+
 impl WaylandCapture {
     /// Connect to the current WAYLAND_DISPLAY and bind wlr-screencopy.
     /// Returns an error instead of hanging when the compositor does not
     /// advertise that protocol.
     pub fn connect() -> Result<Self> {
+        Self::connect_inner(None)
+    }
+
+    /// Prefer the sway output that currently contains `pid`'s view. Falls
+    /// back to the first output when sway IPC or the output name is absent.
+    pub fn connect_for_pid(pid: u32) -> Result<Self> {
+        Self::connect_inner(Some(pid))
+    }
+
+    fn connect_inner(pid: Option<u32>) -> Result<Self> {
         let conn = Connection::connect_to_env().map_err(|e| wayland_error("unavailable", e))?;
-        let (globals, queue) =
+        let (globals, mut queue) =
             registry_queue_init::<State>(&conn).map_err(|e| wayland_error("registry", e))?;
         let qh = queue.handle();
         let shm = globals
@@ -238,9 +450,51 @@ impl WaylandCapture {
                         .into(),
                 )
             })?;
-        let output = globals
-            .bind::<wl_output::WlOutput, _, _>(&qh, 1..=1, ())
-            .map_err(|_| Error::Invalid("Wayland compositor has no output".into()))?;
+
+        let mut state = State::default();
+        let mut outputs = Vec::new();
+        let mut versions = Vec::new();
+        let output_globals: Vec<_> = globals
+            .contents()
+            .clone_list()
+            .into_iter()
+            .filter(|global| global.interface == "wl_output")
+            .collect();
+        for global in output_globals {
+            let version = global.version.min(4);
+            let index = state.outputs.len();
+            state.outputs.push(OutputState { name: None });
+            let output: wl_output::WlOutput =
+                globals.registry().bind(global.name, version, &qh, index);
+            outputs.push(output);
+            versions.push(version);
+        }
+        if outputs.is_empty() {
+            return Err(Error::Invalid("Wayland compositor has no output".into()));
+        }
+        queue
+            .roundtrip(&mut state)
+            .map_err(|e| wayland_error("output discovery", e))?;
+
+        let preferred = pid.and_then(|pid| {
+            if outputs.len() > 1 {
+                sway_output_for_pid(pid)
+            } else {
+                None
+            }
+        });
+        let selected = select_output_index(&state.outputs, preferred.as_deref());
+        let output_name = state.outputs[selected].name.clone();
+        let output_version = versions[selected];
+        for (index, output) in outputs.iter().enumerate() {
+            if index != selected && versions[index] >= 3 {
+                output.release();
+            }
+        }
+        let output = outputs
+            .into_iter()
+            .nth(selected)
+            .ok_or_else(|| Error::Invalid("Wayland compositor has no output".into()))?;
         Ok(Self {
             conn,
             queue,
@@ -248,9 +502,16 @@ impl WaylandCapture {
             shm,
             manager,
             output,
-            state: State::default(),
+            output_version,
+            output_name,
+            state,
             buffer: None,
         })
+    }
+
+    /// User-facing output name when the compositor exposes wl_output v4 names.
+    pub fn output_name(&self) -> Option<&str> {
+        self.output_name.as_deref()
     }
 
     /// True when the current Wayland session can expose at least one output
@@ -303,7 +564,7 @@ impl WaylandCapture {
 
     /// Copy the next compositor frame into the reusable shared-memory buffer.
     pub fn capture(&mut self) -> Result<Captured<'_>> {
-        self.state = State::default();
+        self.state.reset_frame();
         let frame = self.manager.capture_output(0, &self.output, &self.qh, ());
         if let Err(e) = self.wait_until(FRAME_WAIT, |state| state.buffer.is_some() || state.failed)
         {
@@ -372,6 +633,9 @@ impl Drop for WaylandCapture {
     fn drop(&mut self) {
         self.buffer = None;
         self.manager.destroy();
+        if self.output_version >= 3 {
+            self.output.release();
+        }
         let _ = self.conn.flush();
     }
 }
@@ -442,6 +706,60 @@ mod tests {
         reader.read_to_end(&mut out).await.unwrap();
         task.await.unwrap();
         assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn sway_tree_prefers_the_visible_view_output_for_pid() {
+        let tree = serde_json::json!({
+            "type": "root",
+            "nodes": [
+                {
+                    "type": "output",
+                    "name": "HEADLESS-1",
+                    "nodes": [{
+                        "type": "workspace",
+                        "output": "HEADLESS-1",
+                        "nodes": [{
+                            "type": "con",
+                            "pid": 222,
+                            "visible": false,
+                            "app_id": "weston-simple-shm"
+                        }]
+                    }]
+                },
+                {
+                    "type": "output",
+                    "name": "HEADLESS-2",
+                    "nodes": [{
+                        "type": "workspace",
+                        "output": "HEADLESS-2",
+                        "floating_nodes": [{
+                            "type": "con",
+                            "pid": 222,
+                            "visible": true,
+                            "app_id": "weston-simple-shm"
+                        }]
+                    }]
+                }
+            ]
+        });
+        assert_eq!(output_for_pid(&tree, 222).as_deref(), Some("HEADLESS-2"));
+        assert_eq!(output_for_pid(&tree, 999), None);
+    }
+
+    #[test]
+    fn output_selection_uses_the_preferred_name_and_falls_back_first() {
+        let outputs = [
+            OutputState {
+                name: Some("HEADLESS-1".into()),
+            },
+            OutputState {
+                name: Some("HEADLESS-2".into()),
+            },
+        ];
+        assert_eq!(select_output_index(&outputs, Some("HEADLESS-2")), 1);
+        assert_eq!(select_output_index(&outputs, Some("missing")), 0);
+        assert_eq!(select_output_index(&outputs, None), 0);
     }
 
     #[tokio::test]

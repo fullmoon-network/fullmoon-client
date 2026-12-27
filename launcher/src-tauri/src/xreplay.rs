@@ -347,7 +347,7 @@ pub async fn record(pid: u32, kind: GameKind) -> Result<()> {
         RecordBackend::X11 { display, window } => {
             record_x11(&exe, &display, window, monitor.as_deref()).await
         }
-        RecordBackend::Wayland => record_wayland(&exe, monitor.as_deref()).await,
+        RecordBackend::Wayland => record_wayland(&exe, pid, monitor.as_deref()).await,
     }
 }
 
@@ -369,8 +369,11 @@ async fn record_x11(
     Err(Error::Invalid("window capture ended".into()))
 }
 
-async fn record_wayland(exe: &Path, monitor: Option<&str>) -> Result<()> {
-    let mut capture = crate::wayland_capture::WaylandCapture::connect()?;
+async fn record_wayland(exe: &Path, pid: u32, monitor: Option<&str>) -> Result<()> {
+    let mut capture = crate::wayland_capture::WaylandCapture::connect_for_pid(pid)?;
+    if let Some(output) = capture.output_name() {
+        eprintln!("[clips] Wayland capture output: {output}");
+    }
     let first = capture.capture_owned()?;
     let dir = PathBuf::from("/dev/shm").join(format!("fullmoon-{}", uuid::Uuid::new_v4()));
     std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
@@ -580,6 +583,9 @@ mod tests {
             .unwrap();
         clear().await;
         let pid = client.id().unwrap_or(0);
+        if let Ok(expected_output) = std::env::var("CAPTURE_OUTPUT") {
+            crate::wayland_capture::place_test_client_on_output(pid, &expected_output).await;
+        }
         let capture = tokio::spawn(record(pid, GameKind::Pubg));
         for _ in 0..80 {
             if GOP.lock().await.len() >= 6 {
@@ -635,6 +641,54 @@ mod tests {
             max_diff > 0.5,
             "Wayland clip has no moving frames (max_diff={max_diff:.2})"
         );
+        if let Ok(background) = std::env::var("CAPTURE_BACKGROUND") {
+            let rgb = tokio::process::Command::new(&ffmpeg)
+                .args(["-v", "error", "-i"])
+                .arg(&out)
+                .args([
+                    "-frames:v",
+                    "1",
+                    "-vf",
+                    "scale=160:90",
+                    "-f",
+                    "rawvideo",
+                    "-pix_fmt",
+                    "rgb24",
+                    "-",
+                ])
+                .output()
+                .await
+                .expect("decode Wayland RGB frame");
+            assert!(
+                rgb.status.success() && rgb.stdout.len() == 160 * 90 * 3,
+                "Wayland clip RGB frame unavailable: {}",
+                String::from_utf8_lossy(&rgb.stderr)
+            );
+            let edge = 16usize;
+            let mut sums = [0u64; 3];
+            for y in (90 - edge)..90 {
+                for x in (160 - edge)..160 {
+                    let offset = (y * 160 + x) * 3;
+                    for channel in 0..3 {
+                        sums[channel] += rgb.stdout[offset + channel] as u64;
+                    }
+                }
+            }
+            let count = (edge * edge) as u64;
+            let (r, g, b) = (sums[0] / count, sums[1] / count, sums[2] / count);
+            match background.as_str() {
+                "red" => assert!(
+                    r > b + 40,
+                    "Wayland clip is not red: r={r} g={g} b={b}"
+                ),
+                "blue" => assert!(
+                    b > r + 40,
+                    "Wayland clip is not blue: r={r} g={g} b={b}"
+                ),
+                other => panic!("unknown CAPTURE_BACKGROUND {other}"),
+            }
+            println!("wayland_clip_background={background} r={r} g={g} b={b} edge={edge}");
+        }
         println!(
             "wayland_capture bytes={bytes} segments={segments} frames={} mean_luma={mean:.2} max_frame_diff={max_diff:.2} path={}",
             frames.len(),
