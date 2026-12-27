@@ -15,13 +15,21 @@ export const STUDIO_MEDIA_EXTENSIONS = [
   "jpg",
   "jpeg",
   "webp",
+  "gif",
+  "bmp",
   "mp3",
   "wav",
   "ogg",
+  "oga",
+  "m4a",
+  "aac",
+  "flac",
 ] as const;
 
-export const STUDIO_MEDIA_ACCEPT =
-  ".mp4,.mov,.mkv,.webm,.m4v,.png,.jpg,.jpeg,.webp,.mp3,.wav,.ogg,video/*,image/*,audio/*";
+/* Keep the picker/dialog filter and <input accept> on the same list as
+ * assetKindForMime() and the Rust extension_kind() allowlist, so a format that
+ * drag&drop accepts is never hidden from the file picker. */
+export const STUDIO_MEDIA_ACCEPT = `${STUDIO_MEDIA_EXTENSIONS.map((ext) => `.${ext}`).join(",")},video/*,image/*,audio/*`;
 
 const previewUrls = new Map<string, string>();
 

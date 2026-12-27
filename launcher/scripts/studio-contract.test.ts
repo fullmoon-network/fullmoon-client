@@ -99,7 +99,12 @@ test("the 2-step editor entry is preserved: quick trim -> 고급 편집(Studio)"
 });
 
 test("media bin accepts universal video/image/audio formats via picker and drag&drop", () => {
-  for (const ext of ["mp4", "mov", "mkv", "webm", "png", "jpg", "webp", "mp3", "wav", "ogg"]) {
+  const supported = [
+    "mp4", "mov", "mkv", "webm", "m4v",
+    "png", "jpg", "jpeg", "webp", "gif", "bmp",
+    "mp3", "wav", "ogg", "oga", "m4a", "aac", "flac",
+  ];
+  for (const ext of supported) {
     assert.ok(
       mediaTs.includes(`"${ext}"`),
       `media extension ${ext} missing from STUDIO_MEDIA_EXTENSIONS`,
@@ -108,9 +113,22 @@ test("media bin accepts universal video/image/audio formats via picker and drag&
   }
   assert.equal(model.assetKindForMime("a.mkv"), "video");
   assert.equal(model.assetKindForMime("a.webp"), "image");
+  assert.equal(model.assetKindForMime("a.gif"), "image");
+  assert.equal(model.assetKindForMime("a.bmp"), "image");
   assert.equal(model.assetKindForMime("a.ogg"), "audio");
+  assert.equal(model.assetKindForMime("a.oga"), "audio");
+  assert.equal(model.assetKindForMime("a.m4a"), "audio");
+  assert.equal(model.assetKindForMime("a.aac"), "audio");
+  assert.equal(model.assetKindForMime("a.flac"), "audio");
   assert.equal(model.assetKindForMime("a.exe"), null);
-  assert.match(mediaTs, /export const STUDIO_MEDIA_ACCEPT/);
+  // Every browser importable extension must reach the OS dialog filter and the
+  // <input accept> list (accept is derived from the same array).
+  const listed = [...mediaTs.matchAll(/^  "([a-z0-9]+)",$/gm)].map((m) => m[1]);
+  assert.deepEqual(listed, supported);
+  assert.match(mediaTs, /STUDIO_MEDIA_ACCEPT = `\$\{STUDIO_MEDIA_EXTENSIONS\.map/);
+  for (const ext of ["m4a", "aac", "flac", "oga", "gif", "bmp"]) {
+    assert.ok(studioRs.includes(`"${ext}"`), `Rust extension allowlist missing .${ext}`);
+  }
   for (const mime of ["video/", "image/", "audio/"]) {
     assert.ok(mediaTs.includes(mime), `accept string missing ${mime}`);
   }
