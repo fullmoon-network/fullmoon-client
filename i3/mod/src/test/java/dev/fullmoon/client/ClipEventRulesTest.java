@@ -139,6 +139,22 @@ final class ClipEventRulesTest {
     }
 
     @Test
+    void chainedTntExplosionCreditsThePrimingPlayerOnly() {
+        // TntBlock.wasExploded hands the primed TNT's owner to the chained PrimedTnt through
+        // Explosion.getIndirectSourceEntity(), so a chain kill keeps the same
+        // death.attack.explosion.player[.item] keys and args [victim, priming player, item].
+        // An ownerless explosion (death.attack.explosion, args [victim] only: a redstone or
+        // dispenser trap, or a chain whose root had no owner) has no killer slot at all.
+        assertEquals("kill", ClipEventRules.fromMessage(
+            "death.attack.explosion.player.item",
+            new Object[] { name("Player825"), name(ME), name("[Excalibur]") }, ME, 20f));
+        assertNull(ClipEventRules.fromMessage(
+            "death.attack.explosion", new Object[] { name("Player825") }, ME, 20f));
+        assertNull(ClipEventRules.fromMessage(
+            "death.attack.explosion", new Object[] { name(ME) }, ME, 20f));
+    }
+
+    @Test
     void namedMaceSmashDeathMessageUsesOnlyTheKillerSlot() {
         // MaceItem.getItemDamageSource -> damageSources().mace(entity) while the renamed mace is
         // in hand resolves to death.attack.mace_smash.item ("%1$s was smashed by %2$s with %3$s")
