@@ -482,68 +482,81 @@ async fn record_wayland(exe: &Path, pid: u32, monitor: Option<&str>) -> Result<(
     if let Some(output) = capture.output_name() {
         eprintln!("[clips] Wayland capture output: {output}");
     }
-    let first = capture.capture_owned()?;
     let dir = PathBuf::from("/dev/shm").join(format!("fullmoon-{}", uuid::Uuid::new_v4()));
     std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
-    let scratch = Scratch(dir);
-    let mut child = performance::background(exe)
-        .current_dir(&scratch.0)
-        .args(record_args_wayland(first.info, monitor))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()?;
-    let mut stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| Error::Invalid("Wayland video pipe".into()))?;
-    crate::wayland_capture::write_packed_async(&mut stdin, first.info, &first.data).await?;
-    let info = first.info;
-    let handle = tokio::runtime::Handle::current();
-    let stop = Arc::new(AtomicBool::new(false));
-    let stop_worker = stop.clone();
-    let pump = tokio::task::spawn_blocking(move || -> Result<()> {
-        let mut sink = stdin;
-        let interval = Duration::from_nanos(1_000_000_000 / WAYLAND_FPS as u64);
-        let mut next = Instant::now() + interval;
-        loop {
-            let now = Instant::now();
-            if next > now {
-                std::thread::sleep(next - now);
-            }
-            if stop_worker.load(Ordering::Relaxed) {
-                break;
-            }
-            let frame = capture.capture()?;
-            if frame.info != info {
-                return Err(Error::Invalid(
-                    "Wayland output changed during capture".into(),
-                ));
-            }
-            handle
-                .block_on(crate::wayland_capture::write_packed_async(
-                    &mut sink,
-                    frame.info,
-                    frame.data(),
-                ))
-                .map_err(|e| Error::Invalid(format!("Wayland video pipe: {e}")))?;
-            next += interval;
-            if next < Instant::now() {
-                next = Instant::now();
-            }
+    let _scratch = Scratch(dir.clone());
+    // An output mode change swaps the screencopy frame size. Rebuild only the
+    // encoder around the new geometry and keep the RAM replay buffer intact.
+    loop {
+        let first = capture.capture_owned()?;
+        let info = first.info;
+        for name in ["0.ts", "1.ts", "2.ts", "3.ts"] {
+            let _ = std::fs::remove_file(dir.join(name));
         }
-        Ok(())
-    });
-    let collected = collect_segments(&mut child, &scratch.0).await;
-    stop.store(true, Ordering::Relaxed);
-    let _ = child.kill().await;
-    let _ = child.wait().await;
-    match pump.await {
-        Ok(Err(e)) => Err(e),
-        Err(e) => Err(Error::Invalid(format!("Wayland capture worker: {e}"))),
-        Ok(Ok(())) => {
-            collected?;
-            Err(Error::Invalid("Wayland screen capture ended".into()))
+        let mut child = performance::background(exe)
+            .current_dir(&dir)
+            .args(record_args_wayland(info, monitor))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| Error::Invalid("Wayland video pipe".into()))?;
+        crate::wayland_capture::write_packed_async(&mut stdin, info, &first.data).await?;
+        let handle = tokio::runtime::Handle::current();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_worker = stop.clone();
+        let pump = tokio::task::spawn_blocking(
+            move || -> Result<(crate::wayland_capture::WaylandCapture, bool)> {
+                let mut sink = stdin;
+                let interval = Duration::from_nanos(1_000_000_000 / WAYLAND_FPS as u64);
+                let mut next = Instant::now() + interval;
+                let mut resized = false;
+                loop {
+                    let now = Instant::now();
+                    if next > now {
+                        std::thread::sleep(next - now);
+                    }
+                    if stop_worker.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let frame = capture.capture()?;
+                    if frame.info != info {
+                        resized = true;
+                        break;
+                    }
+                    handle
+                        .block_on(crate::wayland_capture::write_packed_async(
+                            &mut sink,
+                            frame.info,
+                            frame.data(),
+                        ))
+                        .map_err(|e| Error::Invalid(format!("Wayland video pipe: {e}")))?;
+                    next += interval;
+                    if next < Instant::now() {
+                        next = Instant::now();
+                    }
+                }
+                Ok((capture, resized))
+            },
+        );
+        let collected = collect_segments(&mut child, &dir).await;
+        stop.store(true, Ordering::Relaxed);
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        let (restarted, resized) = match pump.await {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(e)) => return Err(e),
+            Err(e) => return Err(Error::Invalid(format!("Wayland capture worker: {e}"))),
+        };
+        capture = restarted;
+        collected?;
+        if resized {
+            eprintln!("[clips] Wayland output changed; reopening the encoder at the new size");
+            continue;
         }
+        return Err(Error::Invalid("Wayland screen capture ended".into()));
     }
 }
 
@@ -1190,6 +1203,121 @@ mod tests {
         );
         println!(
             "xwayland_dup_title ready_ms={ready_ms} display={display} window={window:#x} class=fullmoon-target pid_property=false duplicate_titles={duplicate_titles} bytes={bytes} segments={segments} frames={} mean_luma={mean:.2} path={}",
+            frames.len(),
+            out.display()
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs a sway headless output that can be resized at runtime"]
+    async fn real_wayland_output_resize_keeps_recording() {
+        assert!(std::env::var_os("FULLMOON_DATA_ROOT").is_some());
+        assert!(std::env::var_os("WAYLAND_DISPLAY").is_some());
+        let out = PathBuf::from(std::env::var("CAPTURE_OUT").expect("CAPTURE_OUT"));
+        let output = std::env::var("CAPTURE_OUTPUT").unwrap_or_else(|_| "HEADLESS-1".to_string());
+        let ffmpeg = clips::tool_for(&clips::load_settings().await, "ffmpeg");
+        let mut client = tokio::process::Command::new("weston-simple-shm")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("weston-simple-shm");
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        paths::ensure_dir(&paths::obs_dir().join("inbox"))
+            .await
+            .unwrap();
+        clear().await;
+        let pid = client.id().unwrap_or(0);
+
+        let capture = tokio::spawn(record(pid, GameKind::Pubg));
+        for _ in 0..80 {
+            if GOP.lock().await.len() >= 3 || capture.is_finished() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        let before = GOP.lock().await.len();
+        if before < 3 || capture.is_finished() {
+            capture.abort();
+            let _ = capture.await;
+            let _ = client.kill().await;
+            let _ = client.wait().await;
+            panic!("Wayland capture did not start before resize (segments={before})");
+        }
+        let status = tokio::process::Command::new("swaymsg")
+            .args(["--", "output", &output, "mode", "--custom", "800x600"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await
+            .expect("swaymsg resize");
+        assert!(status.success(), "swaymsg output resize failed");
+        let mut after = before;
+        for _ in 0..80 {
+            after = GOP.lock().await.len();
+            if capture.is_finished() || after >= before + 3 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        let alive = !capture.is_finished();
+        let saved = if alive { save().await.unwrap() } else { None };
+        capture.abort();
+        let _ = capture.await;
+        let _ = client.kill().await;
+        let _ = client.wait().await;
+        let _ = tokio::process::Command::new("swaymsg")
+            .args(["--", "output", &output, "mode", "--custom", "1024x576"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
+        assert!(
+            alive,
+            "Wayland capture stopped on output resize (segments {before} -> {after})"
+        );
+        assert!(
+            after >= before + 3,
+            "Wayland capture stopped adding segments after resize ({before} -> {after})"
+        );
+        let saved = saved.expect("resized clip");
+        if let Some(parent) = out.parent() {
+            paths::ensure_dir(parent).await.unwrap();
+        }
+        tokio::fs::copy(&saved, &out).await.unwrap();
+        let bytes = tokio::fs::metadata(&out).await.unwrap().len();
+        let decoded = tokio::process::Command::new(&ffmpeg)
+            .args(["-v", "error", "-i"])
+            .arg(&out)
+            .args([
+                "-vf",
+                "fps=4,scale=160:90",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "gray",
+                "-",
+            ])
+            .output()
+            .await
+            .expect("decode resized Wayland clip");
+        assert!(
+            decoded.status.success(),
+            "resized clip could not be decoded: {}",
+            String::from_utf8_lossy(&decoded.stderr)
+        );
+        let frame_len = 160 * 90;
+        let frames: Vec<&[u8]> = decoded.stdout.chunks_exact(frame_len).collect();
+        assert!(frames.len() >= 4, "too few decoded frames: {}", frames.len());
+        let mean = decoded.stdout.iter().map(|&b| b as u64).sum::<u64>() as f64
+            / decoded.stdout.len() as f64;
+        assert!(mean > 1.0, "resized Wayland clip is black (mean={mean:.2})");
+        println!(
+            "wayland_resize before_segments={before} after_segments={after} bytes={bytes} frames={} mean_luma={mean:.2} path={}",
             frames.len(),
             out.display()
         );

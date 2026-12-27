@@ -410,6 +410,13 @@ async fn attach(rpc: &mut obs::Client, kind: GameKind) -> Result<()> {
 }
 
 #[cfg(test)]
+pub(crate) fn set_test_session(playing: bool, kind: Option<GameKind>, state: u8) {
+    GAME.store(playing, SeqCst);
+    KIND.store(kind_code(kind), SeqCst);
+    STATE.store(state, SeqCst);
+}
+
+#[cfg(test)]
 mod tests {
     #[test]
     fn game_profiles_choose_non_invasive_pubg_capture() {

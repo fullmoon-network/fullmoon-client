@@ -973,14 +973,9 @@ async fn run_wayland_target(
         crate::wayland_capture::OwnedFrame,
     )>,
 ) -> Result<()> {
-    let CaptureTarget::Wayland {
-        width,
-        height,
-        format,
-    } = target
-    else {
+    if !matches!(target, CaptureTarget::Wayland { .. }) {
         return Err(Error::Invalid("Wayland capture target expected".into()));
-    };
+    }
     let mut failures = 0u32;
     loop {
         while crate::recorder::playing()
@@ -1000,18 +995,18 @@ async fn run_wayland_target(
                 (capture, first)
             }
         };
-        if first.info.width != *width
-            || first.info.height != *height
-            || first.info.format != *format
-        {
-            return Err(Error::Invalid(
-                "Wayland output changed while event detection was starting".into(),
-            ));
-        }
+        // Follow output mode changes: rebuild the frame reader for the new
+        // geometry instead of ending event detection.
+        let info = first.info;
+        let current = CaptureTarget::Wayland {
+            width: info.width,
+            height: info.height,
+            format: info.format,
+        };
         let spawned_at = Instant::now();
         let mut command = performance::background(exe);
         command
-            .args(capture_args(target))
+            .args(capture_args(&current))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
@@ -1029,7 +1024,6 @@ async fn run_wayland_target(
         let handle = tokio::runtime::Handle::current();
         let stop = Arc::new(AtomicBool::new(false));
         let stop_worker = stop.clone();
-        let info = first.info;
         let pump = tokio::task::spawn_blocking(move || -> Result<()> {
             let mut sink = stdin;
             handle
@@ -1715,5 +1709,69 @@ mod tests {
         println!(
             "xwayland_dup_title_event_target ready_ms={ready_ms} window_id={window_id:#x} class=fullmoon-target"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs a sway headless output that can be resized at runtime"]
+    async fn real_wayland_output_resize_keeps_event_detection() {
+        assert!(std::env::var_os("WAYLAND_DISPLAY").is_some());
+        let output = std::env::var("CAPTURE_OUTPUT").unwrap_or_else(|_| "HEADLESS-1".to_string());
+        let ffmpeg = clips::tool_for(&clips::load_settings().await, "ffmpeg");
+        let mut client = tokio::process::Command::new("weston-simple-shm")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("weston-simple-shm");
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        let pid = client.id().unwrap_or(0);
+        crate::recorder::set_test_session(true, Some(GameKind::Pubg), 2);
+        let (target, first) = select_linux_target(pid, GameKind::Pubg)
+            .await
+            .expect("Wayland event target");
+        assert!(
+            matches!(target, CaptureTarget::Wayland { .. }),
+            "expected Wayland target, got {}",
+            target.label()
+        );
+        let task = tokio::spawn(async move {
+            run_wayland_target(&ffmpeg, &target, pid, first).await
+        });
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        assert!(!task.is_finished(), "event detection stopped before the resize");
+        let status = tokio::process::Command::new("swaymsg")
+            .args(["--", "output", &output, "mode", "--custom", "800x600"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await
+            .expect("swaymsg resize");
+        assert!(status.success(), "swaymsg output resize failed");
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        let alive = !task.is_finished();
+        crate::recorder::set_test_session(false, None, 0);
+        let stopped = tokio::time::timeout(Duration::from_secs(5), task).await;
+        let _ = client.kill().await;
+        let _ = client.wait().await;
+        let _ = tokio::process::Command::new("swaymsg")
+            .args(["--", "output", &output, "mode", "--custom", "1024x576"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
+        assert!(
+            alive,
+            "Wayland event detection stopped on output resize"
+        );
+        match stopped {
+            Ok(Ok(Ok(()))) => {}
+            Ok(Ok(Err(e))) => panic!("event detection failed after resize: {e}"),
+            other => panic!("event detection did not stop cleanly: {other:?}"),
+        }
+        println!("wayland_resize_event alive_after_resize={alive} output={output}");
     }
 }

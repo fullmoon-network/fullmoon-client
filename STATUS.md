@@ -159,3 +159,9 @@
 - 수정: `wayland_capture::sway_view_in_tree`가 XWayland view의 `window_properties.class/instance`를 반환하고, `xreplay::window_by_match`가 제목 일치 후보를 `(instance+class) → instance → class → 제목 단독` 순으로 좁혀 유일할 때만 창을 선택한다. 녹화·이벤트 감지가 같은 판별을 공유하며, 유일 후보가 없으면 기존 Wayland 폴백을 유지한다.
 - 실측(Xwayland 24.1.6 + sway 1.10.1 headless, 제목 `PUBG Duplicate` 공유·`-name`이 다른 `xmessage` 2개, `_NET_WM_PID` 없음·제목 중복 2건 확인): 녹화 `ready_ms=553`·`window=0x600020`·`class=fullmoon-target`·MP4 `201,809 B`/`6.000 s`/H.264 `1280×560`·`180 frames`·24프레임 평균 luma `245.44`·`6 segments`; 이벤트 `ready_ms=551`·`window_id=0x600020`·`class=fullmoon-target`; 두 ignored 테스트 각 `1 passed/0 failed`. 이미지 열람 없이 수치만 사용했다.
 - 게이트: `cargo test` **135 passed / 0 failed / 20 ignored**(5.23 s), `cargo build --features custom-protocol` 성공(17.29 s), Node 22 `npm test` 58/58. 전 단계 pressure io avg10 최대 `12.57`·활성 대형 빌드 0. 증거 `/mnt/ssd120/evidence/fullmoon-pubg/xwayland-dup-title/`.
+
+## 후속 실측: Wayland 출력 모드 변경 중 녹화·이벤트 감지 연속성 (2026-12-27 18:31~18:47 KST)
+- 대상: 출력 모드가 바뀌면 `record_wayland`가 `frame.info` 불일치로 종료해 세션 재시작·RAM 버퍼 소실(2초 지연)이 발생하고, `pubg_events::run_wayland_target`도 최초 크기와 다르면 종료돼 이벤트 감지가 재시작 없이 멈추던 경계.
+- 수정: `record_wayland`는 같은 `WaylandCapture`와 RAM GOP 버퍼를 유지한 채 ffmpeg 인코더만 새 크기로 재기동하고 구간 수집을 이어간다. `run_wayland_target`은 매 재연결 시 새 `FrameInfo`로 캡처 인자를 다시 만든다.
+- 실측(sway 1.10.1 headless `HEADLESS-1`, `weston-simple-shm`, `swaymsg -- output HEADLESS-1 mode --custom 800x600`로 1024×576→800×600 변경): 녹화 `3→6 segments`·캡처 태스크 생존·MP4 `834,275 B`/`5.300 s`/H.264 `1280×720`·`159 frames`·21프레임 평균 luma `85.09`; 이벤트 `alive_after_resize=true`; 두 ignored 테스트 각 `1 passed/0 failed`(7.04 s / 4.59 s). 이미지 열람 없이 수치만 사용했다.
+- 게이트: `cargo test` **135 passed / 0 failed / 22 ignored**(5.21 s), `cargo build --features custom-protocol` 성공(16.63 s), Node 22 `npm test` 58/58. 전 단계 pressure io avg10 최대 `5.60`·활성 대형 빌드 0. 증거 `/mnt/ssd120/evidence/fullmoon-pubg/wayland-resize/`.
