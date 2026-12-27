@@ -74,10 +74,7 @@ pub fn window_for(pid: u32, kind: GameKind) -> Option<u32> {
             .get_property(false, id, owner, AtomEnum::CARDINAL, 0, 1)
             .ok()
             .and_then(|cookie| cookie.reply().ok());
-        if prop
-            .and_then(|prop| prop.value32().and_then(|mut values| values.next()))
-            != Some(pid)
-        {
+        if prop.and_then(|prop| prop.value32().and_then(|mut values| values.next())) != Some(pid) {
             continue;
         }
         let geometry = conn
@@ -110,17 +107,13 @@ pub fn window_for(pid: u32, kind: GameKind) -> Option<u32> {
     matched.or(fallback).map(|(_, _, id)| id)
 }
 
-fn preferred_window(
-    candidate: (u64, bool, u32),
-    current: Option<(u64, bool, u32)>,
-) -> bool {
+fn preferred_window(candidate: (u64, bool, u32), current: Option<(u64, bool, u32)>) -> bool {
     let Some(current) = current else {
         return true;
     };
     candidate.0 > current.0
         || (candidate.0 == current.0
-            && (candidate.1 > current.1
-                || (candidate.1 == current.1 && candidate.2 < current.2)))
+            && (candidate.1 > current.1 || (candidate.1 == current.1 && candidate.2 < current.2)))
 }
 
 /// WM_CLASS stores `instance\0class\0`. Keep the two fields separate so a
@@ -261,11 +254,15 @@ async fn pactl(args: &[&str]) -> Option<String> {
     String::from_utf8(output.stdout).ok()
 }
 
+fn usable_sink(raw: &str) -> Option<&str> {
+    let sink = raw.trim();
+    (!sink.is_empty() && !sink.starts_with('@')).then_some(sink)
+}
+
 fn parse_default_sink(info: &str) -> Option<String> {
     info.lines()
         .find_map(|line| line.strip_prefix("Default Sink:"))
-        .map(str::trim)
-        .filter(|sink| !sink.is_empty())
+        .and_then(usable_sink)
         .map(str::to_owned)
 }
 
@@ -273,8 +270,7 @@ fn parse_default_sink(info: &str) -> Option<String> {
 /// pulse compatibility server; translated human output is deliberately avoided.
 async fn default_pulse_sink() -> Option<String> {
     if let Some(raw) = pactl(&["get-default-sink"]).await {
-        let sink = raw.trim();
-        if !sink.is_empty() {
+        if let Some(sink) = usable_sink(&raw) {
             return Some(sink.to_owned());
         }
     }
@@ -302,16 +298,49 @@ async fn ffmpeg_has_pulse(ffmpeg: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// Capture the default output's monitor, never a microphone. Absence of a
-/// PulseAudio/PipeWire server or a Pulse-capable FFmpeg degrades to video-only
-/// just like the old Linux CPU path.
-async fn pulse_monitor(ffmpeg: &Path) -> Option<String> {
-    if !ffmpeg_has_pulse(ffmpeg).await {
-        return None;
-    }
+async fn current_pulse_monitor() -> Option<String> {
     default_pulse_sink()
         .await
         .map(|sink| format!("{sink}.monitor"))
+}
+
+/// Capture the default output's monitor, never a microphone. PipeWire keeps a
+/// monitor stream bound to the old sink when the default output changes, so
+/// keep the selected device and poll for a different one while recording.
+struct AudioMonitor {
+    pulse: bool,
+    device: Option<String>,
+}
+
+impl AudioMonitor {
+    async fn discover(ffmpeg: &Path) -> Self {
+        let pulse = ffmpeg_has_pulse(ffmpeg).await;
+        let device = if pulse {
+            current_pulse_monitor().await
+        } else {
+            None
+        };
+        Self { pulse, device }
+    }
+
+    fn device(&self) -> Option<&str> {
+        self.device.as_deref()
+    }
+
+    async fn wait_for_change(&mut self) {
+        if !self.pulse {
+            std::future::pending::<()>().await;
+        }
+        loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            if let Some(device) = current_pulse_monitor().await {
+                if self.device.as_deref() != Some(device.as_str()) {
+                    self.device = Some(device);
+                    return;
+                }
+            }
+        }
+    }
 }
 
 fn append_audio_and_output_args(args: &mut Vec<String>, monitor: Option<&str>) {
@@ -548,15 +577,15 @@ async fn collect_segments(child: &mut Child, dir: &Path) -> Result<()> {
 
 pub async fn record(pid: u32, kind: GameKind) -> Result<()> {
     let exe = clips::tool_for(&clips::load_settings().await, "ffmpeg");
-    let monitor = pulse_monitor(&exe).await;
-    if monitor.is_none() {
+    let mut audio = AudioMonitor::discover(&exe).await;
+    if audio.device().is_none() {
         eprintln!("[clips] linux audio capture unavailable; recording video only");
     }
     match select_backend(pid, kind).await? {
         RecordBackend::X11 { display, window } => {
-            record_x11(&exe, &display, window, pid, kind, monitor.as_deref()).await
+            record_x11(&exe, &display, window, pid, kind, &mut audio).await
         }
-        RecordBackend::Wayland => record_wayland(&exe, pid, monitor.as_deref()).await,
+        RecordBackend::Wayland => record_wayland(&exe, pid, &mut audio).await,
     }
 }
 
@@ -566,7 +595,7 @@ async fn record_x11(
     initial_window: u32,
     pid: u32,
     kind: GameKind,
-    monitor: Option<&str>,
+    audio: &mut AudioMonitor,
 ) -> Result<()> {
     let dir = PathBuf::from("/dev/shm").join(format!("fullmoon-{}", uuid::Uuid::new_v4()));
     std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
@@ -606,12 +635,13 @@ async fn record_x11(
         }
         let mut child = performance::background(exe)
             .current_dir(&dir)
-            .args(record_args(display, window, monitor))
+            .args(record_args(display, window, audio.device()))
             .stdout(Stdio::piped())
             .spawn()?;
-        let (collected, changed) = tokio::select! {
-            result = collect_segments(&mut child, &dir) => (result, false),
-            _ = wait_window_state_change(window, current) => (Ok(()), true),
+        let (collected, changed, audio_changed) = tokio::select! {
+            result = collect_segments(&mut child, &dir) => (result, false, false),
+            _ = wait_window_state_change(window, current) => (Ok(()), true, false),
+            _ = audio.wait_for_change() => (Ok(()), false, true),
         };
         let _ = child.kill().await;
         let _ = child.wait().await;
@@ -619,6 +649,11 @@ async fn record_x11(
             .await
             .ok()
             .flatten();
+        if audio_changed {
+            eprintln!("[clips] Pulse default sink changed; reopening the encoder");
+            state = next;
+            continue;
+        }
         if changed || next != Some(current) {
             if let Some(next) = next {
                 if next.viewable && next.size != current.size {
@@ -667,8 +702,10 @@ async fn reconnect_wayland(
     }
 }
 
-async fn record_wayland(exe: &Path, pid: u32, monitor: Option<&str>) -> Result<()> {
-    let mut next_capture = Some(crate::wayland_capture::WaylandCapture::connect_for_pid(pid)?);
+async fn record_wayland(exe: &Path, pid: u32, audio: &mut AudioMonitor) -> Result<()> {
+    let mut next_capture = Some(crate::wayland_capture::WaylandCapture::connect_for_pid(
+        pid,
+    )?);
     let dir = PathBuf::from("/dev/shm").join(format!("fullmoon-{}", uuid::Uuid::new_v4()));
     std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
     let _scratch = Scratch(dir.clone());
@@ -696,7 +733,7 @@ async fn record_wayland(exe: &Path, pid: u32, monitor: Option<&str>) -> Result<(
         }
         let mut child = performance::background(exe)
             .current_dir(&dir)
-            .args(record_args_wayland(info, monitor))
+            .args(record_args_wayland(info, audio.device()))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()?;
@@ -708,51 +745,52 @@ async fn record_wayland(exe: &Path, pid: u32, monitor: Option<&str>) -> Result<(
         let handle = tokio::runtime::Handle::current();
         let stop = Arc::new(AtomicBool::new(false));
         let stop_worker = stop.clone();
-        let pump = tokio::task::spawn_blocking(
-            move || -> Result<WaylandPumpExit> {
-                let mut sink = stdin;
-                let interval = Duration::from_nanos(1_000_000_000 / WAYLAND_FPS as u64);
-                let mut next = Instant::now() + interval;
-                let mut next_output_check = Instant::now() + WAYLAND_OUTPUT_CHECK;
-                loop {
-                    let now = Instant::now();
-                    if next > now {
-                        std::thread::sleep(next - now);
-                    }
-                    if stop_worker.load(Ordering::Relaxed) {
-                        return Ok(WaylandPumpExit::Stopped);
-                    }
-                    if Instant::now() >= next_output_check {
-                        next_output_check = Instant::now() + WAYLAND_OUTPUT_CHECK;
-                        if !capture.output_matches_pid(pid) {
-                            return Ok(WaylandPumpExit::OutputChanged);
-                        }
-                    }
-                    let frame = match capture.capture() {
-                        Ok(frame) => frame,
-                        Err(_) if stop_worker.load(Ordering::Relaxed) => {
-                            return Ok(WaylandPumpExit::Stopped);
-                        }
-                        Err(e) => return Ok(WaylandPumpExit::Unavailable(e.to_string())),
-                    };
-                    if frame.info != info {
-                        return Ok(WaylandPumpExit::Resized(capture));
-                    }
-                    handle
-                        .block_on(crate::wayland_capture::write_packed_async(
-                            &mut sink,
-                            frame.info,
-                            frame.data(),
-                        ))
-                        .map_err(|e| Error::Invalid(format!("Wayland video pipe: {e}")))?;
-                    next += interval;
-                    if next < Instant::now() {
-                        next = Instant::now();
+        let pump = tokio::task::spawn_blocking(move || -> Result<WaylandPumpExit> {
+            let mut sink = stdin;
+            let interval = Duration::from_nanos(1_000_000_000 / WAYLAND_FPS as u64);
+            let mut next = Instant::now() + interval;
+            let mut next_output_check = Instant::now() + WAYLAND_OUTPUT_CHECK;
+            loop {
+                let now = Instant::now();
+                if next > now {
+                    std::thread::sleep(next - now);
+                }
+                if stop_worker.load(Ordering::Relaxed) {
+                    return Ok(WaylandPumpExit::Stopped);
+                }
+                if Instant::now() >= next_output_check {
+                    next_output_check = Instant::now() + WAYLAND_OUTPUT_CHECK;
+                    if !capture.output_matches_pid(pid) {
+                        return Ok(WaylandPumpExit::OutputChanged);
                     }
                 }
-            },
-        );
-        let collected = collect_segments(&mut child, &dir).await;
+                let frame = match capture.capture() {
+                    Ok(frame) => frame,
+                    Err(_) if stop_worker.load(Ordering::Relaxed) => {
+                        return Ok(WaylandPumpExit::Stopped);
+                    }
+                    Err(e) => return Ok(WaylandPumpExit::Unavailable(e.to_string())),
+                };
+                if frame.info != info {
+                    return Ok(WaylandPumpExit::Resized(capture));
+                }
+                handle
+                    .block_on(crate::wayland_capture::write_packed_async(
+                        &mut sink,
+                        frame.info,
+                        frame.data(),
+                    ))
+                    .map_err(|e| Error::Invalid(format!("Wayland video pipe: {e}")))?;
+                next += interval;
+                if next < Instant::now() {
+                    next = Instant::now();
+                }
+            }
+        });
+        let (collected, audio_changed) = tokio::select! {
+            result = collect_segments(&mut child, &dir) => (result, false),
+            _ = audio.wait_for_change() => (Ok(()), true),
+        };
         stop.store(true, Ordering::Relaxed);
         let _ = child.kill().await;
         let _ = child.wait().await;
@@ -762,6 +800,13 @@ async fn record_wayland(exe: &Path, pid: u32, monitor: Option<&str>) -> Result<(
             Err(e) => return Err(Error::Invalid(format!("Wayland capture worker: {e}"))),
         };
         collected?;
+        if audio_changed {
+            if let WaylandPumpExit::Resized(capture) = outcome {
+                next_capture = Some(capture);
+            }
+            eprintln!("[clips] Pulse default sink changed; reopening the encoder");
+            continue;
+        }
         match outcome {
             WaylandPumpExit::Resized(capture) => {
                 eprintln!("[clips] Wayland output changed; reopening the encoder at the new size");
@@ -957,6 +1002,7 @@ mod tests {
             Some("alsa_output.analog-stereo")
         );
         assert_eq!(parse_default_sink("Server Name: pulseaudio\n"), None);
+        assert_eq!(parse_default_sink("Default Sink: @DEFAULT_SINK@\n"), None);
     }
 
     #[test]
@@ -1093,9 +1139,13 @@ mod tests {
         );
         let frame_len = 160 * 90;
         let frames: Vec<&[u8]> = decoded.stdout.chunks_exact(frame_len).collect();
-        assert!(frames.len() >= 4, "too few decoded frames: {}", frames.len());
-        let mean =
-            decoded.stdout.iter().map(|&b| b as u64).sum::<u64>() as f64 / decoded.stdout.len() as f64;
+        assert!(
+            frames.len() >= 4,
+            "too few decoded frames: {}",
+            frames.len()
+        );
+        let mean = decoded.stdout.iter().map(|&b| b as u64).sum::<u64>() as f64
+            / decoded.stdout.len() as f64;
         let max_diff = frames
             .windows(2)
             .map(|pair| {
@@ -1194,7 +1244,10 @@ mod tests {
             split_wm_class("fullmoon-target\0Xmessage\0"),
             (Some("fullmoon-target"), Some("Xmessage"))
         );
-        assert_eq!(split_wm_class("only-instance"), (Some("only-instance"), None));
+        assert_eq!(
+            split_wm_class("only-instance"),
+            (Some("only-instance"), None)
+        );
         assert_eq!(split_wm_class(""), (None, None));
     }
 
@@ -1490,10 +1543,7 @@ mod tests {
         );
         let mean = decoded.stdout.iter().map(|&b| b as u64).sum::<u64>() as f64
             / decoded.stdout.len() as f64;
-        assert!(
-            mean > 1.0,
-            "duplicate-title clip is black (mean={mean:.2})"
-        );
+        assert!(mean > 1.0, "duplicate-title clip is black (mean={mean:.2})");
         println!(
             "xwayland_dup_title ready_ms={ready_ms} display={display} window={window:#x} class=fullmoon-target pid_property=false duplicate_titles={duplicate_titles} bytes={bytes} segments={segments} frames={} mean_luma={mean:.2} path={}",
             frames.len(),
@@ -1605,7 +1655,11 @@ mod tests {
         );
         let frame_len = 160 * 90;
         let frames: Vec<&[u8]> = decoded.stdout.chunks_exact(frame_len).collect();
-        assert!(frames.len() >= 4, "too few decoded frames: {}", frames.len());
+        assert!(
+            frames.len() >= 4,
+            "too few decoded frames: {}",
+            frames.len()
+        );
         let mean = decoded.stdout.iter().map(|&b| b as u64).sum::<u64>() as f64
             / decoded.stdout.len() as f64;
         assert!(mean > 1.0, "resized Wayland clip is black (mean={mean:.2})");
@@ -1778,7 +1832,11 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
         let alive_resumed = !capture.is_finished();
-        let saved = if alive_resumed { save().await.unwrap() } else { None };
+        let saved = if alive_resumed {
+            save().await.unwrap()
+        } else {
+            None
+        };
         capture.abort();
         let _ = capture.await;
         let _ = client.kill().await;
@@ -1832,7 +1890,11 @@ mod tests {
         );
         let frame_len = 160 * 90;
         let frames: Vec<&[u8]> = decoded.stdout.chunks_exact(frame_len).collect();
-        assert!(frames.len() >= 4, "too few decoded frames: {}", frames.len());
+        assert!(
+            frames.len() >= 4,
+            "too few decoded frames: {}",
+            frames.len()
+        );
         let mean = decoded.stdout.iter().map(|&b| b as u64).sum::<u64>() as f64
             / decoded.stdout.len() as f64;
         assert!(mean > 1.0, "resumed Wayland clip is black (mean={mean:.2})");
@@ -1975,7 +2037,8 @@ mod tests {
             "ffprobe failed: {}",
             String::from_utf8_lossy(&probe.stderr)
         );
-        let mut sizes: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+        let mut sizes: std::collections::BTreeMap<String, usize> =
+            std::collections::BTreeMap::new();
         for line in String::from_utf8_lossy(&probe.stdout).lines() {
             let line = line.trim().trim_end_matches(',').to_string();
             if !line.is_empty() {
@@ -2004,7 +2067,11 @@ mod tests {
         );
         let frame_len = 160 * 90;
         let frames: Vec<&[u8]> = decoded.stdout.chunks_exact(frame_len).collect();
-        assert!(frames.len() >= 4, "too few decoded frames: {}", frames.len());
+        assert!(
+            frames.len() >= 4,
+            "too few decoded frames: {}",
+            frames.len()
+        );
         let mean = decoded.stdout.iter().map(|&b| b as u64).sum::<u64>() as f64
             / decoded.stdout.len() as f64;
         assert!(mean > 1.0, "resized X11 clip is black (mean={mean:.2})");
@@ -2137,7 +2204,11 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
         let alive_remapped = !capture.is_finished();
-        let saved = if alive_remapped { save().await.unwrap() } else { None };
+        let saved = if alive_remapped {
+            save().await.unwrap()
+        } else {
+            None
+        };
         capture.abort();
         let _ = capture.await;
         let _ = client.kill().await;
@@ -2162,8 +2233,14 @@ mod tests {
         let bytes = tokio::fs::metadata(&out).await.unwrap().len();
         let probe = tokio::process::Command::new("ffprobe")
             .args([
-                "-v", "error", "-select_streams", "v:0", "-show_entries",
-                "stream=width,height,nb_frames", "-of", "json",
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "stream=width,height,nb_frames",
+                "-of",
+                "json",
             ])
             .arg(&out)
             .output()
@@ -2177,7 +2254,15 @@ mod tests {
         let decoded = tokio::process::Command::new(&ffmpeg)
             .args(["-v", "error", "-i"])
             .arg(&out)
-            .args(["-vf", "fps=4,scale=160:90", "-f", "rawvideo", "-pix_fmt", "gray", "-"])
+            .args([
+                "-vf",
+                "fps=4,scale=160:90",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "gray",
+                "-",
+            ])
             .output()
             .await
             .expect("decode resumed X11 clip");
@@ -2188,7 +2273,11 @@ mod tests {
         );
         let frame_len = 160 * 90;
         let frames: Vec<&[u8]> = decoded.stdout.chunks_exact(frame_len).collect();
-        assert!(frames.len() >= 4, "too few decoded frames: {}", frames.len());
+        assert!(
+            frames.len() >= 4,
+            "too few decoded frames: {}",
+            frames.len()
+        );
         let mean = decoded.stdout.iter().map(|&b| b as u64).sum::<u64>() as f64
             / decoded.stdout.len() as f64;
         assert!(mean > 1.0, "resumed X11 clip is black (mean={mean:.2})");
@@ -2412,7 +2501,8 @@ mod tests {
         let out = PathBuf::from(std::env::var("CAPTURE_OUT").expect("CAPTURE_OUT"));
         let ffmpeg = clips::tool_for(&clips::load_settings().await, "ffmpeg");
         let sink = default_pulse_sink().await.expect("PulseAudio default sink");
-        let monitor = pulse_monitor(&ffmpeg).await.expect("PulseAudio monitor");
+        assert!(ffmpeg_has_pulse(&ffmpeg).await, "ffmpeg pulse demuxer");
+        let monitor = current_pulse_monitor().await.expect("PulseAudio monitor");
         assert_eq!(monitor, format!("{sink}.monitor"));
 
         paths::ensure_dir(&paths::obs_dir().join("inbox"))
@@ -2490,6 +2580,135 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs an isolated data root, an X11 window and two PulseAudio sinks"]
+    async fn real_linux_audio_capture_follows_default_sink_change() {
+        assert!(std::env::var_os("FULLMOON_DATA_ROOT").is_some());
+        assert!(std::env::var_os("PULSE_SERVER").is_some());
+        let pid: u32 = std::env::var("CAPTURE_PID")
+            .expect("CAPTURE_PID")
+            .parse()
+            .expect("numeric CAPTURE_PID");
+        let audio = std::env::var("CAPTURE_AUDIO").expect("CAPTURE_AUDIO");
+        let out = PathBuf::from(std::env::var("CAPTURE_OUT").expect("CAPTURE_OUT"));
+        let next_sink = std::env::var("CAPTURE_SINK_B").expect("CAPTURE_SINK_B");
+        let ffmpeg = clips::tool_for(&clips::load_settings().await, "ffmpeg");
+        let initial = default_pulse_sink()
+            .await
+            .expect("initial PulseAudio default sink");
+        assert_ne!(
+            initial, next_sink,
+            "second sink must differ from the initial one"
+        );
+        assert!(ffmpeg_has_pulse(&ffmpeg).await, "ffmpeg pulse demuxer");
+        let monitor = current_pulse_monitor().await.expect("PulseAudio monitor");
+        assert_eq!(monitor, format!("{initial}.monitor"));
+
+        paths::ensure_dir(&paths::obs_dir().join("inbox"))
+            .await
+            .unwrap();
+        clear().await;
+        let capture = tokio::spawn(record(pid, GameKind::Pubg));
+        for _ in 0..80 {
+            if GOP.lock().await.len() >= 2 || capture.is_finished() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        let idle_segments = GOP.lock().await.len();
+        assert!(
+            idle_segments >= 2 && !capture.is_finished(),
+            "capture stalled before the sink switch (segments={idle_segments})"
+        );
+
+        let status = tokio::process::Command::new("pactl")
+            .args(["set-default-sink", next_sink.as_str()])
+            .status()
+            .await
+            .expect("switch default sink");
+        assert!(status.success(), "pactl set-default-sink failed: {status}");
+        let switched = default_pulse_sink().await.expect("switched default sink");
+        assert_eq!(switched, next_sink, "default sink did not change");
+        // Give the recorder's 1 s monitor poll time to reopen its encoder.
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        // Measure only audio written after the switch.
+        clear().await;
+
+        let mut player = performance::background(&ffmpeg)
+            .args([
+                "-v",
+                "error",
+                "-re",
+                "-i",
+                &audio,
+                "-vn",
+                "-t",
+                "6",
+                "-f",
+                "pulse",
+                "-device",
+                next_sink.as_str(),
+                "-",
+            ])
+            .spawn()
+            .expect("start audio playback on the new sink");
+        let mut playback_ok = false;
+        for _ in 0..80 {
+            if !playback_ok {
+                if let Some(status) = player.try_wait().unwrap() {
+                    assert!(status.success(), "audio fixture playback failed: {status}");
+                    playback_ok = true;
+                }
+            }
+            if GOP.lock().await.len() >= 5 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        let segments = GOP.lock().await.len();
+        assert!(
+            !capture.is_finished() && segments >= 5,
+            "capture stopped after the sink switch (segments={segments})"
+        );
+        let saved = save().await.unwrap().unwrap();
+        capture.abort();
+        let _ = capture.await;
+        let _ = player.kill().await;
+        let _ = player.wait().await;
+        if let Some(parent) = out.parent() {
+            paths::ensure_dir(parent).await.unwrap();
+        }
+        tokio::fs::copy(&saved, &out).await.unwrap();
+        let bytes = tokio::fs::metadata(&out).await.unwrap().len();
+        let decoded = tokio::process::Command::new(&ffmpeg)
+            .args(["-v", "error", "-i"])
+            .arg(&out)
+            .args(["-vn", "-ac", "1", "-ar", "48000", "-f", "s16le", "-"])
+            .output()
+            .await
+            .expect("decode captured audio");
+        assert!(
+            decoded.status.success(),
+            "captured audio could not be decoded: {}",
+            String::from_utf8_lossy(&decoded.stderr)
+        );
+        let samples: Vec<f64> = decoded
+            .stdout
+            .chunks_exact(2)
+            .map(|b| i16::from_le_bytes([b[0], b[1]]) as f64)
+            .collect();
+        let rms = (samples.iter().map(|s| s * s).sum::<f64>() / samples.len().max(1) as f64).sqrt();
+        println!(
+            "linux_audio_sink_switch initial_sink={initial} next_sink={next_sink} idle_segments={idle_segments} segments={segments} bytes={bytes} audio_rms={rms:.1} playback_finished={playback_ok} path={}",
+            out.display()
+        );
+        assert!(
+            rms > 100.0,
+            "audio played to the new default sink was not captured (rms={rms:.1})"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore = "needs XWayland and a helper with two same-PID PUBG windows"]
     async fn real_x11_multi_window_records_main() {
         assert!(std::env::var_os("FULLMOON_DATA_ROOT").is_some());
@@ -2497,9 +2716,8 @@ mod tests {
         assert!(std::env::var_os("WAYLAND_DISPLAY").is_some());
         let out = PathBuf::from(std::env::var("CAPTURE_OUT").expect("CAPTURE_OUT"));
         let helper = std::env::var("CAPTURE_MULTI_BIN").expect("CAPTURE_MULTI_BIN");
-        let id_file = PathBuf::from(
-            std::env::var("CAPTURE_MULTI_ID_FILE").expect("CAPTURE_MULTI_ID_FILE"),
-        );
+        let id_file =
+            PathBuf::from(std::env::var("CAPTURE_MULTI_ID_FILE").expect("CAPTURE_MULTI_ID_FILE"));
         let _ = tokio::fs::remove_file(&id_file).await;
         let ffmpeg = clips::tool_for(&clips::load_settings().await, "ffmpeg");
         let mut client = tokio::process::Command::new(&helper)
@@ -2553,11 +2771,10 @@ mod tests {
             both_registered,
             "both same-PID X11 windows were not registered as viewable"
         );
-        let (overlay_state, main_state) = tokio::task::spawn_blocking(move || {
-            (window_state(overlay), window_state(main_window))
-        })
-        .await
-        .unwrap();
+        let (overlay_state, main_state) =
+            tokio::task::spawn_blocking(move || (window_state(overlay), window_state(main_window)))
+                .await
+                .unwrap();
         let overlay_state = overlay_state.expect("overlay window state");
         let main_state = main_state.expect("main window state");
         assert!(
