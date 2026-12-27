@@ -128,7 +128,8 @@ fn split_wm_class(raw: &str) -> (Option<&str>, Option<&str>) {
 /// XWayland's X11 clients do not always publish `_NET_WM_PID`. Once sway
 /// identifies the view as XWayland for the game PID, its title is a safe
 /// fallback; when several X11 windows share that title, sway's WM_CLASS
-/// instance/class narrow the choice, and only a unique match is returned.
+/// instance/class narrow the choice and the same viewable-first ranking as
+/// `window_for` selects one candidate deterministically.
 pub(crate) fn window_by_match(
     title: &str,
     class: Option<&str>,
@@ -156,7 +157,7 @@ pub(crate) fn window_by_match(
         .reply()
         .ok()?;
     let net_name = atom(b"_NET_WM_NAME")?;
-    let mut titled: Vec<(u32, Option<String>, Option<String>)> = Vec::new();
+    let mut titled: Vec<(u32, Option<String>, Option<String>, (u64, bool, u32))> = Vec::new();
     for id in list.value32()? {
         let window_title = text_property(&conn, id, net_name, AtomEnum::ANY)
             .or_else(|| text_property(&conn, id, AtomEnum::WM_NAME.into(), AtomEnum::ANY))
@@ -167,27 +168,47 @@ pub(crate) fn window_by_match(
         let raw_class = text_property(&conn, id, AtomEnum::WM_CLASS.into(), AtomEnum::STRING)
             .unwrap_or_default();
         let (win_instance, win_class) = split_wm_class(&raw_class);
+        // Identical title/WM_CLASS windows are common when XWayland clients
+        // omit _NET_WM_PID (a hidden helper plus the main window). Rank the
+        // candidates the same way as window_for: viewable first, then area,
+        // then the lower id, so a minimized duplicate cannot shadow the main
+        // window or force a fallback to whole-output capture.
+        let area = conn
+            .get_geometry(id)
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+            .map(|geometry| u64::from(geometry.width) * u64::from(geometry.height))
+            .unwrap_or(0);
+        let viewable = conn
+            .get_window_attributes(id)
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+            .is_some_and(|attrs| attrs.map_state == MapState::VIEWABLE);
         titled.push((
             id,
             win_instance.map(str::to_owned),
             win_class.map(str::to_owned),
+            (area, viewable, id),
         ));
     }
     let same = |got: Option<&str>, want: Option<&str>| {
         want.is_some_and(|want| got.is_some_and(|got| got.eq_ignore_ascii_case(want)))
     };
-    let pick = |filter: &dyn Fn(&(u32, Option<String>, Option<String>)) -> bool| {
-        let mut hits = titled.iter().filter(|entry| filter(entry));
-        match (hits.next(), hits.next()) {
-            (Some(only), None) => Some(only.0),
-            _ => None,
-        }
-    };
-    pick(&|(_, got_instance, got_class)| {
+    let pick =
+        |filter: &dyn Fn(&(u32, Option<String>, Option<String>, (u64, bool, u32))) -> bool| {
+            let mut best = None;
+            for entry in titled.iter().filter(|entry| filter(entry)) {
+                if preferred_window(entry.3, best) {
+                    best = Some(entry.3);
+                }
+            }
+            best.map(|(_, _, id)| id)
+        };
+    pick(&|(_, got_instance, got_class, _)| {
         same(got_instance.as_deref(), instance) && same(got_class.as_deref(), class)
     })
-    .or_else(|| pick(&|(_, got_instance, _)| same(got_instance.as_deref(), instance)))
-    .or_else(|| pick(&|(_, _, got_class)| same(got_class.as_deref(), class)))
+    .or_else(|| pick(&|(_, got_instance, _, _)| same(got_instance.as_deref(), instance)))
+    .or_else(|| pick(&|(_, _, got_class, _)| same(got_class.as_deref(), class)))
     .or_else(|| pick(&|_| true))
 }
 
@@ -3558,6 +3579,192 @@ mod tests {
         assert_clip_background("blue", r, g, b);
         println!(
             "x11_multi_window_record selected={selected:#x} segments={before} bytes={bytes} rgb={r},{g},{b} path={}",
+            out.display()
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs X11 and a helper with identical-title PID-less windows"]
+    async fn real_x11_pidless_minimized_duplicate_selects_viewable() {
+        assert!(std::env::var_os("FULLMOON_DATA_ROOT").is_some());
+        assert!(std::env::var_os("DISPLAY").is_some());
+        let out = PathBuf::from(std::env::var("CAPTURE_OUT").expect("CAPTURE_OUT"));
+        let helper = std::env::var("CAPTURE_MULTI_BIN").expect("CAPTURE_MULTI_BIN");
+        let id_file =
+            PathBuf::from(std::env::var("CAPTURE_MULTI_ID_FILE").expect("CAPTURE_MULTI_ID_FILE"));
+        let _ = tokio::fs::remove_file(&id_file).await;
+        let ffmpeg = clips::tool_for(&clips::load_settings().await, "ffmpeg");
+        let mut client = tokio::process::Command::new(&helper)
+            .arg(&id_file)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("PID-less duplicate-window helper");
+        let pid = client.id().unwrap_or(0);
+        let mut ids = None;
+        for _ in 0..80 {
+            if let Ok(text) = tokio::fs::read_to_string(&id_file).await {
+                let values: Vec<u32> = text
+                    .split_whitespace()
+                    .filter_map(|part| part.parse().ok())
+                    .collect();
+                if values.len() == 2 {
+                    ids = Some((values[0], values[1]));
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let (big, main_window) = ids.expect("two X11 window ids");
+        let mut registered = false;
+        for _ in 0..80 {
+            let ready = tokio::task::spawn_blocking(move || {
+                let big_state = window_state(big)?;
+                let main_state = window_state(main_window)?;
+                let ids = x11_client_list_ids()?;
+                Some(
+                    big_state.viewable
+                        && main_state.viewable
+                        && ids.contains(&big)
+                        && ids.contains(&main_window),
+                )
+            })
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or(false);
+            if ready {
+                registered = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(
+            registered,
+            "both PID-less duplicate X11 windows were not registered as viewable"
+        );
+        let pid_lookup = tokio::task::spawn_blocking(move || window_for(pid, GameKind::Pubg))
+            .await
+            .unwrap();
+        assert!(
+            pid_lookup.is_none(),
+            "helper unexpectedly exposed _NET_WM_PID"
+        );
+        let (big_state, main_state) =
+            tokio::task::spawn_blocking(move || (window_state(big), window_state(main_window)))
+                .await
+                .unwrap();
+        let big_state = big_state.expect("larger window state");
+        let main_state = main_state.expect("main window state");
+        assert!(
+            big_state.size.0 > main_state.size.0 && big_state.size.1 > main_state.size.1,
+            "hidden duplicate is not larger than the main window"
+        );
+
+        let big_arg = big.to_string();
+        let minimize = tokio::process::Command::new("xdotool")
+            .args(["windowminimize", &big_arg])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await
+            .expect("xdotool windowminimize");
+        assert!(minimize.success(), "xdotool windowminimize failed");
+        let mut minimized = false;
+        for _ in 0..60 {
+            let state = tokio::task::spawn_blocking(move || {
+                let big_state = window_state(big)?;
+                let main_state = window_state(main_window)?;
+                let ids = x11_client_list_ids()?;
+                Some((
+                    !big_state.viewable && main_state.viewable,
+                    ids.contains(&big),
+                ))
+            })
+            .await
+            .ok()
+            .flatten();
+            if let Some((hidden, listed)) = state {
+                if hidden && listed {
+                    minimized = true;
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(
+            minimized,
+            "larger duplicate did not stay listed in _NET_CLIENT_LIST while minimized"
+        );
+
+        let selected = tokio::task::spawn_blocking(|| {
+            window_by_match(
+                "PUBG Duplicate",
+                Some("fullmoon-target"),
+                Some("fullmoon-target"),
+            )
+        })
+        .await
+        .unwrap();
+        println!(
+            "x11_pidless_duplicate big={big:#x}:{}x{} main={main_window:#x}:{}x{} selected={selected:?}",
+            big_state.size.0, big_state.size.1, main_state.size.0, main_state.size.1
+        );
+        let selected = selected.expect("PID-less viewable duplicate window");
+        assert_eq!(
+            selected, main_window,
+            "selected the minimized duplicate instead of the viewable main window"
+        );
+
+        paths::ensure_dir(&paths::obs_dir().join("inbox"))
+            .await
+            .unwrap();
+        clear().await;
+        let display = std::env::var("DISPLAY").expect("DISPLAY");
+        let ffmpeg_for_capture = ffmpeg.clone();
+        let capture = tokio::spawn(async move {
+            let mut audio = AudioMonitor::discover(&ffmpeg_for_capture).await;
+            record_x11(
+                &ffmpeg_for_capture,
+                &display,
+                selected,
+                pid,
+                GameKind::Pubg,
+                &mut audio,
+            )
+            .await
+        });
+        for _ in 0..80 {
+            if GOP.lock().await.len() >= 3 || capture.is_finished() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        let segments = GOP.lock().await.len();
+        let alive = !capture.is_finished();
+        let saved = if alive { save().await.unwrap() } else { None };
+        capture.abort();
+        let _ = capture.await;
+        let _ = client.kill().await;
+        let _ = client.wait().await;
+        assert!(
+            alive && segments >= 3,
+            "PID-less duplicate capture did not start (segments={segments})"
+        );
+        let saved = saved.expect("PID-less duplicate clip");
+        if let Some(parent) = out.parent() {
+            paths::ensure_dir(parent).await.unwrap();
+        }
+        tokio::fs::copy(&saved, &out).await.unwrap();
+        let bytes = tokio::fs::metadata(&out).await.unwrap().len();
+        let (r, g, b) = decoded_clip_background(&ffmpeg, &out).await;
+        assert_clip_background("blue", r, g, b);
+        println!(
+            "x11_pidless_duplicate selected={selected:#x} segments={segments} bytes={bytes} rgb={r},{g},{b} path={}",
             out.display()
         );
     }

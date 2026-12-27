@@ -257,3 +257,11 @@
 - 회귀: `real_x11_multi_window_records_main`(XWayland 24.1.6 + sway headless, 두 창 모두 viewable) **1 passed / 0 failed**(4.69 s) — `overlay=0x400002:116x53 main=0x400001:636x333 selected=0x400001`, `segments=3`, MP4 `127,220 B`, RGB `30,31,190`.
 - 게이트: `cargo test` **138 passed / 0 failed / 42 ignored**(6.60 s), `cargo build --features custom-protocol` 성공(28.08 s), Node 22 `npm test` 58/58. 각 단계 pressure io avg10 최대 `8.45`·활성 대형 빌드 0, 잔류 Xvfb/xfwm4/sway/Xwayland/helper/ffmpeg 0. 증거 `/mnt/ssd120/evidence/fullmoon-pubg/x11-hidden-multi-window/`.
 - 한계(정직): Xvfb+xfwm4에서 같은 PID·`_NET_WM_PID` 보유 창의 최소화 경계만 실측했다. `_NET_WM_PID` 없는 XWayland 창은 제목+`WM_CLASS`(`window_by_match`) 경로이며 숨김 창 면적/가시성 정렬은 미검증이다. 실제 PUBG/Proton/BattlEye 오버레이·런처·숨김 창 조합, Xorg 실서버, 다중 모니터/DPI 차이는 미검증이다.
+
+## 후속 실측: XWayland `_NET_WM_PID` 없는 중복 제목·클래스 창 viewable 우선 선택 (2026-12-28 04:01~04:33 KST)
+- 대상: `window_by_match`가 동일 제목·동일 `WM_CLASS` 후보가 2개 이상이면 유일 매칭이 아니라고 보고 `None`을 반환해 Wayland 전체 출력 캡처로 폴백하던 경계. 큰 보조 창이 최소화되어도 `_NET_CLIENT_LIST`에 남아 있으면 실패했다.
+- 수정: `window_by_match`가 각 후보의 geometry 면적과 `MapState::VIEWABLE`을 수집해 `window_for`와 같은 `preferred_window`(viewable 우선→면적→낮은 id) 순위로 선택한다. 제목+`WM_CLASS` 일치 후보 중 viewable 메인 창을 결정적으로 고른다.
+- 실측(Xvfb 1280×720 + xfwm4, `_NET_WM_PID` 없는 800×600 최소화 창 `0x400001` + 400×300 viewable 창 `0x400002`, 제목 `PUBG Duplicate`, 동일 `WM_CLASS`): pre-fix ignored `real_x11_pidless_minimized_duplicate_selects_viewable` **0 passed / 1 failed**(0.12 s) — `selected=None`. post-fix **1 passed / 0 failed**(3.99 s) — `selected=0x400002`, `segments=3`, MP4 `78,850 B`, RGB `31,31,190`(파랑).
+- 회귀: `real_xwayland_duplicate_title_window`(XWayland 24.1.6 + sway headless, 중복 제목·다른 `WM_CLASS`, PID 프로퍼티 없음) **1 passed / 0 failed**(7.73 s) — `ready_ms=649`, `window=0x800020`, `bytes=201,809`, `segments=6`, `frames=24`, `mean_luma=245.44`.
+- 게이트: `cargo test` **138 passed / 0 failed / 43 ignored**(7.26 s), `cargo build --offline --features custom-protocol` 성공(29.06 s), Node 22 `npm test` 58/58. probe/final pressure io avg10 최대 `18.53`·활성 대형 빌드 0, 이 레인 잔류 프로세스 0(타 레인 Xvfb `:101`은 유지). 증거 `/mnt/ssd120/evidence/fullmoon-pubg/xwayland-pidless-hidden/`.
+- 한계(정직): Xvfb+xfwm4에서 만든 `_NET_WM_PID` 없는 동일 제목·동일 `WM_CLASS` 2창 경계만 실측했다. 실제 XWayland 최소화 중복 창, Xorg 실서버, 실제 PUBG/Proton/BattlEye 오버레이·런처 조합, 다중 모니터/DPI는 미검증이다.
