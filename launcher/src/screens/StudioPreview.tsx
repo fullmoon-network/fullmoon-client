@@ -156,7 +156,37 @@ const PreviewMedia = memo(function PreviewMedia({
   const label = asset?.name ?? clip.name;
 
   let content: ReactNode;
-  if (url && clip.kind === "image") {
+  if (clip.kind === "text" && clip.text) {
+    content = (
+      <div
+        className="studio-graphic studio-caption"
+        data-graphic="text"
+        style={{
+          "--graphic-scale": `${clip.text.fontSize / 1920}`,
+          color: clip.text.color,
+          background: clip.text.background,
+          fontWeight: clip.text.bold ? 700 : 400,
+          textAlign: clip.text.align,
+        } as CSSProperties}
+      >
+        {clip.text.content}
+      </div>
+    );
+  } else if (clip.kind === "sticker" && clip.sticker) {
+    content = (
+      <div
+        className="studio-graphic studio-sticker"
+        data-graphic="sticker"
+        style={{
+          "--graphic-scale": `${clip.sticker.size / 1920}`,
+          color: clip.sticker.color,
+          background: clip.sticker.background,
+        } as CSSProperties}
+      >
+        {clip.sticker.glyph}
+      </div>
+    );
+  } else if (url && clip.kind === "image") {
     content = <img className="studio-layer-media" src={url} alt="" draggable={false} style={{ objectFit: clip.fit }} />;
   } else if (url && clip.kind === "media") {
     content = (

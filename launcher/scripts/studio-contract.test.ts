@@ -468,6 +468,37 @@ test("E3: mute/solo filtering and playhead-local decode window", () => {
   assert.ok(decode.length >= 1 && decode.length <= project.tracks.length);
 });
 
+test("E3: caption and sticker clips render their actual graphics in preview", () => {
+  let project = model.addTrack(model.createBlankProject("graphics"), "text");
+  const textTrack = project.tracks.find((track) => track.kind === "text")!;
+  project = model.addClip(project, textTrack.id, model.makeTextClip(0));
+  project = model.addTrack(project, "sticker");
+  const stickerTrack = project.tracks.find((track) => track.kind === "sticker")!;
+  project = model.addClip(project, stickerTrack.id, model.makeStickerClip(0, "★", "#F5D06E"));
+  const active = model.visiblePreviewClipsAt(project, 0.5, {}, {});
+  assert.deepEqual(new Set(active.map((item) => item.clip.kind)), new Set(["text", "sticker"]));
+  assert.ok(preview.includes('className="studio-graphic studio-caption"'));
+  assert.ok(preview.includes('data-graphic="text"'));
+  assert.ok(preview.includes("{clip.text.content}"));
+  assert.ok(preview.includes('"--graphic-scale": `${clip.text.fontSize / 1920}`'));
+  assert.ok(preview.includes("color: clip.text.color"));
+  assert.ok(preview.includes("background: clip.text.background"));
+  assert.ok(preview.includes("fontWeight: clip.text.bold ? 700 : 400"));
+  assert.ok(preview.includes("textAlign: clip.text.align"));
+  assert.ok(preview.includes('className="studio-graphic studio-sticker"'));
+  assert.ok(preview.includes('data-graphic="sticker"'));
+  assert.ok(preview.includes("{clip.sticker.glyph}"));
+  assert.ok(preview.includes('"--graphic-scale": `${clip.sticker.size / 1920}`'));
+  assert.ok(preview.includes("color: clip.sticker.color"));
+  assert.ok(preview.includes("background: clip.sticker.background"));
+  assert.ok(studioCss.includes("container-type: inline-size"));
+  assert.ok(studioCss.includes("--graphic-size: calc(100cqw * var(--graphic-scale))"));
+  assert.ok(studioCss.includes("font-size: var(--graphic-size)"));
+  assert.ok(studioCss.includes("white-space: pre-wrap"));
+  assert.ok(studioCss.includes(".studio-caption {"));
+  assert.ok(studioCss.includes(".studio-sticker {"));
+});
+
 /* ───────────────────────── E2: low-spec primitives ───────────────────────── */
 
 test("E2: transport clock keeps 60 Hz playhead ticks outside React state", () => {
