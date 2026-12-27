@@ -20,18 +20,70 @@ const BLEND: Record<StudioClip["blend"], string> = {
   lighten: "lighten",
 };
 
-function hexToHue(hex: string): number {
+function hexToRgb01(hex: string): [number, number, number] {
   const value = Number.parseInt(hex.replace("#", "").slice(0, 6), 16);
-  if (!Number.isFinite(value)) return 205;
-  const r = ((value >> 16) & 255) / 255;
-  const g = ((value >> 8) & 255) / 255;
-  const b = (value & 255) / 255;
+  if (!Number.isFinite(value)) return [0, 1, 0];
+  return [((value >> 16) & 255) / 255, ((value >> 8) & 255) / 255, (value & 255) / 255];
+}
+
+function hexToHue(hex: string): number {
+  const [r, g, b] = hexToRgb01(hex);
   const max = Math.max(r, g, b);
   const min = Math.min(r, g, b);
   if (max === min) return 205;
   let h = max === r ? (g - b) / (max - min) : max === g ? 2 + (b - r) / (max - min) : 4 + (r - g) / (max - min);
   h *= 60;
   return h < 0 ? h + 360 : h;
+}
+
+/* CSS/SVG cannot call FFmpeg's chromakey filter, so the preview derives an
+ * equivalent YUV-chroma distance mask. R/G carry |U-Ukey|+|V-Vkey| after the
+ * two component transfers, and the table maps that distance to alpha using
+ * the same similarity/blend pair as the Rust render graph. */
+function chromaKeyMatrix(color: string): string {
+  const [r, g, b] = hexToRgb01(color);
+  const uKey = -0.168736 * r - 0.331264 * g + 0.5 * b + 0.5;
+  const vKey = 0.5 * r - 0.418688 * g - 0.081312 * b + 0.5;
+  return `-0.168736 -0.331264 0.5 0 ${(1 - uKey).toFixed(6)} 0.5 -0.418688 -0.081312 0 ${(1 - vKey).toFixed(6)} 0 0 0 0 0 0 0 0 0 1`;
+}
+
+function chromaKeyRamp(similarity: number, blend: number): string {
+  const threshold = Math.min(0.8, Math.max(0.01, similarity));
+  const feather = Math.max(0.001, Math.min(1, blend));
+  const values: string[] = [];
+  for (let i = 0; i <= 32; i++) {
+    const distance = i / 32;
+    values.push(Math.min(1, Math.max(0, (distance - threshold) / feather)).toFixed(4));
+  }
+  return values.join(" ");
+}
+
+function chromaFilterId(clip: StudioClip): string {
+  return `studio-chroma-${clip.id.replace(/[^a-zA-Z0-9_-]/g, "-")}`;
+}
+
+function ChromaKeyFilter({ id, matrix, ramp }: { id: string; matrix: string; ramp: string }) {
+  return (
+    <svg width="0" height="0" aria-hidden focusable="false" style={{ position: "absolute", pointerEvents: "none" }}>
+      <defs>
+        <filter id={id} colorInterpolationFilters="sRGB" x="-10%" y="-10%" width="120%" height="120%">
+          <feColorMatrix in="SourceGraphic" type="matrix" values={matrix} result="delta" />
+          <feComponentTransfer in="delta" result="abs">
+            <feFuncR type="table" tableValues="0.5 0 0.5" />
+            <feFuncG type="table" tableValues="0.5 0 0.5" />
+          </feComponentTransfer>
+          <feColorMatrix in="abs" type="matrix" values="1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1" result="absU" />
+          <feColorMatrix in="abs" type="matrix" values="0 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1" result="absV" />
+          <feComposite in="absU" in2="absV" operator="arithmetic" k1="0" k2="1" k3="1" k4="0" result="distance" />
+          <feComponentTransfer in="distance" result="keyAlpha">
+            <feFuncR type="table" tableValues={ramp} />
+          </feComponentTransfer>
+          <feColorMatrix in="keyAlpha" type="matrix" values="0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1 0 0 0 0" result="mask" />
+          <feComposite in="SourceGraphic" in2="mask" operator="in" />
+        </filter>
+      </defs>
+    </svg>
+  );
 }
 
 function baseDuration(clip: StudioClip): number {
@@ -167,6 +219,14 @@ const PreviewMedia = memo(function PreviewMedia({
   const hue = hexToHue(clip.id);
   const label = asset?.name ?? clip.name;
   const bgOpacity = 0.82 * transitionAlpha(clip, siblings, localTime);
+  const chromaActive = clip.chromaKey.enabled && (clip.kind === "media" || clip.kind === "image");
+  const chromaFilter = chromaActive ? chromaFilterId(clip) : null;
+  const chromaMatrix = chromaActive ? chromaKeyMatrix(clip.chromaKey.color) : "";
+  const chromaRamp = chromaActive ? chromaKeyRamp(clip.chromaKey.similarity, clip.chromaKey.blend) : "";
+  const mediaStyle: CSSProperties = {
+    objectFit: clip.fit,
+    filter: chromaFilter ? `url(#${chromaFilter})` : undefined,
+  };
 
   let content: ReactNode;
   if (clip.kind === "text" && clip.text) {
@@ -200,7 +260,7 @@ const PreviewMedia = memo(function PreviewMedia({
       </div>
     );
   } else if (url && clip.kind === "image") {
-    content = <img className="studio-layer-media" src={url} alt="" draggable={false} style={{ objectFit: clip.fit }} />;
+    content = <img className="studio-layer-media" src={url} alt="" draggable={false} style={mediaStyle} />;
   } else if (url && clip.kind === "media") {
     content = (
       <video
@@ -211,7 +271,7 @@ const PreviewMedia = memo(function PreviewMedia({
         playsInline
         preload="metadata"
         onLoadedMetadata={(event) => syncVideo(event.currentTarget)}
-        style={{ objectFit: clip.fit }}
+        style={mediaStyle}
       />
     );
   } else {
@@ -232,6 +292,7 @@ const PreviewMedia = memo(function PreviewMedia({
 
   return (
     <>
+      {chromaFilter && chromaMatrix && chromaRamp && <ChromaKeyFilter id={chromaFilter} matrix={chromaMatrix} ramp={chromaRamp} />}
       {shorts && clip.backgroundBlur && (clip.kind === "media" || clip.kind === "image") && (
         <div className="studio-layer-bg" aria-hidden style={{ opacity: bgOpacity }}>
           {url && clip.kind === "image" && <img src={url} alt="" />}

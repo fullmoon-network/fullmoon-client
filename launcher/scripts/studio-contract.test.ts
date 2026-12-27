@@ -403,6 +403,24 @@ test("E3: preview alpha honors explicit fades and matches render max semantics",
   assert.ok(preview.includes("clip.fadeOut <= 0"));
 });
 
+test("E3: chroma key preview masks keyed pixels instead of only showing a badge", () => {
+  assert.ok(preview.includes("function chromaKeyMatrix("));
+  assert.ok(preview.includes("function chromaKeyRamp("));
+  assert.ok(preview.includes("<ChromaKeyFilter id={chromaFilter} matrix={chromaMatrix} ramp={chromaRamp} />"));
+  assert.ok(preview.includes('colorInterpolationFilters="sRGB"'));
+  assert.ok(preview.includes('result="distance"'));
+  assert.ok(preview.includes('operator="in"'));
+  assert.ok(preview.includes('const chromaActive = clip.chromaKey.enabled && (clip.kind === "media" || clip.kind === "image");'));
+  assert.ok(preview.includes("filter: chromaFilter ? `url(#${chromaFilter})` : undefined"));
+  assert.ok(preview.includes("style={mediaStyle}"));
+  // The blurred background copy stays unkeyed, matching the Rust split.
+  const bgStart = preview.indexOf("clip.backgroundBlur");
+  assert.ok(bgStart >= 0);
+  const bgBlock = preview.slice(bgStart, bgStart + 900);
+  assert.ok(!bgBlock.includes("mediaStyle"));
+  assert.ok(studioCss.includes(".studio-key-badge"));
+});
+
 test("E3: shorts background blur mirrors media transport and clip fades", () => {
   const clip = model.blankClip({
     id: "blur-fade",
