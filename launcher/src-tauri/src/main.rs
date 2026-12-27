@@ -20,6 +20,7 @@ mod launch;
 mod meta;
 mod model;
 mod mods;
+mod native_theme;
 mod news;
 mod obs;
 mod obs_runtime;
@@ -52,7 +53,14 @@ fn main() {
                 paths::ensure_dir(&paths::shared()).await?;
                 paths::ensure_dir(&paths::instances_dir()).await?;
                 paths::ensure_dir(&paths::clips_dir()).await?;
-                handle.manage(state::AppState::load().await?);
+                let state = state::AppState::load().await?;
+                let theme = native_theme::theme_for(&state.settings.lock().await.theme);
+                if let Some(window) = handle.get_webview_window("main") {
+                    window
+                        .set_theme(Some(theme))
+                        .map_err(|err| error::Error::Invalid(err.to_string()))?;
+                }
+                handle.manage(state);
                 pubg_events::set_app(handle.clone());
                 recorder::watch(handle.clone()).await;
                 Ok::<(), error::Error>(())

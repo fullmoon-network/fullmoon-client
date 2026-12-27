@@ -98,37 +98,44 @@
 - 확인 항목: 게임 필터(전체/PUBG/Minecraft/빈 상태), 카드 게임 배지, PUBG 에디터의 리플레이 메타 주석(맵/모드/킬/순위), 이벤트 마커(`처치`, `헤드샷`, `기절`, `치킨 디너`), PUBG 게시 폼의 맵/모드 프리필, 업로드 큐 PUBG 배지/상태, 트림 시 `clipStartUtc` 이동(`2026-12-26T11:29:31.000Z`), `matchId` 전달, 빈 제목 전달, Discord 공유 동작, `clips://pubg-event` 토스트와 3초 포스트롤 안내
 - 한계: 패키징된 Tauri 앱의 실 OS 창이 아니라 headless Chromium에서 `MockCore`로 구동한 UI 검증이다. 실 Tauri WebKitGTK 확인 범위는 아래 3.5의 select 렌더링 1경계다.
 
-### 3.5 패키징 Tauri WebKitGTK 실창 — 클립 편집기 select 가독성 경계
+### 3.5 패키징 Tauri WebKitGTK 실창 — 클립 편집기 select 닫힘·열림 팝업 테마 경계
 
-증거: `/mnt/ssd120/evidence/fullmoon-pubg/tauri-app/run1/probe-editor.png`, `probe-editor-crop.png` (수정 전), `/mnt/ssd120/evidence/fullmoon-pubg/webview-dark-editor.png`, `webview-light-editor.png` (수정 후), `webview-dark.log`, `webview-light.log`, `tauri-app/run2/probe_webkit_select.sh`, `webview-select-contrast.json`
+증거: `/mnt/ssd120/evidence/fullmoon-pubg/tauri-app/run1/probe-editor.png`, `probe-editor-crop.png` (닫힘 수정 전), `/mnt/ssd120/evidence/fullmoon-pubg/webview-dark-editor.png`, `webview-light-editor.png`, `webview-select-contrast.json`, `tauri-app/run2/probe_webkit_select.sh`, `tauri-app/run3/open-{dark,light}.png`, `tauri-app/run3/webview-select-popup-before.json`, `tauri-app/run3/probe_select_popup2.sh` (팝업 수정 전), `/mnt/ssd120/evidence/fullmoon-pubg/tauri-app/popup-after-19m54A/open-{dark,light}.png`, `tauri-app/popup-after-19m54A/webview-select-popup-after.json`, `tauri-app/popup-after-19m54A/probe_select_popup2.sh` (팝업 수정 후), `webview-select-popup-contrast.json`
 
-- 발견: 패키징 Tauri 앱의 WebKitGTK 실창(1280×820, Xvfb)에서 다크 테마 클립 편집기의 `<select>` 2개가 `.input`의 surface/text 색을 무시하고 플랫폼 기본 흰 배경으로 그려졌다. 밝은 텍스트가 흰 배경에 묻혀 읽을 수 없었다(선택 영역 대표 배경 `#F3F3F3`, `--text` `#F4F6FB`, WCAG 대비 1.03:1).
-- 수정: `launcher/src/styles/ui.css`에 `select.input`의 `-webkit-appearance: none`/`appearance: none`, `background-color: var(--surface)`, `color: var(--text)`, CSS 화살표와 `option` 색을 명시했다. `launcher/scripts/clips-contract.test.ts`에 두 `<select>`가 `.input`을 유지하고 WebKit-safe 규칙이 남아 있는지 검증하는 회귀 테스트를 추가했다.
-- 실측: 수정한 코드로 빌드한 Tauri 앱을 다크/라이트 테마에서 각각 실행해 편집기를 캡처했다. 두 테마 모두 선택 항목과 화살표가 읽혔다. 선택 영역 대표 배경은 다크 `#191F32`, 라이트 `#FDFDFD`였고 테마 `--text` 기준 WCAG 대비는 각각 15.13:1, 16.92:1이다. `npm test` 57/57 통과, `npm run build` 성공(`webview-select-gate.log`), `cargo test` 117 passed/0 failed/10 ignored와 `custom-protocol` 빌드 성공(`final3-gate.log`).
-- 한계: 1280×820 Xvfb에서 클립 편집기 select 렌더링 1경계(다크/라이트)만 실 Tauri WebKitGTK로 검증했다. 전체 화면 UI E2E는 여전히 headless Chromium + MockCore이며 Windows/macOS 실기는 미검증이다.
+- 발견(닫힘): 패키징 Tauri 앱의 WebKitGTK 실창(1280×820, Xvfb)에서 다크 테마 클립 편집기의 `<select>` 2개가 `.input`의 surface/text 색을 무시하고 플랫폼 기본 흰 배경으로 그려졌다. 밝은 텍스트가 흰 배경에 묻혀 읽을 수 없었다(선택 영역 대표 배경 `#F3F3F3`, `--text` `#F4F6FB`, WCAG 대비 1.03:1).
+- 수정(닫힘): `launcher/src/styles/ui.css`에 `select.input`의 `-webkit-appearance: none`/`appearance: none`, `background-color: var(--surface)`, `color: var(--text)`, CSS 화살표와 `option` 색을 명시했다. `launcher/scripts/clips-contract.test.ts`에 두 `<select>`가 `.input`을 유지하고 WebKit-safe 규칙이 남아 있는지 검증하는 회귀 테스트를 추가했다.
+- 실측(닫힘): 수정한 코드로 빌드한 Tauri 앱을 다크/라이트 테마에서 각각 실행해 편집기를 캡처했다. 두 테마 모두 선택 항목과 화살표가 읽혔다. 선택 영역 대표 배경은 다크 `#191F32`, 라이트 `#FDFDFD`였고 테마 `--text` 기준 WCAG 대비는 각각 15.13:1, 16.92:1이다.
+- 추가 발견(열림): 실제 Tauri WebKitGTK 앱에서 `<select>`를 열면 네이티브 팝업이 다크/라이트 테마와 무관하게 흰 배경 `#FFFFFF`에 검정 텍스트 `#000000`, 선택 행 `#3584E4`로 떴다. 다크 테마에서 흰 팝업이 튀어 테마 일관성이 깨졌다. CSS `color-scheme: dark` 단독으로는 팝업이 바뀌지 않았고(격리 MiniBrowser `open-noscheme.png` vs `open-dark.png` 동일), GTK 테마가 팝업 색을 결정했다.
+- 수정(열림): `launcher/src-tauri/src/native_theme.rs`에 `settings.theme` → `tauri::Theme` 매핑을 추가하고, 앱 시작(`main.rs`)과 `settings_set`(`commands.rs`)에서 `window.set_theme()`을 적용해 Linux GTK의 per-application dark-theme 플래그를 동기화했다. 테마 매핑 회귀 테스트 2개를 추가했다.
+- 실측(열림): 수정 바이너리를 다크/라이트 설정으로 실제 Tauri WebKitGTK 1280×820 Xvfb에서 재실행했다. 다크 팝업은 bbox `307,541,524,624`, 배경 `#2D2D2D`, 텍스트 `#FFFFFF`(대비 13.77:1), 선택 행 `#15539E`(선택 텍스트 대비 7.60:1)로 바뀌었고, 라이트 팝업은 `#FFFFFF`/`#000000`(21.00:1)을 유지했다. 게이트는 `cargo test` 119 passed/0 failed/10 ignored, `custom-protocol` 빌드 성공, `npm test` 57/57 및 `npm run build` 성공이다(`native-theme-cargo-gate.log`, `native-theme-npm-gate.log`).
+- 한계: 열린 팝업 실측은 앱 시작 시 설정값을 다크/라이트로 각각 재실행한 경계다. `settings_set` 런타임 경로는 같은 `window.set_theme()` API를 사용하지만 별도 UI 클릭 캡처는 하지 않았다. 전체 화면 UI E2E는 여전히 headless Chromium + MockCore이며 Windows/macOS 실기는 미검증이다.
 
 ## 4. 최종 테스트/빌드 게이트
 
 | 게이트 | 결과 | 증거 |
 |---|---|---|
-| `cargo test` (workdir `launcher/src-tauri`, `CARGO_TARGET_DIR=/mnt/ssd240/build/cargo-target/fullmoon-pubg`) | **117 passed / 0 failed / 10 ignored**, exit 0 (테스트 5.23 s) | `/mnt/ssd120/evidence/fullmoon-pubg/final3-gate.log` |
-| `cargo build --features custom-protocol` | **성공**, dev profile 31.65 s, Tauri 실창 검증 바이너리 | `/mnt/ssd120/evidence/fullmoon-pubg/final3-gate.log` |
-| `npm test && npm run build` (workdir `launcher`, Node v22.16.0, 순차) | **57 tests / 57 pass / 0 fail / 0 skipped + build 성공** (81 modules, 1.79 s), exit 0 | `/mnt/ssd120/evidence/fullmoon-pubg/webview-select-gate.log` |
+| `cargo test` (workdir `launcher/src-tauri`, `CARGO_TARGET_DIR=/mnt/ssd240/build/cargo-target/fullmoon-pubg`) | **119 passed / 0 failed / 10 ignored**, exit 0 (테스트 5.31 s) | `/mnt/ssd120/evidence/fullmoon-pubg/native-theme-cargo-gate.log` |
+| `cargo build --features custom-protocol` | **성공**, dev profile 16.75 s, Tauri 실창 검증 바이너리 | `/mnt/ssd120/evidence/fullmoon-pubg/native-theme-cargo-gate.log` |
+| `npm test && npm run build` (workdir `launcher`, Node v22.16.0, 순차) | **57 tests / 57 pass / 0 fail / 0 skipped + build 성공** (81 modules, 2.05 s), exit 0 | `/mnt/ssd120/evidence/fullmoon-pubg/native-theme-npm-gate.log` |
 | headless Chromium UI E2E | **40 screens / 124 checks / 0 errors** | `/mnt/ssd120/evidence/fullmoon-pubg/final3-ui.log`, `ui/report.json` |
 
 - 빌드 산출물: `dist/index.html` 1.25 kB(gzip 0.70), CSS 92.14 kB(15.73), JS 본번들 327.00 kB(106.04), 부가 청크 0.13/1.41/13.35 kB.
 - 참고: `npm test`는 `--experimental-strip-types`를 사용하므로 Node ≥22가 필요하다. 이 환경의 기본 `/usr/bin/node`는 v20.19.2여서 실패하며, `/opt/node22/bin` (v22.16.0)을 PATH 앞에 두고 실행해 통과시켰다.
 - `cargo test`의 10개 ignored는 기존의 실기/네트워크/키링 opt-in 테스트와 PUBG 벤치마크·E2E 테스트다. 그중 PUBG 관련 `measure_accuracy_and_cpu`와 `real_pubg_multipart`는 위 3.1/3.3 증거로 별도 실행 검증했다.
-- 초기 56-test 로그(`final-npm-*`, `final-npm-gate.log`)는 select 회귀 테스트 추가 전 기록이다. 현재 기준은 57개이며, `final3-gate.log`/`webview-select-gate.log` 및 위 3.5가 최종이다.
+- 초기 56-test 로그(`final-npm-*`, `final-npm-gate.log`)는 select 회귀 테스트 추가 전 기록이다. 현재 기준은 57개이며, `native-theme-npm-gate.log`/`native-theme-cargo-gate.log` 및 위 3.5가 최종이다.
 
 ## 5. 증거 파일 목록 (`/mnt/ssd120/evidence/fullmoon-pubg/`)
 
-- `final3-gate.log` — `cargo test` 117 passed/10 ignored 및 `cargo build --features custom-protocol`
-- `webview-select-gate.log` — Node 22 `npm test` 57/57 및 Vite build
+- `native-theme-cargo-gate.log` — `cargo test` 119 passed/10 ignored 및 `cargo build --features custom-protocol`
+- `native-theme-npm-gate.log` — Node 22 `npm test` 57/57 및 Vite build
+- `final3-gate.log`, `webview-select-gate.log` — select 닫힘 수정 회차의 이전 게이트 로그
 - `final3-ui.log`, `ui.mjs`, `ui/report.json`, `ui/*.png` — 40화면·124체크 headless Chromium UI E2E
 - `tauri-app/run1/probe-editor.png`, `probe-editor-crop.png` — WebKitGTK 수정 전 select 가독성 결함
 - `tauri-app/run2/probe_webkit_select.sh`, `probe-editor-{dark,light}.png`, `webview-dark-editor.png`, `webview-light-editor.png`, `webview-{dark,light}.log` — Tauri WebKitGTK 다크/라이트 실창 캡처
-- `webview-select-contrast.json` — select 배경 대표 픽셀·WCAG 대비 측정
+- `webview-select-contrast.json` — 닫힌 select 배경 대표 픽셀·WCAG 대비 측정
+- `tauri-app/run3/open-{dark,light}.png`, `tauri-app/run3/webview-select-popup-before.json`, `tauri-app/run3/probe_select_popup2.sh` — 열린 select 팝업 수정 전 Tauri 실창 캡처·분석
+- `tauri-app/popup-after-19m54A/{open,closed,scroll}-{dark,light}.png`, `probe_select_popup2.sh`, `webview-select-popup-after.json` — 수정 후 Tauri 실창 캡처·분석
+- `webview-select-popup-contrast.json` — 열린 팝업 배경/텍스트/선택 행 및 WCAG 대비 전후 요약
 - `pubg-measure.log` — 이벤트 감지 정확도/분석 CPU(2 해상도)
 - `pubg-screen-reader-cpu.json`, `measure_screen_reader.py` — X11grab 화면 리더 CPU 실측 JSON과 스크립트
 - `pubg-e2e-result.json`, `pubg-e2e-cargo.log`, `pubg-e2e-server.mjs`, `pubg-e2e-server.log`, `upload-e2e/request.json` — 실제 SNS v2 검증기를 붙인 PUBG 멀티파트 E2E

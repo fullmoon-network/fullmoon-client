@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use serde::Deserialize;
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Manager, State};
 
 use crate::{
     catalog, clips, cosmetics,
@@ -40,8 +40,13 @@ pub async fn settings_get(state: State<'_, AppState>) -> Result<Settings> {
 }
 
 #[tauri::command]
-pub async fn settings_set(state: State<'_, AppState>, patch: SettingsPatch) -> Result<Settings> {
+pub async fn settings_set(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    patch: SettingsPatch,
+) -> Result<Settings> {
     let mut guard = state.settings.lock().await;
+    let theme_changed = patch.theme.is_some();
     if let Some(v) = patch.java_path {
         guard.java_path = v;
     }
@@ -67,7 +72,16 @@ pub async fn settings_set(state: State<'_, AppState>, patch: SettingsPatch) -> R
         guard.telemetry = v;
     }
     store::write(&paths::settings_file(), &*guard).await?;
-    Ok(guard.clone())
+    let snapshot = guard.clone();
+    drop(guard);
+    if theme_changed {
+        if let Some(window) = app.get_webview_window("main") {
+            window
+                .set_theme(Some(crate::native_theme::theme_for(&snapshot.theme)))
+                .map_err(|err| Error::Invalid(err.to_string()))?;
+        }
+    }
+    Ok(snapshot)
 }
 
 #[tauri::command]
