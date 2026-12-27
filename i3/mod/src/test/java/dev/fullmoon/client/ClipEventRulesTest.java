@@ -43,6 +43,18 @@ final class ClipEventRulesTest {
     }
 
     @Test
+    void namedBowDeathMessageUsesOnlyTheKillerSlot() {
+        // death.attack.arrow.item passes [victim, shooter, bow]. A custom item name that happens
+        // to contain the killer's profile name must not turn somebody else's kill into mine.
+        Object[] theirs = { team("Player825"), team("Player999"), name("Player767's Bow") };
+        assertNull(ClipEventRules.fromMessage("death.attack.arrow.item", theirs, ME, DISPLAY, 20f));
+        Object[] mine = { team("Player825"), team(ME), name("[Windforce]") };
+        assertEquals("kill", ClipEventRules.fromMessage("death.attack.arrow.item", mine, ME, DISPLAY, 20f));
+        assertNull(ClipEventRules.fromMessage(
+            "death.attack.arrow.item", new Object[] { name(ME), name(ME), name("[Windforce]") }, ME, DISPLAY, 20f));
+    }
+
+    @Test
     void fireworkDeathMessageNamesTheKillerOnlyInTheArgs() {
         // 26.1.2 death.attack.fireworks "%1$s went off with a bang" renders just the victim,
         // but DamageSource.getLocalizedDeathMessage passes [victim, owner] as the two args, so
