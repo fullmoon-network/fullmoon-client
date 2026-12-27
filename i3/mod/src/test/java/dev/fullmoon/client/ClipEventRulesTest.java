@@ -7,12 +7,26 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.LinkedHashSet;
 import java.util.Set;
+import java.util.UUID;
 
+import net.minecraft.SharedConstants;
 import net.minecraft.network.chat.Component;
+import net.minecraft.network.chat.HoverEvent;
+import net.minecraft.server.Bootstrap;
+import net.minecraft.world.entity.EntityType;
 
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
 final class ClipEventRulesTest {
+    @BeforeAll
+    static void bootstrapMinecraftOnce() {
+        // HoverEvent.ShowEntity's codec statically touches BuiltInRegistries. Bootstrap once so
+        // this class can construct the exact entity-hover shapes the server sends.
+        SharedConstants.tryDetectVersion();
+        Bootstrap.bootStrap();
+    }
+
     private static final String ME = "Player767";
     private static final String DISPLAY = "[RED] Player767 [PRO]";
     private static final Object[] PVP = { name("Player825"), name(ME) };
@@ -30,6 +44,13 @@ final class ClipEventRulesTest {
             .append(Component.literal("[RED] "))
             .append(Component.literal(player))
             .append(Component.literal(" [PRO]"));
+    }
+
+    /** What Entity.getDisplayName() attaches after team formatting and hover metadata. */
+    private static Component withEntityHover(Component component, EntityType<?> type) {
+        return component.copy().withStyle(style -> style.withHoverEvent(new HoverEvent.ShowEntity(
+            new HoverEvent.EntityTooltipInfo(
+                type, UUID.fromString("00000000-0000-0000-0000-000000000001"), component))));
     }
 
     @Test
@@ -76,6 +97,63 @@ final class ClipEventRulesTest {
             "death.attack.arrow", new Object[] { name("Player825"), name("Arrow") }, "Arrow", 20f));
         Object[] withItem = { name("Player825"), name("Arrow"), name("Tipped Arrow") };
         assertNull(ClipEventRules.fromMessage("death.attack.arrow.item", withItem, ME, 20f));
+    }
+
+    @Test
+    void allVanillaOwnerlessProjectilesAreRejectedInAnyComponentWrapper() {
+        record Case(String key, String descriptionId, String label) {}
+        Case[] cases = {
+            new Case("death.attack.arrow", "entity.minecraft.arrow", "Arrow"),
+            new Case("death.attack.arrow", "entity.minecraft.spectral_arrow", "Spectral Arrow"),
+            // DamageTypes.UNATTRIBUTED_FIREBALL uses message_id onFire in 26.1.2.
+            new Case("death.attack.onFire", "entity.minecraft.small_fireball", "Small Fireball"),
+            new Case("death.attack.fireball", "entity.minecraft.fireball", "Fireball"),
+            new Case("death.attack.indirectMagic", "entity.minecraft.splash_potion", "Splash Potion"),
+            new Case("death.attack.indirectMagic", "entity.minecraft.lingering_potion", "Lingering Potion"),
+            new Case("death.attack.indirectMagic", "entity.minecraft.area_effect_cloud", "Area Effect Cloud"),
+        };
+        for (Case c : cases) {
+            Component description = Component.translatableWithFallback(c.descriptionId(), c.label());
+            Object[] direct = { name("Player825"), description };
+            assertNull(ClipEventRules.fromMessage(c.key(), direct, c.label(), 20f), c.descriptionId());
+            // Paper/plugins can wrap an entity description in an empty component. The guard
+            // must inspect nested siblings rather than only the outer contents.
+            Object[] wrapped = { name("Player825"), Component.empty().append(description) };
+            assertNull(ClipEventRules.fromMessage(c.key(), wrapped, c.label(), 20f), c.descriptionId());
+        }
+    }
+
+    @Test
+    void customNamedEntityHoverIsNotAPlayerKill() {
+        // Entity.getDisplayName() attaches ShowEntity hover metadata with the actual entity type.
+        // A lingering potion copies CUSTOM_NAME onto its ownerless AreaEffectCloud, so a renamed
+        // potion can put this client's literal name in slot 1 while the hover still identifies a
+        // non-player entity. That is an ownerless trap, not this player's kill.
+        Component cloud = withEntityHover(Component.literal(ME), EntityType.AREA_EFFECT_CLOUD);
+        Object[] indirect = { name("Player825"), cloud };
+        assertNull(ClipEventRules.fromMessage("death.attack.indirectMagic", indirect, ME, 20f));
+        assertNull(ClipEventRules.fromMessage("death.attack.indirectMagic", indirect, ME, DISPLAY, 4f));
+        // A renamed mob is likewise never a player killer.
+        assertNull(ClipEventRules.fromMessage(
+            "death.attack.mob",
+            new Object[] { name("Player825"), withEntityHover(Component.literal(ME), EntityType.ZOMBIE) },
+            ME, 20f));
+
+        // The real server attaches a PLAYER hover to player display names. Its description id
+        // must pass, while every entity description id (cloud, arrow, mob, ...) is rejected.
+        assertFalse(ClipEventRules.isNonPlayerDescriptionId("entity.minecraft.player"));
+        assertTrue(ClipEventRules.isNonPlayerDescriptionId("entity.minecraft.area_effect_cloud"));
+        assertTrue(ClipEventRules.isNonPlayerDescriptionId("entity.minecraft.spectral_arrow"));
+        assertTrue(ClipEventRules.isNonPlayerDescriptionId("entity.minecraft.zombie"));
+        assertTrue(ClipEventRules.isNonPlayerDescriptionId(null));
+
+        // Positive controls: a real player killer carries PLAYER hover metadata, including when
+        // the server wraps the player name in scoreboard-team prefix and suffix components.
+        Object[] player = { name("Player825"), withEntityHover(Component.literal(ME), EntityType.PLAYER) };
+        assertEquals("kill", ClipEventRules.fromMessage("death.attack.indirectMagic", player, ME, 20f));
+        Object[] teamPlayer = { name("Player825"), withEntityHover(team(ME), EntityType.PLAYER) };
+        assertEquals("kill", ClipEventRules.fromMessage(
+            "death.attack.player", teamPlayer, ME, DISPLAY, 20f));
     }
 
     @Test

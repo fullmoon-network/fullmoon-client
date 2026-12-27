@@ -4,8 +4,10 @@ import java.util.LinkedHashSet;
 import java.util.Set;
 
 import net.minecraft.network.chat.Component;
+import net.minecraft.network.chat.HoverEvent;
 import net.minecraft.network.chat.contents.PlainTextContents;
 import net.minecraft.network.chat.contents.TranslatableContents;
+import net.minecraft.world.entity.EntityType;
 
 /** Pure clip-event rules, kept free of client state so the JUnit suite can pin them. */
 public final class ClipEventRules {
@@ -54,10 +56,12 @@ public final class ClipEventRules {
             // A dispenser projectile has no player owner, so 26.1.2 puts the direct
             // entity's display name in slot 1. That is a vanilla entity.translation
             // component (entity.minecraft.arrow -> "Arrow"), not a player display name.
-            // Reject it structurally so a client literally named "Arrow" cannot claim
-            // an ownerless dispenser arrow or tipped-arrow kill.
+            // A custom-named lingering potion cloud can even replace that translation
+            // with a literal player name while keeping its non-player entity hover. Reject
+            // both shapes structurally so a client literally named "Arrow" or a cloud
+            // named after this player cannot claim an ownerless trap kill.
             if (matches(args, 0, names)) return null;
-            if (isEntityDescription(args)) return null;
+            if (isNonPlayerEntity(args)) return null;
             if (!matches(args, 1, names)) return null;
             return health <= 4 ? "clutch" : "kill";
         }
@@ -122,12 +126,37 @@ public final class ClipEventRules {
         addAlias(out, component.getString());
     }
 
-    private static boolean isEntityDescription(Object[] args) {
+    private static boolean isNonPlayerEntity(Object[] args) {
         return args != null
             && args.length > 1
             && args[1] instanceof Component component
-            && component.getContents() instanceof TranslatableContents translated
-            && translated.getKey().startsWith("entity.minecraft.");
+            && (isEntityDescription(component) || hasNonPlayerHover(component));
+    }
+
+    private static boolean isEntityDescription(Component component) {
+        if (component.getContents() instanceof TranslatableContents translated
+            && translated.getKey().startsWith("entity.minecraft.")) return true;
+        for (Component sibling : component.getSiblings()) {
+            if (isEntityDescription(sibling)) return true;
+        }
+        return false;
+    }
+
+    private static boolean hasNonPlayerHover(Component component) {
+        if (component.getStyle().getHoverEvent() instanceof HoverEvent.ShowEntity show) {
+            EntityType<?> type = show.entity().type;
+            String descriptionId = type == null ? null : type.getDescriptionId();
+            if (isNonPlayerDescriptionId(descriptionId)) return true;
+        }
+        for (Component sibling : component.getSiblings()) {
+            if (hasNonPlayerHover(sibling)) return true;
+        }
+        return false;
+    }
+
+    /** Pure predicate so the JUnit suite can pin it without bootstrapping registries. */
+    static boolean isNonPlayerDescriptionId(String descriptionId) {
+        return !"entity.minecraft.player".equals(descriptionId);
     }
 
     private static boolean names(Object arg, Set<String> aliases) {
