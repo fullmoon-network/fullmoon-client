@@ -20,8 +20,8 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-    process::Child,
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines},
+    process::{Child, ChildStdout},
     sync::Mutex,
 };
 use x11rb::{
@@ -306,10 +306,16 @@ async fn current_pulse_monitor() -> Option<String> {
 
 /// Capture the default output's monitor, never a microphone. PipeWire keeps a
 /// monitor stream bound to the old sink when the default output changes, so
-/// keep the selected device and poll for a different one while recording.
+/// keep the selected device and watch for a different one while recording.
 struct AudioMonitor {
     pulse: bool,
     device: Option<String>,
+    events: Option<PulseEventStream>,
+}
+
+struct PulseEventStream {
+    _child: Child,
+    lines: Lines<BufReader<ChildStdout>>,
 }
 
 impl AudioMonitor {
@@ -320,7 +326,12 @@ impl AudioMonitor {
         } else {
             None
         };
-        Self { pulse, device }
+        let events = if pulse { pulse_event_stream() } else { None };
+        Self {
+            pulse,
+            device,
+            events,
+        }
     }
 
     fn device(&self) -> Option<&str> {
@@ -332,7 +343,10 @@ impl AudioMonitor {
             std::future::pending::<()>().await;
         }
         loop {
-            tokio::time::sleep(Duration::from_secs(1)).await;
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                _ = wait_for_pulse_event(&mut self.events) => {}
+            }
             if let Some(device) = current_pulse_monitor().await {
                 if self.device.as_deref() != Some(device.as_str()) {
                     self.device = Some(device);
@@ -341,6 +355,35 @@ impl AudioMonitor {
             }
         }
     }
+}
+
+/// `pactl subscribe` emits a server event on default-sink changes. The
+/// subscription is optional; the 1 s fallback still catches changes on servers
+/// where the event stream is unavailable.
+fn pulse_event_stream() -> Option<PulseEventStream> {
+    let mut child = tokio::process::Command::new("pactl")
+        .arg("subscribe")
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .ok()?;
+    let stdout = child.stdout.take()?;
+    Some(PulseEventStream {
+        _child: child,
+        lines: BufReader::new(stdout).lines(),
+    })
+}
+
+async fn wait_for_pulse_event(events: &mut Option<PulseEventStream>) {
+    if let Some(stream) = events.as_mut() {
+        if matches!(stream.lines.next_line().await, Ok(Some(_))) {
+            return;
+        }
+    }
+    std::future::pending::<()>().await;
 }
 
 fn append_audio_and_output_args(args: &mut Vec<String>, monitor: Option<&str>) {
@@ -2868,6 +2911,63 @@ mod tests {
         assert!(
             rms > 100.0,
             "audio played to the new default sink was not captured over Wayland (rms={rms:.1})"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs two PipeWire/PulseAudio sinks"]
+    async fn real_linux_audio_monitor_reacts_to_default_sink_change() {
+        assert!(std::env::var_os("FULLMOON_DATA_ROOT").is_some());
+        assert!(std::env::var_os("PULSE_SERVER").is_some());
+        let next_sink = std::env::var("CAPTURE_SINK_B").expect("CAPTURE_SINK_B");
+        let ffmpeg = clips::tool_for(&clips::load_settings().await, "ffmpeg");
+        let initial = default_pulse_sink()
+            .await
+            .expect("initial PulseAudio default sink");
+        assert_ne!(
+            initial, next_sink,
+            "second sink must differ from the initial one"
+        );
+        let initial_monitor = format!("{initial}.monitor");
+        let next_monitor = format!("{next_sink}.monitor");
+        assert_eq!(
+            current_pulse_monitor().await.as_deref(),
+            Some(initial_monitor.as_str())
+        );
+        let mut monitor = AudioMonitor::discover(&ffmpeg).await;
+        assert!(monitor.pulse, "ffmpeg pulse demuxer");
+        assert_eq!(monitor.device(), Some(initial_monitor.as_str()));
+
+        let waiter = tokio::spawn(async move {
+            let started = Instant::now();
+            monitor.wait_for_change().await;
+            (started.elapsed(), monitor.device().map(str::to_owned))
+        });
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let switch_started = Instant::now();
+        let status = tokio::process::Command::new("pactl")
+            .args(["set-default-sink", next_sink.as_str()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await
+            .expect("switch default sink");
+        assert!(status.success(), "pactl set-default-sink failed: {status}");
+        let (waited, device) = waiter.await.expect("audio monitor wait task");
+        let switch_to_wake = switch_started.elapsed();
+        assert_eq!(device.as_deref(), Some(next_monitor.as_str()));
+        println!(
+            "linux_audio_monitor_change initial_sink={initial} next_sink={next_sink} switch_to_wake_ms={} wait_total_ms={} device={}",
+            switch_to_wake.as_millis(),
+            waited.as_millis(),
+            device.as_deref().unwrap_or("none")
+        );
+        assert!(
+            switch_to_wake < Duration::from_millis(500),
+            "audio monitor took {}ms to follow the default sink",
+            switch_to_wake.as_millis()
         );
     }
 
