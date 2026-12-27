@@ -5,11 +5,19 @@
 <script>document.documentElement.classList.replace('no-js', 'js');</script>
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>런처 — 풀문 클라이언트 소스 해설</title>
-<meta name="description" content="풀문 클라이언트 런처의 소스 해설. bindings.ts, 설치 파이프라인, Microsoft 계정 흐름을 코드와 함께 읽어요.">
-<meta name="theme-color" content="#0d1226">
+<meta name="description" content="풀문 클라이언트 런처의 소스 해설. bindings.ts 계약, Rust core의 설치 파이프라인, Microsoft 계정 흐름을 코드와 함께 읽는다.">
+<meta name="theme-color" content="#070b1a">
+<link rel="canonical" href="https://client.fullmoon.ink/launcher.html">
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 32 32%22%3E%3Cpath d=%22M22.5 3.5A13 13 0 1 0 28.6 21 10.6 10.6 0 0 1 22.5 3.5Z%22 fill=%22%23ffe9b0%22/%3E%3Cpath d=%22M25.4 6.2l.9 2.3 2.3.9-2.3.9-.9 2.3-.9-2.3-2.3-.9 2.3-.9.9-2.3Z%22 fill=%22%23f5d06e%22/%3E%3C/svg%3E">
+<meta property="og:type" content="website">
+<meta property="og:locale" content="ko_KR">
+<meta property="og:title" content="런처 — 풀문 클라이언트 소스 해설">
+<meta property="og:description" content="풀문 클라이언트 런처의 소스 해설. bindings.ts 계약, Rust core의 설치 파이프라인, Microsoft 계정 흐름을 코드와 함께 읽는다.">
+<meta property="og:url" content="https://client.fullmoon.ink/launcher.html">
 <link rel="stylesheet" href="assets/style.css">
 </head>
 <body>
+<a class="skip-link" href="#main">본문으로 건너뛰기</a>
 
 <header class="nav">
   <div class="wrap nav-inner">
@@ -22,11 +30,11 @@
     </a>
     <nav class="nav-links">
       <a href="index.html#structure">구조</a>
-      <a href="launcher.html">런처</a>
+      <a href="launcher.html" aria-current="page">런처</a>
       <a href="mod.html">인게임 mod</a>
       <a href="bridge.html">브리지 프로토콜</a>
       <a href="trust.html">신뢰와 배포</a>
-      <a class="repo" href="https://github.com/Fullmoon-OSS/fullmoon-client" target="_blank" rel="noopener">GitHub</a>
+      <a class="repo" href="https://github.com/fullmoon-network/fullmoon-client" target="_blank" rel="noopener">GitHub</a>
     </nav>
   </div>
 </header>
@@ -36,9 +44,8 @@
     <p class="eyebrow">01&nbsp;&nbsp;║&nbsp;&nbsp;LAUNCHER</p>
     <h1>런처</h1>
     <p class="lead">
-      Tauri v2로 만들었어요. 안쪽은 Rust core, 바깥은 React UI고, 둘은
-      <code>bindings.ts</code> 한 파일로만 만나요. 이 장에서는 그 파일부터 읽고,
-      설치와 계정 흐름을 따라가요.
+      Tauri v2 — 안쪽은 Rust core, 바깥은 React UI. 둘은 한 파일의 타입 계약으로만
+      만난다. 이 장은 그 계약부터 읽고, 설치 파이프라인과 계정 흐름을 따라간다.
     </p>
   </div>
 
@@ -46,9 +53,9 @@
     <h2>계약: bindings.ts</h2>
     <span class="file-ref">launcher/src/core/bindings.ts</span>
     <p>
-      UI가 core에 시킬 수 있는 일이 타입과 함께 이 한 파일에 있어요.
-      설정 조회부터 게임 실행까지 37개 함수예요. UI는 이 목록만 보고 만들었고,
-      core는 이 목록만 지키면 돼요.
+      UI가 core에 시킬 수 있는 일의 전 목록이 타입과 함께 이 한 파일에 있다.
+      37개 함수 — 설정 조회부터 게임 실행까지. UI는 이 시그니처만 보고 짜였고,
+      core는 이 시그니처만 지키면 된다.
     </p>
 <pre><span class="cm">// 계약의 일부 — 전문은 파일 참고</span>
 <span class="kw">export interface</span> Core {
@@ -60,9 +67,9 @@
   <span class="cm">// …37개 전체</span>
 }</pre>
     <p>
-      구현은 두 가지예요. <code>mockCore.ts</code>는 가짜 데이터로 UI만 돌리고,
-      <code>tauriCore.ts</code>는 실제 Rust core로 넘겨요. UI는 어느 쪽 위인지
-      몰라요. UI를 먼저 만들 수 있었던 이유예요.
+      이 계약의 구현은 두 개다. <code>mockCore.ts</code> — 가짜 데이터로 UI만
+      돌리는 구현. <code>tauriCore.ts</code> — 실제 Rust core로 위임하는 구현.
+      UI는 자기가 어느 쪽 위에서 도는지 모른다. 개발 순서가 UI 먼저였던 이유다.
     </p>
   </section>
 
@@ -70,23 +77,23 @@
     <h2>Rust core: 설치 파이프라인</h2>
     <span class="file-ref">launcher/src-tauri/src/ — meta · download · install · fabric · mods</span>
     <p>
-      설치는 다섯 단계로 나뉘어요. <code>meta.rs</code>가 piston-meta에서 버전
-      정의를 읽고, <code>download.rs</code>가 각 파일을 Mojang CDN에서 받은 뒤
-      <b>공개된 SHA1과 맞춰 봐요</b>. 다르면 그 파일은 쓰지 않아요.
-      <code>install.rs</code>가 버전 JSON을 실행 계획으로 풀고(classpath, natives,
-      JVM 인자), <code>fabric.rs</code>가 Fabric loader를 얹고,
-      <code>mods.rs</code>가 카탈로그에 있는 모드를 넣어요.
+      "설치"는 사실 다섯 단계다. <code>meta.rs</code>가 piston-meta에서 버전
+      정의를 읽고(이 문서가 무엇을 다운로드할지의 유일한 출처), <code>download.rs</code>가
+      각 파일을 Mojang CDN에서 받되 <b>공표된 SHA1과 대조</b>한다. 틀리면 그
+      파일은 버려진다. <code>install.rs</code>가 버전 JSON을 실제 실행 계획으로
+      분해하고(classpath, natives, JVM 인자), <code>fabric.rs</code>가 Fabric
+      loader를 얹고, <code>mods.rs</code>가 카탈로그의 mod를 채워 넣는다.
     </p>
-    <pre><span class="cm">// download.rs — SHA1이 맞을 때만 그 파일을 써요</span>
+    <pre><span class="cm">// download.rs — 검증 없으면 없는 것과 같다</span>
 <span class="kw">match</span> &amp;item.sha1 {
     Some(want) =&gt; sha1_of(&amp;item.path).<span class="kw">await</span>.as_deref() == Some(want.as_str()),
-    <span class="cm">// 해시가 없으면 받지 않아요</span>
+    <span class="cm">// Mojang이 해시를 안 공표한 항목은 없다 — 없으면 거절</span>
     None =&gt; <span class="kw">false</span>,
 }</pre>
     <p>
-      Sodium, Lithium, Fabric API는 설치할 때 각자 공식 배포처(Modrinth,
-      Fabric maven)에서 받아요. 우리가 만든 jar가 아니면 손대지 않고,
-      목록은 저장소의 THIRD-PARTY-NOTICES.md에 있어요.
+      Sodium·Lithium·Fabric API는 설치 시점에 각각의 공식 배포처(Modrinth,
+      Fabric maven)에서 받는다. 우리 jar가 아닌 것은 우리가 만지지 않는다 —
+      대조표는 저장소의 THIRD-PARTY-NOTICES.md에 있다.
     </p>
   </section>
 
@@ -94,17 +101,18 @@
     <h2>계정: 토큰이 UI에 닿지 않는다</h2>
     <span class="file-ref">launcher/src-tauri/src/auth.rs</span>
     <p>
-      로그인은 Microsoft OAuth(device code, 또는 시스템 브라우저 + PKCE)로
-      시작해서 Xbox Live → XSTS → Minecraft 서비스로 이어져요. 이 과정은 전부
-      core 안에서 끝나요. UI는 이름, uuid, 스킨 URL만 받고, 액세스·리프레시
-      토큰은 IPC를 넘어가지 않아요. 세션은 인스턴스 데이터 폴더에 저장되고,
-      만료 1분 전에 자동으로 갱신돼요.
+      로그인은 Microsoft OAuth(device code 또는 시스템 브라우저 + PKCE)로
+      시작해 Xbox Live → XSTS → Minecraft 서비스로 이어진다. 전 과정이 core
+      안에서 끝난다. UI는 프로필(이름·uuid·스킨 URL)만 받고, 액세스·리프레시
+      토큰은 IPC 경계를 넘지 않는다. 세션은 인스턴스 데이터 디렉터리에 저장되고,
+      만료 1분 전에 자동 갱신된다.
     </p>
     <p>
-      Azure 애플리케이션 id는 포크마다 달라요. Microsoft가 Xbox Live 스코프를
-      앱에 묶어 둬서, 풀문 클라이언트는 자기 앱 id를 <code>brand.json</code>에
-      넣어요. 포크할 때는 자기 id를 등록하거나,
-      개발할 때는 <code>PINION_MS_CLIENT_ID</code> 환경 변수로 넣을 수 있어요.
+      Azure 애플리케이션 id는 바이너리에 심지 않는다 — Microsoft가 Xbox Live
+      스코프를 애플리케이션에 묶기 때문에, 남의 id를 실어 나르는 건 정직하지
+      못하다. 포크하는 사람은 자기 id를 등록해 넣거나
+      <code>PINION_MS_CLIENT_ID</code> 환경변수로 개발 로그인을 쓴다.
+      이 사실이 코드 주석으로도, 이 문장으로도 기록돼 있는 건 같은 이유다.
     </p>
   </section>
 
@@ -112,11 +120,12 @@
     <h2>실행: launch.rs</h2>
     <span class="file-ref">launcher/src-tauri/src/launch.rs</span>
     <p>
-      실행은 <code>launch_quickplay</code> 한 경로로 들어와요. core는 저장된
-      세션으로 인자를 만들고(토큰은 프로세스 인자로만 넘기고 파일로는 안 남겨요),
-      게임을 띄운 뒤 stdout을 <code>game://log</code> 이벤트로 UI에 보내요.
-      홈 화면 실행 오버레이가 그 로그를 보여 주고, 크래시가 나면 마지막 줄이
-      거기에 남아요. 별도 콘솔 화면은 없어요.
+      실행은 계약의 <code>launch_quickplay</code> 하나로 들어온다. core는 저장된
+      세션으로 인자를 조립하고(토큰은 프로세스 인자로만, 파일로는 남기지 않는다),
+      게임을 띄우고, stdout을 <code>game://log</code> 이벤트로 UI에 흘린다.
+      홈 화면의 "콘솔 없는 콘솔" — 실행 오버레이 — 이 그 로그를 그대로 보여준다.
+      크래시가 나면 마지막 줄이 오버레이에 남는다. 로그를 감추는 대신, 콘솔이라는
+      이름의 별도 화면을 없앴을 뿐이다.
     </p>
   </section>
 </main>
@@ -124,8 +133,8 @@
 <footer>
   <div class="wrap foot-inner">
     <p>
-      풀문 클라이언트는 GPL-3.0으로 공개돼요. Minecraft는 Mojang Synergies AB의 상표고,
-      이 프로젝트는 Mojang과 무관해요.
+      풀문 클라이언트는 GPL-3.0으로 공개된다. Minecraft는 Mojang Synergies AB의 상표이며,
+      이 프로젝트는 Mojang과 무관하다.
     </p>
     <p class="foot-links">
       <a href="index.html">목차</a> ·
