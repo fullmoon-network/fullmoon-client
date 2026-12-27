@@ -86,6 +86,22 @@ final class ClipEventRulesTest {
     }
 
     @Test
+    void namedMaceSmashDeathMessageUsesOnlyTheKillerSlot() {
+        // MaceItem.getItemDamageSource -> damageSources().mace(entity) while the renamed mace is
+        // in hand resolves to death.attack.mace_smash.item ("%1$s was smashed by %2$s with %3$s")
+        // and args [victim, killer, mace]. Only slot 1 may decide the kill.
+        Object[] mine = { team("Player825"), team(ME), name("[Skysplitter]") };
+        assertEquals("kill", ClipEventRules.fromMessage(
+            "death.attack.mace_smash.item", mine, ME, DISPLAY, 20f));
+        Object[] theirs = { team("Player825"), team("Player999"), name("Player767's Mace") };
+        assertNull(ClipEventRules.fromMessage(
+            "death.attack.mace_smash.item", theirs, ME, DISPLAY, 20f));
+        assertNull(ClipEventRules.fromMessage(
+            "death.attack.mace_smash.item", new Object[] { name(ME), name(ME), name("[Skysplitter]") },
+            ME, DISPLAY, 20f));
+    }
+
+    @Test
     void knockbackFallKillStillCounts() {
         // 26.1.2 CombatTracker.getFallMessage: death.fell.assist "%1$s was doomed to fall by %2$s"
         // and death.fell.finish "%1$s fell too far and was finished by %2$s" name the victim
