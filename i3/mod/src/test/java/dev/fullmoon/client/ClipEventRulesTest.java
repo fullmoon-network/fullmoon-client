@@ -86,6 +86,25 @@ final class ClipEventRulesTest {
     }
 
     @Test
+    void namedTridentDeathMessageUsesOnlyTheKillerSlot() {
+        // A thrown trident keeps the killer as causingEntity. If the killer swaps to a renamed
+        // item before impact, DamageSource switches to death.attack.trident.item
+        // ("%1$s was impaled by %2$s with %3$s") with args [victim, killer, held item].
+        Object[] plain = { team("Player825"), team(ME) };
+        assertEquals("kill", ClipEventRules.fromMessage(
+            "death.attack.trident", plain, ME, DISPLAY, 20f));
+        Object[] mine = { team("Player825"), team(ME), name("[Excalibur]") };
+        assertEquals("kill", ClipEventRules.fromMessage(
+            "death.attack.trident.item", mine, ME, DISPLAY, 20f));
+        Object[] theirs = { team("Player825"), team("Player999"), name("Player767's Trident") };
+        assertNull(ClipEventRules.fromMessage(
+            "death.attack.trident.item", theirs, ME, DISPLAY, 20f));
+        assertNull(ClipEventRules.fromMessage(
+            "death.attack.trident.item", new Object[] { name(ME), name(ME), name("[Excalibur]") },
+            ME, DISPLAY, 20f));
+    }
+
+    @Test
     void namedMaceSmashDeathMessageUsesOnlyTheKillerSlot() {
         // MaceItem.getItemDamageSource -> damageSources().mace(entity) while the renamed mace is
         // in hand resolves to death.attack.mace_smash.item ("%1$s was smashed by %2$s with %3$s")
