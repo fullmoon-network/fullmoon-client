@@ -147,3 +147,9 @@
 - 대상: `pubg_replay::latest_in`이 mtime만으로 정렬해 같은 mtime의 `.replay`/`.json` sidecar에서 `read_dir` 순서에 따라 선택이 달라지던 경계. `key_value_and_sidecar_files_are_supported`가 파일시스템 mtime 해상도에 따라 간헐 실패했다.
 - 수정: `sort_candidates`에 `mtime desc` 뒤 `path asc` 결정적 2차 tie-breaker를 추가하고, 테스트는 `File::set_modified`로 명시적 mtime을 설정하며 동일 mtime에서 입력 순서를 뒤집어도 JSON sidecar가 결정적으로 선택되는 회귀 테스트를 추가했다.
 - 실측: `pubg_replay::tests` 10회 연속 모두 `6 passed / 0 failed`, 전체 `cargo test` **134 passed / 0 failed / 16 ignored**(5.28 s), `cargo build --features custom-protocol` 성공(19.57 s), Node 22 `npm test` 58/58. 증거 `/mnt/ssd120/evidence/fullmoon-pubg/pubg-replay-tiebreak/`.
+
+## 후속 실측: XWayland `_NET_WM_PID` 없는 창 제목 기반 연결 (2026-12-27 17:46~18:06 KST)
+- 대상: sway가 XWayland view(`shell=xwayland`)로 식별한 창이 `_NET_WM_PID`를 게시하지 않으면 PID 기반 X11 탐색이 실패해 녹화·이벤트 감지가 8초 대기 후 Wayland 출력 전체로 폴백하던 경계.
+- 수정: `wayland_capture::sway_view_in_tree`가 view 제목을 반환하고, XWayland view에서 `_NET_CLIENT_LIST`에 같은 제목의 X11 창이 유일할 때만 `xreplay::select_backend`와 `pubg_events::select_linux_target`이 그 창을 선택한다. 제목 없음/중복은 기존 PID·Wayland 폴백 유지.
+- 실측(Debian `xwayland` 24.1.6 + `libxcvt0`를 레포 밖 추출·`WLR_XWAYLAND` 지정, sway 1.10.1 headless, `xmessage` 제목 `PUBG XWayland`, `_NET_WM_PID` 부재 확인): 녹화 `ready_ms=549`·`window=0x400020`·MP4 `201,551 B`/`6.000 s`/H.264 `1280×560`·`180 frames`·24프레임 평균 luma `245.50`·`6 segments`; 이벤트 `ready_ms=550`·`window_id=0x400020`; 두 ignored 테스트 각 `1 passed/0 failed`. 이미지 열람 없이 수치만 사용했다.
+- 게이트: `cargo test` **134 passed / 0 failed / 18 ignored**(5.31 s), `cargo build --features custom-protocol` 성공(15.37 s), Node 22 `npm test` 58/58. 전 단계 pressure io avg10 최대 `15.54`·활성 대형 빌드 0. 증거 `/mnt/ssd120/evidence/fullmoon-pubg/xwayland-mixed/`.

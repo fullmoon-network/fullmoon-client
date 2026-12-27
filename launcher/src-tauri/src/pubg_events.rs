@@ -726,6 +726,25 @@ async fn select_linux_target(
                 tokio::task::spawn_blocking(move || crate::wayland_capture::sway_view_for_pid(pid))
                     .await
                     .unwrap_or(crate::wayland_capture::SwayView::Unavailable);
+            if let (
+                Some(display),
+                crate::wayland_capture::SwayView::Found {
+                    native: false,
+                    title: Some(title),
+                    ..
+                },
+            ) = (&display, &view)
+            {
+                if let Some(window_id) = crate::recorder::xreplay_window_by_title(title) {
+                    return Ok((
+                        CaptureTarget::X11 {
+                            display: display.clone(),
+                            window_id,
+                        },
+                        None,
+                    ));
+                }
+            }
             if view.capture_ready(display.is_some())
                 && crate::wayland_capture::WaylandCapture::available()
             {
@@ -1585,5 +1604,44 @@ mod tests {
         println!(
             "wayland_delayed_event_target ready_ms={ready_ms} output={expected} width={width} height={height} bgr={b},{g},{r}"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs a real XWayland session and an X11 client without _NET_WM_PID"]
+    async fn real_xwayland_event_target_without_pid() {
+        assert!(std::env::var_os("DISPLAY").is_some());
+        assert!(std::env::var_os("WAYLAND_DISPLAY").is_some());
+        let mut client = tokio::process::Command::new("xmessage")
+            .args([
+                "-name",
+                "fullmoon-x11",
+                "-title",
+                "PUBG XWayland",
+                "-geometry",
+                "400x200+60+60",
+                "hello",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("xmessage");
+        let pid = client.id().unwrap_or(0);
+        let started = Instant::now();
+        let selected = select_linux_target(pid, GameKind::Pubg).await;
+        let ready_ms = started.elapsed().as_millis();
+        let _ = client.kill().await;
+        let _ = client.wait().await;
+        let (target, _) = selected.expect("XWayland event target");
+        let CaptureTarget::X11 { window_id, .. } = target else {
+            panic!("expected X11 event target for XWayland client");
+        };
+        assert!(
+            ready_ms < 4000,
+            "XWayland event target waited too long: {ready_ms}ms"
+        );
+        println!("xwayland_event_target ready_ms={ready_ms} window_id={window_id:#x}");
     }
 }

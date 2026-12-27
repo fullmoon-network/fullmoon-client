@@ -254,7 +254,11 @@ fn wayland_error(context: &str, error: impl std::fmt::Display) -> Error {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SwayView {
-    Found { output: String, native: bool },
+    Found {
+        output: String,
+        native: bool,
+        title: Option<String>,
+    },
     Missing,
     Unavailable,
 }
@@ -278,6 +282,7 @@ impl SwayView {
 struct ViewMatch {
     output: String,
     shell: Option<String>,
+    title: Option<String>,
 }
 
 fn find_view_for_pid(
@@ -302,6 +307,10 @@ fn find_view_for_pid(
                 output: output.to_owned(),
                 shell: node
                     .get("shell")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned),
+                title: node
+                    .get("name")
                     .and_then(serde_json::Value::as_str)
                     .map(str::to_owned),
             });
@@ -335,6 +344,7 @@ pub(crate) fn sway_view_in_tree(tree: &serde_json::Value, pid: u32) -> SwayView 
         .map(|view| SwayView::Found {
             native: view.shell.as_deref() != Some("xwayland"),
             output: view.output,
+            title: view.title,
         })
         .unwrap_or(SwayView::Missing)
 }
@@ -816,10 +826,12 @@ mod tests {
         let native = SwayView::Found {
             output: "HEADLESS-1".into(),
             native: true,
+            title: Some("Minecraft".into()),
         };
         let xwayland = SwayView::Found {
             output: "HEADLESS-1".into(),
             native: false,
+            title: Some("PUBG".into()),
         };
         assert!(native.capture_ready(false));
         assert!(native.capture_ready(true));
@@ -842,7 +854,8 @@ mod tests {
                     "type": "con",
                     "pid": 222,
                     "visible": true,
-                    "shell": "xdg_shell"
+                    "shell": "xdg_shell",
+                    "name": "Minecraft"
                 }]
             }]
         });
@@ -850,7 +863,8 @@ mod tests {
             sway_view_in_tree(&native, 222),
             SwayView::Found {
                 output: "HEADLESS-1".into(),
-                native: true
+                native: true,
+                title: Some("Minecraft".into())
             }
         );
         let xwayland = serde_json::json!({
@@ -862,7 +876,8 @@ mod tests {
                     "type": "con",
                     "pid": 222,
                     "visible": true,
-                    "shell": "xwayland"
+                    "shell": "xwayland",
+                    "name": "PUBG XWayland"
                 }]
             }]
         });
@@ -870,7 +885,8 @@ mod tests {
             sway_view_in_tree(&xwayland, 222),
             SwayView::Found {
                 output: "HEADLESS-1".into(),
-                native: false
+                native: false,
+                title: Some("PUBG XWayland".into())
             }
         );
         assert_eq!(sway_view_in_tree(&native, 999), SwayView::Missing);

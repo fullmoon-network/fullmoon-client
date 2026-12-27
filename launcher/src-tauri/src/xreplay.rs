@@ -93,6 +93,48 @@ pub fn window_for(pid: u32, kind: GameKind) -> Option<u32> {
     fallback
 }
 
+/// XWayland's X11 clients do not always publish `_NET_WM_PID`. Once sway
+/// identifies the view as XWayland for the game PID, its title is a safe
+/// one-to-one fallback when exactly one X11 window carries that title.
+pub(crate) fn window_by_title(title: &str) -> Option<u32> {
+    let (conn, screen) = x11rb::connect(None).ok()?;
+    let root = conn.setup().roots[screen].root;
+    let atom = |name: &[u8]| {
+        conn.intern_atom(true, name)
+            .ok()?
+            .reply()
+            .ok()
+            .map(|a| a.atom)
+    };
+    let list = conn
+        .get_property(
+            false,
+            root,
+            atom(b"_NET_CLIENT_LIST")?,
+            AtomEnum::WINDOW,
+            0,
+            4096,
+        )
+        .ok()?
+        .reply()
+        .ok()?;
+    let net_name = atom(b"_NET_WM_NAME")?;
+    let mut matching = Vec::new();
+    for id in list.value32()? {
+        let window_title = text_property(&conn, id, net_name, AtomEnum::ANY)
+            .or_else(|| text_property(&conn, id, AtomEnum::WM_NAME.into(), AtomEnum::ANY))
+            .unwrap_or_default();
+        if window_title.trim_end_matches('\0') == title {
+            matching.push(id);
+        }
+    }
+    if matching.len() == 1 {
+        matching.pop()
+    } else {
+        None
+    }
+}
+
 struct Scratch(PathBuf);
 impl Drop for Scratch {
     fn drop(&mut self) {
@@ -305,6 +347,25 @@ async fn select_backend(pid: u32, kind: GameKind) -> Result<RecordBackend> {
         }
         if wayland_env && Instant::now() >= next_wayland_probe {
             let view = sway_view_for_pid(pid).await;
+            if let (
+                Some(display),
+                crate::wayland_capture::SwayView::Found {
+                    native: false,
+                    title: Some(title),
+                    ..
+                },
+            ) = (&display, &view)
+            {
+                let title = title.clone();
+                if let Ok(Some(window)) =
+                    tokio::task::spawn_blocking(move || window_by_title(&title)).await
+                {
+                    return Ok(RecordBackend::X11 {
+                        display: display.clone(),
+                        window,
+                    });
+                }
+            }
             let ready = view.capture_ready(display.is_some());
             if ready && crate::wayland_capture::WaylandCapture::available() {
                 return Ok(RecordBackend::Wayland);
@@ -670,7 +731,15 @@ mod tests {
         let decoded = tokio::process::Command::new(&ffmpeg)
             .args(["-v", "error", "-i"])
             .arg(&out)
-            .args(["-vf", "fps=4,scale=160:90", "-f", "rawvideo", "-pix_fmt", "gray", "-"])
+            .args([
+                "-vf",
+                "fps=4,scale=160:90",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "gray",
+                "-",
+            ])
             .output()
             .await
             .expect("decode Wayland clip");
@@ -773,6 +842,130 @@ mod tests {
         assert_clip_background(&background, r, g, b);
         println!(
             "wayland_delayed_clip bytes={bytes} segments={segments} ready_ms={ready_ms} background={background} r={r} g={g} b={b}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs a real XWayland session and an X11 client without _NET_WM_PID"]
+    async fn real_xwayland_window_without_pid() {
+        assert!(std::env::var_os("FULLMOON_DATA_ROOT").is_some());
+        assert!(std::env::var_os("DISPLAY").is_some());
+        assert!(std::env::var_os("WAYLAND_DISPLAY").is_some());
+        let out = PathBuf::from(std::env::var("CAPTURE_OUT").expect("CAPTURE_OUT"));
+        let ffmpeg = clips::tool_for(&clips::load_settings().await, "ffmpeg");
+        let mut client = tokio::process::Command::new("xmessage")
+            .args([
+                "-name",
+                "fullmoon-x11",
+                "-title",
+                "PUBG XWayland",
+                "-geometry",
+                "400x200+60+60",
+                "hello",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("xmessage");
+        let pid = client.id().unwrap_or(0);
+        let started = Instant::now();
+        let selected = select_backend(pid, GameKind::Pubg).await;
+        let ready_ms = started.elapsed().as_millis();
+        let (display, window) = match selected {
+            Ok(RecordBackend::X11 { display, window }) => (display, window),
+            _ => {
+                let _ = client.kill().await;
+                let _ = client.wait().await;
+                panic!("expected X11 window capture for XWayland client");
+            }
+        };
+        assert!(
+            ready_ms < 4000,
+            "XWayland title fallback waited too long: {ready_ms}ms"
+        );
+        let (conn, _) = x11rb::connect(None).expect("X11 connection");
+        let pid_atom = conn
+            .intern_atom(false, b"_NET_WM_PID")
+            .unwrap()
+            .reply()
+            .unwrap()
+            .atom;
+        let property = conn
+            .get_property(false, window, pid_atom, AtomEnum::ANY, 0, 1)
+            .unwrap()
+            .reply()
+            .unwrap();
+        assert!(
+            property.value32().and_then(|mut v| v.next()).is_none(),
+            "xmessage unexpectedly has _NET_WM_PID"
+        );
+
+        paths::ensure_dir(&paths::obs_dir().join("inbox"))
+            .await
+            .unwrap();
+        clear().await;
+        let capture = tokio::spawn(record(pid, GameKind::Pubg));
+        for _ in 0..80 {
+            if GOP.lock().await.len() >= 6 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        let segments = GOP.lock().await.len();
+        if segments < 6 {
+            capture.abort();
+            let _ = capture.await;
+            let _ = client.kill().await;
+            let _ = client.wait().await;
+            panic!("X11 window capture produced only {segments} closed segments");
+        }
+        let saved = save().await.unwrap().unwrap();
+        capture.abort();
+        let _ = capture.await;
+        let _ = client.kill().await;
+        let _ = client.wait().await;
+        if let Some(parent) = out.parent() {
+            paths::ensure_dir(parent).await.unwrap();
+        }
+        tokio::fs::copy(&saved, &out).await.unwrap();
+        let bytes = tokio::fs::metadata(&out).await.unwrap().len();
+        let decoded = tokio::process::Command::new(&ffmpeg)
+            .args(["-v", "error", "-i"])
+            .arg(&out)
+            .args([
+                "-vf",
+                "fps=4,scale=160:90",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "gray",
+                "-",
+            ])
+            .output()
+            .await
+            .expect("decode XWayland clip");
+        assert!(
+            decoded.status.success(),
+            "XWayland clip could not be decoded: {}",
+            String::from_utf8_lossy(&decoded.stderr)
+        );
+        let frame_len = 160 * 90;
+        let frames: Vec<&[u8]> = decoded.stdout.chunks_exact(frame_len).collect();
+        assert!(
+            frames.len() >= 4,
+            "too few decoded frames: {}",
+            frames.len()
+        );
+        let mean = decoded.stdout.iter().map(|&b| b as u64).sum::<u64>() as f64
+            / decoded.stdout.len() as f64;
+        assert!(mean > 1.0, "XWayland window clip is black (mean={mean:.2})");
+        println!(
+            "xwayland_window ready_ms={ready_ms} display={display} window={window:#x} pid_property=false bytes={bytes} segments={segments} frames={} mean_luma={mean:.2} path={}",
+            frames.len(),
+            out.display()
         );
     }
 
