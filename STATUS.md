@@ -23,7 +23,7 @@
   - [ ] 실 GPU 인코더 가속 실측 (호스트에 하드웨어 인코더 없음 — 미검증)
   - [x] 게임 FPS 영향 수치 — 실제 Fabric 26.1.2 클라이언트(640×360, 로컬 Paper 평지) + 프로덕션 `xreplay`/`obs_x264` 경로 A/B/A 실측: 기준 64.32 fps → 캡처 64.16 fps(중앙값 67, 직접 −0.25%) → 회복 68.08 fps, 부하 드리프트 보정 앞뒤 기준 평균 66.20 fps 대비 **−3.08%**, 전 구간 `throttle=NONE` (`5575731`, `fps-summary.json`, `fps-method.txt`)
   - [x] Linux CPU 경로 출력 오디오 — PulseAudio/PipeWire 기본 출력 monitor `.monitor` → AAC 128k/48 kHz, 서버/FFmpeg 미지원 시 `-an` 폴백; Xvfb+격리 PulseAudio 실제 8초 클립 재생으로 PCM RMS 1847.3·440 Hz 검증 (`linux-audio/run3/analysis.json`)
-  - [x] Wayland 지원 (sway/wlroots wlr-screencopy) — 실제 Wayland 클라이언트를 프로덕션 경로로 6초 녹화: 946,365 B/6.000 s/H.264 1280×720 30/1 180프레임/6 segments, 이벤트 프레임 640×360 RGB24 6/6·평균 RGB 89.84; sway IPC·wl_output v4 name으로 게임 PID가 표시된 출력(HEADLESS-1, 원시 BGR 32,32,192·디코딩 RGB 190,32,31)을 선택, X11 창 8초 우선 후 Wayland 폴백, 백엔드 없음 시 무한 대기 제거 (`wayland-output/run-1798357112/`)
+  - [x] Wayland 지원 (sway/wlroots wlr-screencopy) — 실제 Wayland 클라이언트를 프로덕션 경로로 6초 녹화: 961,285 B/6.000 s/H.264 1280×720 30/1 180프레임/6 segments, 이벤트 프레임 640×360 RGB24 6/6·평균 RGB 89.84; sway IPC·wl_output v4 name으로 PID 출력 선택, 창 매핑 전 첫 출력 오선택 방지·DISPLAY 혼합 세션 8초 지연 제거(ready 1594/1603 ms, 디코딩 RGB 190,32,31), X11 창 우선 후 Wayland 폴백, 백엔드 없음 시 무한 대기 제거 (`wayland-ready/run-1798358537/`)
 - [x] M3. 마인크래프트 이벤트 감지 & 자동/수동 클립 제작
   - [x] Fabric i3/mod 이벤트 브리지(킬·클러치·보스·카지노·희귀 드롭·도전과제·사망·하이라이트), 쿨다운/중복 방지, 클럭 스큐 안전 타임라인 마커, 포스트롤 저장, 인게임 토스트/단축키 — Gradle 29 suite 247 테스트, cargo 92 통과/2 제외 (`2d45759`, `m3-gradle.log`, `m3-cargo.log`)
   - [x] 서버 notice → 클립 저장 → 인게임 토스트 왕복 — 로컬 실제 Paper 26.1.2 `fullmoon:v1` fixture(`boss_kill:fullmoon-clips-e2e`) → 실제 Fabric 26.1.2 dev client → Launcher `real_event_roundtrip`(ignored) → 실제 X11 캡처·자동 저장·`boss` 마커(offset 27.081s, end-3.002s)·`saved` 회신 → 클라이언트 `SystemToast` "클립을 저장했어요." 육안 확인 (`b0acff8`, `m3-roundtrip.log`, `m3-roundtrip-cargo.log`, `m3-roundtrip-toast.png`, `m3-roundtrip-clip.mp4`)
@@ -129,3 +129,10 @@
 - 실측(sway 1.10.1 headless 2출력: 기본 `HEADLESS-2` 800×600 파랑, 대상 `HEADLESS-1` 1024×576 빨강; `weston-simple-shm`를 대상으로 이동): 선택 원시 프레임 `1024×576` BGR `32,32,192`, 녹화 MP4 `946,365 B`/`6.000 s`/H.264 `1280×720` `30/1` `180 frames`/`6 segments`, 디코딩 배경 `RGB 190,32,31`, 4fps 샘플 `24 frames` 평균 luma `84.82`·최대 프레임 차이 `1.50`; 이벤트 프레임 `6/6`(각 `691,200 B`, 평균 RGB `89.84`, 최대 프레임 차이 `2.21`). 이미지 직접 열람 없이 ffprobe·픽셀 통계만 사용했다.
 - 게이트: `cargo test` **131 passed / 0 failed / 14 ignored** (5.54 s), `cargo build --features custom-protocol` 성공(28.71 s). 프론트엔드 변경은 없어 기존 `npm test` 58/58·`npm run build` 결과를 유지한다.
 - 한계(정직): sway IPC 기반 출력 선택은 sway/wlroots에서만 검증했다. sway 외 compositor·PID/출력명 부재 시 첫 출력으로 폴백하며, GNOME/KDE 포털 Wayland·XWayland 혼합 세션·실 GPU·실 PUBG Wayland 경기·Wayland 게임 FPS 영향은 미검증이다.
+
+## 후속 실측: Wayland 창 준비 대기·혼합 세션 백엔드 선택 (2026-12-27 17:00~17:06 KST)
+- 대상: 게임 프로세스가 먼저 감지돼 Wayland 창이 아직 매핑되지 않았을 때 `select_backend`가 첫 출력을 즉시 잡아 다른 출력을 녹화하던 경계, 그리고 `DISPLAY`가 있는 세션에서 네이티브 Wayland 창도 X11 8초를 기다리던 경계.
+- 수정: `wayland_capture`가 sway IPC 트리에서 PID view의 `shell`을 구분(`xwayland` 여부)하고, `xreplay::select_backend`가 네이티브 Wayland view가 나타날 때까지 최대 8초 기다린 뒤 해당 출력으로 캡처를 시작한다. XWayland view는 X11 창을 우선하고, sway 외 compositor나 view가 끝까지 없을 때는 기존 첫 출력 폴백을 유지한다.
+- 실측(sway 1.10.1 2출력, `sleep 1.5; exec weston-simple-shm`로 창 매핑 지연, 빨강 `HEADLESS-1` 대상): 순수 Wayland `ready_ms=1594`, MP4 `961,285 B`/`6.000 s`/H.264 `1280×720` `180 frames`/`6 segments`, 디코딩 배경 `RGB 190,32,31`; `DISPLAY=:99`(Xvfb 빈 X11 서버) 혼합 `ready_ms=1603`, `961,925 B`/`6.000 s`, 같은 red 배경. 두 회차 모두 `Wayland capture output: HEADLESS-1`. 이미지 열람 없이 ffprobe·픽셀 통계만 사용했다.
+- 게이트: `cargo test` **132 passed / 0 failed / 15 ignored** (5.23 s), `cargo build --features custom-protocol` 성공(14.34 s). 프론트엔드 변경은 없어 기존 `npm test` 58/58·`npm run build` 결과를 유지한다.
+- 한계(정직): 이 호스트에 Xwayland 바이너리가 없어 실제 XWayland 창은 미검증이며, `DISPLAY+WAYLAND_DISPLAY` 혼합 환경에서 지연 제거를 실측했다. sway 외 compositor의 첫 출력 폴백과 실제 PUBG Wayland 경기·게임 FPS는 여전히 미검증이다.

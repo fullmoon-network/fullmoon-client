@@ -252,12 +252,25 @@ fn wayland_error(context: &str, error: impl std::fmt::Display) -> Error {
     Error::Invalid(format!("Wayland screen capture {context}: {error}"))
 }
 
-fn find_output_for_pid(
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SwayView {
+    Found { output: String, native: bool },
+    Missing,
+    Unavailable,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ViewMatch {
+    output: String,
+    shell: Option<String>,
+}
+
+fn find_view_for_pid(
     node: &serde_json::Value,
     pid: u32,
     inherited_output: Option<&str>,
     visible_only: bool,
-) -> Option<String> {
+) -> Option<ViewMatch> {
     let output = node
         .get("output")
         .and_then(serde_json::Value::as_str)
@@ -270,13 +283,19 @@ fn find_output_for_pid(
                 .unwrap_or(true))
     {
         if let Some(output) = output {
-            return Some(output.to_owned());
+            return Some(ViewMatch {
+                output: output.to_owned(),
+                shell: node
+                    .get("shell")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned),
+            });
         }
     }
     for key in ["nodes", "floating_nodes"] {
         if let Some(children) = node.get(key).and_then(serde_json::Value::as_array) {
             for child in children {
-                if let Some(found) = find_output_for_pid(child, pid, output, visible_only) {
+                if let Some(found) = find_view_for_pid(child, pid, output, visible_only) {
                     return Some(found);
                 }
             }
@@ -285,22 +304,41 @@ fn find_output_for_pid(
     None
 }
 
-/// Sway's IPC tree exposes both each view's PID and its workspace output. This
-/// is compositor metadata only; it never reads the game process.
-pub(crate) fn output_for_pid(tree: &serde_json::Value, pid: u32) -> Option<String> {
-    find_output_for_pid(tree, pid, None, true)
-        .or_else(|| find_output_for_pid(tree, pid, None, false))
+fn view_for_pid(tree: &serde_json::Value, pid: u32) -> Option<ViewMatch> {
+    find_view_for_pid(tree, pid, None, true).or_else(|| find_view_for_pid(tree, pid, None, false))
 }
 
-fn sway_output_for_pid(pid: u32) -> Option<String> {
-    let mut child = Command::new("swaymsg")
+/// Sway's IPC tree exposes each view's PID, shell and workspace output. This
+/// is compositor metadata only; it never reads the game process.
+#[cfg(test)]
+pub(crate) fn output_for_pid(tree: &serde_json::Value, pid: u32) -> Option<String> {
+    view_for_pid(tree, pid).map(|view| view.output)
+}
+
+pub(crate) fn sway_view_in_tree(tree: &serde_json::Value, pid: u32) -> SwayView {
+    view_for_pid(tree, pid)
+        .map(|view| SwayView::Found {
+            native: view.shell.as_deref() != Some("xwayland"),
+            output: view.output,
+        })
+        .unwrap_or(SwayView::Missing)
+}
+
+pub(crate) fn sway_view_for_pid(pid: u32) -> SwayView {
+    let Ok(mut child) = Command::new("swaymsg")
         .args(["-t", "get_tree", "-r"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .ok()?;
-    let mut stdout = child.stdout.take()?;
+    else {
+        return SwayView::Unavailable;
+    };
+    let Some(mut stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return SwayView::Unavailable;
+    };
     let reader = std::thread::spawn(move || {
         let mut bytes = Vec::new();
         stdout.read_to_end(&mut bytes).ok().map(|_| bytes)
@@ -320,11 +358,19 @@ fn sway_output_for_pid(pid: u32) -> Option<String> {
         }
     };
     let bytes = reader.join().ok().flatten();
-    if !status?.success() {
-        return None;
+    let Some(status) = status else {
+        return SwayView::Unavailable;
+    };
+    if !status.success() {
+        return SwayView::Unavailable;
     }
-    let tree: serde_json::Value = serde_json::from_slice(&bytes?).ok()?;
-    output_for_pid(&tree, pid)
+    let Some(bytes) = bytes else {
+        return SwayView::Unavailable;
+    };
+    let Ok(tree) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return SwayView::Unavailable;
+    };
+    sway_view_in_tree(&tree, pid)
 }
 
 #[cfg(test)]
@@ -478,7 +524,10 @@ impl WaylandCapture {
 
         let preferred = pid.and_then(|pid| {
             if outputs.len() > 1 {
-                sway_output_for_pid(pid)
+                match sway_view_for_pid(pid) {
+                    SwayView::Found { output, .. } => Some(output),
+                    _ => None,
+                }
             } else {
                 None
             }
@@ -745,6 +794,51 @@ mod tests {
         });
         assert_eq!(output_for_pid(&tree, 222).as_deref(), Some("HEADLESS-2"));
         assert_eq!(output_for_pid(&tree, 999), None);
+    }
+
+    #[test]
+    fn sway_view_distinguishes_xwayland_from_native_wayland() {
+        let native = serde_json::json!({
+            "type": "root",
+            "nodes": [{
+                "type": "workspace",
+                "output": "HEADLESS-1",
+                "nodes": [{
+                    "type": "con",
+                    "pid": 222,
+                    "visible": true,
+                    "shell": "xdg_shell"
+                }]
+            }]
+        });
+        assert_eq!(
+            sway_view_in_tree(&native, 222),
+            SwayView::Found {
+                output: "HEADLESS-1".into(),
+                native: true
+            }
+        );
+        let xwayland = serde_json::json!({
+            "type": "root",
+            "nodes": [{
+                "type": "workspace",
+                "output": "HEADLESS-1",
+                "nodes": [{
+                    "type": "con",
+                    "pid": 222,
+                    "visible": true,
+                    "shell": "xwayland"
+                }]
+            }]
+        });
+        assert_eq!(
+            sway_view_in_tree(&xwayland, 222),
+            SwayView::Found {
+                output: "HEADLESS-1".into(),
+                native: false
+            }
+        );
+        assert_eq!(sway_view_in_tree(&native, 999), SwayView::Missing);
     }
 
     #[test]

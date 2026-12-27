@@ -281,11 +281,19 @@ enum RecordBackend {
     Wayland,
 }
 
+async fn sway_view_for_pid(pid: u32) -> crate::wayland_capture::SwayView {
+    tokio::task::spawn_blocking(move || crate::wayland_capture::sway_view_for_pid(pid))
+        .await
+        .unwrap_or(crate::wayland_capture::SwayView::Unavailable)
+}
+
 async fn select_backend(pid: u32, kind: GameKind) -> Result<RecordBackend> {
     let wayland_env = std::env::var_os("WAYLAND_DISPLAY").is_some();
-    if let Ok(display) = std::env::var("DISPLAY") {
-        let deadline = Instant::now() + X11_WINDOW_WAIT;
-        loop {
+    let display = std::env::var("DISPLAY").ok();
+    let deadline = Instant::now() + X11_WINDOW_WAIT;
+    let mut next_wayland_probe = Instant::now();
+    loop {
+        if let Some(display) = &display {
             if let Ok(Some(window)) =
                 tokio::task::spawn_blocking(move || window_for(pid, kind)).await
             {
@@ -294,23 +302,30 @@ async fn select_backend(pid: u32, kind: GameKind) -> Result<RecordBackend> {
                     window,
                 });
             }
-            if Instant::now() >= deadline {
-                if wayland_env && crate::wayland_capture::WaylandCapture::available() {
-                    return Ok(RecordBackend::Wayland);
-                }
-                return Err(Error::Invalid(
-                    "X11 window or Wayland wlr-screencopy output required".into(),
-                ));
-            }
-            tokio::time::sleep(Duration::from_millis(250)).await;
         }
+        if wayland_env && Instant::now() >= next_wayland_probe {
+            let view = sway_view_for_pid(pid).await;
+            let ready = match view {
+                crate::wayland_capture::SwayView::Found { native: true, .. } => true,
+                crate::wayland_capture::SwayView::Found { native: false, .. } => display.is_none(),
+                crate::wayland_capture::SwayView::Missing => false,
+                crate::wayland_capture::SwayView::Unavailable => display.is_none(),
+            };
+            if ready && crate::wayland_capture::WaylandCapture::available() {
+                return Ok(RecordBackend::Wayland);
+            }
+            next_wayland_probe = Instant::now() + Duration::from_millis(500);
+        }
+        if Instant::now() >= deadline {
+            if wayland_env && crate::wayland_capture::WaylandCapture::available() {
+                return Ok(RecordBackend::Wayland);
+            }
+            return Err(Error::Invalid(
+                "X11 window or Wayland wlr-screencopy output required".into(),
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
     }
-    if wayland_env && crate::wayland_capture::WaylandCapture::available() {
-        return Ok(RecordBackend::Wayland);
-    }
-    Err(Error::Invalid(
-        "X11 window or Wayland wlr-screencopy output required".into(),
-    ))
 }
 
 async fn collect_segments(child: &mut Child, dir: &Path) -> Result<()> {
@@ -486,6 +501,55 @@ mod tests {
             .map(String::as_str)
     }
 
+    async fn decoded_clip_background(ffmpeg: &Path, out: &Path) -> (u8, u8, u8) {
+        let rgb = tokio::process::Command::new(ffmpeg)
+            .args(["-v", "error", "-i"])
+            .arg(out)
+            .args([
+                "-frames:v",
+                "1",
+                "-vf",
+                "scale=160:90",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "rgb24",
+                "-",
+            ])
+            .output()
+            .await
+            .expect("decode Wayland RGB frame");
+        assert!(
+            rgb.status.success() && rgb.stdout.len() == 160 * 90 * 3,
+            "Wayland clip RGB frame unavailable: {}",
+            String::from_utf8_lossy(&rgb.stderr)
+        );
+        let edge = 16usize;
+        let mut sums = [0u64; 3];
+        for y in (90 - edge)..90 {
+            for x in (160 - edge)..160 {
+                let offset = (y * 160 + x) * 3;
+                for channel in 0..3 {
+                    sums[channel] += rgb.stdout[offset + channel] as u64;
+                }
+            }
+        }
+        let count = (edge * edge) as u64;
+        (
+            (sums[0] / count) as u8,
+            (sums[1] / count) as u8,
+            (sums[2] / count) as u8,
+        )
+    }
+
+    fn assert_clip_background(background: &str, r: u8, g: u8, b: u8) {
+        match background {
+            "red" => assert!(r > b + 40, "Wayland clip is not red: r={r} g={g} b={b}"),
+            "blue" => assert!(b > r + 40, "Wayland clip is not blue: r={r} g={g} b={b}"),
+            other => panic!("unknown CAPTURE_BACKGROUND {other}"),
+        }
+    }
+
     #[test]
     fn pulse_info_fallback_finds_the_default_sink() {
         let info = "Server Name: pulseaudio\nDefault Sink: alsa_output.analog-stereo\nDefault Source: alsa_input.mic\n";
@@ -642,57 +706,78 @@ mod tests {
             "Wayland clip has no moving frames (max_diff={max_diff:.2})"
         );
         if let Ok(background) = std::env::var("CAPTURE_BACKGROUND") {
-            let rgb = tokio::process::Command::new(&ffmpeg)
-                .args(["-v", "error", "-i"])
-                .arg(&out)
-                .args([
-                    "-frames:v",
-                    "1",
-                    "-vf",
-                    "scale=160:90",
-                    "-f",
-                    "rawvideo",
-                    "-pix_fmt",
-                    "rgb24",
-                    "-",
-                ])
-                .output()
-                .await
-                .expect("decode Wayland RGB frame");
-            assert!(
-                rgb.status.success() && rgb.stdout.len() == 160 * 90 * 3,
-                "Wayland clip RGB frame unavailable: {}",
-                String::from_utf8_lossy(&rgb.stderr)
-            );
-            let edge = 16usize;
-            let mut sums = [0u64; 3];
-            for y in (90 - edge)..90 {
-                for x in (160 - edge)..160 {
-                    let offset = (y * 160 + x) * 3;
-                    for channel in 0..3 {
-                        sums[channel] += rgb.stdout[offset + channel] as u64;
-                    }
-                }
-            }
-            let count = (edge * edge) as u64;
-            let (r, g, b) = (sums[0] / count, sums[1] / count, sums[2] / count);
-            match background.as_str() {
-                "red" => assert!(
-                    r > b + 40,
-                    "Wayland clip is not red: r={r} g={g} b={b}"
-                ),
-                "blue" => assert!(
-                    b > r + 40,
-                    "Wayland clip is not blue: r={r} g={g} b={b}"
-                ),
-                other => panic!("unknown CAPTURE_BACKGROUND {other}"),
-            }
-            println!("wayland_clip_background={background} r={r} g={g} b={b} edge={edge}");
+            let (r, g, b) = decoded_clip_background(&ffmpeg, &out).await;
+            assert_clip_background(&background, r, g, b);
+            println!("wayland_clip_background={background} r={r} g={g} b={b} edge=16");
         }
         println!(
             "wayland_capture bytes={bytes} segments={segments} frames={} mean_luma={mean:.2} max_frame_diff={max_diff:.2} path={}",
             frames.len(),
             out.display()
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs a 2-output sway/Wayland session and a delayed weston-simple-shm"]
+    async fn real_wayland_delayed_window() {
+        assert!(std::env::var_os("FULLMOON_DATA_ROOT").is_some());
+        assert!(std::env::var_os("WAYLAND_DISPLAY").is_some());
+        let out = PathBuf::from(std::env::var("CAPTURE_OUT").expect("CAPTURE_OUT"));
+        let background = std::env::var("CAPTURE_BACKGROUND").expect("CAPTURE_BACKGROUND");
+        let ffmpeg = clips::tool_for(&clips::load_settings().await, "ffmpeg");
+        paths::ensure_dir(&paths::obs_dir().join("inbox"))
+            .await
+            .unwrap();
+        clear().await;
+        let mut client = tokio::process::Command::new("sh")
+            .args(["-c", "sleep 1.5; exec weston-simple-shm"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("delayed weston-simple-shm");
+        let pid = client.id().unwrap_or(0);
+        let started = Instant::now();
+        let backend = select_backend(pid, GameKind::Pubg)
+            .await
+            .expect("Wayland backend for delayed view");
+        let ready_ms = started.elapsed().as_millis();
+        assert!(
+            matches!(backend, RecordBackend::Wayland),
+            "expected Wayland backend for delayed native view"
+        );
+        assert!(
+            ready_ms < 6000,
+            "Wayland backend waited too long for a native view: {ready_ms}ms"
+        );
+        clear().await;
+        let capture = tokio::spawn(record(pid, GameKind::Pubg));
+        for _ in 0..120 {
+            if GOP.lock().await.len() >= 6 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        let segments = GOP.lock().await.len();
+        assert!(
+            segments >= 6,
+            "delayed Wayland capture produced only {segments} closed segments"
+        );
+        let saved = save().await.unwrap().unwrap();
+        capture.abort();
+        let _ = capture.await;
+        let _ = client.kill().await;
+        let _ = client.wait().await;
+        if let Some(parent) = out.parent() {
+            paths::ensure_dir(parent).await.unwrap();
+        }
+        tokio::fs::copy(&saved, &out).await.unwrap();
+        let bytes = tokio::fs::metadata(&out).await.unwrap().len();
+        let (r, g, b) = decoded_clip_background(&ffmpeg, &out).await;
+        assert_clip_background(&background, r, g, b);
+        println!(
+            "wayland_delayed_clip bytes={bytes} segments={segments} ready_ms={ready_ms} background={background} r={r} g={g} b={b}"
         );
     }
 
