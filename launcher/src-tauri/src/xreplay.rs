@@ -340,6 +340,7 @@ struct AudioMonitor {
     device: Option<String>,
     sink_index: Option<u32>,
     events: Option<PulseEventStream>,
+    event_retry: Duration,
 }
 
 struct PulseEventStream {
@@ -364,6 +365,7 @@ impl AudioMonitor {
             device,
             sink_index,
             events,
+            event_retry: Duration::from_millis(200),
         }
     }
 
@@ -371,14 +373,42 @@ impl AudioMonitor {
         self.device.as_deref()
     }
 
+    #[cfg(test)]
+    fn pulse_event_subscription_alive(&mut self) -> bool {
+        self.events
+            .as_mut()
+            .is_some_and(|stream| matches!(stream._child.try_wait(), Ok(None)))
+    }
+
     async fn wait_for_change(&mut self) {
         if !self.pulse {
             std::future::pending::<()>().await;
         }
         loop {
-            tokio::select! {
-                _ = tokio::time::sleep(Duration::from_secs(1)) => {}
-                _ = wait_for_pulse_event(&mut self.events) => {}
+            // A PulseAudio server restart closes the `pactl subscribe` pipe.
+            // Recreate the subscription instead of falling back to the 1 s
+            // poll forever; keep trying with a capped backoff while the
+            // server is down, and keep the 1 s poll in between.
+            if self.events.is_none() {
+                tokio::time::sleep(self.event_retry.min(Duration::from_secs(1))).await;
+                self.events = pulse_event_stream();
+                if self.events.is_none() {
+                    self.event_retry = (self.event_retry * 2).min(Duration::from_secs(1));
+                } else {
+                    self.event_retry = Duration::from_millis(200);
+                }
+            }
+            if self.events.is_some() {
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                    received = wait_for_pulse_event(&mut self.events) => {
+                        if received {
+                            self.event_retry = Duration::from_millis(200);
+                        } else {
+                            self.event_retry = (self.event_retry * 2).min(Duration::from_secs(1));
+                        }
+                    }
+                }
             }
             match current_pulse_monitor_identity().await {
                 Some(current) => {
@@ -430,13 +460,17 @@ fn pulse_event_stream() -> Option<PulseEventStream> {
     })
 }
 
-async fn wait_for_pulse_event(events: &mut Option<PulseEventStream>) {
-    if let Some(stream) = events.as_mut() {
-        if matches!(stream.lines.next_line().await, Ok(Some(_))) {
-            return;
-        }
+async fn wait_for_pulse_event(events: &mut Option<PulseEventStream>) -> bool {
+    let received = match events.as_mut() {
+        Some(stream) => matches!(stream.lines.next_line().await, Ok(Some(_))),
+        None => false,
+    };
+    if !received {
+        // EOF or read error: drop the dead child and let the caller recreate
+        // the subscription after its backoff.
+        *events = None;
     }
-    std::future::pending::<()>().await;
+    received
 }
 
 fn append_audio_and_output_args(args: &mut Vec<String>, monitor: Option<&str>) {
@@ -3225,6 +3259,175 @@ mod tests {
         assert!(
             switch_to_wake < Duration::from_millis(500),
             "audio monitor took {}ms to follow the default sink",
+            switch_to_wake.as_millis()
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs an isolated restartable PulseAudio server and two null sinks"]
+    async fn real_linux_audio_monitor_recovers_after_pulse_server_restart() {
+        assert!(std::env::var_os("FULLMOON_DATA_ROOT").is_some());
+        assert!(std::env::var_os("PULSE_SERVER").is_some());
+        let server_pid: u32 = std::env::var("CAPTURE_PULSE_SERVER_PID")
+            .expect("CAPTURE_PULSE_SERVER_PID")
+            .parse()
+            .expect("numeric CAPTURE_PULSE_SERVER_PID");
+        let restart =
+            std::env::var("CAPTURE_PULSE_SERVER_RESTART").expect("CAPTURE_PULSE_SERVER_RESTART");
+        let next_sink = std::env::var("CAPTURE_SINK_B").expect("CAPTURE_SINK_B");
+        let ffmpeg = clips::tool_for(&clips::load_settings().await, "ffmpeg");
+        let initial = default_pulse_sink()
+            .await
+            .expect("initial PulseAudio default sink");
+        assert_ne!(
+            initial, next_sink,
+            "second sink must differ from the initial one"
+        );
+        let initial_monitor = format!("{initial}.monitor");
+        let next_monitor = format!("{next_sink}.monitor");
+        let mut monitor = AudioMonitor::discover(&ffmpeg).await;
+        assert!(monitor.pulse, "ffmpeg pulse demuxer");
+        assert_eq!(monitor.device(), Some(initial_monitor.as_str()));
+        assert!(
+            monitor.pulse_event_subscription_alive(),
+            "pactl subscribe did not start before the server restart"
+        );
+
+        let waiter = tokio::spawn(async move {
+            let started = Instant::now();
+            monitor.wait_for_change().await;
+            (started.elapsed(), monitor)
+        });
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let kill_started = Instant::now();
+        let status = tokio::process::Command::new("kill")
+            .args(["-9", &server_pid.to_string()])
+            .status()
+            .await
+            .expect("kill isolated PulseAudio server");
+        assert!(status.success(), "kill failed: {status}");
+        let mut down = false;
+        for _ in 0..60 {
+            if pactl(&["info"]).await.is_none() {
+                down = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(down, "isolated PulseAudio server did not stop");
+        let (fallback_waited, mut monitor) = waiter.await.expect("audio monitor wait task");
+        let fallback_ms = kill_started.elapsed().as_millis();
+        assert_eq!(
+            monitor.device(),
+            None,
+            "monitor kept a dead sink after server shutdown"
+        );
+        println!(
+            "linux_audio_server_restart phase=down fallback_ms={} fallback_wait_total_ms={}",
+            fallback_ms,
+            fallback_waited.as_millis()
+        );
+
+        let restart_status = tokio::process::Command::new("bash")
+            .arg(&restart)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await
+            .expect("restart PulseAudio server");
+        assert!(
+            restart_status.success(),
+            "restart script failed: {restart_status}"
+        );
+        let mut up = false;
+        for _ in 0..100 {
+            if pactl(&["info"]).await.is_some() {
+                up = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(up, "restarted PulseAudio server did not accept commands");
+        for sink in [&initial, &next_sink] {
+            let status = tokio::process::Command::new("pactl")
+                .args(["load-module", "module-null-sink"])
+                .arg(format!("sink_name={sink}"))
+                .arg(format!("sink_properties=device.description={sink}"))
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .await
+                .expect("recreate null sink");
+            assert!(status.success(), "pactl load-module failed: {status}");
+        }
+        let status = tokio::process::Command::new("pactl")
+            .args(["set-default-sink", initial.as_str()])
+            .status()
+            .await
+            .expect("restore default sink");
+        assert!(status.success(), "pactl set-default-sink failed: {status}");
+        let mut resynced_sink = false;
+        for _ in 0..40 {
+            if default_pulse_sink().await.as_deref() == Some(initial.as_str()) {
+                resynced_sink = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(resynced_sink, "restarted default sink was not selected");
+
+        let waiter = tokio::spawn(async move {
+            let started = Instant::now();
+            monitor.wait_for_change().await;
+            (started.elapsed(), monitor)
+        });
+        let (resync_waited, mut monitor) = waiter.await.expect("audio monitor resync task");
+        assert_eq!(
+            monitor.device(),
+            Some(initial_monitor.as_str()),
+            "monitor did not rebind to the restarted server"
+        );
+        let subscription_alive = monitor.pulse_event_subscription_alive();
+        assert!(
+            subscription_alive,
+            "pactl subscribe was not re-established after the PulseAudio restart"
+        );
+        println!(
+            "linux_audio_server_restart phase=up resync_wait_total_ms={} subscription_alive={}",
+            resync_waited.as_millis(),
+            subscription_alive
+        );
+
+        let waiter = tokio::spawn(async move {
+            let started = Instant::now();
+            monitor.wait_for_change().await;
+            (started.elapsed(), monitor.device().map(str::to_owned))
+        });
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let switch_started = Instant::now();
+        let status = tokio::process::Command::new("pactl")
+            .args(["set-default-sink", next_sink.as_str()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await
+            .expect("switch default sink after restart");
+        assert!(status.success(), "pactl set-default-sink failed: {status}");
+        let (waited, device) = waiter.await.expect("audio monitor wait task");
+        let switch_to_wake = switch_started.elapsed();
+        assert_eq!(device.as_deref(), Some(next_monitor.as_str()));
+        println!(
+            "linux_audio_server_restart phase=switch initial_sink={initial} next_sink={next_sink} switch_to_wake_ms={} wait_total_ms={} device={}",
+            switch_to_wake.as_millis(),
+            waited.as_millis(),
+            device.as_deref().unwrap_or("none")
+        );
+        assert!(
+            switch_to_wake < Duration::from_millis(500),
+            "audio monitor took {}ms to follow the default sink after a server restart",
             switch_to_wake.as_millis()
         );
     }
