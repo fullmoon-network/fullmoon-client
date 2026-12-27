@@ -1695,3 +1695,20 @@ test("E1: hour-plus clip and marker readouts use H:MM:SS", () => {
   assert.equal(model.formatStudioTime(3725.25, "hundredths"), "1:02:05.25");
   assert.equal(model.formatStudioTime(3599.25, "hundredths"), "59:59.25");
 });
+
+test("E1: studio time rounding carries at the displayed precision", () => {
+  // Truncating (sec % 1) * 100 rendered 3599.99 as "59:59.98" and 3599.999
+  // as "59:59.99"; rounding at the shown precision must carry into the next
+  // second/minute/hour without changing exact ticks.
+  assert.equal(model.formatStudioTime(3599.99, "hundredths"), "59:59.99");
+  assert.equal(model.formatStudioTime(3599.99, "hundredths", true), "59:59.99");
+  assert.equal(model.formatStudioTime(3599.999, "hundredths"), "1:00:00.00");
+  assert.equal(model.formatStudioTime(3599.999, "hundredths", true), "1:00:00.00");
+  assert.equal(model.formatStudioTime(59.999, "hundredths"), "1:00.00");
+  assert.equal(model.formatStudioTime(0.999, "tenths"), "0:01.0");
+  assert.equal(model.formatStudioTime(0.29, "hundredths"), "0:00.29");
+  assert.equal(model.formatStudioTime(3599.996, "none"), "1:00:00");
+  assert.equal(model.formatStudioTime(3599.25, "hundredths"), "59:59.25");
+  assert.equal(model.formatStudioTime(5.25, "hundredths", true), "00:05.25");
+  assert.equal(model.formatStudioTime(3661.5, "hundredths", true), "1:01:01.50");
+});

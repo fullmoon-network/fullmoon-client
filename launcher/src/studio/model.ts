@@ -1365,16 +1365,22 @@ export function formatStudioTime(
   padMinutes = false,
 ): string {
   const safe = Math.max(0, Number.isFinite(sec) ? sec : 0);
-  const hours = Math.floor(safe / 3600);
-  const minutes = Math.floor((safe % 3600) / 60);
-  const seconds = Math.floor(safe % 60);
+  // Round at the displayed precision before splitting the fields. Truncating
+  // `(safe % 1) * 100` turned 3599.99 into "59:59.98" and 3599.999 into
+  // "59:59.99" instead of carrying into the next second/minute/hour.
+  const scale = fraction === "hundredths" ? 100 : fraction === "tenths" ? 10 : 1;
+  const total = Math.round(safe * scale);
+  const hours = Math.floor(total / (3600 * scale));
+  const minutes = Math.floor((total % (3600 * scale)) / (60 * scale));
+  const seconds = Math.floor((total % (60 * scale)) / scale);
+  const ticks = total % scale;
   const ss = String(seconds).padStart(2, "0");
   const mm = hours > 0 || padMinutes ? String(minutes).padStart(2, "0") : String(minutes);
   const fractionText =
     fraction === "hundredths"
-      ? `.${String(Math.floor((safe % 1) * 100)).padStart(2, "0")}`
+      ? `.${String(ticks).padStart(2, "0")}`
       : fraction === "tenths"
-        ? `.${String(Math.floor((safe % 1) * 10)).padStart(1, "0")}`
+        ? `.${String(ticks).padStart(1, "0")}`
         : "";
   return hours > 0 ? `${hours}:${mm}:${ss}${fractionText}` : `${mm}:${ss}${fractionText}`;
 }
