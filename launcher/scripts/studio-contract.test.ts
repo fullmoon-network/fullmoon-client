@@ -21,6 +21,7 @@ import type { StudioAsset } from "../src/studio/types.ts";
 import * as chroma from "../src/studio/chroma.ts";
 import * as cache from "../src/studio/cache.ts";
 import { createPlayheadClock } from "../src/studio/playhead.ts";
+import * as previewSync from "../src/studio/previewSync.ts";
 
 const source = (path: string) =>
   readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
@@ -186,24 +187,160 @@ test("E3: embedded preview video follows its paired audio clock during shuttle",
   assert.ok(preview.includes("function pairedPreviewAudioElement(clipId: string): HTMLAudioElement | null"));
   assert.ok(preview.includes("audio[data-studio-audio=\"${escaped}\"]"));
   assert.ok(preview.includes("const pairedAudio = shouldPlay ? pairedPreviewAudioElement(clip.id) : null;"));
-  assert.ok(preview.includes("const audioTime = pairedAudio?.currentTime ?? null;"));
-  assert.ok(preview.includes("const useAudioClock = audioTime !== null && Math.abs(audioTime - target) <= 0.5;"));
-  assert.ok(preview.includes("const syncTarget = useAudioClock ? audioTime : target;"));
-  assert.ok(preview.includes("const PREVIEW_VIDEO_AUDIO_SEEK_TOLERANCE = 0.12;"));
-  assert.ok(preview.includes("const PREVIEW_VIDEO_AUDIO_RATE_GAIN = 4;"));
-  assert.ok(preview.includes("const PREVIEW_VIDEO_AUDIO_RATE_LIMIT = 0.25;"));
-  assert.ok(preview.includes("const drift = syncTarget - el.currentTime;"));
-  assert.ok(preview.includes("const PREVIEW_VIDEO_AUDIO_SEEK_COOLDOWN_MS = 350;"));
-  assert.ok(preview.includes("Math.abs(drift) > 1 ||"));
-  assert.ok(preview.includes("now - (lastVideoSeekAt.current.get(el) ?? 0) > PREVIEW_VIDEO_AUDIO_SEEK_COOLDOWN_MS"));
-  assert.ok(preview.includes(
-    "el.playbackRate = Math.min(PREVIEW_MAX_MEDIA_RATE, Math.max(0.25, mediaRate + nudge));",
-  ));
-  assert.ok(preview.includes(
-    "? useAudioClock ? PREVIEW_VIDEO_AUDIO_SEEK_TOLERANCE : PREVIEW_VIDEO_SILENT_SYNC_TOLERANCE",
-  ));
-  assert.ok(!preview.includes("const tolerance = shouldPlay ? 0.18 : 0.002;"),
-    "forward video sync must not fall back to the loose 0.18s tolerance when embedded audio is playing");
+  assert.ok(preview.includes("pairedAudio && !pairedAudio.seeking && pairedAudio.readyState >= 2"));
+  assert.ok(preview.includes("const timelineJump = isPreviewTimelineJump(lastVideoTarget.current.get(el) ?? null, target, now, mediaRate);"));
+  assert.ok(preview.includes("previewVideoSyncDecision({"));
+  assert.ok(preview.includes("const timelineJump = isPreviewTimelineJump(lastAudioTarget.current, target, now, mediaRate);"));
+  assert.ok(preview.includes("previewAudioSyncDecision({"));
+
+  // Normal 1x/4x playback advances target at wall-clock rate; consecutive ruler
+  // clicks or backward scrubs are timeline jumps.
+  assert.equal(previewSync.isPreviewTimelineJump({ target: 2, at: 1000 }, 2.016, 1016, 1), false);
+  assert.equal(previewSync.isPreviewTimelineJump({ target: 2, at: 1000 }, 2.45, 1016, 1), true);
+  assert.equal(previewSync.isPreviewTimelineJump({ target: 3.12, at: 1100 }, 2.45, 1116, 1), true);
+  assert.equal(previewSync.isPreviewTimelineJump({ target: 2, at: 1000 }, 2, 1016, 1), false);
+  assert.equal(previewSync.isPreviewTimelineJump({ target: 0, at: 1000 }, 0.4, 1200, 4), false);
+
+  // The 720beed regression: 120 ms after the first ruler click, the second
+  // click must override the in-flight 350 ms video cooldown and seek directly
+  // to the new target instead of treating the seeking <audio> as its clock.
+  const secondClick = previewSync.previewVideoSyncDecision({
+    target: 3.12,
+    audioTime: null,
+    audioSeeking: true,
+    currentTime: 2.45,
+    seeking: true,
+    mediaRate: 1,
+    shouldPlay: true,
+    timelineJump: true,
+    msSinceLastSeek: 120,
+  });
+  assert.equal(secondClick.seek, true);
+  assert.equal(secondClick.useAudioClock, false);
+  assert.ok(Math.abs(secondClick.syncTarget - 3.12) < 1e-9);
+
+  // After the audio seek completes, the free-running transport is ~0.13 s
+  // ahead. Video follows the audio clock and nudges rate rather than seeking
+  // again, so both elements converge instead of entering a seek spiral.
+  const settled = previewSync.previewVideoSyncDecision({
+    target: 3.25,
+    audioTime: 3.12,
+    audioSeeking: false,
+    currentTime: 3.05,
+    seeking: false,
+    mediaRate: 1,
+    shouldPlay: true,
+    timelineJump: false,
+    msSinceLastSeek: 130,
+  });
+  assert.equal(settled.seek, false);
+  assert.equal(settled.useAudioClock, true);
+  assert.ok(settled.playbackRate > 1 && settled.playbackRate <= 2);
+
+  const audioAfterSeek = previewSync.previewAudioSyncDecision({
+    target: 3.25,
+    currentTime: 3.12,
+    mediaRate: 1,
+    shouldPlay: true,
+    seeking: false,
+    timelineJump: false,
+  });
+  assert.equal(audioAfterSeek.seek, false, "0.13 s seek lag must be rate-corrected, not re-seeked");
+  assert.ok(audioAfterSeek.playbackRate > 1.5 && audioAfterSeek.playbackRate <= 2);
+
+  const audioSlowSeek = previewSync.previewAudioSyncDecision({
+    target: 3.48,
+    currentTime: 3.12,
+    mediaRate: 1,
+    shouldPlay: true,
+    seeking: false,
+    timelineJump: false,
+  });
+  assert.equal(audioSlowSeek.seek, false, "a slow 0.36 s seek must be caught by rate, not restarted");
+  assert.equal(audioSlowSeek.playbackRate, 2);
+
+  const audioLost = previewSync.previewAudioSyncDecision({
+    target: 4,
+    currentTime: 3.12,
+    mediaRate: 1,
+    shouldPlay: true,
+    seeking: false,
+    timelineJump: false,
+  });
+  assert.equal(audioLost.seek, true, "a 0.88 s drift still needs an audio seek");
+
+  // A passed 350 ms cooldown must not seek the video away from a valid audio
+  // clock; a seek into a moving audio clock freezes currentTime and widens the
+  // A/V gap. Only timeline jumps and >1 s gaps may seek while following audio.
+  const following = previewSync.previewVideoSyncDecision({
+    target: 3.25,
+    audioTime: 3.12,
+    audioSeeking: false,
+    currentTime: 2.95,
+    seeking: false,
+    mediaRate: 1,
+    shouldPlay: true,
+    timelineJump: false,
+    msSinceLastSeek: 1000,
+  });
+  assert.equal(following.useAudioClock, true);
+  assert.equal(following.seek, false, "cooldown must not trigger a seek while the audio clock is valid");
+  assert.ok(following.playbackRate > 1 && following.playbackRate <= 2);
+
+  // While audio catches up after a slow seek, video must keep using the audio
+  // clock even though the free-running target is >0.5 s ahead; otherwise it
+  // would seek to the target and break A/V sync.
+  const slowCatchup = previewSync.previewVideoSyncDecision({
+    target: 3.66,
+    audioTime: 3.12,
+    audioSeeking: false,
+    currentTime: 3.02,
+    seeking: false,
+    mediaRate: 1,
+    shouldPlay: true,
+    timelineJump: false,
+    msSinceLastSeek: 600,
+  });
+  assert.equal(slowCatchup.useAudioClock, true);
+  assert.equal(slowCatchup.seek, false);
+  assert.ok(slowCatchup.playbackRate > 1 && slowCatchup.playbackRate <= 2);
+
+  const audioDuringSeek = previewSync.previewAudioSyncDecision({
+    target: 2.533,
+    currentTime: 2.45,
+    mediaRate: 1,
+    shouldPlay: true,
+    seeking: true,
+    timelineJump: false,
+  });
+  assert.equal(audioDuringSeek.seek, false, "advancing target must not restart an in-flight audio seek");
+  assert.equal(audioDuringSeek.playbackRate, 1);
+
+  const audioJump = previewSync.previewAudioSyncDecision({
+    target: 3.12,
+    currentTime: 2.45,
+    mediaRate: 1,
+    shouldPlay: true,
+    seeking: true,
+    timelineJump: true,
+  });
+  assert.equal(audioJump.seek, true, "a new ruler click must replace an in-flight audio seek");
+
+  // At 16x shuttle a 0.13 s seek spans ~2.1 s of source time, so the audio
+  // clock tolerance scales with mediaRate instead of cutting over to target.
+  const fastClock = previewSync.previewVideoSyncDecision({
+    target: 16.2,
+    audioTime: 15.5,
+    audioSeeking: false,
+    currentTime: 15.5,
+    seeking: false,
+    mediaRate: 16,
+    shouldPlay: true,
+    timelineJump: false,
+    msSinceLastSeek: 400,
+  });
+  assert.equal(fastClock.useAudioClock, true);
+  assert.equal(fastClock.seek, false);
 });
 
 test("standalone project management: new/blank, save/load/delete, autosave + recovery", () => {
@@ -585,11 +722,11 @@ test("E3: shorts background blur mirrors media transport and clip fades", () => 
   assert.ok(preview.includes("[clip.backgroundBlur, clip.kind, mediaRate, shouldPlay, shorts, target, url]"));
   assert.ok(preview.includes("if (bgVideo.current) syncVideo(bgVideo.current);"));
   assert.ok(preview.includes("onLoadedMetadata={(event) => syncVideo(event.currentTarget)}"));
-  assert.match(preview, /el\.playbackRate = mediaRate/);
-  assert.ok(preview.includes("const PREVIEW_VIDEO_AUDIO_SEEK_TOLERANCE = 0.12;"));
-  assert.ok(preview.includes("const PREVIEW_VIDEO_SILENT_SYNC_TOLERANCE = 0.18;"));
-  assert.ok(preview.includes("const PREVIEW_PAUSED_SYNC_TOLERANCE = 0.002;"));
-  assert.match(preview, /Math\.abs\(drift\) > tolerance/);
+  assert.match(preview, /el\.playbackRate = decision\.playbackRate/);
+  assert.equal(previewSync.PREVIEW_VIDEO_AUDIO_SEEK_TOLERANCE, 0.12);
+  assert.equal(previewSync.PREVIEW_VIDEO_SILENT_SYNC_TOLERANCE, 0.18);
+  assert.equal(previewSync.PREVIEW_PAUSED_SYNC_TOLERANCE, 0.002);
+  assert.ok(preview.includes("previewVideoSyncDecision({"));
   assert.ok(!preview.includes("muted loop playsInline"));
 });
 
@@ -766,10 +903,21 @@ test("E3: paused frame stepping seeks the preview video immediately", () => {
   const project = model.createBlankProject("frame-step");
   const step = 1 / project.fps;
   assert.ok(step > 0.002 && step < 0.18, "frame step must need the scrubbing tolerance path");
-  assert.ok(preview.includes("const PREVIEW_PAUSED_SYNC_TOLERANCE = 0.002;"));
-  assert.ok(preview.includes("? useAudioClock ? PREVIEW_VIDEO_AUDIO_SEEK_TOLERANCE : PREVIEW_VIDEO_SILENT_SYNC_TOLERANCE"));
-  assert.ok(preview.includes(": PREVIEW_PAUSED_SYNC_TOLERANCE;"));
-  assert.ok(preview.includes("Math.abs(drift) > tolerance"));
+  const decision = previewSync.previewVideoSyncDecision({
+    target: step,
+    audioTime: null,
+    audioSeeking: false,
+    currentTime: 0,
+    seeking: false,
+    mediaRate: 1,
+    shouldPlay: false,
+    timelineJump: false,
+    msSinceLastSeek: 1000,
+  });
+  assert.equal(decision.seek, true, "a 1/60 s paused step must seek immediately");
+  assert.equal(decision.playbackRate, 1);
+  assert.equal(previewSync.PREVIEW_PAUSED_SYNC_TOLERANCE, 0.002);
+  assert.ok(preview.includes("previewVideoSyncDecision({"));
   assert.ok(preview.includes("if (video.current) syncVideo(video.current);"));
   assert.ok(preview.includes("if (bgVideo.current) syncVideo(bgVideo.current);"));
 });

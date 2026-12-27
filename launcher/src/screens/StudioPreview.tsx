@@ -1,11 +1,16 @@
 import { memo, useEffect, useMemo, useRef, type CSSProperties, type ReactNode } from "react";
 import { usePlayhead, type PlayheadClock } from "../studio/playhead.ts";
+import {
+  isPreviewTimelineJump,
+  previewAudioSyncDecision,
+  previewVideoSyncDecision,
+  type PreviewTargetSample,
+} from "../studio/previewSync.ts";
 import { CHROMA_SQUARE_TABLE, chromaKeyMatrix, chromaKeyRamp, type ChromaKeyRamp } from "../studio/chroma.ts";
 import { Icon } from "../components/Icon";
 import { useT } from "../i18n";
 import {
   COLOR_PRESETS,
-  PREVIEW_MAX_MEDIA_RATE,
   audioGainAt,
   audioMixAt,
   previewMediaRate,
@@ -108,16 +113,9 @@ function sameTransform(a: ReturnType<typeof transformAt>, b: ReturnType<typeof t
  * keeps playing when an opaque layer culls the video from the preview. During
  * forward playback the muted <video> therefore follows that element's media
  * clock instead of the timeline target, which keeps lip sync independent of
- * the shuttle rate and of decode lag. Small offsets are corrected by nudging
- * the video rate; only larger offsets seek, so 1x/2x/4x do not repeatedly
- * restart decoding. Paused scrubbing still snaps to target. */
-const PREVIEW_VIDEO_AUDIO_SEEK_TOLERANCE = 0.12;
-const PREVIEW_VIDEO_AUDIO_RATE_GAIN = 4;
-const PREVIEW_VIDEO_AUDIO_RATE_LIMIT = 0.25;
-const PREVIEW_VIDEO_AUDIO_SEEK_COOLDOWN_MS = 350;
-const PREVIEW_VIDEO_SILENT_SYNC_TOLERANCE = 0.18;
-const PREVIEW_PAUSED_SYNC_TOLERANCE = 0.002;
-
+ * the shuttle rate and of decode lag. The pure seek/rate decisions live in
+ * previewSync.ts so timeline jumps, in-flight seeks and cooldowns are tested
+ * without a browser. */
 function pairedPreviewAudioElement(clipId: string): HTMLAudioElement | null {
   if (typeof document === "undefined") return null;
   const escaped =
@@ -186,6 +184,7 @@ const PreviewMedia = memo(function PreviewMedia({
   const video = useRef<HTMLVideoElement>(null);
   const bgVideo = useRef<HTMLVideoElement>(null);
   const lastVideoSeekAt = useRef(new WeakMap<HTMLVideoElement, number>());
+  const lastVideoTarget = useRef(new WeakMap<HTMLVideoElement, PreviewTargetSample>());
   const tr = transformAt(clip, localTime, siblings);
   const base = baseDuration(clip);
   const frozen = clip.freeze > 0 && localTime >= base;
@@ -199,46 +198,41 @@ const PreviewMedia = memo(function PreviewMedia({
   const shouldPlay = playing && !frozen && playbackRate >= 0;
   const syncVideo = (el: HTMLVideoElement) => {
     // Forward playback tolerates small decode drift; with embedded audio the
-    // paired preview <audio> element is the lip-sync clock. Small offsets are
-    // closed with a bounded playback-rate nudge; only larger offsets seek.
-    // Paused scrubbing and frame stepping land on the requested frame at once.
+    // paired preview <audio> element is the lip-sync clock. A seeking audio
+    // element is not yet a valid clock, and a ruler click must override any
+    // in-flight seek immediately instead of waiting for the 350 ms cooldown.
     const pairedAudio = shouldPlay ? pairedPreviewAudioElement(clip.id) : null;
-    const audioTime = pairedAudio?.currentTime ?? null;
-    /* If the audio element has not reached a large timeline seek yet, follow
-     * the requested target instead so a seek is never held back by cooldown. */
-    const useAudioClock = audioTime !== null && Math.abs(audioTime - target) <= 0.5;
-    const syncTarget = useAudioClock ? audioTime : target;
-    const tolerance = shouldPlay
-      ? useAudioClock ? PREVIEW_VIDEO_AUDIO_SEEK_TOLERANCE : PREVIEW_VIDEO_SILENT_SYNC_TOLERANCE
-      : PREVIEW_PAUSED_SYNC_TOLERANCE;
-    const drift = syncTarget - el.currentTime;
+    const audioTime =
+      pairedAudio && !pairedAudio.seeking && pairedAudio.readyState >= 2 && Number.isFinite(pairedAudio.currentTime)
+        ? pairedAudio.currentTime
+        : null;
     const now = performance.now();
-    const canSeek =
-      !useAudioClock ||
-      Math.abs(drift) > 1 ||
-      now - (lastVideoSeekAt.current.get(el) ?? 0) > PREVIEW_VIDEO_AUDIO_SEEK_COOLDOWN_MS;
-    let sought = false;
-    if (Math.abs(drift) > tolerance && canSeek) {
+    const timelineJump = isPreviewTimelineJump(lastVideoTarget.current.get(el) ?? null, target, now, mediaRate);
+    lastVideoTarget.current.set(el, { target, at: now });
+    const lastSeekAt = lastVideoSeekAt.current.get(el);
+    const decision = previewVideoSyncDecision({
+      target,
+      audioTime,
+      audioSeeking: pairedAudio?.seeking ?? false,
+      currentTime: el.currentTime,
+      seeking: el.seeking,
+      mediaRate,
+      shouldPlay,
+      timelineJump,
+      msSinceLastSeek: lastSeekAt === undefined ? Number.POSITIVE_INFINITY : now - lastSeekAt,
+    });
+    if (decision.seek) {
       try {
-        el.currentTime = syncTarget;
-        sought = true;
+        el.currentTime = decision.syncTarget;
         lastVideoSeekAt.current.set(el, now);
       } catch {
         /* metadata still loading */
       }
     }
+    el.playbackRate = decision.playbackRate;
     if (shouldPlay) {
-      const nudge =
-        useAudioClock && !sought
-          ? Math.max(
-              -PREVIEW_VIDEO_AUDIO_RATE_LIMIT,
-              Math.min(PREVIEW_VIDEO_AUDIO_RATE_LIMIT, drift * PREVIEW_VIDEO_AUDIO_RATE_GAIN),
-            )
-          : 0;
-      el.playbackRate = Math.min(PREVIEW_MAX_MEDIA_RATE, Math.max(0.25, mediaRate + nudge));
       void el.play().catch(() => {});
     } else {
-      el.playbackRate = mediaRate;
       el.pause();
     }
   };
@@ -410,6 +404,7 @@ function PreviewAudio({
 }) {
   const audio = useRef<HTMLAudioElement>(null);
   const graph = useRef<PreviewAudioGraph | null>(null);
+  const lastAudioTarget = useRef<PreviewTargetSample | null>(null);
   const gainRef = useRef(gain);
   gainRef.current = gain;
   const base = baseDuration(clip);
@@ -423,8 +418,18 @@ function PreviewAudio({
   const shouldPlay = playing && !frozen && playbackRate >= 0;
   const volume = Math.min(1, Math.max(0, gain));
   const syncAudio = (el: HTMLAudioElement) => {
-    const tolerance = shouldPlay ? 0.08 : 0.002;
-    if (Math.abs(el.currentTime - target) > tolerance) {
+    const now = performance.now();
+    const timelineJump = isPreviewTimelineJump(lastAudioTarget.current, target, now, mediaRate);
+    lastAudioTarget.current = { target, at: now };
+    const decision = previewAudioSyncDecision({
+      target,
+      currentTime: el.currentTime,
+      mediaRate,
+      shouldPlay,
+      seeking: el.seeking,
+      timelineJump,
+    });
+    if (decision.seek) {
       try {
         el.currentTime = target;
       } catch {
@@ -439,8 +444,8 @@ function PreviewAudio({
     } else {
       el.volume = volume;
     }
+    el.playbackRate = decision.playbackRate;
     if (shouldPlay) {
-      el.playbackRate = mediaRate;
       void el.play().catch(() => {});
     } else {
       el.pause();
