@@ -1109,6 +1109,7 @@ async fn run_screen_target(exe: &Path, target: &CaptureTarget, pid: u32) -> Resu
 #[cfg(target_os = "linux")]
 enum WaylandReaderExit {
     Changed,
+    OutputChanged,
     Unavailable(String),
 }
 
@@ -1170,9 +1171,10 @@ async fn run_wayland_target(
             tokio::time::sleep(Duration::from_millis(250)).await;
             continue;
         }
-        // Follow output mode changes and output disable/enable: rebuild the
-        // frame reader when the geometry changes or a fresh screencopy
-        // connection becomes available instead of ending event detection.
+        // Follow output mode changes, output moves, and output disable/enable:
+        // rebuild the frame reader when the geometry or selected output changes
+        // or a fresh screencopy connection becomes available instead of ending
+        // event detection.
         let info = first.info;
         let current = CaptureTarget::Wayland {
             width: info.width,
@@ -1212,6 +1214,7 @@ async fn run_wayland_target(
                     .map_err(|e| Error::Invalid(format!("Wayland capture pipe: {e}")))?;
                 let interval = Duration::from_millis(1000 / SAMPLE_HZ as u64);
                 let mut next = Instant::now() + interval;
+                let mut next_output_check = Instant::now() + Duration::from_secs(1);
                 loop {
                     let now = Instant::now();
                     if next > now {
@@ -1222,6 +1225,12 @@ async fn run_wayland_target(
                         || crate::recorder::state() != 2
                     {
                         break;
+                    }
+                    if Instant::now() >= next_output_check {
+                        next_output_check = Instant::now() + Duration::from_secs(1);
+                        if !capture.output_matches_pid(pid) {
+                            return Ok(Some(WaylandReaderExit::OutputChanged));
+                        }
                     }
                     let frame = match capture.capture() {
                         Ok(frame) => frame,
@@ -1277,6 +1286,13 @@ async fn run_wayland_target(
         match outcome {
             Some(WaylandReaderExit::Changed) => {
                 eprintln!("[clips] Wayland output changed; reopening the event detector");
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                continue;
+            }
+            Some(WaylandReaderExit::OutputChanged) => {
+                eprintln!(
+                    "[clips] Wayland game view moved to another output; reopening the event detector"
+                );
                 tokio::time::sleep(Duration::from_millis(200)).await;
                 continue;
             }
@@ -1980,6 +1996,72 @@ mod tests {
             other => panic!("event detection did not stop cleanly: {other:?}"),
         }
         println!("wayland_resize_event alive_after_resize={alive} output={output}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs a 2-output sway/Wayland session where a view can move at runtime"]
+    async fn real_wayland_output_move_keeps_event_detection() {
+        assert!(std::env::var_os("WAYLAND_DISPLAY").is_some());
+        let initial_output = std::env::var("CAPTURE_OUTPUT").expect("CAPTURE_OUTPUT");
+        let next_output = std::env::var("CAPTURE_NEXT_OUTPUT").expect("CAPTURE_NEXT_OUTPUT");
+        let ffmpeg = clips::tool_for(&clips::load_settings().await, "ffmpeg");
+        let mut client = tokio::process::Command::new("weston-simple-shm")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("weston-simple-shm");
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        let pid = client.id().unwrap_or(0);
+        crate::wayland_capture::place_test_client_on_output(pid, &initial_output).await;
+        crate::recorder::set_test_session(true, Some(GameKind::Pubg), 2);
+        let (target, first) = select_linux_target(pid, GameKind::Pubg)
+            .await
+            .expect("Wayland event target");
+        assert!(
+            matches!(target, CaptureTarget::Wayland { .. }),
+            "expected Wayland target, got {}",
+            target.label()
+        );
+        let before = WAYLAND_READER_RESTARTS.load(std::sync::atomic::Ordering::Relaxed);
+        let task =
+            tokio::spawn(async move { run_wayland_target(&ffmpeg, &target, pid, first).await });
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        assert!(
+            !task.is_finished(),
+            "event detection stopped before the output move"
+        );
+        crate::wayland_capture::move_test_client_to_output(pid, &next_output).await;
+        let mut restarts = before;
+        for _ in 0..60 {
+            restarts = WAYLAND_READER_RESTARTS.load(std::sync::atomic::Ordering::Relaxed);
+            if restarts > before || task.is_finished() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        let alive_after = !task.is_finished();
+        crate::recorder::set_test_session(false, None, 0);
+        let stopped = tokio::time::timeout(Duration::from_secs(5), task).await;
+        let _ = client.kill().await;
+        let _ = client.wait().await;
+        assert!(alive_after, "event detection stopped on output move");
+        assert!(
+            restarts > before,
+            "event detector did not reconnect after output move"
+        );
+        match stopped {
+            Ok(Ok(Ok(()))) => {}
+            Ok(Ok(Err(e))) => panic!("event detection failed after output move: {e}"),
+            other => panic!("event detection did not stop cleanly: {other:?}"),
+        }
+        println!(
+            "wayland_move_event initial_output={initial_output} next_output={next_output} restarts={} alive_after={alive_after}",
+            restarts - before
+        );
     }
 
     #[cfg(target_os = "linux")]

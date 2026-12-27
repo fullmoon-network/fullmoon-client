@@ -438,7 +438,7 @@ pub(crate) fn corner_bgr(frame: &OwnedFrame) -> (u8, u8, u8) {
 }
 
 #[cfg(test)]
-pub(crate) async fn place_test_client_on_output(pid: u32, output: &str) {
+pub(crate) async fn move_test_client_to_output(pid: u32, output: &str) {
     let mut moved = false;
     for _ in 0..30 {
         let status = tokio::process::Command::new("swaymsg")
@@ -455,6 +455,11 @@ pub(crate) async fn place_test_client_on_output(pid: u32, output: &str) {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert!(moved, "could not move pid {pid} to {output}");
+}
+
+#[cfg(test)]
+pub(crate) async fn place_test_client_on_output(pid: u32, output: &str) {
+    move_test_client_to_output(pid, output).await;
     let first_output = WaylandCapture::connect()
         .ok()
         .and_then(|capture| capture.output_name().map(str::to_owned));
@@ -602,6 +607,19 @@ impl WaylandCapture {
     /// User-facing output name when the compositor exposes wl_output v4 names.
     pub fn output_name(&self) -> Option<&str> {
         self.output_name.as_deref()
+    }
+
+    /// Whether the compositor still places `pid`'s visible view on this
+    /// capture's output. Missing output names or a failed sway lookup retain
+    /// the existing first-output fallback rather than forcing a reconnect.
+    pub(crate) fn output_matches_pid(&self, pid: u32) -> bool {
+        let Some(current) = self.output_name.as_deref() else {
+            return true;
+        };
+        match sway_view_for_pid(pid) {
+            SwayView::Found { output, .. } => output == current,
+            _ => true,
+        }
     }
 
     /// True when the current Wayland session can expose at least one output

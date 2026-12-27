@@ -387,6 +387,7 @@ fn record_args_wayland(
 
 const X11_WINDOW_WAIT: Duration = Duration::from_secs(8);
 const WAYLAND_FPS: u32 = 30;
+const WAYLAND_OUTPUT_CHECK: Duration = Duration::from_secs(1);
 
 enum RecordBackend {
     X11 { display: String, window: u32 },
@@ -607,6 +608,7 @@ async fn record_x11(
 
 enum WaylandPumpExit {
     Resized(crate::wayland_capture::WaylandCapture),
+    OutputChanged,
     Unavailable(String),
     Stopped,
 }
@@ -681,6 +683,7 @@ async fn record_wayland(exe: &Path, pid: u32, monitor: Option<&str>) -> Result<(
                 let mut sink = stdin;
                 let interval = Duration::from_nanos(1_000_000_000 / WAYLAND_FPS as u64);
                 let mut next = Instant::now() + interval;
+                let mut next_output_check = Instant::now() + WAYLAND_OUTPUT_CHECK;
                 loop {
                     let now = Instant::now();
                     if next > now {
@@ -688,6 +691,12 @@ async fn record_wayland(exe: &Path, pid: u32, monitor: Option<&str>) -> Result<(
                     }
                     if stop_worker.load(Ordering::Relaxed) {
                         return Ok(WaylandPumpExit::Stopped);
+                    }
+                    if Instant::now() >= next_output_check {
+                        next_output_check = Instant::now() + WAYLAND_OUTPUT_CHECK;
+                        if !capture.output_matches_pid(pid) {
+                            return Ok(WaylandPumpExit::OutputChanged);
+                        }
                     }
                     let frame = match capture.capture() {
                         Ok(frame) => frame,
@@ -727,6 +736,11 @@ async fn record_wayland(exe: &Path, pid: u32, monitor: Option<&str>) -> Result<(
             WaylandPumpExit::Resized(capture) => {
                 eprintln!("[clips] Wayland output changed; reopening the encoder at the new size");
                 next_capture = Some(capture);
+            }
+            WaylandPumpExit::OutputChanged => {
+                eprintln!(
+                    "[clips] Wayland game view moved to another output; reconnecting capture"
+                );
             }
             WaylandPumpExit::Unavailable(reason) => {
                 eprintln!("[clips] Wayland output unavailable; waiting to reconnect: {reason}");
@@ -824,6 +838,50 @@ mod tests {
             (sums[1] / count) as u8,
             (sums[2] / count) as u8,
         )
+    }
+
+    async fn decoded_clip_backgrounds(ffmpeg: &Path, out: &Path) -> Vec<(u8, u8, u8)> {
+        let rgb = tokio::process::Command::new(ffmpeg)
+            .args(["-v", "error", "-i"])
+            .arg(out)
+            .args([
+                "-vf",
+                "fps=1,scale=160:90",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "rgb24",
+                "-",
+            ])
+            .output()
+            .await
+            .expect("decode Wayland RGB frames");
+        assert!(
+            rgb.status.success(),
+            "Wayland RGB frames unavailable: {}",
+            String::from_utf8_lossy(&rgb.stderr)
+        );
+        let frame_len = 160 * 90 * 3;
+        let edge = 16usize;
+        let count = (edge * edge) as u64;
+        let mut frames = Vec::new();
+        for frame in rgb.stdout.chunks_exact(frame_len) {
+            let mut sums = [0u64; 3];
+            for y in (90 - edge)..90 {
+                for x in (160 - edge)..160 {
+                    let offset = (y * 160 + x) * 3;
+                    for channel in 0..3 {
+                        sums[channel] += frame[offset + channel] as u64;
+                    }
+                }
+            }
+            frames.push((
+                (sums[0] / count) as u8,
+                (sums[1] / count) as u8,
+                (sums[2] / count) as u8,
+            ));
+        }
+        frames
     }
 
     fn assert_clip_background(background: &str, r: u8, g: u8, b: u8) {
@@ -1497,6 +1555,101 @@ mod tests {
         println!(
             "wayland_resize before_segments={before} after_segments={after} bytes={bytes} frames={} mean_luma={mean:.2} path={}",
             frames.len(),
+            out.display()
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs a 2-output sway/Wayland session where a view can move at runtime"]
+    async fn real_wayland_output_move_keeps_recording() {
+        assert!(std::env::var_os("FULLMOON_DATA_ROOT").is_some());
+        assert!(std::env::var_os("WAYLAND_DISPLAY").is_some());
+        let out = PathBuf::from(std::env::var("CAPTURE_OUT").expect("CAPTURE_OUT"));
+        let initial_output = std::env::var("CAPTURE_OUTPUT").expect("CAPTURE_OUTPUT");
+        let next_output = std::env::var("CAPTURE_NEXT_OUTPUT").expect("CAPTURE_NEXT_OUTPUT");
+        let initial_background = std::env::var("CAPTURE_BACKGROUND").expect("CAPTURE_BACKGROUND");
+        let next_background =
+            std::env::var("CAPTURE_NEXT_BACKGROUND").expect("CAPTURE_NEXT_BACKGROUND");
+        let ffmpeg = clips::tool_for(&clips::load_settings().await, "ffmpeg");
+        let mut client = tokio::process::Command::new("weston-simple-shm")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("weston-simple-shm");
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        paths::ensure_dir(&paths::obs_dir().join("inbox"))
+            .await
+            .unwrap();
+        clear().await;
+        let pid = client.id().unwrap_or(0);
+        crate::wayland_capture::place_test_client_on_output(pid, &initial_output).await;
+
+        let capture = tokio::spawn(record(pid, GameKind::Pubg));
+        for _ in 0..80 {
+            if GOP.lock().await.len() >= 3 || capture.is_finished() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        let before = GOP.lock().await.len();
+        if before < 3 || capture.is_finished() {
+            capture.abort();
+            let _ = capture.await;
+            let _ = client.kill().await;
+            let _ = client.wait().await;
+            panic!("Wayland capture did not start before output move (segments={before})");
+        }
+        crate::wayland_capture::move_test_client_to_output(pid, &next_output).await;
+        let mut after = before;
+        for _ in 0..80 {
+            after = GOP.lock().await.len();
+            if capture.is_finished() || after >= before + 3 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        let alive = !capture.is_finished();
+        let saved = if alive { save().await.unwrap() } else { None };
+        capture.abort();
+        let _ = capture.await;
+        let _ = client.kill().await;
+        let _ = client.wait().await;
+        assert!(
+            alive,
+            "Wayland capture stopped on output move (segments {before} -> {after})"
+        );
+        assert!(
+            after >= before + 3,
+            "Wayland capture did not add segments after output move ({before} -> {after})"
+        );
+        let saved = saved.expect("moved output clip");
+        if let Some(parent) = out.parent() {
+            paths::ensure_dir(parent).await.unwrap();
+        }
+        tokio::fs::copy(&saved, &out).await.unwrap();
+        let bytes = tokio::fs::metadata(&out).await.unwrap().len();
+        let backgrounds = decoded_clip_backgrounds(&ffmpeg, &out).await;
+        assert!(
+            backgrounds.len() >= 4,
+            "too few decoded Wayland output samples: {}",
+            backgrounds.len()
+        );
+        let first = backgrounds[0];
+        let last = *backgrounds.last().expect("last Wayland output sample");
+        assert_clip_background(&initial_background, first.0, first.1, first.2);
+        assert_clip_background(&next_background, last.0, last.1, last.2);
+        println!(
+            "wayland_move before_segments={before} after_segments={after} initial_output={initial_output} next_output={next_output} initial_rgb={},{},{} next_rgb={},{},{} bytes={bytes} samples={} path={}",
+            first.0,
+            first.1,
+            first.2,
+            last.0,
+            last.1,
+            last.2,
+            backgrounds.len(),
             out.display()
         );
     }
