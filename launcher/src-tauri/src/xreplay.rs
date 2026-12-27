@@ -256,7 +256,7 @@ async fn pactl(args: &[&str]) -> Option<String> {
 
 fn usable_sink(raw: &str) -> Option<&str> {
     let sink = raw.trim();
-    (!sink.is_empty() && !sink.starts_with('@')).then_some(sink)
+    (!sink.is_empty() && !sink.starts_with('@') && sink != "(null)").then_some(sink)
 }
 
 fn parse_default_sink(info: &str) -> Option<String> {
@@ -298,18 +298,47 @@ async fn ffmpeg_has_pulse(ffmpeg: &Path) -> bool {
         .unwrap_or(false)
 }
 
+#[cfg(test)]
 async fn current_pulse_monitor() -> Option<String> {
     default_pulse_sink()
         .await
         .map(|sink| format!("{sink}.monitor"))
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MonitorIdentity {
+    device: String,
+    sink_index: Option<u32>,
+}
+
+fn short_sink_index(listing: &str, name: &str) -> Option<u32> {
+    listing.lines().find_map(|line| {
+        let mut columns = line.split('\t');
+        let index = columns.next()?.parse::<u32>().ok()?;
+        (columns.next() == Some(name)).then_some(index)
+    })
+}
+
+async fn current_pulse_monitor_identity() -> Option<MonitorIdentity> {
+    let sink = default_pulse_sink().await?;
+    let sink_index = pactl(&["list", "short", "sinks"])
+        .await
+        .and_then(|listing| short_sink_index(&listing, &sink));
+    Some(MonitorIdentity {
+        device: format!("{sink}.monitor"),
+        sink_index,
+    })
+}
+
 /// Capture the default output's monitor, never a microphone. PipeWire keeps a
 /// monitor stream bound to the old sink when the default output changes, so
 /// keep the selected device and watch for a different one while recording.
+/// A removed default sink temporarily switches to video-only; a same-name
+/// replacement is still detected by its sink index or the disappearance gap.
 struct AudioMonitor {
     pulse: bool,
     device: Option<String>,
+    sink_index: Option<u32>,
     events: Option<PulseEventStream>,
 }
 
@@ -321,15 +350,19 @@ struct PulseEventStream {
 impl AudioMonitor {
     async fn discover(ffmpeg: &Path) -> Self {
         let pulse = ffmpeg_has_pulse(ffmpeg).await;
-        let device = if pulse {
-            current_pulse_monitor().await
+        let identity = if pulse {
+            current_pulse_monitor_identity().await
         } else {
             None
         };
+        let (device, sink_index) = identity.map_or((None, None), |identity| {
+            (Some(identity.device), identity.sink_index)
+        });
         let events = if pulse { pulse_event_stream() } else { None };
         Self {
             pulse,
             device,
+            sink_index,
             events,
         }
     }
@@ -347,11 +380,31 @@ impl AudioMonitor {
                 _ = tokio::time::sleep(Duration::from_secs(1)) => {}
                 _ = wait_for_pulse_event(&mut self.events) => {}
             }
-            if let Some(device) = current_pulse_monitor().await {
-                if self.device.as_deref() != Some(device.as_str()) {
-                    self.device = Some(device);
+            match current_pulse_monitor_identity().await {
+                Some(current) => {
+                    let same_device = self.device.as_deref() == Some(current.device.as_str());
+                    let same_sink = match (self.sink_index, current.sink_index) {
+                        (Some(previous), Some(current)) => previous == current,
+                        _ => true,
+                    };
+                    if !same_device || !same_sink {
+                        self.device = Some(current.device);
+                        self.sink_index = current.sink_index;
+                        return;
+                    }
+                    if self.sink_index.is_none() {
+                        self.sink_index = current.sink_index;
+                    }
+                }
+                None if self.device.is_some() => {
+                    // Reopen video-only immediately instead of keeping a
+                    // dead monitor input; the next default sink will restore
+                    // audio even when its name is the same as before.
+                    self.device = None;
+                    self.sink_index = None;
                     return;
                 }
+                None => {}
             }
         }
     }
@@ -1064,6 +1117,17 @@ mod tests {
         );
         assert_eq!(parse_default_sink("Server Name: pulseaudio\n"), None);
         assert_eq!(parse_default_sink("Default Sink: @DEFAULT_SINK@\n"), None);
+        assert_eq!(parse_default_sink("Default Sink: (null)\n"), None);
+        assert_eq!(usable_sink("(null)"), None);
+    }
+
+    #[test]
+    fn short_sink_listing_tracks_the_default_sink_index() {
+        let listing = "51\tfma\tPipeWire\tfloat32le 2ch 48000Hz\tSUSPENDED\n54\tfmb\tPipeWire\tfloat32le 2ch 48000Hz\tIDLE\n";
+        assert_eq!(short_sink_index(listing, "fma"), Some(51));
+        assert_eq!(short_sink_index(listing, "fmb"), Some(54));
+        assert_eq!(short_sink_index(listing, "missing"), None);
+        assert_eq!(short_sink_index("not-an-index\tfma\tPipeWire", "fma"), None);
     }
 
     #[test]
@@ -2765,6 +2829,200 @@ mod tests {
         assert!(
             rms > 100.0,
             "audio played to the new default sink was not captured (rms={rms:.1})"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs an isolated data root, an X11 window and a recreatable PulseAudio sink"]
+    async fn real_linux_audio_capture_resumes_after_default_sink_recreate() {
+        assert!(std::env::var_os("FULLMOON_DATA_ROOT").is_some());
+        assert!(std::env::var_os("PULSE_SERVER").is_some());
+        assert!(std::env::var_os("DISPLAY").is_some());
+        let pid: u32 = std::env::var("CAPTURE_PID")
+            .expect("CAPTURE_PID")
+            .parse()
+            .expect("numeric CAPTURE_PID");
+        let audio = std::env::var("CAPTURE_AUDIO").expect("CAPTURE_AUDIO");
+        let out = PathBuf::from(std::env::var("CAPTURE_OUT").expect("CAPTURE_OUT"));
+        let module: u32 = std::env::var("CAPTURE_SINK_MODULE")
+            .expect("CAPTURE_SINK_MODULE")
+            .parse()
+            .expect("numeric CAPTURE_SINK_MODULE");
+        let id_file =
+            PathBuf::from(std::env::var("CAPTURE_WINDOW_ID_FILE").expect("CAPTURE_WINDOW_ID_FILE"));
+        let ffmpeg = clips::tool_for(&clips::load_settings().await, "ffmpeg");
+        let initial = default_pulse_sink()
+            .await
+            .expect("initial PulseAudio default sink");
+        assert_eq!(initial, "fma");
+        assert!(ffmpeg_has_pulse(&ffmpeg).await, "ffmpeg pulse demuxer");
+
+        let mut initial_window = None;
+        for _ in 0..60 {
+            if let Ok(text) = tokio::fs::read_to_string(&id_file).await {
+                if let Ok(id) = text.trim().parse::<u32>() {
+                    initial_window = Some(id);
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let window = initial_window.expect("initial X11 window id");
+        let mut viewable = false;
+        for _ in 0..50 {
+            if tokio::task::spawn_blocking(move || window_state(window))
+                .await
+                .unwrap()
+                .is_some_and(|state| state.viewable)
+            {
+                viewable = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(viewable, "audio recreate-test window was not viewable");
+
+        paths::ensure_dir(&paths::obs_dir().join("inbox"))
+            .await
+            .unwrap();
+        clear().await;
+        let capture = tokio::spawn(record(pid, GameKind::Pubg));
+        for _ in 0..80 {
+            if GOP.lock().await.len() >= 2 || capture.is_finished() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        let idle_segments = GOP.lock().await.len();
+        assert!(
+            idle_segments >= 2 && !capture.is_finished(),
+            "capture stalled before the sink removal (segments={idle_segments})"
+        );
+        let initial_listing = pactl(&["list", "short", "sinks"]).await.unwrap_or_default();
+        let initial_index = short_sink_index(&initial_listing, "fma");
+
+        let status = tokio::process::Command::new("pactl")
+            .args(["unload-module", &module.to_string()])
+            .status()
+            .await
+            .expect("unload default sink");
+        assert!(status.success(), "pactl unload-module failed: {status}");
+        let mut removed = false;
+        for _ in 0..20 {
+            let listing = pactl(&["list", "short", "sinks"]).await.unwrap_or_default();
+            if short_sink_index(&listing, "fma").is_none() {
+                removed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            removed,
+            "sink {initial} stayed available after unloading module {module}"
+        );
+
+        let status = tokio::process::Command::new("pactl")
+            .args([
+                "load-module",
+                "module-null-sink",
+                "sink_name=fma",
+                "sink_properties=device.description=FmA",
+            ])
+            .status()
+            .await
+            .expect("recreate default sink");
+        assert!(status.success(), "pactl load-module failed: {status}");
+        let status = tokio::process::Command::new("pactl")
+            .args(["set-default-sink", "fma"])
+            .status()
+            .await
+            .expect("restore default sink");
+        assert!(status.success(), "pactl set-default-sink failed: {status}");
+        let mut recreated = false;
+        for _ in 0..40 {
+            if default_pulse_sink().await.as_deref() == Some("fma") {
+                recreated = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(recreated, "recreated default sink was not selected");
+        let recreated_listing = pactl(&["list", "short", "sinks"]).await.unwrap_or_default();
+        let recreated_index = short_sink_index(&recreated_listing, "fma");
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert!(
+            !capture.is_finished(),
+            "capture stopped before audio resumed after sink recreation"
+        );
+        clear().await;
+
+        let mut player = performance::background(&ffmpeg)
+            .args([
+                "-v", "error", "-re", "-i", &audio, "-vn", "-t", "6", "-f", "pulse", "-device",
+                "fma", "-",
+            ])
+            .spawn()
+            .expect("start audio playback on recreated sink");
+        let mut playback_ok = false;
+        for _ in 0..80 {
+            if !playback_ok {
+                if let Some(status) = player.try_wait().unwrap() {
+                    assert!(status.success(), "audio fixture playback failed: {status}");
+                    playback_ok = true;
+                }
+            }
+            if GOP.lock().await.len() >= 5 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        let segments = GOP.lock().await.len();
+        let alive_after = !capture.is_finished();
+        let saved = if alive_after && segments > 0 {
+            save().await.unwrap()
+        } else {
+            None
+        };
+        capture.abort();
+        let _ = capture.await;
+        let _ = player.kill().await;
+        let _ = player.wait().await;
+        assert!(
+            alive_after && segments >= 5,
+            "capture did not continue after sink recreation (segments={segments})"
+        );
+        let saved = saved.expect("resumed clip");
+        if let Some(parent) = out.parent() {
+            paths::ensure_dir(parent).await.unwrap();
+        }
+        tokio::fs::copy(&saved, &out).await.unwrap();
+        let bytes = tokio::fs::metadata(&out).await.unwrap().len();
+        let decoded = tokio::process::Command::new(&ffmpeg)
+            .args(["-v", "error", "-i"])
+            .arg(&out)
+            .args(["-vn", "-ac", "1", "-ar", "48000", "-f", "s16le", "-"])
+            .output()
+            .await
+            .expect("decode recreated-sink audio");
+        assert!(
+            decoded.status.success(),
+            "recreated-sink audio could not be decoded: {}",
+            String::from_utf8_lossy(&decoded.stderr)
+        );
+        let samples: Vec<f64> = decoded
+            .stdout
+            .chunks_exact(2)
+            .map(|b| i16::from_le_bytes([b[0], b[1]]) as f64)
+            .collect();
+        let rms = (samples.iter().map(|s| s * s).sum::<f64>() / samples.len().max(1) as f64).sqrt();
+        println!(
+            "linux_audio_sink_recreate sink={initial} initial_index={initial_index:?} recreated_index={recreated_index:?} idle_segments={idle_segments} segments={segments} bytes={bytes} audio_rms={rms:.1} alive_after={alive_after} playback_finished={playback_ok} path={}",
+            out.display()
+        );
+        assert!(
+            rms > 100.0,
+            "audio played to the recreated same-name sink was not captured (rms={rms:.1})"
         );
     }
 
