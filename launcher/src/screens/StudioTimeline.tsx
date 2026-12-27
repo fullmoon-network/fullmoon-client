@@ -21,6 +21,7 @@ import {
 import {
   MIN_CLIP_SEC,
   clamp,
+  formatStudioTime,
   snapTime,
   timelineLength,
 } from "../studio/model.ts";
@@ -784,7 +785,7 @@ export function StudioTimeline(props: StudioTimelineProps) {
                 className={`studio-ruler-tick ${tick.major ? "major" : ""}`}
                 style={{ left: tick.at * pps }}
               >
-                {tick.major && <em className="num">{Math.floor(tick.at / 60)}:{String(tick.at % 60).padStart(2, "0")}</em>}
+                {tick.major && <em className="num">{formatStudioTime(tick.at)}</em>}
               </span>
             ))}
             {project.markers.map((marker) => (
@@ -900,7 +901,7 @@ function RulerTimecode({ clock }: { clock: PlayheadClock }) {
   const playhead = usePlayhead(clock);
   return (
     <span className="studio-ruler-time num">
-      {Math.floor(playhead / 60)}:{String(Math.floor(playhead % 60)).padStart(2, "0")}.{String(Math.floor((playhead % 1) * 10))}
+      {formatStudioTime(playhead, "tenths")}
     </span>
   );
 }

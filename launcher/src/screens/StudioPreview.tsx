@@ -14,6 +14,7 @@ import {
   COLOR_PRESETS,
   audioGainAt,
   audioMixAt,
+  formatStudioTime,
   previewMediaRate,
   transformAt,
   transitionAlpha,
@@ -791,9 +792,5 @@ export function StudioPreview(props: StudioPreviewProps) {
 }
 
 export function formatPreciseTime(sec: number): string {
-  const safe = Math.max(0, Number.isFinite(sec) ? sec : 0);
-  const minutes = Math.floor(safe / 60);
-  const seconds = Math.floor(safe % 60);
-  const hundredths = Math.floor((safe % 1) * 100);
-  return `${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}.${String(hundredths).padStart(2, "0")}`;
+  return formatStudioTime(sec, "hundredths", true);
 }

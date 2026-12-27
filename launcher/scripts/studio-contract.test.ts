@@ -1646,3 +1646,24 @@ test("E3: 16x shuttle resyncs are not mistaken for timeline jumps", () => {
   assert.equal(previewSync.isPreviewTimelineJump({ target: 2, at: 1000 }, 2.45, 1016, 1), true);
   assert.equal(previewSync.PREVIEW_TIMELINE_JUMP_RATE_SLACK, 0.05);
 });
+
+test("E1: studio time labels switch to H:MM:SS from one hour", () => {
+  assert.equal(model.formatStudioTime(0), "0:00");
+  assert.equal(model.formatStudioTime(59), "0:59");
+  assert.equal(model.formatStudioTime(3599), "59:59");
+  assert.equal(model.formatStudioTime(3600), "1:00:00");
+  assert.equal(model.formatStudioTime(7325), "2:02:05");
+  assert.equal(model.formatStudioTime(5.25, "hundredths", true), "00:05.25");
+  assert.equal(model.formatStudioTime(3544, "hundredths", true), "59:04.00");
+  assert.equal(model.formatStudioTime(3600, "hundredths", true), "1:00:00.00");
+  assert.equal(model.formatStudioTime(3600.5, "tenths"), "1:00:00.5");
+  assert.equal(model.formatStudioTime(3661.5, "hundredths", true), "1:01:01.50");
+  assert.equal(model.formatStudioTime(-5), "0:00");
+  assert.equal(model.formatStudioTime(Number.NaN), "0:00");
+  // Ruler ticks and the transport timecode share the helper instead of
+  // rendering "60:00" / "120:00" for hour-plus timelines.
+  assert.ok(preview.includes('formatStudioTime(sec, "hundredths", true)'));
+  assert.ok(timeline.includes("formatStudioTime(tick.at)"));
+  assert.ok(timeline.includes('formatStudioTime(playhead, "tenths")'));
+  assert.ok(!timeline.includes("Math.floor(tick.at / 60)"));
+});

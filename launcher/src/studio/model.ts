@@ -1354,3 +1354,27 @@ export function redoHistory<T>(history: StudioHistory<T> & { limit?: number }): 
 export function historyFlags(history: StudioHistory<unknown>) {
   return { canUndo: history.past.length > 0, canRedo: history.future.length > 0 };
 }
+
+/** Studio time labels read MM:SS(.f) below an hour and switch to H:MM:SS(.f)
+ *  from 60 minutes on, so a long timeline does not render "60:00" or "120:00".
+ *  fraction: "none" | "tenths" | "hundredths"; padMinutes keeps the 2-digit
+ *  minute field that the transport timecode has always used. */
+export function formatStudioTime(
+  sec: number,
+  fraction: "none" | "tenths" | "hundredths" = "none",
+  padMinutes = false,
+): string {
+  const safe = Math.max(0, Number.isFinite(sec) ? sec : 0);
+  const hours = Math.floor(safe / 3600);
+  const minutes = Math.floor((safe % 3600) / 60);
+  const seconds = Math.floor(safe % 60);
+  const ss = String(seconds).padStart(2, "0");
+  const mm = hours > 0 || padMinutes ? String(minutes).padStart(2, "0") : String(minutes);
+  const fractionText =
+    fraction === "hundredths"
+      ? `.${String(Math.floor((safe % 1) * 100)).padStart(2, "0")}`
+      : fraction === "tenths"
+        ? `.${String(Math.floor((safe % 1) * 10)).padStart(1, "0")}`
+        : "";
+  return hours > 0 ? `${hours}:${mm}:${ss}${fractionText}` : `${mm}:${ss}${fractionText}`;
+}
