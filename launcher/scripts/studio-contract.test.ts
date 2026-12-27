@@ -403,6 +403,36 @@ test("E3: preview alpha honors explicit fades and matches render max semantics",
   assert.ok(preview.includes("clip.fadeOut <= 0"));
 });
 
+test("E3: shorts background blur mirrors media transport and clip fades", () => {
+  const clip = model.blankClip({
+    id: "blur-fade",
+    start: 0,
+    duration: 4,
+    fadeIn: 0.8,
+    fadeOut: 1.6,
+    backgroundBlur: true,
+  });
+  const siblings = [clip];
+  assert.ok(Math.abs(model.transitionAlpha(clip, siblings, 0.4) - 0.5) < 1e-6);
+  assert.ok(Math.abs(0.82 * model.transitionAlpha(clip, siblings, 0.4) - 0.41) < 1e-6);
+  assert.ok(Math.abs(0.82 * model.transitionAlpha(clip, siblings, 3.2) - 0.41) < 1e-6);
+
+  // The blurred copy is a separate export layer: it fades with clip_fades(),
+  // but stays independent of foreground transforms and keyframed opacity.
+  assert.ok(preview.includes("const bgOpacity = 0.82 * transitionAlpha(clip, siblings, localTime);"));
+  assert.ok(preview.includes("style={{ opacity: bgOpacity }}"));
+  assert.doesNotMatch(studioCss, /\.studio-layer-bg \{[^}]*opacity:/);
+
+  // The background <video> mounts later on 9:16, so the effect must retrigger
+  // and seek/rate-sync it alongside the foreground media element.
+  assert.ok(preview.includes("[clip.backgroundBlur, clip.kind, mediaRate, shouldPlay, shorts, target, url]"));
+  assert.ok(preview.includes("if (bgVideo.current) syncVideo(bgVideo.current);"));
+  assert.ok(preview.includes("onLoadedMetadata={(event) => syncVideo(event.currentTarget)}"));
+  assert.match(preview, /el\.playbackRate = mediaRate/);
+  assert.match(preview, /if \(Math\.abs\(el\.currentTime - target\) > 0\.18\)/);
+  assert.ok(!preview.includes("muted loop playsInline"));
+});
+
 /* ───────────────────────── E3: universal effects ───────────────────────── */
 
 test("E3: keyframes ease linearly vs ease-in-out and hold endpoints", () => {

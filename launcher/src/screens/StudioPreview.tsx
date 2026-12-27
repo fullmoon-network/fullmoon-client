@@ -6,6 +6,7 @@ import {
   COLOR_PRESETS,
   audioGainAt,
   transformAt,
+  transitionAlpha,
   visiblePreviewClipsAt,
   visualClipsAt,
 } from "../studio/model.ts";
@@ -126,11 +127,9 @@ const PreviewMedia = memo(function PreviewMedia({
   );
   const target = clip.sourceStart + sourceAt;
 
-  /* Only the active clip range is decoded. The <video> elements mount/unmount
-   * with the playhead, never one per timeline clip. */
-  useEffect(() => {
-    const el = video.current;
-    if (!el) return;
+  const mediaRate = Math.min(4, Math.max(0.25, clip.speed * playbackRate));
+  const shouldPlay = playing && !frozen && playbackRate >= 0;
+  const syncVideo = (el: HTMLVideoElement) => {
     if (Math.abs(el.currentTime - target) > 0.18) {
       try {
         el.currentTime = target;
@@ -138,18 +137,21 @@ const PreviewMedia = memo(function PreviewMedia({
         /* metadata still loading */
       }
     }
-    if (playing && !frozen && playbackRate >= 0) {
-      el.playbackRate = Math.min(4, Math.max(0.25, clip.speed * playbackRate));
+    if (shouldPlay) {
+      el.playbackRate = mediaRate;
       void el.play().catch(() => {});
     } else {
       el.pause();
     }
-    const bg = bgVideo.current;
-    if (bg) {
-      if (playing && !frozen) void bg.play().catch(() => {});
-      else bg.pause();
-    }
-  }, [clip.speed, frozen, playbackRate, playing, target]);
+  };
+
+  /* Only the active clip range is decoded. The <video> elements mount/unmount
+   * with the playhead, never one per timeline clip. The background copy mounts
+   * separately on 9:16, so it needs the same seek, rate and transport sync. */
+  useEffect(() => {
+    if (video.current) syncVideo(video.current);
+    if (bgVideo.current) syncVideo(bgVideo.current);
+  }, [clip.backgroundBlur, clip.kind, mediaRate, shouldPlay, shorts, target, url]);
 
   const transform = {
     left: `${50 + tr.posX * 43}%`,
@@ -161,6 +163,7 @@ const PreviewMedia = memo(function PreviewMedia({
   } as CSSProperties & { mixBlendMode: string };
   const hue = hexToHue(clip.id);
   const label = asset?.name ?? clip.name;
+  const bgOpacity = 0.82 * transitionAlpha(clip, siblings, localTime);
 
   let content: ReactNode;
   if (clip.kind === "text" && clip.text) {
@@ -204,6 +207,7 @@ const PreviewMedia = memo(function PreviewMedia({
         muted
         playsInline
         preload="metadata"
+        onLoadedMetadata={(event) => syncVideo(event.currentTarget)}
         style={{ objectFit: clip.fit }}
       />
     );
@@ -226,10 +230,17 @@ const PreviewMedia = memo(function PreviewMedia({
   return (
     <>
       {shorts && clip.backgroundBlur && (clip.kind === "media" || clip.kind === "image") && (
-        <div className="studio-layer-bg" aria-hidden>
+        <div className="studio-layer-bg" aria-hidden style={{ opacity: bgOpacity }}>
           {url && clip.kind === "image" && <img src={url} alt="" />}
           {url && clip.kind === "media" && (
-            <video ref={bgVideo} src={url} muted loop playsInline preload="metadata" />
+            <video
+              ref={bgVideo}
+              src={url}
+              muted
+              playsInline
+              preload="metadata"
+              onLoadedMetadata={(event) => syncVideo(event.currentTarget)}
+            />
           )}
           {!url && <div className="studio-layer-bg-fallback" style={{ "--clip-hue": `${hue}` } as CSSProperties} />}
         </div>
