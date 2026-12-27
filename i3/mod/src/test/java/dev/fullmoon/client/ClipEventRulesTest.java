@@ -71,6 +71,21 @@ final class ClipEventRulesTest {
     }
 
     @Test
+    void namedCrossbowFireworkDeathMessageUsesOnlyTheKillerSlot() {
+        // death.attack.fireworks.item formats %3$s (the custom item) before %2$s (the owner),
+        // but DamageSource still passes [victim, owner, item]. The owner slot must decide the kill.
+        Object[] mine = { team("Player825"), team(ME), name("[Starfall]") };
+        assertEquals("kill", ClipEventRules.fromMessage(
+            "death.attack.fireworks.item", mine, ME, DISPLAY, 20f));
+        Object[] theirs = { team("Player825"), team("Player999"), name("Player767's Crossbow") };
+        assertNull(ClipEventRules.fromMessage(
+            "death.attack.fireworks.item", theirs, ME, DISPLAY, 20f));
+        assertNull(ClipEventRules.fromMessage(
+            "death.attack.fireworks.item", new Object[] { name(ME), name(ME), name("[Starfall]") },
+            ME, DISPLAY, 20f));
+    }
+
+    @Test
     void knockbackFallKillStillCounts() {
         // 26.1.2 CombatTracker.getFallMessage: death.fell.assist "%1$s was doomed to fall by %2$s"
         // and death.fell.finish "%1$s fell too far and was finished by %2$s" name the victim
