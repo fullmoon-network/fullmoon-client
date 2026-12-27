@@ -543,6 +543,14 @@ test("E3: preview audio mounts active clips with fades, ducking and shuttle rate
   assert.ok(Math.abs(byId.voice - 1) < 1e-6);
   assert.ok(Math.abs(model.audioGainAt(project, 1) - 1.28) < 1e-6);
   assert.equal(model.audioMixAt(project, 1.75).length, 2, "both elements stay mounted until their clips end");
+  const loud = model.addClip(project, audioTrack.id, {
+    ...model.blankClip({ id: "loud", start: 5, duration: 2 }),
+    kind: "audio",
+    assetId: "asset-loud",
+    sourceSpan: 2,
+    volume: 2,
+  });
+  assert.ok(Math.abs(model.audioMixAt(loud, 6)[0].gain - 2) < 1e-6, "mix gain above unity must survive for WebAudio");
 
   const audioStart = preview.indexOf("function PreviewAudio");
   const audioEnd = preview.indexOf("export interface StudioPreviewProps");
@@ -552,8 +560,17 @@ test("E3: preview audio mounts active clips with fades, ducking and shuttle rate
   assert.ok(audioPreview.includes("data-studio-audio={clip.id}"));
   assert.ok(audioPreview.includes("const mediaRate = previewMediaRate(clip.speed, playbackRate);"));
   assert.ok(audioPreview.includes("const shouldPlay = playing && !frozen && playbackRate >= 0;"));
-  assert.ok(audioPreview.includes("el.volume = volume;"));
   assert.ok(audioPreview.includes("el.currentTime = target;"));
+  // HTMLAudioElement.volume caps at 1, so gains above unity go through a WebAudio
+  // GainNode while the element stays at unity; no-WebAudio browsers fall back.
+  assert.ok(audioPreview.includes("createMediaElementSource"));
+  assert.ok(audioPreview.includes("const node = ctx.createGain();"));
+  assert.ok(audioPreview.includes("active.gain.value = Math.max(0, gain);"));
+  assert.ok(audioPreview.includes("el.volume = 1;"));
+  assert.ok(audioPreview.includes("el.volume = volume;"));
+  assert.ok(audioPreview.includes("void graph.current?.ctx.resume().catch(() => {});"));
+  assert.ok(audioPreview.includes("data-audio-gain={gain.toFixed(3)}"));
+  assert.ok(preview.includes("previewAudioSources = new WeakMap<HTMLAudioElement, MediaElementAudioSourceNode>()"));
   assert.ok(preview.includes("audioMixAt(project, playhead)"));
 });
 

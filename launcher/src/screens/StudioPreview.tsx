@@ -325,6 +325,29 @@ const PreviewMedia = memo(function PreviewMedia({
   );
 }, previewMediaEqual);
 
+/* HTMLAudioElement.volume is capped at 1, but clip gain can exceed it (volume
+ * 200%, normalize, stacked clips). Route each preview element through a shared
+ * WebAudio GainNode and keep the element itself at unity so preview matches
+ * the Rust render mix; browsers without WebAudio fall back to element volume. */
+type PreviewAudioGraph = {
+  ctx: AudioContext;
+  source: MediaElementAudioSourceNode;
+  gain: GainNode;
+};
+
+let previewAudioCtx: AudioContext | null = null;
+const previewAudioSources = new WeakMap<HTMLAudioElement, MediaElementAudioSourceNode>();
+
+function previewAudioContext(): AudioContext | null {
+  if (typeof window === "undefined") return null;
+  const Ctor =
+    window.AudioContext ??
+    (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+  if (!Ctor) return null;
+  if (!previewAudioCtx || previewAudioCtx.state === "closed") previewAudioCtx = new Ctor();
+  return previewAudioCtx;
+}
+
 function PreviewAudio({
   clip,
   localTime,
@@ -341,6 +364,9 @@ function PreviewAudio({
   playbackRate: number;
 }) {
   const audio = useRef<HTMLAudioElement>(null);
+  const graph = useRef<PreviewAudioGraph | null>(null);
+  const gainRef = useRef(gain);
+  gainRef.current = gain;
   const base = baseDuration(clip);
   const frozen = clip.freeze > 0 && localTime >= base;
   const sourceAt = Math.min(
@@ -360,7 +386,14 @@ function PreviewAudio({
         /* metadata still loading */
       }
     }
-    el.volume = volume;
+    const active = graph.current?.gain;
+    if (active) {
+      active.gain.value = Math.max(0, gain);
+      el.volume = 1;
+      if (shouldPlay) void graph.current?.ctx.resume().catch(() => {});
+    } else {
+      el.volume = volume;
+    }
     if (shouldPlay) {
       el.playbackRate = mediaRate;
       void el.play().catch(() => {});
@@ -368,6 +401,41 @@ function PreviewAudio({
       el.pause();
     }
   };
+
+  /* One source node per element survives React StrictMode remounts; the gain
+   * node is rebuilt so cleanup can disconnect it without touching the source. */
+  useEffect(() => {
+    const el = audio.current;
+    if (!el) return;
+    const ctx = previewAudioContext();
+    if (!ctx) return;
+    try {
+      let source = previewAudioSources.get(el);
+      if (!source) {
+        source = ctx.createMediaElementSource(el);
+        previewAudioSources.set(el, source);
+      }
+      const node = ctx.createGain();
+      node.gain.value = Math.max(0, gainRef.current);
+      source.connect(node);
+      node.connect(ctx.destination);
+      graph.current = { ctx, source, gain: node };
+    } catch {
+      /* fall back to HTMLAudioElement.volume */
+      graph.current = null;
+    }
+    return () => {
+      const g = graph.current;
+      graph.current = null;
+      if (!g) return;
+      try {
+        g.source.disconnect(g.gain);
+        g.gain.disconnect();
+      } catch {
+        /* graph already disconnected */
+      }
+    };
+  }, []);
 
   /* Audio has no drawable layer, but it follows the same source-time seek,
    * forward rate and reverse-seek rules as video. Chromium rejects negative
@@ -382,7 +450,7 @@ function PreviewAudio({
       src={url}
       preload="auto"
       data-studio-audio={clip.id}
-      data-audio-gain={volume.toFixed(3)}
+      data-audio-gain={gain.toFixed(3)}
       onLoadedMetadata={(event) => syncAudio(event.currentTarget)}
       style={{ display: "none" }}
     />
@@ -451,7 +519,7 @@ function AudioMeter({ project, clock }: { project: StudioProject; clock: Playhea
   const playhead = usePlayhead(clock);
   const gain = audioGainAt(project, playhead);
   return (
-    /* audio meter is intentionally read-only and never drives playback through WebAudio */
+    /* the meter only reads the mix; PreviewAudio applies gain through WebAudio */
     <div className="studio-audio-strip" aria-hidden>
       <span>{t("studio.audioTab")}</span>
       <div className="studio-meter"><span style={{ width: `${Math.min(100, gain * 52)}%` }} /></div>
