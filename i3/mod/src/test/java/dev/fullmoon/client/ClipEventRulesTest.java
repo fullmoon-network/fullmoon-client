@@ -122,6 +122,23 @@ final class ClipEventRulesTest {
     }
 
     @Test
+    void namedItemTntExplosionUsesOnlyTheKillerSlot() {
+        // death.attack.explosion.player.item ("%1$s was blown up by %2$s using %3$s") is chosen
+        // when the player who primed the TNT holds a custom-named item in the main hand at
+        // detonation. Args are [victim, owner, item]: the item name in slot 2 must never be read
+        // as a killer name, even when the owner is somebody else and the item is named after me.
+        assertEquals("kill", ClipEventRules.fromMessage(
+            "death.attack.explosion.player.item",
+            new Object[] { team("Player825"), team(ME), name("[Excalibur]") }, ME, DISPLAY, 20f));
+        assertNull(ClipEventRules.fromMessage(
+            "death.attack.explosion.player.item",
+            new Object[] { team("Player825"), team("Player999"), name(ME) }, ME, DISPLAY, 20f));
+        assertNull(ClipEventRules.fromMessage(
+            "death.attack.explosion.player.item",
+            new Object[] { team(ME), team(ME), name("[Excalibur]") }, ME, DISPLAY, 20f));
+    }
+
+    @Test
     void namedMaceSmashDeathMessageUsesOnlyTheKillerSlot() {
         // MaceItem.getItemDamageSource -> damageSources().mace(entity) while the renamed mace is
         // in hand resolves to death.attack.mace_smash.item ("%1$s was smashed by %2$s with %3$s")
