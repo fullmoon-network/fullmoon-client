@@ -105,6 +105,23 @@ final class ClipEventRulesTest {
     }
 
     @Test
+    void tntExplosionDeathMessageUsesOnlyTheKillerSlot() {
+        // A player-ignited PrimedTnt explodes with DamageTypes.PLAYER_EXPLOSION:
+        // death.attack.explosion.player ("%1$s was blown up by %2$s") with args [victim, owner],
+        // plus .item when the owner holds a renamed item at detonation.
+        assertEquals("kill", ClipEventRules.fromMessage(
+            "death.attack.explosion.player", PVP, ME, 20f));
+        Object[] mine = { team("Player825"), team(ME), name("[Excalibur]") };
+        assertEquals("kill", ClipEventRules.fromMessage(
+            "death.attack.explosion.player.item", mine, ME, DISPLAY, 20f));
+        Object[] theirs = { team("Player825"), team("Player999"), name("Player767's Sword") };
+        assertNull(ClipEventRules.fromMessage(
+            "death.attack.explosion.player.item", theirs, ME, DISPLAY, 20f));
+        assertNull(ClipEventRules.fromMessage(
+            "death.attack.explosion.player", new Object[] { name(ME), name(ME) }, ME, 20f));
+    }
+
+    @Test
     void namedMaceSmashDeathMessageUsesOnlyTheKillerSlot() {
         // MaceItem.getItemDamageSource -> damageSources().mace(entity) while the renamed mace is
         // in hand resolves to death.attack.mace_smash.item ("%1$s was smashed by %2$s with %3$s")
