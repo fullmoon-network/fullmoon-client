@@ -88,7 +88,14 @@ function previewMediaEqual(prev: PreviewMediaProps, next: PreviewMediaProps): bo
         other.start < clip.start &&
         other.start + other.duration > clip.start,
     );
-  if (clip.keyframes.length === 0 && clip.crossfade <= 0 && clip.transition === "none" && !overlapPrev) {
+  if (
+    clip.keyframes.length === 0 &&
+    clip.crossfade <= 0 &&
+    clip.transition === "none" &&
+    clip.fadeIn <= 0 &&
+    clip.fadeOut <= 0 &&
+    !overlapPrev
+  ) {
     return true;
   }
   return sameTransform(

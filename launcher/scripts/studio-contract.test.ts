@@ -353,6 +353,56 @@ test("E3: magnetic snap, ripple delete, auto crossfade and markers", () => {
   assert.ok(model.transitionAlpha(withTransition, siblings, withTransition.duration - 0.01) < 0.1);
 });
 
+test("E3: preview alpha honors explicit fades and matches render max semantics", () => {
+  const clip = model.blankClip({ id: "fade", start: 0, duration: 4, fadeIn: 1, fadeOut: 2 });
+  const siblings = [clip];
+  assert.equal(model.transformAt(clip, 0, siblings).opacity, 0);
+  assert.ok(Math.abs(model.transformAt(clip, 0.5, siblings).opacity - 0.5) < 1e-6);
+  assert.equal(model.transformAt(clip, 1, siblings).opacity, 1);
+  assert.equal(model.transformAt(clip, 2, siblings).opacity, 1);
+  assert.ok(Math.abs(model.transformAt(clip, 2.5, siblings).opacity - 0.75) < 1e-6);
+  assert.ok(Math.abs(model.transformAt(clip, 3, siblings).opacity - 0.5) < 1e-6);
+
+  // Rust clip_fades(): max(fadeOut, crossfade, transitionDuration) when a transition is armed.
+  const mixed = model.blankClip({
+    id: "mixed",
+    start: 0,
+    duration: 4,
+    fadeOut: 0.5,
+    crossfade: 1,
+    transition: "fade",
+    transitionDuration: 1.5,
+  });
+  const mixedSiblings = [mixed, model.blankClip({ id: "next", start: 3, duration: 2 })];
+  assert.ok(Math.abs(model.transitionAlpha(mixed, mixedSiblings, 3) - 2 / 3) < 1e-6);
+
+  // Explicit fade-in is maxed with the overlap from the previous clip's crossfade.
+  const prev = model.blankClip({ id: "prev", start: 0, duration: 3, crossfade: 0.8 });
+  const cur = model.blankClip({ id: "cur", start: 2.5, duration: 2, fadeIn: 0.2 });
+  const overlapSiblings = [prev, cur];
+  assert.ok(Math.abs(model.transitionAlpha(cur, overlapSiblings, 0.25) - 0.5) < 1e-6);
+
+  // A fading full-frame layer is not opaque, so occlusion culling must retain lower layers.
+  let project = model.createBlankProject("fade-cull");
+  project = model.addTrack(project, "video");
+  const videos = project.tracks.filter((track) => track.kind === "video");
+  project = model.addClip(project, videos[1].id, model.blankClip({ id: "lower-fade", start: 0, duration: 5 }));
+  project = model.addClip(project, videos[0].id, model.blankClip({ id: "upper-fade", start: 0, duration: 5 }));
+  project = model.updateClip(project, "upper-fade", { fadeIn: 1 });
+  assert.deepEqual(
+    model.visiblePreviewClipsAt(project, 0.5, {}, {}).map((item) => item.clip.id),
+    ["lower-fade", "upper-fade"],
+  );
+  assert.deepEqual(
+    model.visiblePreviewClipsAt(project, 1.5, {}, {}).map((item) => item.clip.id),
+    ["upper-fade"],
+  );
+
+  // The memoized preview path must not early-return while an opacity fade is running.
+  assert.ok(preview.includes("clip.fadeIn <= 0"));
+  assert.ok(preview.includes("clip.fadeOut <= 0"));
+});
+
 /* ───────────────────────── E3: universal effects ───────────────────────── */
 
 test("E3: keyframes ease linearly vs ease-in-out and hold endpoints", () => {

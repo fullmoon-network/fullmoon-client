@@ -867,7 +867,7 @@ export function easingValue(t: number, easing: StudioEasing): number {
   return easing === "ease-in-out" ? x * x * (3 - 2 * x) : x;
 }
 
-/** Symmetric alpha ramp for auto-crossfades and one-click transitions. */
+/** Symmetric alpha ramp for explicit fades, auto-crossfades and one-click transitions. */
 export function transitionAlpha(clip: StudioClip, siblings: StudioClip[], localTime: number): number {
   const overlapPrev = siblings.reduce((best, other) => {
     if (other.id === clip.id || other.crossfade <= 0) return best;
@@ -875,13 +875,14 @@ export function transitionAlpha(clip: StudioClip, siblings: StudioClip[], localT
     if (!startsInside) return best;
     return Math.max(best, Math.min(other.crossfade, other.start + other.duration - clip.start));
   }, 0);
-  const fadeIn = overlapPrev > 0 ? overlapPrev : 0;
-  const fadeOut =
-    clip.crossfade > 0
-      ? clip.crossfade
-      : clip.transition !== "none" && siblings.length >= 1
-        ? Math.max(0, clip.transitionDuration)
-        : 0;
+  // Keep the preview ramp identical to Rust clip_fades(): explicit fades are
+  // maxed with overlap/transition lengths and clamped to the clip duration.
+  const fadeIn = Math.min(clip.duration, Math.max(clip.fadeIn, overlapPrev));
+  let fadeOut = Math.max(clip.fadeOut, clip.crossfade);
+  if (clip.transition !== "none" && siblings.length >= 2) {
+    fadeOut = Math.max(fadeOut, clip.transitionDuration);
+  }
+  fadeOut = clamp(fadeOut, 0, clip.duration);
   let alpha = 1;
   if (fadeIn > 0) alpha *= clamp(localTime / fadeIn, 0, 1);
   if (fadeOut > 0) alpha *= clamp((clip.duration - localTime) / fadeOut, 0, 1);
