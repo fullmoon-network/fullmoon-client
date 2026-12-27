@@ -430,6 +430,47 @@ pub(crate) fn sway_view_in_tree(tree: &serde_json::Value, pid: u32) -> SwayView 
         .unwrap_or(SwayView::Missing)
 }
 
+/// Return sway's exact X11 window id when that PID owns one unique view.
+/// Multiple PID-less views stay on the viewable-first title/WM_CLASS
+/// fallback so a hidden helper cannot displace the game's main window.
+pub(crate) fn sway_x11_window_for_pid(pid: u32) -> Option<u32> {
+    fn collect(node: &serde_json::Value, pid: u32, windows: &mut Vec<u32>) {
+        if node.get("pid").and_then(serde_json::Value::as_u64) == Some(pid as u64) {
+            if let Some(window) = node.get("window").and_then(serde_json::Value::as_u64) {
+                if let Ok(window) = u32::try_from(window) {
+                    if window != 0 && !windows.contains(&window) {
+                        windows.push(window);
+                    }
+                }
+            }
+        }
+        for key in ["nodes", "floating_nodes"] {
+            if let Some(children) = node.get(key).and_then(serde_json::Value::as_array) {
+                for child in children {
+                    collect(child, pid, windows);
+                }
+            }
+        }
+    }
+    let output = Command::new("swaymsg")
+        .args(["-t", "get_tree", "-r"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let tree = serde_json::from_slice::<serde_json::Value>(&output.stdout).ok()?;
+    let mut windows = Vec::new();
+    collect(&tree, pid, &mut windows);
+    if windows.len() == 1 {
+        windows.pop()
+    } else {
+        None
+    }
+}
+
 pub(crate) fn sway_view_for_pid(pid: u32) -> SwayView {
     let Ok(mut child) = Command::new("swaymsg")
         .args(["-t", "get_tree", "-r"])

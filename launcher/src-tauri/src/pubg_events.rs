@@ -698,6 +698,17 @@ pub fn capture_args(target: &CaptureTarget) -> Vec<String> {
 }
 
 #[cfg(target_os = "linux")]
+async fn sway_x11_window_for_pid(pid: u32) -> Option<u32> {
+    tokio::task::spawn_blocking(move || {
+        let window = crate::wayland_capture::sway_x11_window_for_pid(pid)?;
+        crate::recorder::xreplay_window_state(window).map(|_| window)
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+#[cfg(target_os = "linux")]
 async fn select_linux_target(
     pid: u32,
     kind: GameKind,
@@ -734,29 +745,39 @@ async fn select_linux_target(
                 tokio::task::spawn_blocking(move || crate::wayland_capture::sway_view_for_pid(pid))
                     .await
                     .unwrap_or(crate::wayland_capture::SwayView::Unavailable);
-            if let (
-                Some(display),
-                crate::wayland_capture::SwayView::Found {
-                    native: false,
-                    title: Some(title),
-                    class,
-                    instance,
-                    ..
-                },
-            ) = (&display, &view)
+            if let crate::wayland_capture::SwayView::Found {
+                native: false,
+                title,
+                class,
+                instance,
+                ..
+            } = &view
             {
-                if let Some(window_id) = crate::recorder::xreplay_window_by_match(
-                    title,
-                    class.as_deref(),
-                    instance.as_deref(),
-                ) {
-                    return Ok((
-                        CaptureTarget::X11 {
-                            display: display.clone(),
-                            window_id,
-                        },
-                        None,
-                    ));
+                if let Some(window_id) = sway_x11_window_for_pid(pid).await {
+                    if let Some(display) = &display {
+                        return Ok((
+                            CaptureTarget::X11 {
+                                display: display.clone(),
+                                window_id,
+                            },
+                            None,
+                        ));
+                    }
+                }
+                if let (Some(display), Some(title)) = (&display, title) {
+                    if let Some(window_id) = crate::recorder::xreplay_window_by_match(
+                        title,
+                        class.as_deref(),
+                        instance.as_deref(),
+                    ) {
+                        return Ok((
+                            CaptureTarget::X11 {
+                                display: display.clone(),
+                                window_id,
+                            },
+                            None,
+                        ));
+                    }
                 }
             }
             if view.capture_ready(display.is_some())
@@ -1931,6 +1952,102 @@ mod tests {
         );
         println!(
             "xwayland_dup_title_event_target ready_ms={ready_ms} window_id={window_id:#x} class=fullmoon-target"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs XWayland and two PID-less clients with identical title/class"]
+    async fn real_xwayland_cross_pid_duplicate_event_targets_sway_window() {
+        assert!(std::env::var_os("DISPLAY").is_some());
+        assert!(std::env::var_os("WAYLAND_DISPLAY").is_some());
+        let helper = std::env::var("CAPTURE_HELPER_BIN").expect("CAPTURE_HELPER_BIN");
+        let ids_dir =
+            std::path::PathBuf::from(std::env::var("CAPTURE_IDS_DIR").expect("CAPTURE_IDS_DIR"));
+        std::fs::create_dir_all(&ids_dir).unwrap();
+        let spawn = |id_file: &Path, w: &str, h: &str, x: &str, y: &str, bg: &str| {
+            tokio::process::Command::new(&helper)
+                .args([id_file.to_str().expect("id file path"), w, h, x, y, bg])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .kill_on_drop(true)
+                .spawn()
+                .expect("XWayland duplicate-window helper")
+        };
+        let decoy_file = ids_dir.join("decoy.id");
+        let target_file = ids_dir.join("target.id");
+        let mut decoy = spawn(&decoy_file, "720", "405", "0", "0", "#c02020");
+        let mut target = spawn(&target_file, "480", "270", "780", "0", "#2020c0");
+        let decoy_pid = decoy.id().unwrap_or(0);
+        let target_pid = target.id().unwrap_or(0);
+
+        let mut ready = None;
+        for _ in 0..80 {
+            let target_file = target_file.clone();
+            let decoy_file = decoy_file.clone();
+            let ids = tokio::task::spawn_blocking(move || {
+                let target_window: u32 = std::fs::read_to_string(&target_file)
+                    .ok()?
+                    .trim()
+                    .parse()
+                    .ok()?;
+                let decoy_window: u32 = std::fs::read_to_string(&decoy_file)
+                    .ok()?
+                    .trim()
+                    .parse()
+                    .ok()?;
+                if crate::wayland_capture::sway_x11_window_for_pid(target_pid)? != target_window {
+                    return None;
+                }
+                if crate::wayland_capture::sway_x11_window_for_pid(decoy_pid)? != decoy_window {
+                    return None;
+                }
+                if crate::recorder::xreplay_window(target_pid, GameKind::Pubg).is_some()
+                    || crate::recorder::xreplay_window(decoy_pid, GameKind::Pubg).is_some()
+                {
+                    return None;
+                }
+                Some((target_window, decoy_window))
+            })
+            .await
+            .ok()
+            .flatten();
+            if let Some(ids) = ids {
+                ready = Some(ids);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let Some((target_window, decoy_window)) = ready else {
+            let _ = decoy.kill().await;
+            let _ = target.kill().await;
+            let _ = decoy.wait().await;
+            let _ = target.wait().await;
+            panic!("cross-PID PID-less duplicate XWayland windows did not become ready");
+        };
+
+        let started = Instant::now();
+        let selected = select_linux_target(target_pid, GameKind::Pubg).await;
+        let ready_ms = started.elapsed().as_millis();
+        let _ = decoy.kill().await;
+        let _ = target.kill().await;
+        let _ = decoy.wait().await;
+        let _ = target.wait().await;
+        let (target, _) = selected.expect("XWayland cross-PID duplicate event target");
+        let CaptureTarget::X11 { window_id, .. } = target else {
+            panic!("expected X11 event target for cross-PID XWayland duplicate");
+        };
+        println!(
+            "xwayland_cross_pid_duplicate_event target={target_window:#x} decoy={decoy_window:#x} selected={window_id:#x} ready_ms={ready_ms}"
+        );
+        assert_eq!(
+            window_id, target_window,
+            "event detector selected the larger duplicate from another PID"
+        );
+        assert!(
+            ready_ms < 4000,
+            "cross-PID XWayland event target waited too long: {ready_ms}ms"
         );
     }
 

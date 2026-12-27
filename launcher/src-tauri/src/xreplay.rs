@@ -612,6 +612,16 @@ async fn sway_view_for_pid(pid: u32) -> crate::wayland_capture::SwayView {
         .unwrap_or(crate::wayland_capture::SwayView::Unavailable)
 }
 
+async fn sway_x11_window_for_pid(pid: u32) -> Option<u32> {
+    tokio::task::spawn_blocking(move || {
+        let window = crate::wayland_capture::sway_x11_window_for_pid(pid)?;
+        window_state(window).map(|_| window)
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
 /// Resolve the current X11 window for a still-running game process. A game
 /// may destroy and recreate its top-level window when switching display
 /// modes; the PID (or sway's XWayland view metadata) lets capture follow the
@@ -626,18 +636,23 @@ pub(crate) async fn resolve_window(pid: u32, kind: GameKind) -> Option<u32> {
     let view = sway_view_for_pid(pid).await;
     if let crate::wayland_capture::SwayView::Found {
         native: false,
-        title: Some(title),
+        title,
         class,
         instance,
         ..
     } = view
     {
-        if let Ok(Some(window)) = tokio::task::spawn_blocking(move || {
-            window_by_match(&title, class.as_deref(), instance.as_deref())
-        })
-        .await
-        {
+        if let Some(window) = sway_x11_window_for_pid(pid).await {
             return Some(window);
+        }
+        if let Some(title) = title {
+            if let Ok(Some(window)) = tokio::task::spawn_blocking(move || {
+                window_by_match(&title, class.as_deref(), instance.as_deref())
+            })
+            .await
+            {
+                return Some(window);
+            }
         }
     }
     None
@@ -661,29 +676,36 @@ async fn select_backend(pid: u32, kind: GameKind) -> Result<RecordBackend> {
         }
         if wayland_env && Instant::now() >= next_wayland_probe {
             let view = sway_view_for_pid(pid).await;
-            if let (
-                Some(display),
-                crate::wayland_capture::SwayView::Found {
-                    native: false,
-                    title: Some(title),
-                    class,
-                    instance,
-                    ..
-                },
-            ) = (&display, &view)
+            if let crate::wayland_capture::SwayView::Found {
+                native: false,
+                title,
+                class,
+                instance,
+                ..
+            } = &view
             {
-                let title = title.clone();
-                let class = class.clone();
-                let instance = instance.clone();
-                if let Ok(Some(window)) = tokio::task::spawn_blocking(move || {
-                    window_by_match(&title, class.as_deref(), instance.as_deref())
-                })
-                .await
-                {
-                    return Ok(RecordBackend::X11 {
-                        display: display.clone(),
-                        window,
-                    });
+                if let Some(window) = sway_x11_window_for_pid(pid).await {
+                    if let Some(display) = &display {
+                        return Ok(RecordBackend::X11 {
+                            display: display.clone(),
+                            window,
+                        });
+                    }
+                }
+                if let (Some(display), Some(title)) = (&display, title) {
+                    let title = title.clone();
+                    let class = class.clone();
+                    let instance = instance.clone();
+                    if let Ok(Some(window)) = tokio::task::spawn_blocking(move || {
+                        window_by_match(&title, class.as_deref(), instance.as_deref())
+                    })
+                    .await
+                    {
+                        return Ok(RecordBackend::X11 {
+                            display: display.clone(),
+                            window,
+                        });
+                    }
                 }
             }
             let ready = view.capture_ready(display.is_some());
@@ -1061,6 +1083,29 @@ mod tests {
             .ok()?;
         let ids: Vec<u32> = list.value32()?.collect();
         Some(ids)
+    }
+
+    fn no_net_wm_pid(window: u32) -> bool {
+        let Ok((conn, _)) = x11rb::connect(None) else {
+            return false;
+        };
+        let Some(atom) = conn
+            .intern_atom(true, b"_NET_WM_PID")
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+            .map(|reply| reply.atom)
+        else {
+            return false;
+        };
+        conn.get_property(false, window, atom, AtomEnum::ANY, 0, 1)
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+            .map(|prop| {
+                prop.value32()
+                    .and_then(|mut values| values.next())
+                    .is_none()
+            })
+            .unwrap_or(false)
     }
 
     async fn decoded_clip_background(ffmpeg: &Path, out: &Path) -> (u8, u8, u8) {
@@ -3766,6 +3811,202 @@ mod tests {
         println!(
             "x11_pidless_duplicate selected={selected:#x} segments={segments} bytes={bytes} rgb={r},{g},{b} path={}",
             out.display()
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs XWayland and two PID-less clients with identical title/class"]
+    async fn real_xwayland_cross_pid_duplicate_selects_sway_window() {
+        assert!(std::env::var_os("FULLMOON_DATA_ROOT").is_some());
+        assert!(std::env::var_os("DISPLAY").is_some());
+        assert!(std::env::var_os("WAYLAND_DISPLAY").is_some());
+        let out = PathBuf::from(std::env::var("CAPTURE_OUT").expect("CAPTURE_OUT"));
+        let helper = std::env::var("CAPTURE_HELPER_BIN").expect("CAPTURE_HELPER_BIN");
+        let ids_dir = PathBuf::from(std::env::var("CAPTURE_IDS_DIR").expect("CAPTURE_IDS_DIR"));
+        paths::ensure_dir(&ids_dir).await.unwrap();
+        let spawn = |id_file: &Path, w: &str, h: &str, x: &str, y: &str, bg: &str| {
+            tokio::process::Command::new(&helper)
+                .args([id_file.to_str().expect("id file path"), w, h, x, y, bg])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .kill_on_drop(true)
+                .spawn()
+                .expect("XWayland duplicate-window helper")
+        };
+        let decoy_id_file = ids_dir.join("decoy.id");
+        let target_id_file = ids_dir.join("target.id");
+        let mut decoy = spawn(&decoy_id_file, "720", "405", "0", "0", "#c02020");
+        let mut target = spawn(&target_id_file, "480", "270", "780", "0", "#2020c0");
+        let decoy_pid = decoy.id().unwrap_or(0);
+        let target_pid = target.id().unwrap_or(0);
+
+        let mut ready = None;
+        for _ in 0..80 {
+            let target_id_file = target_id_file.clone();
+            let decoy_id_file = decoy_id_file.clone();
+            let ids = tokio::task::spawn_blocking(move || {
+                let target_window: u32 = std::fs::read_to_string(&target_id_file)
+                    .ok()?
+                    .trim()
+                    .parse()
+                    .ok()?;
+                let decoy_window: u32 = std::fs::read_to_string(&decoy_id_file)
+                    .ok()?
+                    .trim()
+                    .parse()
+                    .ok()?;
+                let target_sway = crate::wayland_capture::sway_x11_window_for_pid(target_pid)?;
+                let decoy_sway = crate::wayland_capture::sway_x11_window_for_pid(decoy_pid)?;
+                if target_sway != target_window || decoy_sway != decoy_window {
+                    return None;
+                }
+                let target_state = window_state(target_window)?;
+                let decoy_state = window_state(decoy_window)?;
+                let listed = x11_client_list_ids()?;
+                if !target_state.viewable
+                    || !decoy_state.viewable
+                    || !listed.contains(&target_window)
+                    || !listed.contains(&decoy_window)
+                {
+                    return None;
+                }
+                if decoy_state.size.0 <= target_state.size.0
+                    || decoy_state.size.1 <= target_state.size.1
+                {
+                    return None;
+                }
+                if !no_net_wm_pid(target_window) || !no_net_wm_pid(decoy_window) {
+                    return None;
+                }
+                Some((
+                    target_window,
+                    decoy_window,
+                    target_state.size,
+                    decoy_state.size,
+                ))
+            })
+            .await
+            .ok()
+            .flatten();
+            if let Some(ids) = ids {
+                ready = Some(ids);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let Some((target_window, decoy_window, target_size, decoy_size)) = ready else {
+            let _ = decoy.kill().await;
+            let _ = target.kill().await;
+            let _ = decoy.wait().await;
+            let _ = target.wait().await;
+            panic!("cross-PID PID-less duplicate XWayland windows did not become ready");
+        };
+
+        for command in [
+            format!("[pid={decoy_pid}] floating enable"),
+            format!("[pid={decoy_pid}] move position 0 0"),
+            format!("[pid={target_pid}] floating enable"),
+            format!("[pid={target_pid}] move position 780 0"),
+        ] {
+            let status = tokio::process::Command::new("swaymsg")
+                .arg(&command)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .await
+                .expect("swaymsg");
+            assert!(status.success(), "swaymsg failed: {command}");
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        let started = Instant::now();
+        let selected = select_backend(target_pid, GameKind::Pubg).await;
+        let ready_ms = started.elapsed().as_millis();
+        let (selected_window, capture_display) = match &selected {
+            Ok(RecordBackend::X11 { display, window }) => (Some(*window), Some(display.clone())),
+            _ => (None, None),
+        };
+
+        let mut segments = 0usize;
+        let mut alive = false;
+        let mut bytes = 0u64;
+        let mut rgb = (0u8, 0u8, 0u8);
+        let ffmpeg = clips::tool_for(&clips::load_settings().await, "ffmpeg");
+        if let (Some(window), Some(display)) = (selected_window, capture_display) {
+            paths::ensure_dir(&paths::obs_dir().join("inbox"))
+                .await
+                .unwrap();
+            clear().await;
+            let ffmpeg_for_capture = ffmpeg.clone();
+            let capture = tokio::spawn(async move {
+                let mut audio = AudioMonitor::discover(&ffmpeg_for_capture).await;
+                record_x11(
+                    &ffmpeg_for_capture,
+                    &display,
+                    window,
+                    target_pid,
+                    GameKind::Pubg,
+                    &mut audio,
+                )
+                .await
+            });
+            for _ in 0..80 {
+                if GOP.lock().await.len() >= 3 || capture.is_finished() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            segments = GOP.lock().await.len();
+            alive = !capture.is_finished();
+            let saved = if alive { save().await.unwrap() } else { None };
+            capture.abort();
+            let _ = capture.await;
+            if let Some(saved) = saved {
+                if let Some(parent) = out.parent() {
+                    paths::ensure_dir(parent).await.unwrap();
+                }
+                tokio::fs::copy(&saved, &out).await.unwrap();
+                bytes = tokio::fs::metadata(&out).await.unwrap().len();
+                rgb = decoded_clip_background(&ffmpeg, &out).await;
+            }
+        }
+        let _ = decoy.kill().await;
+        let _ = target.kill().await;
+        let _ = decoy.wait().await;
+        let _ = target.wait().await;
+
+        println!(
+            "xwayland_cross_pid_duplicate target={target_window:#x}:{}x{} decoy={decoy_window:#x}:{}x{} selected={selected_window:?} ready_ms={ready_ms} segments={segments} alive={alive} bytes={bytes} rgb={},{},{}",
+            target_size.0,
+            target_size.1,
+            decoy_size.0,
+            decoy_size.1,
+            rgb.0,
+            rgb.1,
+            rgb.2
+        );
+        assert!(
+            matches!(selected, Ok(RecordBackend::X11 { .. })),
+            "expected X11 capture backend"
+        );
+        assert_eq!(
+            selected_window,
+            Some(target_window),
+            "selected the larger duplicate from another PID"
+        );
+        assert!(
+            alive && segments >= 3,
+            "selected window capture did not start (segments={segments})"
+        );
+        assert!(
+            rgb.2 > rgb.0 + 40,
+            "selected window clip is not blue: rgb={},{},{}",
+            rgb.0,
+            rgb.1,
+            rgb.2
         );
     }
 
