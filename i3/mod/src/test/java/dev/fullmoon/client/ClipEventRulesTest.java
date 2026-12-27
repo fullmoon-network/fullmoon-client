@@ -11,6 +11,7 @@ import org.junit.jupiter.api.Test;
 
 final class ClipEventRulesTest {
     private static final String ME = "Player767";
+    private static final String DISPLAY = "[RED] Player767 [PRO]";
     private static final Object[] PVP = { name("Player825"), name(ME) };
     private static final Object[] PVP_ITEM = { name("Player825"), name(ME), name("Iron Sword") };
     private static final Object[] OTHER_KILL = { name("Player825"), name("Player999") };
@@ -18,6 +19,14 @@ final class ClipEventRulesTest {
 
     private static Component name(String text) {
         return Component.literal(text);
+    }
+
+    /** What PlayerTeam.getFormattedName() sends: empty + prefix + name + suffix. */
+    private static Component team(String player) {
+        return Component.empty()
+            .append(Component.literal("[RED] "))
+            .append(Component.literal(player))
+            .append(Component.literal(" [PRO]"));
     }
 
     @Test
@@ -58,6 +67,51 @@ final class ClipEventRulesTest {
     }
 
     @Test
+    void teamFormattedKillerNameStillCounts() {
+        // Scoreboard team prefix/suffix turns the killer argument into "[RED] Player767 [PRO]".
+        Object[] args = { team("Player825"), team(ME) };
+        assertEquals("kill", ClipEventRules.fromMessage("death.attack.player", args, ME, DISPLAY, 20f));
+        assertEquals("clutch", ClipEventRules.fromMessage("death.attack.player", args, ME, DISPLAY, 4f));
+        // Even without the client's own display name the name leaf still matches.
+        assertEquals("kill", ClipEventRules.fromMessage("death.attack.player", args, ME, "", 20f));
+        assertEquals("kill", ClipEventRules.fromMessage("death.attack.player", args, ME, 20f));
+        // The client display name alone matches a decorated argument with no profile-name leaf.
+        Object[] decorated = { name("Player825"), name(DISPLAY) };
+        assertEquals("kill", ClipEventRules.fromMessage("death.attack.player", decorated, ME, DISPLAY, 20f));
+    }
+
+    @Test
+    void teamFormattedVictimSelfKillAndOthersAreNotKills() {
+        assertNull(ClipEventRules.fromMessage(
+            "death.attack.player", new Object[] { team(ME), team("Player825") }, ME, DISPLAY, 20f));
+        assertNull(ClipEventRules.fromMessage(
+            "death.attack.arrow", new Object[] { team(ME), team(ME) }, ME, DISPLAY, 0f));
+        assertNull(ClipEventRules.fromMessage(
+            "death.attack.explosion.player", new Object[] { team(ME), team(ME) }, ME, "", 20f));
+        assertNull(ClipEventRules.fromMessage(
+            "death.attack.player", new Object[] { team("Player825"), team("Player999") }, ME, DISPLAY, 20f));
+        assertNull(ClipEventRules.fromMessage(
+            "death.attack.lava", new Object[] { team(ME) }, ME, DISPLAY, 20f));
+    }
+
+    @Test
+    void teamFormattedAdvancementNamesMe() {
+        Object[] mine = { team(ME), name("Stone Age") };
+        Object[] theirs = { team("Player825"), name("Stone Age") };
+        assertEquals("advancement", ClipEventRules.fromMessage("chat.type.advancement.task", mine, ME, DISPLAY, 20f));
+        assertEquals("advancement", ClipEventRules.fromMessage("chat.type.advancement.task", mine, ME, 20f));
+        assertNull(ClipEventRules.fromMessage("chat.type.advancement.task", theirs, ME, DISPLAY, 20f));
+    }
+
+    @Test
+    void aServerNicknameNoClientKnowsIsLeftAlone() {
+        // A nickname plugin rewrites the server-side display name; the client cannot tell that
+        // "닉네임" is this player, so the message is not treated as a kill.
+        Object[] args = { name("Player825"), name("닉네임") };
+        assertNull(ClipEventRules.fromMessage("death.attack.player", args, ME, DISPLAY, 20f));
+    }
+
+    @Test
     void advancementAndUnrelatedMessages() {
         Object[] mine = { name(ME), name("Stone Age") };
         Object[] theirs = { name("Player825"), name("Stone Age") };
@@ -80,6 +134,9 @@ final class ClipEventRulesTest {
         assertTrue(ClipEventRules.matches(new Object[] { "Player767" }, 0, ME));
         assertTrue(ClipEventRules.matches(new Object[] { "x", name(ME) }, 1, ME));
         assertFalse(ClipEventRules.matches(new Object[] { name("Player1"), name(ME) }, 0, ME));
+        assertFalse(ClipEventRules.matches(new Object[] { name(DISPLAY) }, 0, ME, null));
+        assertFalse(ClipEventRules.matches(new Object[] { team("Player825") }, 0, ME, DISPLAY));
+        assertFalse(ClipEventRules.matches(new Object[] { Component.translatable("death.attack.player") }, 0, ME, DISPLAY));
     }
 
     @Test

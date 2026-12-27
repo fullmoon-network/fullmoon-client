@@ -44,7 +44,8 @@ public final class ClipEvents {
             var player = Minecraft.getInstance().player;
             if (player == null || !(message.getContents() instanceof TranslatableContents tr)) return;
             String kind = ClipEventRules.fromMessage(
-                tr.getKey(), tr.getArgs(), player.getName().getString(), player.getHealth());
+                tr.getKey(), tr.getArgs(), player.getName().getString(),
+                player.getDisplayName().getString(), player.getHealth());
             if (kind != null) OUT.offer(kind);
         });
     }
