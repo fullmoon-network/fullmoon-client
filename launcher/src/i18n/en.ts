@@ -364,6 +364,7 @@ const en: Dict = {
     saveSettings: "Save settings",
     settingsSaved: "Settings saved.",
     edit:"Edit & share", trim:"Keep selection", from:"Start", to:"End", copy:"Save copy", external:"Open in player", format:"Format", limit:"File limit", compatible:"Recommended",
+    preparingPreview:"Preparing preview…",
     codecs: { h264: "Recommended · H.264", hevc: "Smaller file · HEVC", av1: "Newest format · AV1" },
     exported:"Edited copy saved.", exportError:"Could not export. Try a shorter selection or the recommended format.",
     preserve:"The selected range is saved as a copy. Your original stays intact.", deferred:"Video processing starts when you leave the game.",

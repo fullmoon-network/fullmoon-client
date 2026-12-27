@@ -362,6 +362,7 @@ const ko = {
     saveSettings: "설정 저장",
     settingsSaved: "설정을 저장했어요.",
     edit:"편집 및 공유", trim:"저장 구간", from:"시작", to:"끝", copy:"사본 저장", external:"외부에서 재생", format:"형식", limit:"최대 용량", compatible:"권장",
+    preparingPreview:"미리보기를 준비하고 있어요…",
     codecs: { h264: "권장 · H.264", hevc: "작은 파일 · HEVC", av1: "최신 압축 · AV1" },
     exported:"편집한 사본을 저장했어요.", exportError:"사본을 저장하지 못했어요. 구간을 줄이거나 권장 형식을 선택해 주세요.",
     preserve:"원본은 그대로 두고 선택한 구간만 저장해요.", deferred:"게임이 끝나면 동영상 처리를 시작해요.",

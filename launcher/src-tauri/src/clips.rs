@@ -520,6 +520,24 @@ pub async fn make_thumbnail(
     }
 }
 
+// ── preview cache ─────────────────────────────────────────────
+
+/// Paths for the lazily generated WebView-safe preview proxy and its source
+/// fingerprint. They stay under `<clips>/.preview/`, so containment checks and
+/// deletion keep the same boundary as every other clip artifact.
+fn preview_cache_paths_in(dir: &Path, id: &str) -> (PathBuf, PathBuf) {
+    let id = sanitize_id(id);
+    let preview = dir.join(".preview");
+    (
+        preview.join(format!("preview-{id}.webm")),
+        preview.join(format!("preview-{id}.json")),
+    )
+}
+
+pub fn preview_cache_paths(id: &str) -> (PathBuf, PathBuf) {
+    preview_cache_paths_in(&paths::clips_dir(), id)
+}
+
 // ── thumbnail ─────────────────────────────────────────────────
 
 /// The stored thumbnail as a `data:` URL, or null when the clip has none. The
@@ -570,11 +588,14 @@ async fn delete_from(dir: &Path, id: &str) -> Result<()> {
         .ok_or_else(|| Error::NotFound(format!("clip {id}")))?;
     let clip = index.remove(position);
 
-    let targets = std::iter::once(Some(PathBuf::from(&clip.path)))
+    let mut targets: Vec<PathBuf> = std::iter::once(Some(PathBuf::from(&clip.path)))
         .chain(std::iter::once(
             clip.thumbnail_path.as_deref().map(PathBuf::from),
         ))
-        .flatten();
+        .flatten()
+        .collect();
+    let (preview, stamp) = preview_cache_paths_in(dir, &clip.id);
+    targets.extend([preview, stamp]);
     for target in targets {
         if contained(dir, &target).await {
             let _ = tokio::fs::remove_file(&target).await;
@@ -967,6 +988,10 @@ mod tests {
     async fn deleting_drops_the_entry_even_when_the_file_is_already_gone() {
         let dir = scratch("delete-gone");
         std::fs::write(dir.join("thumb.jpg"), b"x").expect("thumb");
+        let (preview, stamp) = preview_cache_paths_in(&dir, "gone");
+        std::fs::create_dir_all(preview.parent().unwrap()).expect("preview dir");
+        std::fs::write(&preview, b"webm").expect("preview");
+        std::fs::write(&stamp, b"{}").expect("preview stamp");
         let entries = vec![Clip {
             thumbnail_path: Some(dir.join("thumb.jpg").to_string_lossy().into_owned()),
             ..clip("gone", "2026-01-01T00:00:00Z", dir.join("gone.mkv"))
@@ -979,6 +1004,7 @@ mod tests {
             !dir.join("thumb.jpg").exists(),
             "the thumbnail goes with it"
         );
+        assert!(!preview.exists() && !stamp.exists(), "the preview cache goes with it");
 
         assert!(delete_from(&dir, "gone").await.is_err(), "and only once");
 

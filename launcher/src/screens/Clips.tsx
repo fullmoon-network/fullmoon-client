@@ -550,6 +550,7 @@ export function ClipsScreen() {
 
       {editing && (
         <ClipEditor
+          key={editing.id}
           clip={editing}
           close={() => setEditing(null)}
           refresh={() => void refresh()}

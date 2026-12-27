@@ -14,6 +14,12 @@ export interface Edit {
 export async function preview(id: string) {
   return convertFileSrc(await invoke<string>("clips_preview", { id }));
 }
+export async function previewProxy(id: string) {
+  const raw = await invoke<ArrayBuffer>("clips_preview_proxy", { id });
+  const bytes = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
+  if (!bytes.byteLength) throw new Error("empty preview proxy");
+  return URL.createObjectURL(new Blob([bytes], { type: "video/webm" }));
+}
 export const exportCopy = (edit: Edit) =>
   invoke<Clip>("clips_export", { edit });
 

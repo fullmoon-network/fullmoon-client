@@ -2022,7 +2022,22 @@
 
 /* Clip editor — two independent, keyboard-accessible seek controls. */
 .clip-editor { display: grid; gap: 10px; padding: 3px 6px; }
+.clip-video-frame { position: relative; }
 .clip-editor video { width: 100%; height: min(38vh, 350px); border-radius: var(--radius-2); background: #050816; }
+.clip-preview-loading {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  border-radius: var(--radius-2);
+  background: #050816;
+  color: var(--text-2);
+  font-size: var(--text-caption);
+  pointer-events: none;
+}
 .clip-edit-line, .clip-editor label { display: flex; align-items: center; gap: 12px; justify-content: space-between; font-size: var(--text-small); }
 .clip-edit-line { flex-wrap: wrap; }
 .clip-edit-line select { flex: 1; min-width: 150px; }

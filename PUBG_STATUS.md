@@ -96,7 +96,7 @@
 - 결과: `screens=40 checks=124 errors=0`
 - 구성: `ko-dark`, `ko-light`, `en-dark`, `en-light` × 10 화면 = 40개 스크린샷, 124개 DOM assertion, overflow/콘솔 오류 0
 - 확인 항목: 게임 필터(전체/PUBG/Minecraft/빈 상태), 카드 게임 배지, PUBG 에디터의 리플레이 메타 주석(맵/모드/킬/순위), 이벤트 마커(`처치`, `헤드샷`, `기절`, `치킨 디너`), PUBG 게시 폼의 맵/모드 프리필, 업로드 큐 PUBG 배지/상태, 트림 시 `clipStartUtc` 이동(`2026-12-26T11:29:31.000Z`), `matchId` 전달, 빈 제목 전달, Discord 공유 동작, `clips://pubg-event` 토스트와 3초 포스트롤 안내
-- 한계: 패키징된 Tauri 앱의 실 OS 창이 아니라 headless Chromium에서 `MockCore`로 구동한 UI 검증이다. 실 Tauri WebKitGTK 확인 범위는 아래 3.5의 select 렌더링 1경계다.
+- 한계: 패키징된 Tauri 앱의 실 OS 창이 아니라 headless Chromium에서 `MockCore`로 구동한 UI 검증이다. 실 Tauri WebKitGTK 확인 범위는 아래 3.5의 select 렌더링과 3.6의 미리보기 재생 경계다.
 
 ### 3.5 패키징 Tauri WebKitGTK 실창 — 클립 편집기 select 닫힘·열림 팝업 테마 경계
 
@@ -110,19 +110,30 @@
 - 실측(열림): 수정 바이너리를 다크/라이트 설정으로 실제 Tauri WebKitGTK 1280×820 Xvfb에서 재실행했다. 다크 팝업은 bbox `307,541,524,624`, 배경 `#2D2D2D`, 텍스트 `#FFFFFF`(대비 13.77:1), 선택 행 `#15539E`(선택 텍스트 대비 7.60:1)로 바뀌었고, 라이트 팝업은 `#FFFFFF`/`#000000`(21.00:1)을 유지했다. 게이트는 `cargo test` 119 passed/0 failed/10 ignored, `custom-protocol` 빌드 성공, `npm test` 57/57 및 `npm run build` 성공이다(`native-theme-cargo-gate.log`, `native-theme-npm-gate.log`).
 - 한계: 열린 팝업 실측은 앱 시작 시 설정값을 다크/라이트로 각각 재실행한 경계다. `settings_set` 런타임 경로는 같은 `window.set_theme()` API를 사용하지만 별도 UI 클릭 캡처는 하지 않았다. 전체 화면 UI E2E는 여전히 headless Chromium + MockCore이며 Windows/macOS 실기는 미검증이다.
 
+### 3.6 패키징 Tauri WebKitGTK 실창 — 클립 미리보기 재생 불가 → 캐시 Blob 프록시
+
+증거: `/mnt/ssd120/evidence/fullmoon-pubg/tauri-app/run4/editor-settled.png` (수정 전), `/mnt/ssd120/evidence/fullmoon-pubg/preview-proxy/before-analysis.json`, `/mnt/ssd120/evidence/fullmoon-pubg/tauri-app/run9/probe_preview.sh`, `/mnt/ssd120/evidence/fullmoon-pubg/tauri-app/run9/probe.log`, `/mnt/ssd120/evidence/fullmoon-pubg/tauri-app/run9/{cold,warm}-analysis.json`, `/mnt/ssd120/evidence/fullmoon-pubg/preview-proxy/{real-proxy.log,cargo-test.log,cargo-build.log,npm-gate.log}`
+
+- 발견: 패키징 Tauri(WebKitGTK 2.54.3) 클립 편집기에서 로컬 `asset://` 영상이 재생되지 않았다. 수정 전 픽셀 통계는 `large_hue_bins=0`, `colorbar_total=56`(노랑), `loaded=false`, `video_bbox=null`로 프레임이 전혀 그려지지 않았고 UI는 바로 외부 플레이어 버튼으로 떨어졌다. Tauri 2.11은 Linux GStreamer용 custom-scheme 핸들러를 제공하지 않고, 설치된 GStreamer에도 H.264/HEVC 디코더가 없었다.
+- 수정: `launcher/src-tauri/src/editor.rs`에 `clips_preview_proxy` 명령을 추가해 `<clips>/.preview/`에 소스 크기·mtime 지문 기반 캐시 WebM(VP8/libvpx `realtime`, `cpu-used=8`, `crf=32`, Opus 48 kHz mono, 최대 1280×720, 2 threads/1 filter thread, 메타데이터 제거)을 지연 생성하고 IPC로 원시 바이트를 반환한다. `launcher/src/core/video.ts`는 이를 `Blob({type:"video/webm"})` + `URL.createObjectURL`로 재생한다. `ClipEditor.tsx`는 native→proxy→failed 3단계로 재시도하고, 프록시 생성 중 로딩 오버레이(`clips.preparingPreview`)를 표시한 뒤 두 경로가 모두 실패할 때만 외부 플레이어 버튼을 노출한다. CSP `media-src`에 `blob:`을 추가했고, 클립 삭제 시 캐시·지문을 함께 지운다.
+- 실측(CLI, 실제 클립): `run5/cli-proxy.log` — `bytes=598468`, `duration=8.008 s`, `encode_ms=2373`, `cache_ms=0`, 1 passed / 0 failed. 두 번째 호출은 파일 mtime 변경 없이 같은 바이트를 반환했다.
+- 실측(Tauri WebKitGTK 1280×820 Xvfb, 최종 빌드): `run9` — cold 로드 `8080ms`, warm 로드 `4038ms`, 캐시 WebM `611128` bytes, `cache_before_after_equal=yes`. 두 회차 모두 실제 컬러바 프레임이 `video_bbox=363,153,916,464`(554×312), `large_hue_bins=6`, `colorbar_total=149242`(cold)/`163312`(warm), `video_sampled_unique_colors=5943`(cold)/`4936`(warm)로 렌더링됐다. 수정 전 `loaded=false` 대비 실제 재생이 확인됐다. 이미지 직접 열람 없이 `preview-proxy/analyze.py` 픽셀 통계만 사용했다.
+- 게이트: `cargo test` 121 passed / 0 failed / 11 ignored (5.20 s), `cargo build --features custom-protocol` 성공(13.22 s), `npm test` 58/58 + `npm run build` 성공.
+- 한계: Xvfb Linux WebKitGTK 2.54.3 실창 1경계이며 Windows/macOS 실기, 오디오 청취 품질, 시킹 중 정확한 프레임 동기화는 미검증이다. 프록시는 첫 요청 시 FFmpeg로 생성하므로 cold 로드가 warm보다 느리다.
+
 ## 4. 최종 테스트/빌드 게이트
 
 | 게이트 | 결과 | 증거 |
 |---|---|---|
-| `cargo test` (workdir `launcher/src-tauri`, `CARGO_TARGET_DIR=/mnt/ssd240/build/cargo-target/fullmoon-pubg`) | **119 passed / 0 failed / 10 ignored**, exit 0 (테스트 5.31 s) | `/mnt/ssd120/evidence/fullmoon-pubg/native-theme-cargo-gate.log` |
-| `cargo build --features custom-protocol` | **성공**, dev profile 16.75 s, Tauri 실창 검증 바이너리 | `/mnt/ssd120/evidence/fullmoon-pubg/native-theme-cargo-gate.log` |
-| `npm test && npm run build` (workdir `launcher`, Node v22.16.0, 순차) | **57 tests / 57 pass / 0 fail / 0 skipped + build 성공** (81 modules, 2.05 s), exit 0 | `/mnt/ssd120/evidence/fullmoon-pubg/native-theme-npm-gate.log` |
+| `cargo test` (workdir `launcher/src-tauri`, `CARGO_TARGET_DIR=/mnt/ssd240/build/cargo-target/fullmoon-pubg`) | **121 passed / 0 failed / 11 ignored**, exit 0 (테스트 5.20 s) | `/mnt/ssd120/evidence/fullmoon-pubg/preview-proxy/cargo-test.log` |
+| `cargo build --features custom-protocol` | **성공**, dev profile 13.22 s, Tauri 실창 검증 바이너리 | `/mnt/ssd120/evidence/fullmoon-pubg/preview-proxy/cargo-build.log` |
+| `npm test && npm run build` (workdir `launcher`, Node v22.16.0, 순차) | **58 tests / 58 pass / 0 fail / 0 skipped + build 성공** (81 modules, 1.84 s), exit 0 | `/mnt/ssd120/evidence/fullmoon-pubg/preview-proxy/npm-gate.log` |
 | headless Chromium UI E2E | **40 screens / 124 checks / 0 errors** | `/mnt/ssd120/evidence/fullmoon-pubg/final3-ui.log`, `ui/report.json` |
 
-- 빌드 산출물: `dist/index.html` 1.25 kB(gzip 0.70), CSS 92.14 kB(15.73), JS 본번들 327.00 kB(106.04), 부가 청크 0.13/1.41/13.35 kB.
+- 빌드 산출물: `dist/index.html` 1.25 kB(gzip 0.70), CSS 92.45 kB(15.77), JS 본번들 327.95 kB(106.36), 부가 청크 0.13/1.41/13.35 kB.
 - 참고: `npm test`는 `--experimental-strip-types`를 사용하므로 Node ≥22가 필요하다. 이 환경의 기본 `/usr/bin/node`는 v20.19.2여서 실패하며, `/opt/node22/bin` (v22.16.0)을 PATH 앞에 두고 실행해 통과시켰다.
-- `cargo test`의 10개 ignored는 기존의 실기/네트워크/키링 opt-in 테스트와 PUBG 벤치마크·E2E 테스트다. 그중 PUBG 관련 `measure_accuracy_and_cpu`와 `real_pubg_multipart`는 위 3.1/3.3 증거로 별도 실행 검증했다.
-- 초기 56-test 로그(`final-npm-*`, `final-npm-gate.log`)는 select 회귀 테스트 추가 전 기록이다. 현재 기준은 57개이며, `native-theme-npm-gate.log`/`native-theme-cargo-gate.log` 및 위 3.5가 최종이다.
+- `cargo test`의 11개 ignored는 기존의 실기/네트워크/키링 opt-in 테스트와 PUBG 벤치마크·E2E, 미리보기 프록시 실클립 테스트다. 그중 PUBG 관련 `measure_accuracy_and_cpu`와 `real_pubg_multipart`는 위 3.1/3.3, `real_preview_proxy`는 위 3.6 증거로 별도 실행 검증했다.
+- 초기 56-test 로그(`final-npm-*`, `final-npm-gate.log`)는 select 회귀 테스트 추가 전 기록이고, 57-test 로그(`native-theme-npm-gate.log`/`native-theme-cargo-gate.log`)는 미리보기 프록시 회귀 테스트 추가 전 기록이다. 현재 기준은 `npm test` 58개·`cargo test` 121개이며 `preview-proxy/npm-gate.log`/`preview-proxy/cargo-test.log` 및 위 3.5~3.6이 최종이다.
 
 ## 5. 증거 파일 목록 (`/mnt/ssd120/evidence/fullmoon-pubg/`)
 
@@ -139,6 +150,9 @@
 - `pubg-measure.log` — 이벤트 감지 정확도/분석 CPU(2 해상도)
 - `pubg-screen-reader-cpu.json`, `measure_screen_reader.py` — X11grab 화면 리더 CPU 실측 JSON과 스크립트
 - `pubg-e2e-result.json`, `pubg-e2e-cargo.log`, `pubg-e2e-server.mjs`, `pubg-e2e-server.log`, `upload-e2e/request.json` — 실제 SNS v2 검증기를 붙인 PUBG 멀티파트 E2E
+- `preview-proxy/{before-analysis.json,real-proxy.log,cargo-test.log,cargo-build.log,npm-gate.log,analyze.py}` — 미리보기 프록시 수정 전 픽셀 통계, CLI 실클립 프록시 실측, 최종 게이트
+- `tauri-app/run9/{probe_preview.sh,probe.log,cache-cold.txt,cold-analysis.json,warm-analysis.json,cold-settled-analysis.json,warm-settled-analysis.json,cold-loaded.png,warm-loaded.png}` — 최종 Tauri WebKitGTK 미리보기 cold/warm 픽셀 통계 실측
+- `tauri-app/run4/editor-settled.png` — 미리보기 수정 전 프레임 미렌더링 기준 캡처
 - `final-cargo-test.log`, `final-npm-test.log`, `final-npm-gate.log`, `cargo-test.log`, `npm-test.log`, `npm-build.log`, `check.log` — 이전 회차 로그(현재 기준 수치는 위 최종 로그 사용)
 
 ## 6. 남은 한계 (미검증으로 명시)
@@ -146,5 +160,5 @@
 - 실제 PUBG + BattlEye 라이브 경기에서의 프로세스 감지/화면 캡처/이벤트 감지/자동 저장은 이 호스트에서 실행하지 못했다.
 - Windows/macOS 실기 런타임, Windows NSIS 패키지, 실제 GPU 인코더 경로는 미검증이다.
 - 실제 Oracle `fullmoon.ink` 업로드, DB 저장, 실제 Discord webhook 전송은 미검증이다(순수 v2 검증기 + 로컬 HTTP E2E까지만 검증).
-- UI E2E 40화면은 headless Chromium + MockCore다. 패키징 Tauri WebKitGTK 실창은 클립 편집기 select 렌더링 1경계(다크/라이트)만 검증했으며, 전체 화면·Windows/macOS WebView 실측은 아니다.
+- UI E2E 40화면은 headless Chromium + MockCore다. 패키징 Tauri WebKitGTK 실창은 클립 편집기 select 닫힘·팝업 테마와 캐시 Blob 프록시 미리보기 재생의 두 경계만 검증했으며, 오디오 청취·시킹 프레임 정확도·전체 화면·Windows/macOS WebView 실측은 아니다.
 - 리플레이 파일과 현재 경기의 매칭은 최신 로컬 리플레이 파일 기준이며, 실제 PUBG 리플레이 파일 생성 시점/여러 경기 연속 플레이에 대한 실기 검증은 미검증이다.

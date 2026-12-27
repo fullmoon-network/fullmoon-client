@@ -4,9 +4,11 @@ import { Modal, Button } from "../components/ui";
 import { useT } from "../i18n";
 import { core, isRealCore } from "../core/client";
 import type { Clip } from "../core/bindings";
-import { exportCopy, preview, type Edit } from "../core/video";
+import { exportCopy, preview, previewProxy, type Edit } from "../core/video";
 import { useStore } from "../state/store";
 import BRAND from "../brand";
+
+type PreviewPhase = "native" | "proxy" | "failed";
 
 export function ClipEditor({
   clip,
@@ -21,7 +23,9 @@ export function ClipEditor({
   const { game, toast } = useStore();
   const video = useRef<HTMLVideoElement>(null);
   const [src, setSrc] = useState("");
-  const [failed, setFailed] = useState(false);
+  const [phase, setPhase] = useState<PreviewPhase>("native");
+  const proxyTried = useRef(false);
+  const proxySrc = useRef(false);
   const [length, setLength] = useState(clip.durationSec ?? 0);
   const [start, setStart] = useState(0);
   const [end, setEnd] = useState(length);
@@ -32,11 +36,23 @@ export function ClipEditor({
   const playing = ["starting", "running"].includes(game.state);
   const edit = { id: clip.id, start, end, cap, codec };
   useEffect(() => {
-    if (!isRealCore) return;
-    void preview(clip.id)
-      .then(setSrc)
-      .catch(() => setFailed(true));
-  }, [clip.id]);
+    if (!isRealCore || phase === "failed") return;
+    let live = true;
+    if (phase === "proxy") setSrc("");
+    void (phase === "proxy" ? previewProxy(clip.id) : preview(clip.id))
+      .then((url) => {
+        if (live) {
+          if (phase === "proxy") proxySrc.current = true;
+          setSrc(url);
+        }
+      })
+      .catch(() => {
+        if (live) setPhase(phase === "native" ? "proxy" : "failed");
+      });
+    return () => {
+      live = false;
+    };
+  }, [clip.id, phase]);
   useEffect(
     () => () => {
       if (src.startsWith("blob:")) URL.revokeObjectURL(src);
@@ -96,43 +112,68 @@ export function ClipEditor({
             onChange={(e) => {
               const file = e.target.files?.[0];
               if (file) {
-                setFailed(false);
+                setPhase("native");
                 setSrc(URL.createObjectURL(file));
               }
             }}
           />
         )}
-        {failed ? (
-          <Button onClick={() => void core.clips_open(clip.id)}>
-            {t("clips.external")}
-          </Button>
-        ) : (
-          <video
-            ref={video}
-            src={src || undefined}
-            controls
-            playsInline
-            preload="metadata"
-            onError={() => setFailed(true)}
-            onLoadedMetadata={({ currentTarget: v }) => {
-              if (Number.isFinite(v.duration)) {
-                setLength(v.duration);
-                setEnd((old) => (old ? Math.min(old, v.duration) : v.duration));
-                v.currentTime = start;
-              }
-            }}
-            onPlay={({ currentTarget: v }) => {
-              if (v.currentTime < start || v.currentTime >= end)
-                v.currentTime = start;
-            }}
-            onTimeUpdate={({ currentTarget: v }) => {
-              if (!v.paused && v.currentTime >= end) {
-                v.pause();
-                v.currentTime = start;
-              }
-            }}
-          />
-        )}
+        <div className="clip-video-frame">
+          {phase === "failed" ? (
+            <Button onClick={() => void core.clips_open(clip.id)}>
+              {t("clips.external")}
+            </Button>
+          ) : (
+            <>
+              <video
+                ref={video}
+                src={src || undefined}
+                controls
+                playsInline
+                preload="metadata"
+                aria-busy={phase === "proxy" && !src}
+                onError={() => {
+                  if (!src) return;
+                  if (phase === "native") {
+                    if (isRealCore && !proxyTried.current) {
+                      proxyTried.current = true;
+                      proxySrc.current = false;
+                      setSrc("");
+                      setPhase("proxy");
+                    } else if (!isRealCore) {
+                      setPhase("failed");
+                    }
+                  } else if (phase === "proxy" && proxySrc.current) {
+                    setPhase("failed");
+                  }
+                }}
+                onLoadedMetadata={({ currentTarget: v }) => {
+                  if (Number.isFinite(v.duration)) {
+                    setLength(v.duration);
+                    setEnd((old) => (old ? Math.min(old, v.duration) : v.duration));
+                    v.currentTime = start;
+                  }
+                }}
+                onPlay={({ currentTarget: v }) => {
+                  if (v.currentTime < start || v.currentTime >= end)
+                    v.currentTime = start;
+                }}
+                onTimeUpdate={({ currentTarget: v }) => {
+                  if (!v.paused && v.currentTime >= end) {
+                    v.pause();
+                    v.currentTime = start;
+                  }
+                }}
+              />
+              {phase === "proxy" && !src && (
+                <span className="clip-preview-loading" role="status">
+                  <span className="spinner" />
+                  <span>{t("clips.preparingPreview")}</span>
+                </span>
+              )}
+            </>
+          )}
+        </div>
         {clip.game === "pubg" && replayBits.length > 0 && (
           <p className="clip-sub clip-replay-meta" role="note">
             {t("clips.replayMeta", { details: replayBits.join(" · ") })}

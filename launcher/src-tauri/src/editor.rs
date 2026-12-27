@@ -6,10 +6,11 @@ use crate::{
     model::{Clip, Marker},
     paths, share,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{
     ffi::OsString,
     path::{Path, PathBuf},
+    time::{Duration, UNIX_EPOCH},
 };
 use tauri::Manager;
 
@@ -145,13 +146,168 @@ pub async fn master(id: &str) -> Result<(Clip, PathBuf)> {
     }
     Ok((clip, path))
 }
+fn native_asset_media_supported() -> bool {
+    // Tauri 2.11 does not ship the Linux GStreamer plugin that teaches
+    // GStreamer how to open `asset://`. Skip the doomed native load there so
+    // the UI moves straight to the cached Blob-URL proxy.
+    !cfg!(target_os = "linux")
+}
+
 #[tauri::command]
 pub async fn clips_preview(app: tauri::AppHandle, id: String) -> Result<String> {
-    let (_, path) = master(&id).await?;
+    if !native_asset_media_supported() {
+        return Err(Error::Invalid(
+            "WebKitGTK uses the cached preview proxy".into(),
+        ));
+    }
+    let path = master(&id).await?.1;
     app.asset_protocol_scope()
         .allow_file(&path)
         .map_err(|e| Error::Invalid(e.to_string()))?;
     Ok(path.to_string_lossy().into_owned())
+}
+
+/// Serve the cached preview as raw IPC bytes instead of an `asset://` URL.
+/// WebKitGTK in Tauri 2.11 has no GStreamer handler for custom schemes, so
+/// `<video src="asset://...">` fails on Linux. A same-origin Blob URL built
+/// from these bounded preview bytes plays with the stock VP8/Opus plugins.
+#[tauri::command]
+pub async fn clips_preview_proxy(id: String) -> Result<tauri::ipc::Response> {
+    let bytes = preview_proxy_bytes(&id).await?;
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+struct PreviewStamp {
+    len: u64,
+    modified_ns: u64,
+}
+
+static PREVIEW: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn preview_args(source: &Path, output: &Path) -> Vec<OsString> {
+    let mut args: Vec<OsString> = [
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-nostdin",
+        "-y",
+        "-threads",
+        "2",
+        "-filter_threads",
+        "1",
+        "-i",
+    ]
+    .iter()
+    .map(OsString::from)
+    .collect();
+    args.push(source.as_os_str().into());
+    args.extend(
+        [
+            "-map",
+            "0:v:0",
+            "-map",
+            "0:a:0?",
+            "-map_metadata",
+            "-1",
+            "-vf",
+            "scale=w='min(iw,1280)':h='min(ih,720)':force_original_aspect_ratio=decrease:force_divisible_by=2",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:v",
+            "libvpx",
+            "-deadline",
+            "realtime",
+            "-cpu-used",
+            "8",
+            "-crf",
+            "32",
+            "-b:v",
+            "0",
+            "-threads",
+            "2",
+            "-c:a",
+            "libopus",
+            "-b:a",
+            "48k",
+            "-ac",
+            "1",
+            "-f",
+            "webm",
+        ]
+        .iter()
+        .map(OsString::from),
+    );
+    args.push(output.as_os_str().into());
+    args
+}
+
+async fn source_stamp(path: &Path) -> Result<PreviewStamp> {
+    let meta = tokio::fs::metadata(path).await?;
+    let modified_ns = meta
+        .modified()
+        .ok()
+        .and_then(|at| at.duration_since(UNIX_EPOCH).ok())
+        .map(|span| span.as_nanos().min(u64::MAX as u128) as u64)
+        .unwrap_or(0);
+    Ok(PreviewStamp {
+        len: meta.len(),
+        modified_ns,
+    })
+}
+
+async fn preview_cache_hit(preview: &Path, stamp_file: &Path, stamp: &PreviewStamp) -> bool {
+    let Ok(bytes) = tokio::fs::read(stamp_file).await else {
+        return false;
+    };
+    let Ok(saved) = serde_json::from_slice::<PreviewStamp>(&bytes) else {
+        return false;
+    };
+    saved == *stamp && tokio::fs::try_exists(preview).await.unwrap_or(false)
+}
+
+/// WebKitGTK's stock GStreamer stack cannot decode every master container or
+/// codec. Encode a small, local VP8/Opus preview proxy on demand and cache it
+/// beside the clips; the master is never modified and the UI only calls this
+/// after the original asset fails to play.
+pub async fn preview_proxy(id: &str) -> Result<PathBuf> {
+    let (clip, source) = master(id).await?;
+    let (preview, stamp_file) = clips::preview_cache_paths(&clip.id);
+    let initial_stamp = source_stamp(&source).await?;
+    if preview_cache_hit(&preview, &stamp_file, &initial_stamp).await {
+        return Ok(preview);
+    }
+
+    let _guard = PREVIEW.lock().await;
+    let stamp = source_stamp(&source).await?;
+    if preview_cache_hit(&preview, &stamp_file, &stamp).await {
+        return Ok(preview);
+    }
+    let dir = preview
+        .parent()
+        .ok_or_else(|| Error::Invalid("preview cache path has no parent".into()))?;
+    paths::ensure_dir(dir).await?;
+    let settings = clips::load_settings().await;
+    let ffmpeg = clips::tool_for(&settings, "ffmpeg");
+    let clips_dir = paths::clips_dir();
+    share::run_job(
+        &ffmpeg,
+        &source,
+        &preview,
+        &clips_dir,
+        Some(share::EncodeCancel::new(Duration::from_secs(600))),
+        preview_args,
+    )
+    .await?;
+    let tmp_stamp = stamp_file.with_extension("json.tmp");
+    tokio::fs::write(&tmp_stamp, serde_json::to_vec(&stamp)?).await?;
+    tokio::fs::rename(&tmp_stamp, &stamp_file).await?;
+    Ok(preview)
+}
+
+async fn preview_proxy_bytes(id: &str) -> Result<Vec<u8>> {
+    let path = preview_proxy(id).await?;
+    Ok(tokio::fs::read(path).await?)
 }
 
 static WORKER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -371,6 +527,70 @@ mod tests {
             );
             assert_eq!(value(&args, "-filter_threads"), Some("1"));
         }
+    }
+
+    #[test]
+    fn native_asset_media_is_skipped_on_linux() {
+        assert_eq!(native_asset_media_supported(), !cfg!(target_os = "linux"));
+    }
+
+    #[test]
+    fn preview_proxy_is_a_two_threaded_webkit_safe_webm() {
+        let args: Vec<String> = preview_args(Path::new("/tmp/in.mp4"), Path::new("/tmp/p.webm"))
+            .into_iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(value(&args, "-c:v"), Some("libvpx"));
+        assert_eq!(value(&args, "-c:a"), Some("libopus"));
+        assert_eq!(value(&args, "-f"), Some("webm"));
+        assert_eq!(value(&args, "-deadline"), Some("realtime"));
+        assert_eq!(value(&args, "-cpu-used"), Some("8"));
+        assert_eq!(value(&args, "-crf"), Some("32"));
+        assert_eq!(value(&args, "-threads"), Some("2"));
+        assert_eq!(args.iter().filter(|a| *a == "-threads").count(), 2);
+        assert_eq!(value(&args, "-filter_threads"), Some("1"));
+        assert_eq!(value(&args, "-map_metadata"), Some("-1"));
+        assert_eq!(value(&args, "-pix_fmt"), Some("yuv420p"));
+        assert!(value(&args, "-vf").unwrap().contains("min(ih,720)"));
+        assert_eq!(
+            args.last().map(String::as_str),
+            Some("/tmp/p.webm")
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a real clip in isolated FULLMOON_DATA_ROOT"]
+    async fn real_preview_proxy() {
+        let id = std::env::var("CLIP_ID").unwrap();
+        let started = std::time::Instant::now();
+        let output = preview_proxy(&id).await.unwrap();
+        let encode_ms = started.elapsed().as_millis();
+        let bytes = tokio::fs::read(&output).await.unwrap();
+        assert!(
+            bytes.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]),
+            "preview must be an EBML/WebM file"
+        );
+        let size = bytes.len();
+        let modified = tokio::fs::metadata(&output).await.unwrap().modified().unwrap();
+        let settings = clips::load_settings().await;
+        let duration = clips::probe_duration(&settings, &output).await.unwrap();
+        assert!(duration > 0.0);
+        let cached_started = std::time::Instant::now();
+        let cached = preview_proxy(&id).await.unwrap();
+        let cache_ms = cached_started.elapsed().as_millis();
+        assert_eq!(cached, output);
+        assert_eq!(
+            modified,
+            tokio::fs::metadata(&cached).await.unwrap().modified().unwrap(),
+            "a cache hit must not re-encode the preview"
+        );
+        let ipc_bytes = preview_proxy_bytes(&id).await.unwrap();
+        assert_eq!(ipc_bytes.len(), size, "IPC must serve the cached bytes");
+        assert!(ipc_bytes.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]));
+        println!(
+            "preview id={id} bytes={size} duration={duration:.3} encode_ms={encode_ms} cache_ms={cache_ms} path={}",
+            output.display()
+        );
     }
 
     #[tokio::test]

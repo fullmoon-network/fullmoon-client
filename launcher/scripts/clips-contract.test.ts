@@ -82,6 +82,22 @@ test("MockCore implements all ten clip commands", () => {
   }
 });
 
+test("clip preview retries with a WebKit-safe proxy before giving up", () => {
+  const video = source("src/core/video.ts");
+  const styles = source("src/styles/screens.css");
+  const tauri = source("src-tauri/tauri.conf.json");
+  assert.match(video, /clips_preview_proxy/);
+  assert.match(video, /URL\.createObjectURL\(new Blob/);
+  assert.match(editor, /phase === "proxy" \? previewProxy\(clip\.id\) : preview\(clip\.id\)/);
+  assert.match(editor, /proxyTried\.current = true/);
+  assert.match(editor, /proxySrc\.current = true/);
+  assert.match(editor, /phase === "proxy" && proxySrc\.current/);
+  assert.match(editor, /className="clip-video-frame"/);
+  assert.match(editor, /clips\.preparingPreview/);
+  assert.match(styles, /\.clip-preview-loading\s*\{/);
+  assert.match(tauri, /media-src[^"]*blob:/);
+});
+
 test("clip editor selects stay legible in the WebKitGTK Tauri webview", () => {
   const selects = [...editor.matchAll(/<select\b[\s\S]*?<\/select>/g)];
   assert.ok(selects.length >= 2, "clip editor selects are missing");

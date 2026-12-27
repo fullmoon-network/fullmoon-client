@@ -116,6 +116,7 @@ fn main() {
             social::clips_publish,
             social::clips_cancel,
             editor::clips_preview,
+            editor::clips_preview_proxy,
             editor::clips_export,
             commands::clips_list,
             commands::clips_status,
