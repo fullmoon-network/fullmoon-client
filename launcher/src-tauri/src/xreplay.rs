@@ -675,7 +675,16 @@ enum WaylandPumpExit {
     Resized(crate::wayland_capture::WaylandCapture),
     OutputChanged,
     Unavailable(String),
-    Stopped,
+    Stopped(crate::wayland_capture::WaylandCapture),
+}
+
+#[cfg(test)]
+static WAYLAND_CAPTURE_CONNECTS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+fn note_wayland_connect() {
+    #[cfg(test)]
+    WAYLAND_CAPTURE_CONNECTS.fetch_add(1, Ordering::Relaxed);
 }
 
 async fn reconnect_wayland(
@@ -692,7 +701,10 @@ async fn reconnect_wayland(
         })
         .await
         {
-            Ok(Ok(pair)) => return Ok(pair),
+            Ok(Ok(pair)) => {
+                note_wayland_connect();
+                return Ok(pair);
+            }
             Ok(Err(e)) => {
                 eprintln!("[clips] Wayland output unavailable; waiting to reconnect: {e}");
             }
@@ -703,9 +715,9 @@ async fn reconnect_wayland(
 }
 
 async fn record_wayland(exe: &Path, pid: u32, audio: &mut AudioMonitor) -> Result<()> {
-    let mut next_capture = Some(crate::wayland_capture::WaylandCapture::connect_for_pid(
-        pid,
-    )?);
+    let initial_capture = crate::wayland_capture::WaylandCapture::connect_for_pid(pid)?;
+    note_wayland_connect();
+    let mut next_capture = Some(initial_capture);
     let dir = PathBuf::from("/dev/shm").join(format!("fullmoon-{}", uuid::Uuid::new_v4()));
     std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
     let _scratch = Scratch(dir.clone());
@@ -756,7 +768,7 @@ async fn record_wayland(exe: &Path, pid: u32, audio: &mut AudioMonitor) -> Resul
                     std::thread::sleep(next - now);
                 }
                 if stop_worker.load(Ordering::Relaxed) {
-                    return Ok(WaylandPumpExit::Stopped);
+                    return Ok(WaylandPumpExit::Stopped(capture));
                 }
                 if Instant::now() >= next_output_check {
                     next_output_check = Instant::now() + WAYLAND_OUTPUT_CHECK;
@@ -767,20 +779,23 @@ async fn record_wayland(exe: &Path, pid: u32, audio: &mut AudioMonitor) -> Resul
                 let frame = match capture.capture() {
                     Ok(frame) => frame,
                     Err(_) if stop_worker.load(Ordering::Relaxed) => {
-                        return Ok(WaylandPumpExit::Stopped);
+                        return Ok(WaylandPumpExit::Stopped(capture));
                     }
                     Err(e) => return Ok(WaylandPumpExit::Unavailable(e.to_string())),
                 };
                 if frame.info != info {
                     return Ok(WaylandPumpExit::Resized(capture));
                 }
-                handle
-                    .block_on(crate::wayland_capture::write_packed_async(
-                        &mut sink,
-                        frame.info,
-                        frame.data(),
-                    ))
-                    .map_err(|e| Error::Invalid(format!("Wayland video pipe: {e}")))?;
+                if let Err(e) = handle.block_on(crate::wayland_capture::write_packed_async(
+                    &mut sink,
+                    frame.info,
+                    frame.data(),
+                )) {
+                    if stop_worker.load(Ordering::Relaxed) {
+                        return Ok(WaylandPumpExit::Stopped(capture));
+                    }
+                    return Err(Error::Invalid(format!("Wayland video pipe: {e}")));
+                }
                 next += interval;
                 if next < Instant::now() {
                     next = Instant::now();
@@ -801,8 +816,11 @@ async fn record_wayland(exe: &Path, pid: u32, audio: &mut AudioMonitor) -> Resul
         };
         collected?;
         if audio_changed {
-            if let WaylandPumpExit::Resized(capture) = outcome {
-                next_capture = Some(capture);
+            match outcome {
+                WaylandPumpExit::Resized(capture) | WaylandPumpExit::Stopped(capture) => {
+                    next_capture = Some(capture);
+                }
+                _ => {}
             }
             eprintln!("[clips] Pulse default sink changed; reopening the encoder");
             continue;
@@ -820,7 +838,7 @@ async fn record_wayland(exe: &Path, pid: u32, audio: &mut AudioMonitor) -> Resul
             WaylandPumpExit::Unavailable(reason) => {
                 eprintln!("[clips] Wayland output unavailable; waiting to reconnect: {reason}");
             }
-            WaylandPumpExit::Stopped => {
+            WaylandPumpExit::Stopped(_) => {
                 return Err(Error::Invalid("Wayland screen capture ended".into()));
             }
         }
@@ -2704,6 +2722,152 @@ mod tests {
         assert!(
             rms > 100.0,
             "audio played to the new default sink was not captured (rms={rms:.1})"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs a sway/Wayland session and two PipeWire/PulseAudio sinks"]
+    async fn real_wayland_audio_capture_follows_default_sink_change() {
+        assert!(std::env::var_os("FULLMOON_DATA_ROOT").is_some());
+        assert!(std::env::var_os("WAYLAND_DISPLAY").is_some());
+        assert!(std::env::var_os("PULSE_SERVER").is_some());
+        let audio = std::env::var("CAPTURE_AUDIO").expect("CAPTURE_AUDIO");
+        let out = PathBuf::from(std::env::var("CAPTURE_OUT").expect("CAPTURE_OUT"));
+        let next_sink = std::env::var("CAPTURE_SINK_B").expect("CAPTURE_SINK_B");
+        let ffmpeg = clips::tool_for(&clips::load_settings().await, "ffmpeg");
+        let initial = default_pulse_sink()
+            .await
+            .expect("initial PulseAudio default sink");
+        assert_ne!(
+            initial, next_sink,
+            "second sink must differ from the initial one"
+        );
+        assert!(ffmpeg_has_pulse(&ffmpeg).await, "ffmpeg pulse demuxer");
+        let monitor = current_pulse_monitor().await.expect("PulseAudio monitor");
+        assert_eq!(monitor, format!("{initial}.monitor"));
+
+        let mut client = tokio::process::Command::new("weston-simple-shm")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("weston-simple-shm");
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        paths::ensure_dir(&paths::obs_dir().join("inbox"))
+            .await
+            .unwrap();
+        clear().await;
+        let pid = client.id().unwrap_or(0);
+        WAYLAND_CAPTURE_CONNECTS.store(0, Ordering::Relaxed);
+        let capture = tokio::spawn(record(pid, GameKind::Pubg));
+        for _ in 0..80 {
+            if GOP.lock().await.len() >= 2 || capture.is_finished() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        let idle_segments = GOP.lock().await.len();
+        if idle_segments < 2 || capture.is_finished() {
+            capture.abort();
+            let _ = capture.await;
+            let _ = client.kill().await;
+            let _ = client.wait().await;
+            panic!("Wayland audio capture stalled before sink switch (segments={idle_segments})");
+        }
+
+        let status = tokio::process::Command::new("pactl")
+            .args(["set-default-sink", next_sink.as_str()])
+            .status()
+            .await
+            .expect("switch default sink");
+        assert!(status.success(), "pactl set-default-sink failed: {status}");
+        let switched = default_pulse_sink().await.expect("switched default sink");
+        assert_eq!(switched, next_sink, "default sink did not change");
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        clear().await;
+
+        let mut player = performance::background(&ffmpeg)
+            .args([
+                "-v",
+                "error",
+                "-re",
+                "-i",
+                &audio,
+                "-vn",
+                "-t",
+                "6",
+                "-f",
+                "pulse",
+                "-device",
+                next_sink.as_str(),
+                "-",
+            ])
+            .spawn()
+            .expect("start audio playback on the new sink");
+        let mut playback_ok = false;
+        for _ in 0..80 {
+            if !playback_ok {
+                if let Some(status) = player.try_wait().unwrap() {
+                    assert!(status.success(), "audio fixture playback failed: {status}");
+                    playback_ok = true;
+                }
+            }
+            if GOP.lock().await.len() >= 5 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        let segments = GOP.lock().await.len();
+        let connections = WAYLAND_CAPTURE_CONNECTS.load(Ordering::Relaxed);
+        let alive = !capture.is_finished();
+        let saved = if alive { save().await.unwrap() } else { None };
+        capture.abort();
+        let _ = capture.await;
+        let _ = player.kill().await;
+        let _ = player.wait().await;
+        let _ = client.kill().await;
+        let _ = client.wait().await;
+        assert!(
+            alive && segments >= 5,
+            "Wayland capture stopped after sink switch (segments={segments})"
+        );
+        let saved = saved.expect("Wayland sink switch clip");
+        if let Some(parent) = out.parent() {
+            paths::ensure_dir(parent).await.unwrap();
+        }
+        tokio::fs::copy(&saved, &out).await.unwrap();
+        let bytes = tokio::fs::metadata(&out).await.unwrap().len();
+        let decoded = tokio::process::Command::new(&ffmpeg)
+            .args(["-v", "error", "-i"])
+            .arg(&out)
+            .args(["-vn", "-ac", "1", "-ar", "48000", "-f", "s16le", "-"])
+            .output()
+            .await
+            .expect("decode captured audio");
+        assert!(
+            decoded.status.success(),
+            "captured audio could not be decoded: {}",
+            String::from_utf8_lossy(&decoded.stderr)
+        );
+        let samples: Vec<f64> = decoded
+            .stdout
+            .chunks_exact(2)
+            .map(|b| i16::from_le_bytes([b[0], b[1]]) as f64)
+            .collect();
+        let rms = (samples.iter().map(|s| s * s).sum::<f64>() / samples.len().max(1) as f64).sqrt();
+        println!(
+            "wayland_audio_sink_switch initial_sink={initial} next_sink={next_sink} idle_segments={idle_segments} segments={segments} connections={connections} bytes={bytes} audio_rms={rms:.1} playback_finished={playback_ok} path={}",
+            out.display()
+        );
+        assert_eq!(
+            connections, 1,
+            "audio sink change reopened the Wayland capture connection"
+        );
+        assert!(
+            rms > 100.0,
+            "audio played to the new default sink was not captured over Wayland (rms={rms:.1})"
         );
     }
 
