@@ -39,6 +39,22 @@ final class ClipEventRulesTest {
     }
 
     @Test
+    void fireworkDeathMessageNamesTheKillerOnlyInTheArgs() {
+        // 26.1.2 death.attack.fireworks "%1$s went off with a bang" renders just the victim,
+        // but DamageSource.getLocalizedDeathMessage passes [victim, owner] as the two args, so
+        // the kill is still recognised.  A renamed item uses death.attack.fireworks.item
+        // "%1$s went off with a bang due to a firework fired from %3$s by %2$s" (3 args).  An
+        // unowned firework (no causing entity) has a single arg and must not count as a kill.
+        assertEquals("kill", ClipEventRules.fromMessage("death.attack.fireworks", PVP, ME, 20f));
+        assertEquals("kill", ClipEventRules.fromMessage("death.attack.fireworks.item", PVP_ITEM, ME, 20f));
+        assertEquals("clutch", ClipEventRules.fromMessage("death.attack.fireworks", PVP, ME, 4f));
+        assertNull(ClipEventRules.fromMessage("death.attack.fireworks", OTHER_KILL, ME, 20f));
+        assertNull(ClipEventRules.fromMessage("death.attack.fireworks", I_DIED, ME, 20f));
+        assertNull(ClipEventRules.fromMessage(
+            "death.attack.fireworks", new Object[] { name("Player825") }, ME, 20f));
+    }
+
+    @Test
     void knockbackFallKillStillCounts() {
         // 26.1.2 CombatTracker.getFallMessage: death.fell.assist "%1$s was doomed to fall by %2$s"
         // and death.fell.finish "%1$s fell too far and was finished by %2$s" name the victim
