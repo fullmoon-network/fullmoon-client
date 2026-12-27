@@ -2208,11 +2208,22 @@ fn effective_source_range(clip: &StudioClip, asset: &ResolvedMedia) -> (f64, f64
     (start, span)
 }
 
+/// One mixed audio clip after its clip-local chain has been emitted.
+/// `start`/`end` are timeline seconds (after `adelay`), used to derive the
+/// same ducking windows the preview computes in `audioMixAt()`.
+#[derive(Clone)]
+struct AudioMixEntry {
+    ducking: bool,
+    label: String,
+    start: f64,
+    end: f64,
+}
+
 struct RenderGraph<'a> {
     parts: Vec<String>,
     inputs: Vec<RenderInput>,
     canvas: String,
-    audio: Vec<(bool, String)>,
+    audio: Vec<AudioMixEntry>,
     next_id: usize,
     opacity_seq: usize,
     job_dir: &'a Path,
@@ -2228,6 +2239,17 @@ struct RenderGraph<'a> {
     used_blend: bool,
     used_audio: bool,
 }
+
+/// Audio mix contract shared with `launcher/src/studio/model.ts`
+/// (`STUDIO_DUCKING_GAIN` / `STUDIO_NORMALIZE_GAIN` and `clipAudioGain`).
+/// The export must use the same deterministic multipliers as the preview:
+/// a ducking clip drops to 0.28 whenever an audible non-ducking ("voice") clip
+/// is on the timeline, and normalize is a fixed 1.12x headroom boost. FFmpeg's
+/// content-dependent `dynaudnorm`/`sidechaincompress` used to boost or duck by
+/// whatever the material's level happened to be, so the rendered file did not
+/// match what the editor previewed.
+const AUDIO_DUCKING_GAIN: f64 = 0.28;
+const AUDIO_NORMALIZE_GAIN: f64 = 1.12;
 
 /// Shorts/Reels background blur mirrors the editor preview: the CSS layer
 /// bleeds 8% past the stage (`inset: -8%`) for a 1.16x centered cover crop, and
@@ -2320,10 +2342,14 @@ impl<'a> RenderGraph<'a> {
         chain.push_str(&format!(
             ",apad=whole_dur={clip_duration:.4},atrim=duration={clip_duration:.4},asetpts=PTS-STARTPTS"
         ));
+        // Preview `clipAudioGain()` applies normalize as a fixed 1.12x
+        // multiplier; fold it into the same volume step so a clip with both
+        // normalize and ducking lands on volume*1.12*0.28 in both renderers.
+        let mut gain = clip.volume;
         if clip.normalize {
-            chain.push_str(",dynaudnorm=f=250:g=15:p=0.9");
+            gain *= AUDIO_NORMALIZE_GAIN;
         }
-        chain.push_str(&format!(",volume={:.4}", clip.volume));
+        chain.push_str(&format!(",volume={gain:.4}"));
         let fade_in = clip.fade_in.min(clip_duration);
         let fade_out = clip.fade_out.min(clip_duration);
         if fade_in > 0.002 {
@@ -2342,7 +2368,13 @@ impl<'a> RenderGraph<'a> {
         }
         let label = self.label("a");
         self.parts.push(format!("{chain}[{label}]"));
-        self.audio.push((clip.ducking, label));
+        let start = clip.start.max(0.0);
+        self.audio.push(AudioMixEntry {
+            ducking: clip.ducking,
+            label,
+            start,
+            end: start + clip_duration,
+        });
         self.used_audio = true;
         true
     }
@@ -2815,46 +2847,50 @@ impl<'a> RenderGraph<'a> {
             "[{}]format=yuv420p,setsar=1[vout]",
             self.canvas
         ));
-        if self.audio.is_empty() {
+        let entries = std::mem::take(&mut self.audio);
+        if entries.is_empty() {
             self.parts.push(format!(
                 "anullsrc=r=48000:cl=stereo,atrim=duration={:.4},aformat=sample_fmts=fltp:channel_layouts=stereo[aout]",
                 self.total
             ));
         } else {
-            let (duck, voice): (Vec<(bool, String)>, Vec<(bool, String)>) = self
-                .audio
-                .iter()
-                .cloned()
-                .partition(|(is_duck, _)| *is_duck);
-            let duck_labels: Vec<String> = duck.into_iter().map(|(_, l)| l).collect();
-            let voice_labels: Vec<String> = voice.into_iter().map(|(_, l)| l).collect();
-            if !duck_labels.is_empty() && !voice_labels.is_empty() {
-                let duck_raw = self.mix_labels(&duck_labels, "duckmix");
-                let voice_raw = self.mix_labels(&voice_labels, "voicemix");
-                let voice_sc = self.label("voicesc");
-                let voice_mix = self.label("voicemixout");
-                self.parts
-                    .push(format!("[{voice_raw}]asplit=2[{voice_sc}][{voice_mix}]"));
-                let ducked = self.label("ducked");
-                self.parts.push(format!(
-                    "[{duck_raw}][{voice_sc}]sidechaincompress=threshold=0.04:ratio=8:attack=20:release=350:makeup=1[{ducked}]"
-                ));
-                self.parts.push(format!(
-                    "[{ducked}][{voice_mix}]amix=inputs=2:duration=longest:normalize=0:dropout_transition=0,alimiter=limit=0.95,apad=whole_dur={:.4},atrim=duration={:.4},aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[aout]",
-                    self.total, self.total
-                ));
-            } else {
-                let labels: Vec<String> = if voice_labels.is_empty() {
-                    duck_labels
+            // Preview `audioMixAt()` treats every active audible clip whose
+            // `ducking` flag is off as a voice and drops every ducking clip to
+            // 0.28 for as long as it overlaps. Replicate that with explicit
+            // timeline windows instead of a level-dependent sidechain: a quiet
+            // or muted voice must duck exactly like a loud one.
+            let voice_windows = merge_audio_windows(
+                entries
+                    .iter()
+                    .filter(|entry| !entry.ducking)
+                    .map(|entry| (entry.start, entry.end))
+                    .collect(),
+            );
+            let mut labels: Vec<String> = Vec::with_capacity(entries.len());
+            for entry in &entries {
+                let windows = if entry.ducking {
+                    intersect_audio_windows(&voice_windows, entry.start, entry.end)
                 } else {
-                    voice_labels
+                    Vec::new()
                 };
-                let mixed = self.mix_labels(&labels, "mixraw");
+                if windows.is_empty() {
+                    labels.push(entry.label.clone());
+                    continue;
+                }
+                let ducked = self.label("duck");
                 self.parts.push(format!(
-                    "[{mixed}]alimiter=limit=0.95,apad=whole_dur={:.4},atrim=duration={:.4},aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[aout]",
-                    self.total, self.total
+                    "[{}]volume={AUDIO_DUCKING_GAIN:.4}:enable='{}'[{}]",
+                    entry.label,
+                    audio_duck_enable(&windows),
+                    ducked
                 ));
+                labels.push(ducked);
             }
+            let mixed = self.mix_labels(&labels, "mixraw");
+            self.parts.push(format!(
+                "[{mixed}]alimiter=limit=0.95,apad=whole_dur={:.4},atrim=duration={:.4},aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[aout]",
+                self.total, self.total
+            ));
         }
         Ok(self.parts.join(";\n"))
     }
@@ -2874,6 +2910,44 @@ impl<'a> RenderGraph<'a> {
         ));
         label
     }
+}
+
+/// Merge overlapping `[start, end)` voice windows into disjoint spans.
+fn merge_audio_windows(mut windows: Vec<(f64, f64)>) -> Vec<(f64, f64)> {
+    windows.retain(|(start, end)| end > start);
+    windows.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    let mut merged: Vec<(f64, f64)> = Vec::new();
+    for (start, end) in windows {
+        if let Some(last) = merged.last_mut() {
+            if start <= last.1 {
+                last.1 = last.1.max(end);
+                continue;
+            }
+        }
+        merged.push((start, end));
+    }
+    merged
+}
+
+/// Clip a ducking clip's `[start, end)` against the merged voice windows.
+fn intersect_audio_windows(voice: &[(f64, f64)], start: f64, end: f64) -> Vec<(f64, f64)> {
+    voice
+        .iter()
+        .filter_map(|&(a, b)| {
+            let lo = a.max(start);
+            let hi = b.min(end);
+            (hi > lo).then_some((lo, hi))
+        })
+        .collect()
+}
+
+/// FFmpeg timeline expression for a ducking clip's `volume` `enable` option.
+fn audio_duck_enable(windows: &[(f64, f64)]) -> String {
+    windows
+        .iter()
+        .map(|(start, end)| format!("gte(t,{start:.4})*lt(t,{end:.4})"))
+        .collect::<Vec<_>>()
+        .join("+")
 }
 
 // ── plan assembly ────────────────────────────────────────────
@@ -4502,6 +4576,68 @@ mod tests {
     }
 
     #[test]
+    fn audio_mix_contract_matches_preview_gain_model() {
+        let job = scratch_dir("audio-contract-job");
+        let mut bed = audio_clip("bed", "aud", 0.0, 8.0);
+        bed.volume = 0.5;
+        bed.ducking = true;
+        let mut normal = audio_clip("normal", "aud", 0.5, 1.0);
+        normal.volume = 1.0;
+        normal.normalize = true;
+        let mut voice_a = audio_clip("voice-a", "aud", 2.0, 2.0);
+        voice_a.volume = 1.0;
+        let mut voice_b = audio_clip("voice-b", "aud", 3.0, 2.0);
+        voice_b.volume = 1.0;
+        let mut muted = audio_clip("muted", "aud", 6.0, 1.5);
+        muted.volume = 0.0001; // preview and Rust both drop clips at/below -80 dB
+        let mut music = audio_clip("music", "aud", 0.0, 8.0);
+        music.volume = 1.0;
+        music.normalize = true;
+        music.ducking = true;
+
+        let mut project = base_project("audio-contract", 640, 360, 30);
+        project.tracks = vec![StudioTrack {
+            id: "t-audio".into(),
+            kind: StudioTrackKind::Audio,
+            name: "Audio".into(),
+            clips: vec![bed, normal, voice_a, voice_b, muted, music],
+            ..StudioTrack::default()
+        }];
+        let mut resolved = HashMap::new();
+        resolved.insert(
+            "aud".into(),
+            ResolvedMedia {
+                path: PathBuf::from("/tmp/aud.wav"),
+                kind: StudioAssetKind::Audio,
+                duration_sec: 8.0,
+                has_audio: true,
+            },
+        );
+        let plan = build_render_plan(&project, &resolved, &job, 640, 360, 30, 8.0).unwrap();
+        let script = &plan.script;
+        // Non-ducking audible clips: normal 0.5..1.5, voice-a 2..4, voice-b 3..5.
+        // voice-a/voice-b merge to 2..5, the 0.0001 clip at 6..7.5 is ignored,
+        // so both ducking clips (bed, music) share the same enable expression.
+        let enable = "volume=0.2800:enable='gte(t,0.5000)*lt(t,1.5000)+gte(t,2.0000)*lt(t,5.0000)'";
+        assert_eq!(
+            script.matches(enable).count(),
+            2,
+            "ducking clips should share the merged voice windows:\n{script}"
+        );
+        assert!(
+            !script.contains("gte(t,6.0000)"),
+            "a clip at volume 0.0001 must not duck anything:\n{script}"
+        );
+        assert!(script.contains("volume=0.5000"), "bed base gain stays 0.5:\n{script}");
+        assert!(script.contains("volume=1.1200"), "normalize is 1.12x:\n{script}");
+        assert!(
+            !script.contains("sidechaincompress=") && !script.contains("dynaudnorm="),
+            "render must use the deterministic preview contract:\n{script}"
+        );
+        let _ = std::fs::remove_dir_all(&job);
+    }
+
+    #[test]
     fn filter_graph_plan_exercises_every_effect_path() {
         let job = scratch_dir("plan-job");
         let mut project = base_project("plan", 1280, 720, 30);
@@ -4645,13 +4781,20 @@ mod tests {
             "eq=saturation=1.15",
             "drawtext=",
             "expansion=none",
-            "asplit=2[voicesc",
-            "sidechaincompress=",
-            "dynaudnorm=",
+            // Deterministic audio contract: voice (0.5..3.5) ducks every
+            // ducking clip, normalize is a fixed 1.12x gain.
+            "volume=0.2800:enable='gte(t,0.5000)*lt(t,3.5000)'",
+            "volume=1.1200",
             "atempo=1.2500",
             "afade=t=out",
         ] {
             assert!(script.contains(needle), "filter graph missing `{needle}`:\n{script}");
+        }
+        for banned in ["sidechaincompress=", "dynaudnorm="] {
+            assert!(
+                !script.contains(banned),
+                "content-dependent {banned} must not drive preview/export parity:\n{script}"
+            );
         }
         assert!(plan.flags.chroma && plan.flags.overlay && plan.flags.drawtext);
         assert!(plan.flags.blur && plan.flags.blend && plan.flags.audio);
@@ -5034,6 +5177,53 @@ mod tests {
         serde_json::from_slice(&output.stdout).unwrap()
     }
 
+    fn ffmpeg_mean_max_db(path: &Path) -> (f64, f64) {
+        let output = std::process::Command::new("ffmpeg")
+            .args(["-hide_banner", "-nostats", "-i"])
+            .arg(path)
+            .args(["-af", "volumedetect", "-f", "null", "-"])
+            .output()
+            .expect("ffmpeg volumedetect failed to start");
+        let text = String::from_utf8_lossy(&output.stderr);
+        let parse = |key: &str| -> f64 {
+            text.lines()
+                .find_map(|line| {
+                    let idx = line.find(key)?;
+                    line[idx + key.len()..]
+                        .trim()
+                        .trim_end_matches("dB")
+                        .trim()
+                        .parse::<f64>()
+                        .ok()
+                })
+                .unwrap_or(f64::NAN)
+        };
+        (parse("mean_volume:"), parse("max_volume:"))
+    }
+
+    fn ffmpeg_segment_mean_db(path: &Path, start: f64, duration: f64) -> f64 {
+        let start_arg = format!("{start:.3}");
+        let duration_arg = format!("{duration:.3}");
+        let output = std::process::Command::new("ffmpeg")
+            .args(["-hide_banner", "-nostats", "-ss", start_arg.as_str(), "-t", duration_arg.as_str(), "-i"])
+            .arg(path)
+            .args(["-af", "volumedetect", "-f", "null", "-"])
+            .output()
+            .expect("ffmpeg segment volumedetect failed to start");
+        let text = String::from_utf8_lossy(&output.stderr);
+        text.lines()
+            .find_map(|line| {
+                let idx = line.find("mean_volume:")?;
+                line[idx + "mean_volume:".len()..]
+                    .trim()
+                    .trim_end_matches("dB")
+                    .trim()
+                    .parse::<f64>()
+                    .ok()
+            })
+            .unwrap_or(f64::NAN)
+    }
+
     async fn imported_assets(root: &Path, fixtures: &Path, names: &[&str]) -> Vec<StudioAsset> {
         let paths = names
             .iter()
@@ -5323,7 +5513,8 @@ mod tests {
             "c0_mode=overlay",
             "maskedmerge=planes=15",
             "drawtext=",
-            "sidechaincompress=",
+            "volume=0.2800:enable='gte(t,0.2500)*lt(t,4.4000)'",
+            "volume=1.1200",
             "scale=742:418:force_original_aspect_ratio=increase,crop=640:360",
             "boxblur=8:2",
         ] {
@@ -5342,6 +5533,152 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "runs real FFmpeg audio renders and writes mix parity evidence"]
+    async fn audio_mix_parity_evidence() {
+        let evidence = evidence_dir();
+        let fixtures = evidence.join("fixtures");
+        ensure_fixtures(&fixtures);
+        let outputs = evidence.join("outputs");
+        std::fs::create_dir_all(&outputs).unwrap();
+        let root = evidence.join("mix-parity-root");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let assets = imported_assets(&root, &fixtures, &["music.wav", "voice.wav"]).await;
+        let music_asset = asset_by_name(&assets, "music.wav").id.clone();
+        let voice_asset = asset_by_name(&assets, "voice.wav").id.clone();
+
+        let build = |ducking: bool, normalize: bool, voice_volume: Option<f64>| -> StudioProject {
+            let mut bed = audio_clip("bed", &music_asset, 0.0, 8.0);
+            bed.volume = 1.0;
+            bed.ducking = ducking;
+            bed.normalize = normalize;
+            let mut clips = vec![bed];
+            if let Some(volume) = voice_volume {
+                let mut voice = audio_clip("voice", &voice_asset, 0.0, 4.0);
+                voice.volume = volume;
+                voice.ducking = false;
+                clips.push(voice);
+            }
+            let mut project = base_project("mix-parity", 640, 360, 30);
+            project.name = "mix parity".into();
+            project.assets = assets.clone();
+            project.tracks = vec![StudioTrack {
+                id: "t-audio".into(),
+                kind: StudioTrackKind::Audio,
+                name: "Audio".into(),
+                clips,
+                ..StudioTrack::default()
+            }];
+            normalize_project(&mut project);
+            project
+        };
+
+        let mut cases = Vec::new();
+        for (name, ducking, normalize, voice_volume) in [
+            ("mix-parity-bed", false, false, None),
+            ("mix-parity-duck-quietvoice", true, false, Some(0.0002)),
+            ("mix-parity-normalize", false, true, None),
+            ("mix-parity-duck-voice", true, false, Some(1.0)),
+        ] {
+            let destination = outputs.join(format!("{name}.mp4"));
+            let _ = std::fs::remove_file(&destination);
+            let req = StudioRenderRequest {
+                project: build(ducking, normalize, voice_volume),
+                preset: "local".into(),
+                codec: StudioCodec::H264,
+                width: 640,
+                height: 360,
+                fps: 30,
+                cap_mb: None,
+                bitrate_kbps: 1000,
+                destination: Some(destination.to_string_lossy().into_owned()),
+            };
+            let result = render_core(&req, &root, |_| {})
+                .await
+                .unwrap_or_else(|error| panic!("{name} render failed: {error}"));
+            let graph = std::fs::read_to_string(&result.filter_graph_path).unwrap();
+            std::fs::write(outputs.join(format!("{name}.filter.txt")), &graph).unwrap();
+            let (mean, max) = ffmpeg_mean_max_db(&destination);
+            let probe = ffprobe_info(&destination);
+            let audio_duration = probe["streams"]
+                .as_array()
+                .and_then(|streams| streams.iter().find(|s| s["codec_type"] == "audio"))
+                .and_then(|s| s["duration"].as_str())
+                .and_then(|d| d.parse::<f64>().ok())
+                .unwrap_or(f64::NAN);
+            let ducked_window_db = ffmpeg_segment_mean_db(&destination, 0.5, 3.0);
+            let post_voice_tail_db = ffmpeg_segment_mean_db(&destination, 4.5, 3.0);
+            cases.push(serde_json::json!({
+                "case": name,
+                "ducking": ducking,
+                "normalize": normalize,
+                "voiceVolume": voice_volume,
+                "sizeBytes": result.size_bytes,
+                "audioDurationSec": audio_duration,
+                "meanDb": mean,
+                "maxDb": max,
+                "duckedWindowDb": ducked_window_db,
+                "postVoiceTailDb": post_voice_tail_db,
+                "hasDuckEnable": graph.contains("volume=0.2800:enable='"),
+                "hasNormalize": graph.contains("volume=1.1200"),
+                "hasSidechain": graph.contains("sidechaincompress="),
+                "hasDynaudnorm": graph.contains("dynaudnorm="),
+            }));
+        }
+        let base_mean = cases[0]["meanDb"].as_f64().unwrap();
+        // Compare the same 0.5..3.5s window across cases: the quiet voice
+        // (0.0002) must duck the 0..4s bed by exactly the preview 0.28, and
+        // normalize must raise the whole bed by exactly the preview 1.12.
+        let base_window = cases[0]["duckedWindowDb"].as_f64().unwrap();
+        let quiet_window = cases[1]["duckedWindowDb"].as_f64().unwrap();
+        let norm_window = cases[2]["duckedWindowDb"].as_f64().unwrap();
+        let duck_gain_db = quiet_window - base_window;
+        let normalize_gain_db = norm_window - base_window;
+        let expected_duck_db = 20.0 * AUDIO_DUCKING_GAIN.log10();
+        let expected_normalize_db = 20.0 * AUDIO_NORMALIZE_GAIN.log10();
+        let summary = serde_json::json!({
+            "at": now_iso(),
+            "cases": cases,
+            "duckGainDb": duck_gain_db,
+            "expectedDuckDb": expected_duck_db,
+            "normalizeGainDb": normalize_gain_db,
+            "expectedNormalizeDb": expected_normalize_db,
+            "duckVoiceMixMeanDb": cases[3]["meanDb"],
+        });
+        std::fs::write(
+            evidence.join("mix-parity-ffmpeg.json"),
+            serde_json::to_vec_pretty(&summary).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            (duck_gain_db - expected_duck_db).abs() < 0.2,
+            "ducked bed gain {duck_gain_db:.2} dB != preview {expected_duck_db:.2} dB"
+        );
+        assert!(
+            (normalize_gain_db - expected_normalize_db).abs() < 0.2,
+            "normalize gain {normalize_gain_db:.2} dB != preview {expected_normalize_db:.2} dB"
+        );
+        // Voice 0..4s, bed 0..8s: the ducked bed must resume at unity after
+        // 4s and the render must keep the full 8s timeline (the old
+        // sidechaincompress chain truncated the bed at the voice end).
+        let tail_db = cases[3]["postVoiceTailDb"].as_f64().unwrap();
+        assert!(
+            tail_db > base_mean - 3.0,
+            "bed must stay audible after voice ends, tail {tail_db:.2} dB vs bed {base_mean:.2} dB"
+        );
+        for case in &cases {
+            assert!(
+                (case["audioDurationSec"].as_f64().unwrap() - 8.0).abs() < 0.05,
+                "audio must cover the 8s timeline: {case}"
+            );
+            assert!(!case["hasSidechain"].as_bool().unwrap_or(true), "sidechain must be gone: {case}");
+            assert!(!case["hasDynaudnorm"].as_bool().unwrap_or(true), "dynaudnorm must be gone: {case}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test]

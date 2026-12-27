@@ -1008,6 +1008,60 @@ test("E3: preview ducking ignores muted and audio-less clips like the Rust mixer
   assert.ok(Math.abs(model.audioGainAt(project, 1, assets) - 1.28) < 1e-6);
 });
 
+test("E3: audio mix parity contract is shared by the preview and the Rust renderer", () => {
+  // One deterministic contract for both engines: ducking 0.28 while any audible
+  // non-ducking clip is active, normalize 1.12x. FFmpeg's content-dependent
+  // dynaudnorm/sidechaincompress made the exported file differ from the preview.
+  assert.equal(model.STUDIO_DUCKING_GAIN, 0.28);
+  assert.equal(model.STUDIO_NORMALIZE_GAIN, 1.12);
+  assert.ok(studioRs.includes("const AUDIO_DUCKING_GAIN: f64 = 0.28;"), "Rust ducking gain must stay 0.28");
+  assert.ok(studioRs.includes("const AUDIO_NORMALIZE_GAIN: f64 = 1.12;"), "Rust normalize gain must stay 1.12");
+  const studioProd = studioRs.slice(0, studioRs.indexOf("#[cfg(test)]"));
+  assert.ok(studioProd.length > 1000, "studio.rs production section missing");
+  assert.ok(!studioProd.includes("sidechaincompress="), "level-dependent sidechain ducking must be gone");
+  assert.ok(!studioProd.includes("dynaudnorm="), "content-dependent dynaudnorm must be gone");
+  assert.ok(studioRs.includes("volume={AUDIO_DUCKING_GAIN:.4}:enable='{}'[{}]"));
+  assert.ok(studioRs.includes("let mut gain = clip.volume;"));
+  assert.ok(studioRs.includes("gain *= AUDIO_NORMALIZE_GAIN;"));
+  assert.ok(studioRs.includes("fn merge_audio_windows("));
+  assert.ok(studioRs.includes("fn intersect_audio_windows("));
+  assert.ok(studioRs.includes("fn audio_duck_enable("));
+
+  let project = model.createBlankProject("audio-contract-parity");
+  const audioTrack = project.tracks.find((track) => track.kind === "audio")!;
+  project = model.addClip(project, audioTrack.id, {
+    ...model.blankClip({ id: "bed", start: 0, duration: 4 }),
+    kind: "audio",
+    assetId: "asset-bed",
+    sourceSpan: 4,
+    volume: 0.5,
+    ducking: true,
+    normalize: true,
+  });
+  project = model.addClip(project, audioTrack.id, {
+    ...model.blankClip({ id: "voice", start: 2, duration: 2 }),
+    kind: "audio",
+    assetId: "asset-voice",
+    sourceSpan: 2,
+    volume: 1,
+    normalize: true,
+  });
+  const ducked = Object.fromEntries(model.audioMixAt(project, 2.5).map((item) => [item.clip.id, item.gain]));
+  assert.ok(Math.abs(ducked.bed - 0.5 * 0.28 * 1.12) < 1e-9, "bed gain should be volume*ducking*normalize");
+  assert.ok(Math.abs(ducked.voice - 1.12) < 1e-9, "voice gain should be volume*normalize");
+  const beforeVoice = model.audioMixAt(project, 1);
+  assert.equal(beforeVoice.length, 1, "voice is inactive before 2s");
+  assert.ok(Math.abs(beforeVoice[0].gain - 0.5 * 1.12) < 1e-9, "no ducking without an active voice");
+  // A quiet-but-audible voice (volume 0.001) still ducks, matching the Rust
+  // timeline windows; only clips at/below the 0.0001 floor stop counting.
+  const quiet = model.updateClip(project, "voice", { volume: 0.001 });
+  const quietMix = Object.fromEntries(model.audioMixAt(quiet, 2.5).map((item) => [item.clip.id, item.gain]));
+  assert.ok(Math.abs(quietMix.bed - 0.5 * 0.28 * 1.12) < 1e-9, "quiet voice must duck the same as a loud one");
+  const silent = model.updateClip(project, "voice", { volume: 0.0001 });
+  const silentMix = Object.fromEntries(model.audioMixAt(silent, 2.5).map((item) => [item.clip.id, item.gain]));
+  assert.ok(Math.abs(silentMix.bed - 0.5 * 1.12) < 1e-9, "clips at/below 0.0001 are dropped like Rust build_audio_node");
+});
+
 test("E3: paused frame stepping seeks the preview video immediately", () => {
   const project = model.createBlankProject("frame-step");
   const step = 1 / project.fps;
@@ -1524,8 +1578,10 @@ test("Rust render: every universal effect has a real FFmpeg filter path", () => 
     "alphaextract,format=gray,format=gbrap",
     "c3_mode=lighten",
     "drawtext=",
-    "sidechaincompress=",
-    "dynaudnorm=",
+    "AUDIO_DUCKING_GAIN",
+    "AUDIO_NORMALIZE_GAIN",
+    "volume={AUDIO_DUCKING_GAIN:.4}:enable='",
+    "volume={gain:.4}",
     "atempo=",
     "afade=t=in",
     "afade=t=out",

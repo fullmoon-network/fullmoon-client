@@ -1205,12 +1205,20 @@ export function audioClipsAt(project: StudioProject, time: number): ActiveVisual
   return active;
 }
 
-function clipAudioGain(clip: StudioClip, localTime: number, hasVoice: boolean): number {
+/** Deterministic audio-mix contract shared with Rust `studio.rs`
+ *  (`AUDIO_DUCKING_GAIN` / `AUDIO_NORMALIZE_GAIN`). The export applies the
+ *  same fixed multipliers, so what the preview plays is what FFmpeg renders:
+ *  ducking drops to 0.28 while any audible non-ducking clip is active, and
+ *  normalize is a fixed 1.12x headroom boost. */
+export const STUDIO_DUCKING_GAIN = 0.28;
+export const STUDIO_NORMALIZE_GAIN = 1.12;
+
+export function clipAudioGain(clip: StudioClip, localTime: number, hasVoice: boolean): number {
   let g = clip.volume;
   if (clip.fadeIn > 0) g *= clamp(localTime / clip.fadeIn, 0, 1);
   if (clip.fadeOut > 0) g *= clamp((clip.duration - localTime) / clip.fadeOut, 0, 1);
-  if (clip.ducking && hasVoice) g *= 0.28;
-  return g * (clip.normalize ? 1.12 : 1);
+  if (clip.ducking && hasVoice) g *= STUDIO_DUCKING_GAIN;
+  return g * (clip.normalize ? STUDIO_NORMALIZE_GAIN : 1);
 }
 
 /** Active audible clips with the per-clip gain used by the preview elements.
@@ -1234,7 +1242,7 @@ export function audioMixAt(
   }));
 }
 
-/** Preview audio gain incl. fades and simple ducking approximation. */
+/** Preview mix gain (sum of the per-clip gains the Rust mixer applies). */
 export function audioGainAt(
   project: StudioProject,
   time: number,
