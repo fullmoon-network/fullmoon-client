@@ -5,6 +5,7 @@ import { Icon } from "../components/Icon";
 import { useT } from "../i18n";
 import {
   COLOR_PRESETS,
+  PREVIEW_MAX_MEDIA_RATE,
   audioGainAt,
   audioMixAt,
   previewMediaRate,
@@ -103,6 +104,30 @@ function sameTransform(a: ReturnType<typeof transformAt>, b: ReturnType<typeof t
   return a.posX === b.posX && a.posY === b.posY && a.scale === b.scale && a.rotation === b.rotation && a.opacity === b.opacity;
 }
 
+/* Embedded video audio intentionally lives in a separate <audio> element so it
+ * keeps playing when an opaque layer culls the video from the preview. During
+ * forward playback the muted <video> therefore follows that element's media
+ * clock instead of the timeline target, which keeps lip sync independent of
+ * the shuttle rate and of decode lag. Small offsets are corrected by nudging
+ * the video rate; only larger offsets seek, so 1x/2x/4x do not repeatedly
+ * restart decoding. Paused scrubbing still snaps to target. */
+const PREVIEW_VIDEO_AUDIO_SEEK_TOLERANCE = 0.12;
+const PREVIEW_VIDEO_AUDIO_RATE_GAIN = 4;
+const PREVIEW_VIDEO_AUDIO_RATE_LIMIT = 0.25;
+const PREVIEW_VIDEO_AUDIO_SEEK_COOLDOWN_MS = 350;
+const PREVIEW_VIDEO_SILENT_SYNC_TOLERANCE = 0.18;
+const PREVIEW_PAUSED_SYNC_TOLERANCE = 0.002;
+
+function pairedPreviewAudioElement(clipId: string): HTMLAudioElement | null {
+  if (typeof document === "undefined") return null;
+  const escaped =
+    typeof CSS !== "undefined" && typeof CSS.escape === "function"
+      ? CSS.escape(clipId)
+      : clipId.replace(/["\\]/g, "\\$&");
+  const el = document.querySelector<HTMLAudioElement>(`audio[data-studio-audio="${escaped}"]`);
+  return el && !el.paused && !el.ended && el.readyState >= 1 && Number.isFinite(el.currentTime) ? el : null;
+}
+
 /* Static layers keep their DOM untouched while the transport runs: only the
  * leaf subscribers (ruler, playhead line, timecode) repaint at 60 Hz. Clips
  * whose keyframes/crossfades actually move, or live video/frozen frames, still
@@ -160,6 +185,7 @@ const PreviewMedia = memo(function PreviewMedia({
 }: PreviewMediaProps) {
   const video = useRef<HTMLVideoElement>(null);
   const bgVideo = useRef<HTMLVideoElement>(null);
+  const lastVideoSeekAt = useRef(new WeakMap<HTMLVideoElement, number>());
   const tr = transformAt(clip, localTime, siblings);
   const base = baseDuration(clip);
   const frozen = clip.freeze > 0 && localTime >= base;
@@ -172,20 +198,47 @@ const PreviewMedia = memo(function PreviewMedia({
   const mediaRate = previewMediaRate(clip.speed, playbackRate);
   const shouldPlay = playing && !frozen && playbackRate >= 0;
   const syncVideo = (el: HTMLVideoElement) => {
-    // Forward playback tolerates small drift to stay decode-friendly; paused
-    // scrubbing and frame stepping must land on the requested frame at once.
-    const tolerance = shouldPlay ? 0.18 : 0.002;
-    if (Math.abs(el.currentTime - target) > tolerance) {
+    // Forward playback tolerates small decode drift; with embedded audio the
+    // paired preview <audio> element is the lip-sync clock. Small offsets are
+    // closed with a bounded playback-rate nudge; only larger offsets seek.
+    // Paused scrubbing and frame stepping land on the requested frame at once.
+    const pairedAudio = shouldPlay ? pairedPreviewAudioElement(clip.id) : null;
+    const audioTime = pairedAudio?.currentTime ?? null;
+    /* If the audio element has not reached a large timeline seek yet, follow
+     * the requested target instead so a seek is never held back by cooldown. */
+    const useAudioClock = audioTime !== null && Math.abs(audioTime - target) <= 0.5;
+    const syncTarget = useAudioClock ? audioTime : target;
+    const tolerance = shouldPlay
+      ? useAudioClock ? PREVIEW_VIDEO_AUDIO_SEEK_TOLERANCE : PREVIEW_VIDEO_SILENT_SYNC_TOLERANCE
+      : PREVIEW_PAUSED_SYNC_TOLERANCE;
+    const drift = syncTarget - el.currentTime;
+    const now = performance.now();
+    const canSeek =
+      !useAudioClock ||
+      Math.abs(drift) > 1 ||
+      now - (lastVideoSeekAt.current.get(el) ?? 0) > PREVIEW_VIDEO_AUDIO_SEEK_COOLDOWN_MS;
+    let sought = false;
+    if (Math.abs(drift) > tolerance && canSeek) {
       try {
-        el.currentTime = target;
+        el.currentTime = syncTarget;
+        sought = true;
+        lastVideoSeekAt.current.set(el, now);
       } catch {
         /* metadata still loading */
       }
     }
     if (shouldPlay) {
-      el.playbackRate = mediaRate;
+      const nudge =
+        useAudioClock && !sought
+          ? Math.max(
+              -PREVIEW_VIDEO_AUDIO_RATE_LIMIT,
+              Math.min(PREVIEW_VIDEO_AUDIO_RATE_LIMIT, drift * PREVIEW_VIDEO_AUDIO_RATE_GAIN),
+            )
+          : 0;
+      el.playbackRate = Math.min(PREVIEW_MAX_MEDIA_RATE, Math.max(0.25, mediaRate + nudge));
       void el.play().catch(() => {});
     } else {
+      el.playbackRate = mediaRate;
       el.pause();
     }
   };

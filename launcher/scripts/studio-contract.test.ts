@@ -182,6 +182,30 @@ test("E3: browser media import detects embedded audio tracks", () => {
   assert.ok(mediaTs.includes('kind === "audio" ? true : mediaElementHasAudio(el)'));
 });
 
+test("E3: embedded preview video follows its paired audio clock during shuttle", () => {
+  assert.ok(preview.includes("function pairedPreviewAudioElement(clipId: string): HTMLAudioElement | null"));
+  assert.ok(preview.includes("audio[data-studio-audio=\"${escaped}\"]"));
+  assert.ok(preview.includes("const pairedAudio = shouldPlay ? pairedPreviewAudioElement(clip.id) : null;"));
+  assert.ok(preview.includes("const audioTime = pairedAudio?.currentTime ?? null;"));
+  assert.ok(preview.includes("const useAudioClock = audioTime !== null && Math.abs(audioTime - target) <= 0.5;"));
+  assert.ok(preview.includes("const syncTarget = useAudioClock ? audioTime : target;"));
+  assert.ok(preview.includes("const PREVIEW_VIDEO_AUDIO_SEEK_TOLERANCE = 0.12;"));
+  assert.ok(preview.includes("const PREVIEW_VIDEO_AUDIO_RATE_GAIN = 4;"));
+  assert.ok(preview.includes("const PREVIEW_VIDEO_AUDIO_RATE_LIMIT = 0.25;"));
+  assert.ok(preview.includes("const drift = syncTarget - el.currentTime;"));
+  assert.ok(preview.includes("const PREVIEW_VIDEO_AUDIO_SEEK_COOLDOWN_MS = 350;"));
+  assert.ok(preview.includes("Math.abs(drift) > 1 ||"));
+  assert.ok(preview.includes("now - (lastVideoSeekAt.current.get(el) ?? 0) > PREVIEW_VIDEO_AUDIO_SEEK_COOLDOWN_MS"));
+  assert.ok(preview.includes(
+    "el.playbackRate = Math.min(PREVIEW_MAX_MEDIA_RATE, Math.max(0.25, mediaRate + nudge));",
+  ));
+  assert.ok(preview.includes(
+    "? useAudioClock ? PREVIEW_VIDEO_AUDIO_SEEK_TOLERANCE : PREVIEW_VIDEO_SILENT_SYNC_TOLERANCE",
+  ));
+  assert.ok(!preview.includes("const tolerance = shouldPlay ? 0.18 : 0.002;"),
+    "forward video sync must not fall back to the loose 0.18s tolerance when embedded audio is playing");
+});
+
 test("standalone project management: new/blank, save/load/delete, autosave + recovery", () => {
   assert.match(clipStudio, /createBlankProject/);
   assert.match(clipStudio, /studio_project_list/);
@@ -557,8 +581,10 @@ test("E3: shorts background blur mirrors media transport and clip fades", () => 
   assert.ok(preview.includes("if (bgVideo.current) syncVideo(bgVideo.current);"));
   assert.ok(preview.includes("onLoadedMetadata={(event) => syncVideo(event.currentTarget)}"));
   assert.match(preview, /el\.playbackRate = mediaRate/);
-  assert.ok(preview.includes("const tolerance = shouldPlay ? 0.18 : 0.002;"));
-  assert.match(preview, /Math\.abs\(el\.currentTime - target\) > tolerance/);
+  assert.ok(preview.includes("const PREVIEW_VIDEO_AUDIO_SEEK_TOLERANCE = 0.12;"));
+  assert.ok(preview.includes("const PREVIEW_VIDEO_SILENT_SYNC_TOLERANCE = 0.18;"));
+  assert.ok(preview.includes("const PREVIEW_PAUSED_SYNC_TOLERANCE = 0.002;"));
+  assert.match(preview, /Math\.abs\(drift\) > tolerance/);
   assert.ok(!preview.includes("muted loop playsInline"));
 });
 
@@ -735,8 +761,10 @@ test("E3: paused frame stepping seeks the preview video immediately", () => {
   const project = model.createBlankProject("frame-step");
   const step = 1 / project.fps;
   assert.ok(step > 0.002 && step < 0.18, "frame step must need the scrubbing tolerance path");
-  assert.ok(preview.includes("const tolerance = shouldPlay ? 0.18 : 0.002;"));
-  assert.ok(preview.includes("Math.abs(el.currentTime - target) > tolerance"));
+  assert.ok(preview.includes("const PREVIEW_PAUSED_SYNC_TOLERANCE = 0.002;"));
+  assert.ok(preview.includes("? useAudioClock ? PREVIEW_VIDEO_AUDIO_SEEK_TOLERANCE : PREVIEW_VIDEO_SILENT_SYNC_TOLERANCE"));
+  assert.ok(preview.includes(": PREVIEW_PAUSED_SYNC_TOLERANCE;"));
+  assert.ok(preview.includes("Math.abs(drift) > tolerance"));
   assert.ok(preview.includes("if (video.current) syncVideo(video.current);"));
   assert.ok(preview.includes("if (bgVideo.current) syncVideo(bgVideo.current);"));
 });
