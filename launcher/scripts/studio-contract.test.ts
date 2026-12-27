@@ -1667,3 +1667,31 @@ test("E1: studio time labels switch to H:MM:SS from one hour", () => {
   assert.ok(timeline.includes('formatStudioTime(playhead, "tenths")'));
   assert.ok(!timeline.includes("Math.floor(tick.at / 60)"));
 });
+
+test("E1: hour-plus clip and marker readouts use H:MM:SS", () => {
+  // Timeline positions, marker tooltips, the selection chip, the Inspector
+  // start/end readout and the stage corner clock must share formatStudioTime
+  // instead of leaking raw second counts such as "3725.00s" on hour timelines.
+  assert.ok(
+    timeline.includes(
+      'aria-label={`${clip.name}, ${formatStudioTime(start, "hundredths")}–${formatStudioTime(start + duration, "hundredths")}`}',
+    ),
+  );
+  assert.ok(timeline.includes('title={`${marker.label} · ${formatStudioTime(marker.time, "hundredths")}`}'));
+  assert.ok(
+    timeline.includes(
+      'aria-label={`${t("studio.marker")} ${marker.label} ${formatStudioTime(marker.time, "hundredths")}`}',
+    ),
+  );
+  assert.ok(timeline.includes('{formatStudioTime(selectedClip.clip.start, "hundredths")}'));
+  assert.ok(inspector.includes('<span>{formatStudioTime(clip.start, "hundredths")}</span>'));
+  assert.ok(inspector.includes('<span>{formatStudioTime(clip.start + clip.duration, "hundredths")}</span>'));
+  assert.ok(preview.includes('studio-stage-corner-br num" aria-hidden>{formatStudioTime(playhead, "hundredths")}'));
+  // Durations are lengths, not timeline positions, and stay in seconds.
+  assert.ok(timeline.includes("<span>{duration.toFixed(2)}s</span>"));
+  assert.ok(timeline.includes("{selectedClip.clip.duration.toFixed(2)}s"));
+  assert.ok(!timeline.includes("marker.time.toFixed(2)"));
+  assert.equal(model.formatStudioTime(3600, "hundredths"), "1:00:00.00");
+  assert.equal(model.formatStudioTime(3725.25, "hundredths"), "1:02:05.25");
+  assert.equal(model.formatStudioTime(3599.25, "hundredths"), "59:59.25");
+});

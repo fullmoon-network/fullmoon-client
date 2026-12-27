@@ -205,7 +205,7 @@ const ClipCard = memo(function ClipCard({
       data-clip-kind={clip.kind}
       role="button"
       tabIndex={0}
-      aria-label={`${clip.name}, ${start.toFixed(2)}s–${(start + duration).toFixed(2)}s`}
+      aria-label={`${clip.name}, ${formatStudioTime(start, "hundredths")}–${formatStudioTime(start + duration, "hundredths")}`}
       aria-pressed={selected}
       onPointerDown={(e) => {
         if (e.button !== 0) return;
@@ -793,8 +793,8 @@ export function StudioTimeline(props: StudioTimelineProps) {
                 key={marker.id}
                 className="studio-marker-flag"
                 style={{ left: marker.time * pps }}
-                title={`${marker.label} · ${marker.time.toFixed(2)}s`}
-                aria-label={`${t("studio.marker")} ${marker.label} ${marker.time.toFixed(2)}s`}
+                title={`${marker.label} · ${formatStudioTime(marker.time, "hundredths")}`}
+                aria-label={`${t("studio.marker")} ${marker.label} ${formatStudioTime(marker.time, "hundredths")}`}
                 onClick={(e) => {
                   e.stopPropagation();
                   onSeek(marker.time);
@@ -880,7 +880,7 @@ export function StudioTimeline(props: StudioTimelineProps) {
         </span>
         {selectedClip ? (
           <span className="studio-chip studio-chip-accent studio-timeline-selection">
-            {t("studio.selected")}: {selectedClip.clip.name} · {selectedClip.clip.start.toFixed(2)}s · {selectedClip.clip.duration.toFixed(2)}s
+            {t("studio.selected")}: {selectedClip.clip.name} · {formatStudioTime(selectedClip.clip.start, "hundredths")} · {selectedClip.clip.duration.toFixed(2)}s
           </span>
         ) : (
           <span className="studio-timeline-selection muted">{t("studio.noSelection")}</span>

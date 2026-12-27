@@ -675,7 +675,7 @@ function PreviewStage({
           ))
         )}
         <div className="studio-stage-corner studio-stage-corner-tl" aria-hidden>{project.name}</div>
-        <div className="studio-stage-corner studio-stage-corner-br num" aria-hidden>{playhead.toFixed(2)}s</div>
+        <div className="studio-stage-corner studio-stage-corner-br num" aria-hidden>{formatStudioTime(playhead, "hundredths")}</div>
       </div>
     </div>
   );

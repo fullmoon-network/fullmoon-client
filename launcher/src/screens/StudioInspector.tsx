@@ -10,6 +10,7 @@ import {
   STICKER_COLORS,
   STICKER_PRESETS,
   clamp,
+  formatStudioTime,
   projectDuration,
   transformAt,
 } from "../studio/model.ts";
@@ -256,9 +257,9 @@ export function StudioInspector(props: StudioInspectorProps) {
             <input className="input" value={clip.name} onChange={(e) => update({ name: e.target.value })} />
           </label>
           <div className="studio-clip-id-times num">
-            <span>{clip.start.toFixed(2)}s</span>
+            <span>{formatStudioTime(clip.start, "hundredths")}</span>
             <Icon name="arrowRight" size={12} />
-            <span>{(clip.start + clip.duration).toFixed(2)}s</span>
+            <span>{formatStudioTime(clip.start + clip.duration, "hundredths")}</span>
           </div>
         </div>
 
