@@ -165,3 +165,9 @@
 - 수정: `record_wayland`는 같은 `WaylandCapture`와 RAM GOP 버퍼를 유지한 채 ffmpeg 인코더만 새 크기로 재기동하고 구간 수집을 이어간다. `run_wayland_target`은 매 재연결 시 새 `FrameInfo`로 캡처 인자를 다시 만든다.
 - 실측(sway 1.10.1 headless `HEADLESS-1`, `weston-simple-shm`, `swaymsg -- output HEADLESS-1 mode --custom 800x600`로 1024×576→800×600 변경): 녹화 `3→6 segments`·캡처 태스크 생존·MP4 `834,275 B`/`5.300 s`/H.264 `1280×720`·`159 frames`·21프레임 평균 luma `85.09`; 이벤트 `alive_after_resize=true`; 두 ignored 테스트 각 `1 passed/0 failed`(7.04 s / 4.59 s). 이미지 열람 없이 수치만 사용했다.
 - 게이트: `cargo test` **135 passed / 0 failed / 22 ignored**(5.21 s), `cargo build --features custom-protocol` 성공(16.63 s), Node 22 `npm test` 58/58. 전 단계 pressure io avg10 최대 `5.60`·활성 대형 빌드 0. 증거 `/mnt/ssd120/evidence/fullmoon-pubg/wayland-resize/`.
+
+## 후속 실측: X11 창 크기 변경 중 녹화·이벤트 감지 연속성 (2026-12-27 19:16~19:37 KST)
+- 대상: ffmpeg x11grab `-window_id`가 시작 시 창 크기를 고정해, 창을 키우면 조용히 잘린 영역만 녹화·분석하고 줄이면 X_GetImage 오류로 ffmpeg가 종료돼 RAM 버퍼가 날아가던 경계.
+- 수정: `xreplay::window_size`/`wait_window_size_change`로 250ms 간격 창 크기 변화를 감지해 `record_x11`은 같은 RAM GOP 버퍼를 유지한 채 인코더만 새 크기로 재기동하고, `pubg_events::run_screen_target`은 리사이즈 감지 시 프레임 리더를 재기동한다(축소 자동 종료도 새 크기로 복구).
+- 실측(XWayland 24.1.6 + sway 1.10.1 headless, `xmessage` 제목 `PUBG Resize`, 396×173→596×273): 녹화 `3→6 segments`·생존·MP4 `193,894 B`/`6.000 s`/H.264 `1280×560`·`180 frames`·프레임 크기 `1280×560` 90 + `1280×586` 90·평균 luma `247.22`; 이벤트 `restarts=1`·`alive_grow=true`·`alive_shrink=true`; 두 ignored 테스트 각 `1 passed/0 failed`(10.31 s / 9.17 s). 이미지 열람 없이 수치만 사용했다.
+- 게이트: `cargo test` **135 passed / 0 failed / 24 ignored**(5.24 s), `cargo build --features custom-protocol` 성공(19.76 s), Node 22 `npm test` 58/58. 전 단계 pressure io avg10 최대 `18.80`·활성 대형 빌드 0. 증거 `/mnt/ssd120/evidence/fullmoon-pubg/x11-window-resize/`.

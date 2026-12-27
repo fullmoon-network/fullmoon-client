@@ -551,6 +551,8 @@ impl Tracker {
 }
 
 static TRACK: LazyLock<Mutex<Tracker>> = LazyLock::new(|| Mutex::new(Tracker::default()));
+#[cfg(test)]
+static X11_READER_RESTARTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static APP: LazyLock<Mutex<Option<AppHandle>>> = LazyLock::new(|| Mutex::new(None));
 
 pub fn set_app(app: AppHandle) {
@@ -914,7 +916,41 @@ async fn analyse_stream(stdout: &mut tokio::process::ChildStdout) {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn x11_window_id(target: &CaptureTarget) -> Option<u32> {
+    match target {
+        CaptureTarget::X11 { window_id, .. } => Some(*window_id),
+        _ => None,
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn x11_window_id(_target: &CaptureTarget) -> Option<u32> {
+    None
+}
+
+#[cfg(target_os = "linux")]
+async fn x11_window_size(window: u32) -> Option<(u16, u16)> {
+    tokio::task::spawn_blocking(move || crate::recorder::xreplay_window_size(window))
+        .await
+        .ok()
+        .flatten()
+}
+
+/// ffmpeg's x11grab window capture keeps the geometry from startup; reopen
+/// the frame reader when the X11 window is resized mid-session.
+#[cfg(target_os = "linux")]
+async fn wait_x11_size_change(window: u32, initial: Option<(u16, u16)>) {
+    loop {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        if x11_window_size(window).await != initial {
+            return;
+        }
+    }
+}
+
 async fn run_screen_target(exe: &Path, target: &CaptureTarget) -> Result<()> {
+    let window = x11_window_id(target);
     let mut failures = 0u32;
     loop {
         // Wait for the replay buffer to be recording before reading screen
@@ -929,6 +965,13 @@ async fn run_screen_target(exe: &Path, target: &CaptureTarget) -> Result<()> {
             return Ok(());
         }
         let spawned_at = Instant::now();
+        #[cfg(target_os = "linux")]
+        let initial = match window {
+            Some(window) => x11_window_size(window).await,
+            None => None,
+        };
+        #[cfg(not(target_os = "linux"))]
+        let initial: Option<(u16, u16)> = None;
         let mut command = performance::background(exe);
         command
             .args(capture_args(target))
@@ -941,7 +984,23 @@ async fn run_screen_target(exe: &Path, target: &CaptureTarget) -> Result<()> {
             .stdout
             .take()
             .ok_or_else(|| Error::Invalid("capture pipe".into()))?;
-        analyse_stream(&mut stdout).await;
+        #[cfg(target_os = "linux")]
+        let resized = match (window, initial) {
+            (Some(window), Some(_)) => tokio::select! {
+                _ = analyse_stream(&mut stdout) => false,
+                _ = wait_x11_size_change(window, initial) => true,
+            },
+            _ => {
+                analyse_stream(&mut stdout).await;
+                false
+            }
+        };
+        #[cfg(not(target_os = "linux"))]
+        let resized = {
+            let _ = initial;
+            analyse_stream(&mut stdout).await;
+            false
+        };
         let _ = child.kill().await;
         let _ = child.wait().await;
         if !crate::recorder::playing() || crate::recorder::game_kind() != Some(GameKind::Pubg) {
@@ -949,6 +1008,13 @@ async fn run_screen_target(exe: &Path, target: &CaptureTarget) -> Result<()> {
         }
         // Losing the capture state (a manual pause) is not a failure.
         if crate::recorder::state() != 2 {
+            continue;
+        }
+        if resized {
+            #[cfg(test)]
+            X11_READER_RESTARTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            eprintln!("[clips] X11 window changed size; reopening the detector");
+            tokio::time::sleep(Duration::from_millis(200)).await;
             continue;
         }
         failures = if spawned_at.elapsed() > Duration::from_secs(20) {
@@ -1680,7 +1746,7 @@ mod tests {
             panic!("expected X11 event target for duplicate-titled XWayland client");
         };
         use x11rb::protocol::xproto::ConnectionExt as _;
-        let (conn, screen) = x11rb::connect(None).expect("X11 connection");
+        let (conn, _) = x11rb::connect(None).expect("X11 connection");
         let wm_class = conn
             .get_property(
                 false,
@@ -1773,5 +1839,89 @@ mod tests {
             other => panic!("event detection did not stop cleanly: {other:?}"),
         }
         println!("wayland_resize_event alive_after_resize={alive} output={output}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs an XWayland session whose X11 window can be resized at runtime"]
+    async fn real_x11_window_resize_keeps_event_detection() {
+        assert!(std::env::var_os("DISPLAY").is_some());
+        assert!(std::env::var_os("WAYLAND_DISPLAY").is_some());
+        let ffmpeg = clips::tool_for(&clips::load_settings().await, "ffmpeg");
+        let mut client = tokio::process::Command::new("xmessage")
+            .args([
+                "-name",
+                "fullmoon-resize",
+                "-title",
+                "PUBG Resize",
+                "-geometry",
+                "400x200+40+40",
+                "hello",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("xmessage");
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        let pid = client.id().unwrap_or(0);
+        crate::recorder::set_test_session(true, Some(GameKind::Pubg), 2);
+        let (target, _) = select_linux_target(pid, GameKind::Pubg)
+            .await
+            .expect("X11 event target");
+        let CaptureTarget::X11 { window_id, .. } = target else {
+            panic!("expected X11 event target, got {}", target.label());
+        };
+        let before = X11_READER_RESTARTS.load(std::sync::atomic::Ordering::Relaxed);
+        let task = tokio::spawn(async move { run_screen_target(&ffmpeg, &target).await });
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        assert!(
+            !task.is_finished(),
+            "event detection stopped before the resize"
+        );
+        let status = tokio::process::Command::new("swaymsg")
+            .arg(format!("[pid={pid}] resize set 600 300"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await
+            .expect("swaymsg resize");
+        assert!(status.success(), "swaymsg window resize failed");
+        tokio::time::sleep(Duration::from_millis(2000)).await;
+        let restarts = X11_READER_RESTARTS.load(std::sync::atomic::Ordering::Relaxed);
+        let alive_grow = !task.is_finished();
+        let _ = tokio::process::Command::new("swaymsg")
+            .arg(format!("[pid={pid}] resize set 200 100"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let alive_shrink = !task.is_finished();
+        crate::recorder::set_test_session(false, None, 0);
+        let stopped = tokio::time::timeout(Duration::from_secs(5), task).await;
+        let _ = client.kill().await;
+        let _ = client.wait().await;
+        assert!(alive_grow, "event detection stopped on window grow");
+        assert!(
+            restarts > before,
+            "event detection did not reopen the window reader after resize"
+        );
+        assert!(
+            alive_shrink,
+            "event detection did not recover from window shrink"
+        );
+        match stopped {
+            Ok(Ok(Ok(()))) => {}
+            Ok(Ok(Err(e))) => panic!("event detection failed after resize: {e}"),
+            other => panic!("event detection did not stop cleanly: {other:?}"),
+        }
+        println!(
+            "x11_resize_event restarts={} alive_grow={alive_grow} alive_shrink={alive_shrink} window={window_id:#x}",
+            restarts - before
+        );
     }
 }

@@ -166,6 +166,28 @@ pub(crate) fn window_by_match(
     .or_else(|| pick(&|_| true))
 }
 
+pub(crate) fn window_size(window: u32) -> Option<(u16, u16)> {
+    let (conn, _) = x11rb::connect(None).ok()?;
+    let geometry = conn.get_geometry(window).ok()?.reply().ok()?;
+    Some((geometry.width, geometry.height))
+}
+
+/// ffmpeg's x11grab window capture keeps the geometry from startup: a growing
+/// window is silently cropped to the old size and a shrinking one makes
+/// XGetImage fail. Reopen the encoder whenever the window size changes.
+async fn wait_window_size_change(window: u32, initial: Option<(u16, u16)>) {
+    loop {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let current = tokio::task::spawn_blocking(move || window_size(window))
+            .await
+            .ok()
+            .flatten();
+        if current != initial {
+            return;
+        }
+    }
+}
+
 struct Scratch(PathBuf);
 impl Drop for Scratch {
     fn drop(&mut self) {
@@ -467,14 +489,43 @@ async fn record_x11(
 ) -> Result<()> {
     let dir = PathBuf::from("/dev/shm").join(format!("fullmoon-{}", uuid::Uuid::new_v4()));
     std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
-    let scratch = Scratch(dir);
-    let mut child = performance::background(exe)
-        .current_dir(&scratch.0)
-        .args(record_args(display, window, monitor))
-        .stdout(Stdio::piped())
-        .spawn()?;
-    collect_segments(&mut child, &scratch.0).await?;
-    Err(Error::Invalid("window capture ended".into()))
+    let _scratch = Scratch(dir.clone());
+    let mut size = tokio::task::spawn_blocking(move || window_size(window))
+        .await
+        .ok()
+        .flatten();
+    loop {
+        let Some(current) = size else {
+            return Err(Error::Invalid("window capture ended".into()));
+        };
+        for name in ["0.ts", "1.ts", "2.ts", "3.ts"] {
+            let _ = std::fs::remove_file(dir.join(name));
+        }
+        let mut child = performance::background(exe)
+            .current_dir(&dir)
+            .args(record_args(display, window, monitor))
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let (collected, resized) = tokio::select! {
+            result = collect_segments(&mut child, &dir) => (result, false),
+            _ = wait_window_size_change(window, Some(current)) => (Ok(()), true),
+        };
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        collected?;
+        let next = tokio::task::spawn_blocking(move || window_size(window))
+            .await
+            .ok()
+            .flatten();
+        if !resized && next == Some(current) {
+            return Err(Error::Invalid("window capture ended".into()));
+        }
+        if next.is_some() {
+            eprintln!("[clips] X11 window changed size; reopening the encoder");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        size = next;
+    }
 }
 
 async fn record_wayland(exe: &Path, pid: u32, monitor: Option<&str>) -> Result<()> {
@@ -1318,6 +1369,182 @@ mod tests {
         assert!(mean > 1.0, "resized Wayland clip is black (mean={mean:.2})");
         println!(
             "wayland_resize before_segments={before} after_segments={after} bytes={bytes} frames={} mean_luma={mean:.2} path={}",
+            frames.len(),
+            out.display()
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs an XWayland session whose X11 window can be resized at runtime"]
+    async fn real_x11_window_resize_keeps_recording() {
+        assert!(std::env::var_os("FULLMOON_DATA_ROOT").is_some());
+        assert!(std::env::var_os("DISPLAY").is_some());
+        assert!(std::env::var_os("WAYLAND_DISPLAY").is_some());
+        let out = PathBuf::from(std::env::var("CAPTURE_OUT").expect("CAPTURE_OUT"));
+        let ffmpeg = clips::tool_for(&clips::load_settings().await, "ffmpeg");
+        let mut client = tokio::process::Command::new("xmessage")
+            .args([
+                "-name",
+                "fullmoon-resize",
+                "-title",
+                "PUBG Resize",
+                "-geometry",
+                "400x200+40+40",
+                "hello",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("xmessage");
+        let pid = client.id().unwrap_or(0);
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        let mut found = None;
+        for _ in 0..30 {
+            found = tokio::task::spawn_blocking(|| window_by_match("PUBG Resize", None, None))
+                .await
+                .unwrap();
+            if found.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let window = found.expect("X11 resize window");
+        let before_size = tokio::task::spawn_blocking(move || window_size(window))
+            .await
+            .unwrap()
+            .expect("window size");
+        paths::ensure_dir(&paths::obs_dir().join("inbox"))
+            .await
+            .unwrap();
+        clear().await;
+        let capture = tokio::spawn(record(pid, GameKind::Pubg));
+        for _ in 0..80 {
+            if GOP.lock().await.len() >= 3 || capture.is_finished() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        let before = GOP.lock().await.len();
+        if before < 3 || capture.is_finished() {
+            capture.abort();
+            let _ = capture.await;
+            let _ = client.kill().await;
+            let _ = client.wait().await;
+            panic!("X11 capture did not start before resize (segments={before})");
+        }
+        let status = tokio::process::Command::new("swaymsg")
+            .arg(format!("[pid={pid}] resize set 600 300"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await
+            .expect("swaymsg resize");
+        assert!(status.success(), "swaymsg window resize failed");
+        let mut after_size = before_size;
+        for _ in 0..40 {
+            if let Some(size) = tokio::task::spawn_blocking(move || window_size(window))
+                .await
+                .unwrap()
+            {
+                if size != before_size {
+                    after_size = size;
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_ne!(after_size, before_size, "X11 window did not resize");
+        let mut after = before;
+        for _ in 0..80 {
+            after = GOP.lock().await.len();
+            if capture.is_finished() || after >= before + 3 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        let alive = !capture.is_finished();
+        let saved = if alive { save().await.unwrap() } else { None };
+        capture.abort();
+        let _ = capture.await;
+        let _ = client.kill().await;
+        let _ = client.wait().await;
+        assert!(
+            alive,
+            "X11 capture stopped on window resize (segments {before} -> {after})"
+        );
+        assert!(
+            after >= before + 3,
+            "X11 capture stopped adding segments after resize ({before} -> {after})"
+        );
+        let saved = saved.expect("resized clip");
+        if let Some(parent) = out.parent() {
+            paths::ensure_dir(parent).await.unwrap();
+        }
+        tokio::fs::copy(&saved, &out).await.unwrap();
+        let bytes = tokio::fs::metadata(&out).await.unwrap().len();
+        let probe = tokio::process::Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "frame=width,height",
+                "-of",
+                "csv=p=0",
+            ])
+            .arg(&out)
+            .output()
+            .await
+            .expect("ffprobe resized clip");
+        assert!(
+            probe.status.success(),
+            "ffprobe failed: {}",
+            String::from_utf8_lossy(&probe.stderr)
+        );
+        let mut sizes: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+        for line in String::from_utf8_lossy(&probe.stdout).lines() {
+            let line = line.trim().trim_end_matches(',').to_string();
+            if !line.is_empty() {
+                *sizes.entry(line).or_default() += 1;
+            }
+        }
+        let decoded = tokio::process::Command::new(&ffmpeg)
+            .args(["-v", "error", "-i"])
+            .arg(&out)
+            .args([
+                "-vf",
+                "fps=4,scale=160:90",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "gray",
+                "-",
+            ])
+            .output()
+            .await
+            .expect("decode resized X11 clip");
+        assert!(
+            decoded.status.success(),
+            "resized X11 clip could not be decoded: {}",
+            String::from_utf8_lossy(&decoded.stderr)
+        );
+        let frame_len = 160 * 90;
+        let frames: Vec<&[u8]> = decoded.stdout.chunks_exact(frame_len).collect();
+        assert!(frames.len() >= 4, "too few decoded frames: {}", frames.len());
+        let mean = decoded.stdout.iter().map(|&b| b as u64).sum::<u64>() as f64
+            / decoded.stdout.len() as f64;
+        assert!(mean > 1.0, "resized X11 clip is black (mean={mean:.2})");
+        assert!(
+            sizes.len() >= 2,
+            "clip kept a single geometry after window resize: {sizes:?}"
+        );
+        println!(
+            "x11_resize size_before={before_size:?} size_after={after_size:?} before_segments={before} after_segments={after} bytes={bytes} frame_sizes={sizes:?} frames={} mean_luma={mean:.2} path={}",
             frames.len(),
             out.display()
         );
