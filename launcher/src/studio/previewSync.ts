@@ -13,6 +13,7 @@ export const PREVIEW_PAUSED_SYNC_TOLERANCE = 0.002;
 export const PREVIEW_AUDIO_SYNC_DEADBAND = 0.08;
 export const PREVIEW_AUDIO_SEEK_TOLERANCE = 0.75;
 export const PREVIEW_TIMELINE_JUMP_TOLERANCE = 0.12;
+export const PREVIEW_TIMELINE_JUMP_RATE_SLACK = 0.05;
 
 export interface PreviewTargetSample {
   target: number;
@@ -38,8 +39,16 @@ export function isPreviewTimelineJump(
   const elapsed = Math.min(0.1, Math.max(0, (now - prev.at) / 1000));
   const expected = signedMediaRate * elapsed;
   const delta = target - prev.target;
-  return Math.abs(delta) > PREVIEW_TIMELINE_JUMP_TOLERANCE &&
-    Math.abs(delta - expected) > PREVIEW_TIMELINE_JUMP_TOLERANCE;
+  /* At 16x a single animation frame advances source time by ~0.27 s, and
+   * onSeeked/onLoadedMetadata resyncs land a few ms after a transport tick.
+   * A fixed 0.12 s window therefore reports ordinary playback as a jump and
+   * forces a seek on every resync, so the threshold carries one frame of
+   * rate-scaled slack (0.05 s of wall time at the current media rate). */
+  const tolerance = Math.max(
+    PREVIEW_TIMELINE_JUMP_TOLERANCE,
+    Math.abs(signedMediaRate) * PREVIEW_TIMELINE_JUMP_RATE_SLACK,
+  );
+  return Math.abs(delta) > tolerance && Math.abs(delta - expected) > tolerance;
 }
 
 function previewAudioSeekTolerance(mediaRate: number): number {

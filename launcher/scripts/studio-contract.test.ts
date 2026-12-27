@@ -1613,3 +1613,19 @@ test("E3: WebKitGTK preview audio stays on the native element clock", () => {
   assert.equal(webAudioRouteKeepsMediaClock(""), true);
   assert.ok(preview.includes("if (!webAudioRouteKeepsMediaClock()) return;"));
 });
+
+test("E3: 16x shuttle resyncs are not mistaken for timeline jumps", () => {
+  // 4x clip speed x 4x shuttle = 16x source. One 60 Hz frame moves ~0.267 s,
+  // and onSeeked/onLoadedMetadata resyncs land a few ms after the tick, so a
+  // fixed 0.12 s jump window forced a seek on every resync (seek storm).
+  assert.equal(previewSync.isPreviewTimelineJump({ target: 10.85, at: 1000 }, 11.12, 1005, 16), false);
+  assert.equal(previewSync.isPreviewTimelineJump({ target: 10.85, at: 1000 }, 11.39, 1021, 16), false);
+  assert.equal(previewSync.isPreviewTimelineJump({ target: 10.85, at: 1000 }, 11.12, 1005, -16), false);
+  // A ruler click still overrides, even at 16x.
+  assert.equal(previewSync.isPreviewTimelineJump({ target: 10.85, at: 1000 }, 13.5, 1016, 16), true);
+  assert.equal(previewSync.isPreviewTimelineJump({ target: 20.0, at: 1000 }, 16.0, 1005, -16), true);
+  // 1x thresholds are unchanged.
+  assert.equal(previewSync.isPreviewTimelineJump({ target: 2, at: 1000 }, 2.016, 1016, 1), false);
+  assert.equal(previewSync.isPreviewTimelineJump({ target: 2, at: 1000 }, 2.45, 1016, 1), true);
+  assert.equal(previewSync.PREVIEW_TIMELINE_JUMP_RATE_SLACK, 0.05);
+});
