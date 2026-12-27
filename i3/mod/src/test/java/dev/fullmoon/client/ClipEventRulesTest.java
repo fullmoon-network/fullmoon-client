@@ -116,6 +116,22 @@ final class ClipEventRulesTest {
     }
 
     @Test
+    void namedFallAssistDeathMessageUsesOnlyTheKillerSlot() {
+        // CombatTracker.getMessageForAssistedFall checks the killer's main-hand custom_name and
+        // switches to death.fell.assist.item ("%1$s was doomed to fall by %2$s using %3$s") with
+        // args [victim, killer, item]. A renamed bow must never be read as the killer.
+        Object[] mine = { team("Player825"), team(ME), name("[Windforce]") };
+        assertEquals("kill", ClipEventRules.fromMessage(
+            "death.fell.assist.item", mine, ME, DISPLAY, 20f));
+        Object[] theirs = { team("Player825"), team("Player999"), name("Player767's Bow") };
+        assertNull(ClipEventRules.fromMessage(
+            "death.fell.assist.item", theirs, ME, DISPLAY, 20f));
+        assertNull(ClipEventRules.fromMessage(
+            "death.fell.assist.item", new Object[] { name(ME), name(ME), name("[Windforce]") },
+            ME, DISPLAY, 20f));
+    }
+
+    @Test
     void fallWithoutAKillerIsNotAKill() {
         assertNull(ClipEventRules.fromMessage("death.fell.assist", I_DIED, ME, 20f));
         assertNull(ClipEventRules.fromMessage("death.fell.finish", I_DIED, ME, 0f));
