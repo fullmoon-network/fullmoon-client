@@ -55,6 +55,30 @@ final class ClipEventRulesTest {
     }
 
     @Test
+    void ownerlessDispenserArrowDeathsAreNotKills() {
+        // ProjectileDispenseBehavior spawns an Arrow with owner=null. DamageSource.arrow(arrow, null)
+        // leaves causingEntity null, so 26.1.2 getLocalizedDeathMessage puts the direct entity's
+        // display name (entity.minecraft.arrow -> "Arrow") in slot 1. That is the same
+        // death.attack.arrow key as a bow kill, but neither a dispenser arrow nor a tipped arrow
+        // has a player killer slot and must never count as this client's kill.
+        Component entityArrow = Component.translatableWithFallback("entity.minecraft.arrow", "Arrow");
+        Object[] arrow = { name("Player825"), entityArrow };
+        assertNull(ClipEventRules.fromMessage("death.attack.arrow", arrow, ME, 20f));
+        assertNull(ClipEventRules.fromMessage("death.attack.arrow", arrow, ME, DISPLAY, 4f));
+        // Even a client whose own name is the localized entity label must not match the
+        // vanilla entity-description component in slot 1.
+        assertNull(ClipEventRules.fromMessage("death.attack.arrow", arrow, "Arrow", 20f));
+        Set<String> arrowAliases = new LinkedHashSet<>(Set.of("Arrow", "화살"));
+        assertNull(ClipEventRules.fromMessageWithAliases(
+            "death.attack.arrow", arrow, "Arrow", arrowAliases, 20f));
+        // A real player literally named Arrow still counts through a player-name component.
+        assertEquals("kill", ClipEventRules.fromMessage(
+            "death.attack.arrow", new Object[] { name("Player825"), name("Arrow") }, "Arrow", 20f));
+        Object[] withItem = { name("Player825"), name("Arrow"), name("Tipped Arrow") };
+        assertNull(ClipEventRules.fromMessage("death.attack.arrow.item", withItem, ME, 20f));
+    }
+
+    @Test
     void fireworkDeathMessageNamesTheKillerOnlyInTheArgs() {
         // 26.1.2 death.attack.fireworks "%1$s went off with a bang" renders just the victim,
         // but DamageSource.getLocalizedDeathMessage passes [victim, owner] as the two args, so

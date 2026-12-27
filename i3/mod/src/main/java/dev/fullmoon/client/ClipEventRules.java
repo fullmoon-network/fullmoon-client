@@ -5,6 +5,7 @@ import java.util.Set;
 
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.chat.contents.PlainTextContents;
+import net.minecraft.network.chat.contents.TranslatableContents;
 
 /** Pure clip-event rules, kept free of client state so the JUnit suite can pin them. */
 public final class ClipEventRules {
@@ -50,7 +51,13 @@ public final class ClipEventRules {
             return matches(args, 0, names) ? "advancement" : null;
         }
         if (key.startsWith("death.attack.") || isFellByKill(key)) {
+            // A dispenser projectile has no player owner, so 26.1.2 puts the direct
+            // entity's display name in slot 1. That is a vanilla entity.translation
+            // component (entity.minecraft.arrow -> "Arrow"), not a player display name.
+            // Reject it structurally so a client literally named "Arrow" cannot claim
+            // an ownerless dispenser arrow or tipped-arrow kill.
             if (matches(args, 0, names)) return null;
+            if (isEntityDescription(args)) return null;
             if (!matches(args, 1, names)) return null;
             return health <= 4 ? "clutch" : "kill";
         }
@@ -113,6 +120,14 @@ public final class ClipEventRules {
     static void collectAliases(Component component, Set<String> out) {
         if (component == null || out == null) return;
         addAlias(out, component.getString());
+    }
+
+    private static boolean isEntityDescription(Object[] args) {
+        return args != null
+            && args.length > 1
+            && args[1] instanceof Component component
+            && component.getContents() instanceof TranslatableContents translated
+            && translated.getKey().startsWith("entity.minecraft.");
     }
 
     private static boolean names(Object arg, Set<String> aliases) {
