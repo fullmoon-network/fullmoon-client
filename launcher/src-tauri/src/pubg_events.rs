@@ -816,9 +816,13 @@ impl Tracker {
         if duration <= 0.0 {
             return Vec::new();
         }
+        // `events` is oldest-first, so walk it backwards: when a clip holds
+        // more than 50 events the cap must keep the newest ones (the burst
+        // nearest the clip end), not the first ones of the window.
         let mut out: Vec<_> = self
             .events
             .iter()
+            .rev()
             .filter_map(|event| {
                 let age = end.checked_duration_since(event.at)?.as_secs_f64();
                 (age <= duration).then(|| crate::model::Marker {
@@ -3022,6 +3026,36 @@ mod tests {
         // A save cools down auto-saving, but still records the marker.
         assert_eq!(t.push(start + Duration::from_secs(8), EventKind::Kill), Push::Added);
         assert!(t.pending_due().is_none());
+    }
+
+    #[test]
+    fn tracker_markers_keep_the_newest_events_when_the_cap_is_hit() {
+        // A busy match can produce more than 50 events inside one clip window.
+        // The marker list is capped at 50, so it must keep the events nearest
+        // the clip end (the burst that just triggered the save), not the
+        // oldest ones.
+        let mut t = Tracker::default();
+        let start = Instant::now();
+        let kinds = [EventKind::Kill, EventKind::Headshot, EventKind::Knock];
+        for i in 0..60u64 {
+            let at = start + Duration::from_secs(i);
+            assert_eq!(t.push(at, kinds[(i % 3) as usize]), Push::Added);
+        }
+        let end = start + Duration::from_secs(60);
+        let markers = t.markers(end, 120.0);
+        assert_eq!(markers.len(), 50);
+        let newest = markers.last().expect("marker");
+        assert!(
+            (newest.offset_s - 119.0).abs() < 1e-6,
+            "markers dropped the newest event: {:?}",
+            markers.iter().map(|m| m.offset_s).collect::<Vec<_>>()
+        );
+        let oldest = markers.first().expect("marker");
+        assert!(
+            (oldest.offset_s - 70.0).abs() < 1e-6,
+            "markers kept too old an event: {}",
+            oldest.offset_s
+        );
     }
 
     #[test]

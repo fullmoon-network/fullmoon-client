@@ -377,3 +377,9 @@
 - 수정: `baseline.global_luma` 갱신을 `!death_visual && !center_present`로 제한해 중앙 배너(유지 중 death overlay 포함)가 화면에 있는 동안 기준선이 어두운 프레임으로 끌려가지 않게 했다. 배너가 사라지면 기존 0.97/0.03 적응이 그대로 재개된다.
 - 검증: `cargo test --offline -j 2 --bin fullmoon pubg_events::tests:: -- --test-threads=1` **19 passed / 0 failed / 19 ignored**(9.25 s), 전체 단위 테스트 바이너리 **157 passed / 0 failed / 51 ignored**(9.83 s). 게이트 io some avg10 6.41·MemAvailable 9.1 GiB, `CARGO_TARGET_DIR=/mnt/ssd120/build/fullmoon-pubg/cargo-target`. 증거 `/mnt/ssd120/evidence/fullmoon-pubg/death-baseline-drift/`.
 - 한계(정직): 합성 320x180 content fixture의 30프레임 정지 death만 단위 검증했다. 중앙 배너가 수 초간 떠 있는 실제 PUBG UI에서 기준선 고정 부작용, 실제 PUBG/Proton/BattlEye Wayland, 물리 회전·hotplug, GNOME/KDE 포털은 미검증이다.
+
+## 후속 수정: clip 구간에 이벤트가 50개를 넘으면 마커가 가장 오래된 50개만 유지 (2026-12-29 KST)
+- 대상: `Tracker::markers`가 `events`(오래된 순)를 앞에서부터 `.take(50)`해, 한 클립 구간에 50개를 넘는 이벤트가 있으면 클립 끝에 가장 가까운 최신 이벤트가 잘렸다. 1초 간격 60이벤트·`duration=120`에서 pre-fix 신규 테스트 `tracker_markers_keep_the_newest_events_when_the_cap_is_hit` **0 passed / 1 failed**: `offset_s`가 `60..109`만 반환(최신 119 누락).
+- 수정: `markers`가 `self.events.iter().rev()`로 최신부터 50개를 고른 뒤 `offset_s` 오름차순으로 정렬한다. `events` deque가 최신 100개를 유지하는 방향과도 일치한다.
+- 검증: `cargo test --offline -j 2 --bin fullmoon pubg_events::tests:: -- --test-threads=1` **20 passed / 0 failed / 19 ignored**(9.15 s), 전체 단위 테스트 바이너리 **158 passed / 0 failed / 51 ignored**(9.82 s). 게이트 io some avg10 6.95·MemAvailable 9.1 GiB, `CARGO_TARGET_DIR=/mnt/ssd120/build/fullmoon-pubg/cargo-target`. 증거 `/mnt/ssd120/evidence/fullmoon-pubg/marker-cap-newest/`.
+- 한계(정직): 합성 Tracker 이벤트 60개(1초 간격)·duration 120 단일 케이스만 단위 검증했다. 실제 PUBG 경기에서 50개 초과 이벤트가 한 클립 구간에 몰리는 빈도, 클립 UI의 50개 마커 표시, 실제 PUBG/Proton/BattlEye는 미검증이다.
