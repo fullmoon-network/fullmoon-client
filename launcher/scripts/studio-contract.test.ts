@@ -573,6 +573,39 @@ test("E1: non-destructive JSON save/restore round-trip + normalization", () => {
   assert.equal(JSON.stringify(model.normalizeProject(JSON.parse(JSON.stringify(restored)))), JSON.stringify(restored));
 });
 
+test("E1: non-finite source ranges are normalized before they can poison edits", () => {
+  const raw = model.createBlankProject("source-range");
+  raw.tracks[0].clips.push({
+    ...model.blankClip({ id: "range", start: 2, duration: 5, speed: 1, freeze: 0 }),
+    kind: "media",
+    sourceStart: Number.NaN,
+    sourceSpan: Number.POSITIVE_INFINITY,
+  });
+  // JSON save turns NaN/Infinity into null; normalization must recover both.
+  const clean = model.normalizeProject(JSON.parse(JSON.stringify(raw)));
+  let clip = model.locateClip(clean, "range")!.clip;
+  assert.equal(clip.sourceStart, 0);
+  assert.ok(Math.abs(clip.sourceSpan - 5) < 1e-6, "invalid span must recover to the playable duration");
+
+  // Runtime non-finite input gets the same guard when a clip is added.
+  const base = model.createBlankProject("source-range-add");
+  const added = model.addClip(base, base.tracks[0].id, {
+    ...model.blankClip({ id: "range2", start: 0, duration: 3 }),
+    kind: "media",
+    sourceStart: Number.NEGATIVE_INFINITY,
+    sourceSpan: Number.NaN,
+  });
+  clip = model.locateClip(added, "range2")!.clip;
+  assert.equal(clip.sourceStart, 0);
+  assert.ok(Math.abs(clip.sourceSpan - 3) < 1e-6);
+
+  // Downstream trim must stay finite instead of propagating the corrupt range.
+  const trimmed = model.trimClip(clean, "range", "start", 3);
+  clip = model.locateClip(trimmed, "range")!.clip;
+  assert.equal(clip.start, 3);
+  assert.ok(Number.isFinite(clip.sourceStart) && Number.isFinite(clip.sourceSpan));
+});
+
 test("E1: bounded Undo/Redo history with future reset", () => {
   const base = model.createBlankProject("history");
   let history = model.createHistory(base, 3);

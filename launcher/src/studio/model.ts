@@ -1036,6 +1036,12 @@ export function normalizeProject(project: StudioProject): StudioProject {
       clip.duration = Math.max(MIN_CLIP_SEC, Number.isFinite(clip.duration) ? clip.duration : MIN_CLIP_SEC);
       clip.speed = clamp(Number.isFinite(clip.speed) ? clip.speed : 1, MIN_SPEED, MAX_SPEED);
       clip.freeze = clamp(Number.isFinite(clip.freeze) ? clip.freeze : 0, 0, 10);
+      const sourceFallback =
+        clip.kind === "media" || clip.kind === "audio"
+          ? Math.max(0, clip.duration - clip.freeze) * clip.speed
+          : 0;
+      clip.sourceStart = Math.max(0, Number.isFinite(clip.sourceStart) ? clip.sourceStart : 0);
+      clip.sourceSpan = Math.max(0, Number.isFinite(clip.sourceSpan) ? clip.sourceSpan : sourceFallback);
       clip.volume = clamp(Number.isFinite(clip.volume) ? clip.volume : 1, 0, 2);
       clip.opacity = clamp(Number.isFinite(clip.opacity) ? clip.opacity : 1, 0, 1);
       clip.scale = clamp(Number.isFinite(clip.scale) ? clip.scale : 1, 0.05, 4);
