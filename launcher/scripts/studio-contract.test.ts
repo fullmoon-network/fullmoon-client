@@ -634,6 +634,33 @@ test("E1: non-finite source ranges are normalized before they can poison edits",
   assert.ok(Number.isFinite(clip.sourceStart) && Number.isFinite(clip.sourceSpan));
 });
 
+test("E1: persisted keyframes are sanitized, clamped and sorted before transform use", () => {
+  const raw = model.createBlankProject("kf-normalize");
+  const clip = model.blankClip({ id: "kf-corrupt", start: 2, duration: 4, posX: 0.25, scale: 1 });
+  clip.keyframes = [
+    { ...model.makeKeyframe(1, { posX: 0.1 }), id: "early" },
+    { ...model.makeKeyframe(99, { scale: 9, posX: -9, opacity: 2, rotation: 999 }), id: "late" },
+    { ...model.makeKeyframe(2), id: "bad-at", at: null as unknown as number },
+    { ...model.makeKeyframe(3, { scale: Number.NaN }), id: "bad-scale" },
+    null as unknown as (typeof clip.keyframes)[number],
+  ];
+  raw.tracks[0].clips.push(clip);
+
+  // JSON turns NaN into null; normalization must handle both persisted forms.
+  const clean = model.normalizeProject(JSON.parse(JSON.stringify(raw)));
+  const stored = model.locateClip(clean, "kf-corrupt")!;
+  const keyframes = stored.clip.keyframes;
+  assert.deepEqual(keyframes.map((k) => k.at), [1, 3, 4], "keyframes must be finite, clamped and sorted");
+  assert.deepEqual(keyframes.map((k) => k.id), ["early", "bad-scale", "late"]);
+  assert.equal(keyframes[1].scale, 1, "invalid transform falls back to the clip base");
+  assert.equal(keyframes[2].scale, 4);
+  assert.equal(keyframes[2].posX, -2);
+  assert.equal(keyframes[2].opacity, 1);
+  assert.equal(keyframes[2].rotation, 180);
+  const tr = model.transformAt(stored.clip, 2, stored.track.clips);
+  assert.ok(Object.values(tr).every((value) => Number.isFinite(value)));
+});
+
 test("E1: bounded Undo/Redo history with future reset", () => {
   const base = model.createBlankProject("history");
   let history = model.createHistory(base, 3);

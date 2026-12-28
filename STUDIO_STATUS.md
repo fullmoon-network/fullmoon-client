@@ -659,3 +659,8 @@ E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 �
 
 - `updateKeyframe`에 `NaN` 등 비유한 수치가 들어오면 `clamp(NaN)`이 그대로 NaN을 반환하고 `normalizeProject`가 키프레임을 정제하지 않아 `transformAt`이 NaN transform을 만들던 경계를 수정했다. 이제 `at`/`posX`/`posY`/`scale`/`rotation`/`opacity`의 비유한 패치는 원본 프로젝트를 반환하는 no-op이며, 유한 값은 기존 범위 클램프를 유지한다.
 - 단위 검증: `node --experimental-strip-types --test scripts/studio-contract.test.ts` **64/64 pass**(신규 `E3: non-finite keyframe updates are no-ops instead of persisting NaN` 포함), `tsc --noEmit` 통과. 로그: `/mnt/ssd120/evidence/fullmoon-studio/kf-update-nonfinite-unit.log`, `kf-update-nonfinite-tsc.log`.
+
+### 경계 수정: 저장·임포트 키프레임 정규화 (2026-12-29)
+
+- `normalizeProject`가 `clip.keyframes`를 정제하지 않아 저장/임포트된 비유한 `at`(JSON에서는 `null`) 또는 범위 밖 transform이 `transformAt`의 NaN transform으로 전파되던 경계를 수정했다. 이제 비유한 `at` 엔트리는 제거하고, 유효한 키프레임은 `duration` 범위로 클램프·정렬하며, 비유한 transform 필드는 클립 기본값으로 폴백하고 범위를 제한한다.
+- 단위 검증: `node --experimental-strip-types --test scripts/studio-contract.test.ts` **65/65 pass**(신규 `E1: persisted keyframes are sanitized, clamped and sorted before transform use` 포함), `tsc --noEmit` 통과. 로그: `/mnt/ssd120/evidence/fullmoon-studio/kf-normalize-unit.log`, `kf-normalize-tsc.log`.

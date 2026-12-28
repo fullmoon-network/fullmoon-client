@@ -1074,6 +1074,22 @@ export function normalizeProject(project: StudioProject): StudioProject {
       clip.fadeIn = clamp(Number.isFinite(clip.fadeIn) ? clip.fadeIn : 0, 0, 5);
       clip.fadeOut = clamp(Number.isFinite(clip.fadeOut) ? clip.fadeOut : 0, 0, 5);
       clip.crossfade = 0;
+      // Persisted/imported keyframes need the same finite/range guarantees as
+      // clip transforms; a single NaN `at` otherwise poisons transformAt().
+      clip.keyframes = (Array.isArray(clip.keyframes) ? clip.keyframes : [])
+        .filter((k) => Boolean(k) && typeof k === "object" && Number.isFinite(k.at))
+        .map((k): StudioKeyframe => ({
+          ...k,
+          id: typeof k.id === "string" && k.id ? k.id : uid("kf"),
+          at: clamp(k.at, 0, clip.duration),
+          posX: clamp(Number.isFinite(k.posX) ? k.posX : clip.posX, -2, 2),
+          posY: clamp(Number.isFinite(k.posY) ? k.posY : clip.posY, -2, 2),
+          scale: clamp(Number.isFinite(k.scale) ? k.scale : clip.scale, 0.05, 4),
+          rotation: clamp(Number.isFinite(k.rotation) ? k.rotation : clip.rotation, -180, 180),
+          opacity: clamp(Number.isFinite(k.opacity) ? k.opacity : clip.opacity, 0, 1),
+          easing: k.easing === "linear" ? "linear" : "ease-in-out",
+        }))
+        .sort((a, b) => a.at - b.at);
     }
     track.clips.sort((a, b) => a.start - b.start || a.id.localeCompare(b.id));
     for (let i = 0; i + 1 < track.clips.length; i++) {
