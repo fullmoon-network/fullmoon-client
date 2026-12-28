@@ -59,6 +59,11 @@ final class ClipEventRulesTest {
             new HoverEvent.EntityTooltipInfo(type, id, component))));
     }
 
+    /** The other Style metadata 26.1.2 Entity.getDisplayName() attaches beside ShowEntity. */
+    private static Component withInsertion(Component component, String insertion) {
+        return component.copy().withStyle(style -> style.withInsertion(insertion));
+    }
+
     @Test
     void deathMessageWithMeAsKillerIsAKill() {
         // The 26.1.2 lang keys: death.attack.player "%1$s was slain by %2$s".
@@ -577,6 +582,57 @@ final class ClipEventRulesTest {
         assertNull(ClipEventRules.fromMessageWithAliases(
             "death.attack.arrow.item", new Object[] { victim, otherKiller, name(ME) },
             ME, suffixAliases, 20f, SELF_ID));
+    }
+
+    @Test
+    void hoverlessIndirectMagicRejectsDecoratedNonPlayerSpoofButKeepsRealPlayer() {
+        // 26.1.2 Entity.getDisplayName() attaches Style.insertion beside ShowEntity hover:
+        // players insert their profile name, non-player entities insert their entity UUID.
+        // Strip only the hover (as the Paper fixture does) and a plugin leaves that identity
+        // proof intact. Prefix and suffix both equal our profile name, so our display name is
+        // "<me><me><me>". A custom-named zombie whose literal name is that full decorated alias
+        // kills somebody with death.attack.indirectMagic. Before the fix its full text matches
+        // our alias and the non-player hover is gone, so it is falsely credited as our kill.
+        String triple = ME + ME + ME;
+        Set<String> bothSidesAliases = Set.of(ME, triple);
+        Component victim = Component.empty()
+            .append(Component.literal(ME))
+            .append(Component.literal("PvpVictim"))
+            .append(Component.literal(ME));
+        Component spoofedZombie = withInsertion(Component.literal(triple), OTHER_ID.toString());
+        assertNull(ClipEventRules.fromMessageWithAliases(
+            "death.attack.indirectMagic", new Object[] { victim, spoofedZombie },
+            ME, bothSidesAliases, 20f, SELF_ID));
+        // The same UUID insertion is found through a wrapper component.
+        Component wrappedZombie = Component.empty().append(spoofedZombie);
+        assertNull(ClipEventRules.fromMessageWithAliases(
+            "death.attack.indirectMagic", new Object[] { victim, wrappedZombie },
+            ME, bothSidesAliases, 4f, SELF_ID));
+
+        // Positive control: a real player killer after hover stripping inserts the profile name.
+        Component realPlayer = withInsertion(Component.literal(triple), ME);
+        assertEquals("kill", ClipEventRules.fromMessageWithAliases(
+            "death.attack.indirectMagic", new Object[] { victim, realPlayer },
+            ME, bothSidesAliases, 20f, SELF_ID));
+        assertEquals("clutch", ClipEventRules.fromMessageWithAliases(
+            "death.attack.indirectMagic", new Object[] { victim, realPlayer },
+            ME, bothSidesAliases, 4f, SELF_ID));
+
+        // A foreign profile insertion fails closed even when the rendered text collides.
+        Component otherPlayer = withInsertion(Component.literal(triple), "Player999");
+        assertNull(ClipEventRules.fromMessageWithAliases(
+            "death.attack.indirectMagic", new Object[] { victim, otherPlayer },
+            ME, bothSidesAliases, 20f, SELF_ID));
+        // If the decorated victim is us, the kill stays a death even with a real killer.
+        Component selfVictim = withInsertion(Component.literal(triple), ME);
+        assertNull(ClipEventRules.fromMessageWithAliases(
+            "death.attack.indirectMagic", new Object[] { selfVictim, realPlayer },
+            ME, bothSidesAliases, 20f, SELF_ID));
+        // Legacy/plugin components without insertion metadata keep the full-alias fallback.
+        assertEquals("kill", ClipEventRules.fromMessageWithAliases(
+            "death.attack.indirectMagic",
+            new Object[] { victim, Component.literal(triple) },
+            ME, bothSidesAliases, 20f, SELF_ID));
     }
 
     @Test

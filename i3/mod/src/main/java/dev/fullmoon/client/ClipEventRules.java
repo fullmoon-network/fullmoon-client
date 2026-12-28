@@ -55,6 +55,9 @@ public final class ClipEventRules {
      * name must neither hide our real kill nor make somebody else look like us. If a server
      * plugin strips the hover, a composite argument is still compared by its full rendered
      * string, never by individual decoration leaves, so the same collision cannot return.
+     * The companion {@code Style.insertion} survives hover-only stripping: 26.1.2 players insert
+     * their profile name while non-player entities insert their entity UUID, so a custom-named
+     * mob whose literal name equals our whole decorated alias is still rejected.
      */
     public static String fromMessageWithAliases(
         String key, Object[] args, String me, Set<String> aliases, float health, UUID selfId) {
@@ -229,11 +232,42 @@ public final class ClipEventRules {
                 // equal our name while the rendered player is somebody else, and a plugin
                 // can strip the ShowEntity hover. Only the full rendered argument that is
                 // already known to belong to this player may identify us.
-                return aliases.contains(component.getString());
+                if (!aliases.contains(component.getString())) return false;
+                // 26.1.2 Entity.getDisplayName() writes a second identity marker beside the
+                // hover: players insert their profile name while non-player entities insert
+                // their entity UUID. A hover-only stripper leaves it in place. Require any
+                // surviving insertion to be one of our known names, otherwise a custom-named
+                // zombie/arrow/cloud rendering as our full alias would still spoof a kill.
+                String insertion = firstInsertion(component);
+                return insertion == null || aliases.contains(insertion);
             }
             return containsName(component, aliases);
         }
         return arg instanceof String text && aliases.contains(text);
+    }
+
+    /**
+     * The first Style.insertion in root-first order. 26.1.2 puts the profile name on player
+     * display names and the entity UUID on non-player display names. Root-first matters: a
+     * custom name's own style is cleared by Entity.getName(), while the display-name wrapper
+     * owns the authoritative insertion.
+     */
+    private static String firstInsertion(Component component) {
+        String insertion = component.getStyle().getInsertion();
+        if (insertion != null) return insertion;
+        if (component.getContents() instanceof TranslatableContents translated) {
+            for (Object arg : translated.getArgs()) {
+                if (arg instanceof Component nested) {
+                    String found = firstInsertion(nested);
+                    if (found != null) return found;
+                }
+            }
+        }
+        for (Component sibling : component.getSiblings()) {
+            String found = firstInsertion(sibling);
+            if (found != null) return found;
+        }
+        return null;
     }
 
     /** The player UUID attached by 26.1.2 Entity.getDisplayName(), when present. */
