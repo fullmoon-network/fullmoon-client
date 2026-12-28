@@ -720,3 +720,8 @@ E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 �
 
 - 타임라인 스크롤러가 분리되거나 0크기로 측정되는 순간 `viewport.left`/`width`가 NaN·Infinity가 될 수 있고, `virtualClipWindow`가 그 값으로 필터링하면 모든 클립이 탈락해 타임라인이 빈 레인처럼 보이던 경계를 수정했다. 이제 뷰 경계가 비유한 값이면 컬링하지 않고 보수적으로 전체 클립을 유지하며, 비유한/음수 오버스캔은 0으로 처리하고 역순 경계도 같은 구간으로 본다.
 - 단위 검증: `node --experimental-strip-types --test scripts/studio-contract.test.ts` **76/76 pass**(신규 `E2: horizontal clip culling keeps clips when layout bounds are non-finite` 포함), `tsc --noEmit` 통과. 로그: `/mnt/ssd120/evidence/fullmoon-studio/clip-window-guard-unit.log`, `clip-window-guard-tsc.log`.
+
+### 경계 수정: 저장·임포트된 텍스트·스티커 메타데이터 정규화 (2026-12-29)
+
+- 저장 프로젝트 JSON의 텍스트 클립에서 `text` 블록이 없거나 `content`가 null·비문자열이면 프리뷰의 `wrapCaptionText()`와 타임라인 `.slice()`가 예외를 던지고, `color`가 null이면 인스펙터 `baseHex()`가 크래시하던 경계를 수정했다. `normalizeProject`가 텍스트의 content/fontSize/color/background/bold/align과 스티커의 glyph/size/color/background를 각각 안전한 기본값과 허용 범위로 정규화한다(3·4자리 hex 확장 및 6·8자리 alpha hex 지원, 잘못된 색상은 기본값).
+- 정상 메타데이터는 그대로 보존되고 정규화는 멱등적이다. 단위 검증: `studio-contract.test.ts` **77/77 pass**(신규 `E1: persisted text and sticker metadata are normalized before preview` 포함), `tsc --noEmit` 통과. 로그: `/mnt/ssd120/evidence/fullmoon-studio/graphic-normalize-unit.log`, `graphic-normalize-tsc.log`.

@@ -697,6 +697,73 @@ test("E1: persisted keyframes are sanitized, clamped and sorted before transform
   assert.ok(Object.values(tr).every((value) => Number.isFinite(value)));
 });
 
+test("E1: persisted text and sticker metadata are normalized before preview", () => {
+  let raw = model.createBlankProject("graphic-normalize");
+  raw = model.addTrack(raw, "text");
+  raw = model.addTrack(raw, "sticker");
+  const textTrack = raw.tracks.find((track) => track.kind === "text")!;
+  const stickerTrack = raw.tracks.find((track) => track.kind === "sticker")!;
+
+  // JSON turns NaN/Infinity into null; hand-edited or older projects can also
+  // omit the whole text block. Both used to reach wrapCaptionText()/baseHex().
+  const brokenText = model.blankClip({
+    id: "broken-text",
+    kind: "text",
+    start: 0,
+    duration: 3,
+    text: {
+      content: null as unknown as string,
+      fontSize: Number.NaN,
+      color: null as unknown as string,
+      background: "not-a-color",
+      bold: null as unknown as boolean,
+      align: "diagonal" as unknown as "center",
+    },
+  });
+  const missingText = model.blankClip({ id: "missing-text", kind: "text", start: 4, duration: 2 });
+  delete (missingText as unknown as Record<string, unknown>).text;
+  const validText = model.makeTextClip(0, "Hello", 2);
+  textTrack.clips.push(brokenText, missingText, validText);
+  stickerTrack.clips.push(
+    model.blankClip({
+      id: "broken-sticker",
+      kind: "sticker",
+      start: 0,
+      duration: 2,
+      sticker: { glyph: "", size: Number.POSITIVE_INFINITY, color: "#abc", background: "not-a-color" },
+    }),
+  );
+
+  const clean = model.normalizeProject(JSON.parse(JSON.stringify(raw)));
+  const defaults = {
+    content: "Text",
+    fontSize: 42,
+    color: "#FFFFFF",
+    background: "#0B101FE0",
+    bold: true,
+    align: "center",
+  };
+  for (const id of ["broken-text", "missing-text"]) {
+    const text = model.locateClip(clean, id)!.clip;
+    assert.deepEqual(text.text, defaults);
+    assert.equal(model.wrapCaptionText(text.text!.content, text.text!.fontSize), "Text");
+  }
+  const kept = model.locateClip(clean, validText.id)!.clip;
+  assert.deepEqual(kept.text, validText.text, "valid caption metadata must survive unchanged");
+  const sticker = model.locateClip(clean, "broken-sticker")!.clip;
+  assert.deepEqual(sticker.sticker, {
+    glyph: "★",
+    size: 148,
+    color: "#AABBCC",
+    background: "#0B101F99",
+  });
+  assert.equal(
+    JSON.stringify(model.normalizeProject(JSON.parse(JSON.stringify(clean)))),
+    JSON.stringify(clean),
+    "graphic normalization must be idempotent",
+  );
+});
+
 test("E1: bounded Undo/Redo history with future reset", () => {
   const base = model.createBlankProject("history");
   let history = model.createHistory(base, 3);

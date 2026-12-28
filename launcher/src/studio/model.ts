@@ -17,6 +17,8 @@ import type {
   StudioMarker,
   StudioProject,
   StudioRenderRequest,
+  StudioSticker,
+  StudioText,
   StudioTrack,
   StudioTrackKind,
   StudioTransform,
@@ -165,6 +167,19 @@ export function nowIso(): string {
 
 export function clamp(value: number, lo: number, hi: number): number {
   return Math.min(hi, Math.max(lo, value));
+}
+
+/** Caption/sticker colors are CSS hex (6-digit solid or 8-digit alpha) from
+ *  color inputs, presets and imported project JSON. Missing or malformed
+ *  strings would crash baseHex() in the inspector or paint an invalid style. */
+function normalizeClipHex(value: unknown, fallback: string): string {
+  const raw = (typeof value === "string" ? value : "").trim().replace(/^#/, "");
+  const expanded = /^[0-9a-fA-F]{3,4}$/.test(raw)
+    ? raw.split("").map((ch) => ch + ch).join("")
+    : raw;
+  return /^[0-9a-fA-F]{6}([0-9a-fA-F]{2})?$/.test(expanded)
+    ? `#${expanded.toUpperCase()}`
+    : fallback;
 }
 
 export function cloneProject<T>(value: T): T {
@@ -1202,6 +1217,28 @@ export function normalizeProject(project: StudioProject): StudioProject {
           easing: k.easing === "linear" ? "linear" : "ease-in-out",
         }))
         .sort((a, b) => a.at - b.at);
+      // Caption/sticker metadata also round-trips through saved JSON. A
+      // missing block or non-string content used to reach wrapCaptionText()
+      // and `.slice()` during preview/timeline render and throw.
+      if (clip.kind === "text") {
+        const rawText = (clip.text && typeof clip.text === "object" ? clip.text : {}) as Partial<StudioText>;
+        clip.text = {
+          content: typeof rawText.content === "string" ? rawText.content : "Text",
+          fontSize: clamp(typeof rawText.fontSize === "number" && Number.isFinite(rawText.fontSize) ? rawText.fontSize : 42, 8, 512),
+          color: normalizeClipHex(rawText.color, "#FFFFFF"),
+          background: normalizeClipHex(rawText.background, "#0B101FE0"),
+          bold: typeof rawText.bold === "boolean" ? rawText.bold : true,
+          align: rawText.align === "left" || rawText.align === "right" ? rawText.align : "center",
+        };
+      } else if (clip.kind === "sticker") {
+        const rawSticker = (clip.sticker && typeof clip.sticker === "object" ? clip.sticker : {}) as Partial<StudioSticker>;
+        clip.sticker = {
+          glyph: typeof rawSticker.glyph === "string" && rawSticker.glyph.trim() ? rawSticker.glyph : STICKER_PRESETS[0],
+          size: clamp(typeof rawSticker.size === "number" && Number.isFinite(rawSticker.size) ? rawSticker.size : 148, 16, 512),
+          color: normalizeClipHex(rawSticker.color, STICKER_COLORS[0]),
+          background: normalizeClipHex(rawSticker.background, "#0B101F99"),
+        };
+      }
     }
     track.clips.sort((a, b) => a.start - b.start || a.id.localeCompare(b.id));
     for (let i = 0; i + 1 < track.clips.length; i++) {
