@@ -157,6 +157,48 @@ final class ClipEventRulesTest {
     }
 
     @Test
+    void teamDecoratedOwnerlessNamesAreRejected() {
+        // With a scoreboard team the client's own display name is "[RED] Player767 [PRO]" and
+        // that whole string becomes an alias. A dispenser arrow or potion cloud renamed to the
+        // exact same string must still be rejected, because Entity.getDisplayName() attaches a
+        // non-player ShowEntity hover. The team-decorated player killer stays a kill.
+        Component teamArrow = withEntityHover(Component.literal(DISPLAY), EntityType.SPECTRAL_ARROW);
+        assertNull(ClipEventRules.fromMessage(
+            "death.attack.arrow", new Object[] { name("PvpVictim"), teamArrow }, ME, DISPLAY, 20f));
+        Component teamCloud = withEntityHover(Component.literal(DISPLAY), EntityType.AREA_EFFECT_CLOUD);
+        assertNull(ClipEventRules.fromMessageWithAliases(
+            "death.attack.indirectMagic",
+            new Object[] { name("PvpVictim"), teamCloud },
+            ME, Set.of(DISPLAY), 20f));
+        Component teamPotion = withEntityHover(Component.literal(DISPLAY), EntityType.SPLASH_POTION);
+        assertNull(ClipEventRules.fromMessage(
+            "death.attack.indirectMagic", new Object[] { name("PvpVictim"), teamPotion }, ME, DISPLAY, 4f));
+        // Positive control: the same team decoration on a real player is still a kill.
+        Object[] teamPlayer = { name("PvpVictim"), withEntityHover(team(ME), EntityType.PLAYER) };
+        assertEquals("kill", ClipEventRules.fromMessage(
+            "death.attack.indirectMagic", teamPlayer, ME, DISPLAY, 20f));
+    }
+
+    @Test
+    void entityDescriptionsAndHoversNestedInTranslatableArgsAreRejected() {
+        // A plugin can wrap an entity name in another translation, so the entity key or the
+        // ShowEntity hover sits in the format arguments rather than in a sibling.
+        Component nestedEntity = Component.translatableWithFallback(
+            "%s", "%s", Component.translatableWithFallback("entity.minecraft.arrow", "Arrow"));
+        assertNull(ClipEventRules.fromMessage(
+            "death.attack.arrow", new Object[] { name("PvpVictim"), nestedEntity }, "Arrow", 20f));
+        Component nestedHover = Component.translatableWithFallback(
+            "%s", "%s", withEntityHover(Component.literal(ME), EntityType.SPECTRAL_ARROW));
+        assertNull(ClipEventRules.fromMessage(
+            "death.attack.arrow", new Object[] { name("PvpVictim"), nestedHover }, ME, 20f));
+        // A player hover nested the same way still counts as a kill.
+        Component nestedPlayer = Component.translatableWithFallback(
+            "%s", "%s", withEntityHover(Component.literal(ME), EntityType.PLAYER));
+        assertEquals("kill", ClipEventRules.fromMessage(
+            "death.attack.arrow", new Object[] { name("PvpVictim"), nestedPlayer }, ME, 20f));
+    }
+
+    @Test
     void fireworkDeathMessageNamesTheKillerOnlyInTheArgs() {
         // 26.1.2 death.attack.fireworks "%1$s went off with a bang" renders just the victim,
         // but DamageSource.getLocalizedDeathMessage passes [victim, owner] as the two args, so

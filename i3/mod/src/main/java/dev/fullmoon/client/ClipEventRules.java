@@ -134,8 +134,14 @@ public final class ClipEventRules {
     }
 
     private static boolean isEntityDescription(Component component) {
-        if (component.getContents() instanceof TranslatableContents translated
-            && translated.getKey().startsWith("entity.minecraft.")) return true;
+        if (component.getContents() instanceof TranslatableContents translated) {
+            if (translated.getKey().startsWith("entity.minecraft.")) return true;
+            // Plugins wrap an entity name in another translation ("%s", "chat.square_brackets",
+            // ...); the entity key then lives in the format arguments, not in a sibling.
+            for (Object arg : translated.getArgs()) {
+                if (arg instanceof Component nested && isEntityDescription(nested)) return true;
+            }
+        }
         for (Component sibling : component.getSiblings()) {
             if (isEntityDescription(sibling)) return true;
         }
@@ -147,6 +153,11 @@ public final class ClipEventRules {
             EntityType<?> type = show.entity().type;
             String descriptionId = type == null ? null : type.getDescriptionId();
             if (isNonPlayerDescriptionId(descriptionId)) return true;
+        }
+        if (component.getContents() instanceof TranslatableContents translated) {
+            for (Object arg : translated.getArgs()) {
+                if (arg instanceof Component nested && hasNonPlayerHover(nested)) return true;
+            }
         }
         for (Component sibling : component.getSiblings()) {
             if (hasNonPlayerHover(sibling)) return true;
