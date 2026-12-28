@@ -29,7 +29,11 @@ pub async fn status(instance_id: &str) -> ShaderStatus {
     let iris = present.contains_key(IRIS) && !st.disabled.contains(&IRIS.to_string());
     let sodium = present.contains_key(SODIUM) && !st.disabled.contains(&SODIUM.to_string());
     let props = read_properties(&paths::instance_iris_properties(instance_id)).await;
-    let pack_file = props.get(PACK_KEY).filter(|s| !s.is_empty()).cloned();
+    // a hand-edited iris.properties must not name a path outside shaderpacks/
+    let pack_file = props
+        .get(PACK_KEY)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| pack_filename(s).ok());
     let pack_on_disk = match &pack_file {
         Some(file) => tokio::fs::metadata(paths::instance_shaderpacks_dir(instance_id).join(file))
             .await
@@ -238,6 +242,48 @@ mod tests {
         );
         assert!(pack_filename("../evil.zip").is_err());
         assert!(pack_filename("packs/evil.zip").is_err());
+    }
+
+    #[tokio::test]
+    async fn a_properties_pack_outside_the_shaderpacks_folder_is_ignored() {
+        let root = std::env::temp_dir().join(format!(
+            "fullmoon-shaders-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let previous = std::env::var_os("FULLMOON_DATA_ROOT");
+        std::env::set_var("FULLMOON_DATA_ROOT", &root);
+
+        let props = paths::instance_iris_properties("demo");
+        std::fs::create_dir_all(props.parent().expect("props parent")).expect("config dir");
+        std::fs::write(&props, "shaderPack=../../../escape.zip\nenableShaders=true\n")
+            .expect("iris.properties");
+
+        // `minecraft/shaderpacks/../../../escape.zip` resolves to `<root>/instances/escape.zip`
+        let escaped = paths::instance_shaderpacks_dir("demo").join("../../../escape.zip");
+        std::fs::create_dir_all(escaped.parent().expect("escape parent")).expect("instances dir");
+        std::fs::write(&escaped, b"zip").expect("escaped pack");
+
+        let ignored = status("demo").await;
+
+        // a plain pack name inside shaderpacks/ still counts
+        std::fs::write(&props, "shaderPack=ComplementaryReimagined_r5.8.1.zip\n").expect("props");
+        let pack = paths::instance_shaderpacks_dir("demo")
+            .join("ComplementaryReimagined_r5.8.1.zip");
+        std::fs::write(&pack, b"zip").expect("pack");
+        let valid = status("demo").await;
+
+        match previous {
+            Some(value) => std::env::set_var("FULLMOON_DATA_ROOT", value),
+            None => std::env::remove_var("FULLMOON_DATA_ROOT"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert_eq!(ignored.pack_file, None, "path-like shaderPack must be ignored");
+        assert_eq!(
+            valid.pack_file.as_deref(),
+            Some("ComplementaryReimagined_r5.8.1.zip")
+        );
     }
 
     #[test]
