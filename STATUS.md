@@ -1237,3 +1237,9 @@
 - 수정: `patchSettings`에 try/catch를 추가해 성공 시 `true`, 실패 시 `settings.saveError` 토스트 후 `false`를 반환하게 했다. 언어 변경은 `patchSettings(...).then((saved) => { if (saved) setLang(v); })`로 저장 성공 후에만 적용한다. ko/en 키 추가.
 - 검증(오프라인): 실행 직전 `/proc/pressure/io` some avg10=25.58로 높아 부하 게이트에 따라 브라우저 실측·대형 빌드는 시작하지 않았다. 새 `launcher/scripts/settings-contract.test.ts`는 수정 전 **0 passed / 1 failed**, 수정 후 **1 passed / 0 failed**; 전체 `npm test` **87 passed / 0 failed**, `tsc --noEmit` exit 0. 대형 빌드·cargo 없음. 증거는 레포 밖 `/mnt/ssd120/evidence/fullmoon-clips/settings-save-error-offline.json`.
 - 한계(정직): 실제 브라우저/headless에서 합성 거부로 토스트와 언어 유지 UI를 관찰하지 않았고, 실제 Rust 설정 저장 오류(권한·디스크)도 재현하지 않았다. 빠른 연속 슬라이더 변경은 각각 별도 `settings_set`을 보내며 디바운스·요청 병합은 이번 범위 밖이다.
+
+## 후속 수정: DockMenu가 Escape 키로 닫히지 않던 키보드 경계 (2026-12-29 06:01 KST)
+- 대상/결함: `launcher/src/components/PlayDock.tsx`의 `DockMenu`는 바깥 `mousedown`만 감지해, 계정 메뉴를 키보드로 연 뒤 Escape를 눌러도 닫히지 않았다. 같은 셸의 `TopMenu`는 Escape로 닫히므로 동작이 불일치했다.
+- 수정: 메뉴가 열려 있을 때만 `document`에 `keydown` 리스너를 추가해 `Escape`에서 `setOpen(false)`를 호출하고, 닫힘·언마운트 시 `mousedown`과 `keydown`을 모두 해제한다.
+- 검증(오프라인): 실행 직전 `/proc/pressure/io` some avg10=10.35로 높아 부하 게이트에 따라 브라우저 실측·대형 빌드는 시작하지 않았다. 새 `launcher/scripts/dock-menu-keyboard.test.ts`는 수정 전 **0 passed / 1 failed**, 수정 후 **1 passed / 0 failed**; 전체 `npm test` **88 passed / 0 failed**, `tsc --noEmit` exit 0. 대형 빌드·cargo 없음. 증거는 레포 밖 `/mnt/ssd120/evidence/fullmoon-clips/dock-menu-escape-offline.json`.
+- 한계(정직): 실제 브라우저/headless에서 Escape 키 입력을 관찰하지 않았고, 포커스 복원·스크린리더 낭독은 확인하지 않았다. `TopMenu`와 동일하게 문서 레벨 리스너를 사용한다.
