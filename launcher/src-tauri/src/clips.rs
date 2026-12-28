@@ -113,6 +113,14 @@ async fn write_settings_to(dir: &Path, settings: &ClipSettings) -> Result<()> {
     {
         use tokio::io::AsyncWriteExt;
         let mut file = opts.open(&tmp).await?;
+        // `mode(0o600)` only applies when the temp file is created; a stale
+        // world-readable tmp would otherwise carry its mode onto settings.json
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .await?;
+        }
         file.write_all(&bytes).await?;
         file.sync_all().await?;
     }
@@ -957,6 +965,35 @@ mod tests {
                 .mode();
             assert_eq!(mode & 0o777, 0o600);
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn settings_stay_private_even_when_the_tmp_file_already_exists() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("settings-tmp-mode");
+        let tmp = dir.join("settings.json.tmp");
+        std::fs::write(&tmp, b"stale").expect("stale tmp");
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644))
+            .expect("seed world-readable tmp");
+
+        let settings = ClipSettings {
+            obs_password: "hunter2".into(),
+            ..ClipSettings::default()
+        };
+        write_settings_to(&dir, &settings).await.expect("write");
+
+        let mode = std::fs::metadata(dir.join("settings.json"))
+            .expect("metadata")
+            .permissions()
+            .mode();
+        assert_eq!(
+            mode & 0o777,
+            0o600,
+            "settings.json kept the stale tmp file's permissions"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
