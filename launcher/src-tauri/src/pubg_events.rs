@@ -341,7 +341,9 @@ impl Vision {
         if content.is_some_and(|content| map_roi(roi, content).is_none()) {
             return Features::default();
         }
-        let count = (roi.w * roi.h) as f32;
+        let mut sampled = 0usize;
+        let mut min_col = roi.w;
+        let mut max_col = 0usize;
         let mut fg = 0usize;
         let mut white = 0usize;
         let mut gold = 0usize;
@@ -387,6 +389,9 @@ impl Vision {
                         (sx, sy, cy * CANON_W + cx)
                     }
                 };
+                sampled += 1;
+                min_col = min_col.min(xx);
+                max_col = max_col.max(xx);
                 let src = (sy * frame.width + sx) * 3;
                 let (r, g, b) = (frame.rgb[src], frame.rgb[src + 1], frame.rgb[src + 2]);
                 let (f, w, go, re, cya) = classify(r, g, b);
@@ -407,6 +412,14 @@ impl Vision {
                 }
             }
         }
+        if sampled == 0 {
+            return Features::default();
+        }
+        // A window that spills past the output only exposes part of the ROI.
+        // Normalise by the sampled (visible) pixels so the off-screen rest
+        // does not dilute fg/edge/red or shrink the text span.
+        let count = sampled as f32;
+        let visible_w = max_col.saturating_sub(min_col) + 1;
         for yy in 0..roi.h {
             for xx in 0..roi.w {
                 let idx = yy * roi.w + xx;
@@ -423,7 +436,7 @@ impl Vision {
         }
         // Text creates both bright pixels and transitions. Counting occupied
         // rows gives a cheap horizontal-band check without OCR.
-        let row_min = (roi.w / 32).max(2) as u16;
+        let row_min = (visible_w / 32).max(2) as u16;
         let mut bands = 0u8;
         let mut in_band = false;
         for yy in 0..roi.h {
@@ -434,7 +447,7 @@ impl Vision {
             in_band = on;
         }
         let span_x = if fg > 0 {
-            (max_x.saturating_sub(min_x) + 1) as f32 / roi.w as f32
+            (max_x.saturating_sub(min_x) + 1) as f32 / visible_w as f32
         } else {
             0.0
         };
@@ -2336,6 +2349,73 @@ mod tests {
         );
     }
 
+    /// Build a 1280x720 output frame containing the 480x270 Wayland ROI
+    /// helper window at `(win_x, 90)`. The helper renders a 320x180 HUD
+    /// template scaled by 1.5 px per canonical pixel (see helper/roi_window.c).
+    fn right_edge_banner_frame(win_x: usize, banner: bool) -> Vec<u8> {
+        let (ow, oh) = (1280usize, 720usize);
+        let (ww, wh) = (480usize, 270usize);
+        let mut out = neutral(ow, oh, 5);
+        let mut win = vec![0u8; ww * wh * 3];
+        fill(&mut win, ww, 0, 0, ww, wh, [18, 24, 34]);
+        if banner {
+            fill(&mut win, ww, 90, 93, 300, 63, [7, 10, 14]);
+            text(&mut win, ww, 96, 108, 3, "YOU KILLED ENEMY", [240, 72, 62]);
+        }
+        let visible = ow - win_x;
+        for y in 0..wh {
+            let dst = ((90 + y) * ow + win_x) * 3;
+            let src = y * ww * 3;
+            out[dst..dst + visible * 3].copy_from_slice(&win[src..src + visible * 3]);
+        }
+        out
+    }
+
+    #[test]
+    fn vision_detects_banner_in_partially_visible_right_edge_roi() {
+        // A 480x270 window at logical (1120, 90) on a 1280x720 output leaves
+        // only its left 160 px (33%) visible. FEED_ROI is completely
+        // off-screen and CENTER_ROI keeps only its first 29 columns of the
+        // window's HUD template; the visible red banner must still emit Kill.
+        let content = plain_content(280, 23, 120, 67);
+        assert_eq!(map_roi(FEED_ROI, content), None);
+        assert_eq!(
+            map_roi(CENTER_ROI, content),
+            Some(Rect {
+                x: 309,
+                y: 45,
+                w: 11,
+                h: 20
+            })
+        );
+        let warm = right_edge_banner_frame(1120, false);
+        let event = right_edge_banner_frame(1120, true);
+        fn frame(bytes: &[u8]) -> Frame<'_> {
+            Frame {
+                width: 1280,
+                height: 720,
+                rgb: bytes,
+            }
+        }
+        let now = Instant::now();
+        let mut vision = Vision::with_content(Some(content));
+        for _ in 0..2 {
+            let _ = vision.analyze(&frame(&warm), now);
+        }
+        let mut kinds = Vec::new();
+        for _ in 0..3 {
+            for d in vision.analyze(&frame(&event), now) {
+                if !kinds.contains(&d.kind) {
+                    kinds.push(d.kind);
+                }
+            }
+        }
+        assert!(
+            kinds.contains(&EventKind::Kill),
+            "partially visible right-edge banner was not detected: {kinds:?}"
+        );
+    }
+
     /// Ground-truth accuracy (14 event cases across 1080p/1440p + quiet
     /// scenes) and the per-frame CPU cost of `Vision::analyze`. Run with:
     /// `cargo test --release measure_accuracy_and_cpu -- --ignored --nocapture`
@@ -3905,10 +3985,14 @@ mod tests {
             Ok(Ok(Err(e))) => panic!("Wayland ROI event detector failed: {e}"),
             other => panic!("Wayland ROI event detector did not stop cleanly: {other:?}"),
         }
+        let expected = match std::env::var("CAPTURE_ROI_HELPER_MODE").as_deref() {
+            Ok("banner") => "kill",
+            _ => "headshot",
+        };
         assert_eq!(
             detected,
-            Some("headshot"),
-            "Wayland ROI mapping did not preserve the kill-feed headshot marker"
+            Some(expected),
+            "Wayland ROI mapping did not preserve the expected PUBG event (helper mode expects {expected})"
         );
         println!(
             "wayland_offset_scaled_roi_event output={output} target={width}x{height} select_ms={select_ms} detected={detected:?} elapsed_ms={elapsed_ms}"
