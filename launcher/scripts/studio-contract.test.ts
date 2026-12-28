@@ -662,6 +662,22 @@ test("E3: split exactly on a keyframe keeps the boundary keyframe on both halves
   assert.equal(left.keyframes.length + right.keyframes.length, base.keyframes.length + 1);
 });
 
+test("E3: non-finite keyframe times are rejected instead of persisting NaN", () => {
+  let project = model.createBlankProject("kf-nan");
+  const trackId = project.tracks[0].id;
+  const clip = model.blankClip({ id: "kf-nan-clip", start: 2, duration: 4 });
+  clip.keyframes = [model.makeKeyframe(1, { scale: 1.5 })];
+  project = model.addClip(project, trackId, clip);
+  const before = model.locateClip(project, "kf-nan-clip")!.clip.keyframes.length;
+  for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+    const result = model.addKeyframeAt(project, "kf-nan-clip", bad);
+    assert.equal(result.keyframeId, null, "non-finite keyframe input must not report a fake match");
+    const stored = model.locateClip(result.project, "kf-nan-clip")!.clip;
+    assert.equal(stored.keyframes.length, before, "non-finite keyframe input must not append a keyframe");
+    assert.ok(stored.keyframes.every((k) => Number.isFinite(k.at)), "stored keyframe times must stay finite");
+  }
+});
+
 test("E3: split accepts halves exactly at MIN_CLIP_SEC and rejects non-finite cuts", () => {
   let project = model.createBlankProject();
   const trackId = project.tracks[0].id;

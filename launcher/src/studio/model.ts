@@ -1509,6 +1509,7 @@ export function addKeyframeAt(
   const next = cloneProject(project);
   const found = locateClip(next, clipId);
   if (!found || found.track.locked) return { project, keyframeId: null };
+  if (!Number.isFinite(at)) return { project, keyframeId: null };
   const { clip } = found;
   const local = clamp(at - clip.start, 0, clip.duration);
   if (clip.keyframes.length === 0) {

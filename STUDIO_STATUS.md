@@ -613,3 +613,8 @@ E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 �
 
 - `addMarker(NaN/Infinity)`와 `createProjectFromClip` 소스 이벤트의 누락/비유한 `offsetS`, 저장 프로젝트의 손상된 마커가 그대로 들어와 `projectDuration`/`timelineLength`를 NaN으로 오염시키고 마커를 NaN 좌표에 마운트하던 경계를 수정했다. 이제 `addMarker`·`normalizeProject`가 마커 시간을 유한·비음수(0 이상)로 정규화하고 빈 라벨을 `"Marker"`로 보정하며 시간순 정렬한다. `projectDuration`도 비유한 클립/마커 값을 무시한다.
 - 단위 검증: `node --experimental-strip-types --test scripts/studio-contract.test.ts` **53/53 pass**(신규 `E1: marker times are sanitized...` 포함), `tsc --noEmit` 통과. 로그: `/mnt/ssd120/evidence/fullmoon-studio/marker-boundary-unit.log`, `marker-boundary-tsc.log`.
+
+### 경계 수정: 비유한 키프레임 시각 거부 (2026-12-29)
+
+- `addKeyframeAt`에 `NaN`/`±Infinity` 시각이 들어오면 기존 키프레임 배열에 `at: NaN` 키프레임을 추가하고 가짜 매치 id를 반환하던 경계를 수정했다. 이제 비유한 시각은 `{ keyframeId: null }` no-op으로 거부하고 키프레임 시각은 유한값으로 유지된다.
+- 단위 검증: `node --experimental-strip-types --test scripts/studio-contract.test.ts` **54/54 pass**(신규 `E3: non-finite keyframe times are rejected instead of persisting NaN` 포함), `tsc --noEmit` 통과. 로그: `/mnt/ssd120/evidence/fullmoon-studio/keyframe-nonfinite-unit.log`, `keyframe-nonfinite-tsc.log`.
