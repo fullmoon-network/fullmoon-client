@@ -487,19 +487,22 @@ final class ClipEventRulesTest {
     @Test
     void uuidPathRequiresWholeDecoratedNameWhenServerDropsHover() {
         // A server plugin can strip Entity.getDisplayName()'s ShowEntity hover while keeping
-        // a scoreboard-team-style prefix/suffix on the argument components. With the UUID
-        // context present, composite text is not decomposed into alias claims: the full
-        // rendered name must be one of the client-known aliases. Otherwise a server-chosen
-        // prefix equal to our name would make another player's death look like our own.
+        // Style.insertion and a scoreboard-team-style prefix/suffix. With the UUID context
+        // present, composite text is not decomposed into alias claims: the full rendered name
+        // must be a client-known alias and a surviving player marker must still prove identity.
         Component prefixVictim = Component.empty()
             .append(Component.literal(ME))
             .append(Component.literal("PvpVictim"));
-        Component selfKiller = Component.empty()
+        Component bareSelfKiller = Component.empty()
             .append(Component.literal(ME))
             .append(Component.literal(ME));
+        Component selfKiller = withInsertion(bareSelfKiller, ME);
         Set<String> prefixAliases = Set.of(ME, ME + ME);
         assertEquals("kill", ClipEventRules.fromMessageWithAliases(
             "death.attack.player", new Object[] { prefixVictim, selfKiller },
+            ME, prefixAliases, 20f, SELF_ID));
+        assertNull(ClipEventRules.fromMessageWithAliases(
+            "death.attack.player", new Object[] { prefixVictim, bareSelfKiller },
             ME, prefixAliases, 20f, SELF_ID));
 
         // Suffix collision: "<victim><our name>" must not match through its trailing leaf.
@@ -515,13 +518,20 @@ final class ClipEventRulesTest {
             .append(Component.literal(ME))
             .append(Component.literal("PvpVictim"))
             .append(Component.literal(ME));
-        Component wrappedSelf = Component.empty()
+        Component wrappedSelf = withInsertion(Component.empty()
             .append(Component.literal(ME))
             .append(Component.literal(ME))
-            .append(Component.literal(ME));
+            .append(Component.literal(ME)), ME);
         Set<String> wrappedAliases = Set.of(ME, ME + ME + ME);
         assertEquals("kill", ClipEventRules.fromMessageWithAliases(
             "death.attack.player", new Object[] { wrappedVictim, wrappedSelf },
+            ME, wrappedAliases, 20f, SELF_ID));
+        assertNull(ClipEventRules.fromMessageWithAliases(
+            "death.attack.player",
+            new Object[] { wrappedVictim, Component.empty()
+                .append(Component.literal(ME))
+                .append(Component.literal(ME))
+                .append(Component.literal(ME)) },
             ME, wrappedAliases, 20f, SELF_ID));
 
         // A different player's decorated name is never our kill even when one leaf is us.
@@ -532,10 +542,10 @@ final class ClipEventRulesTest {
             "death.attack.player", new Object[] { name("PvpVictim"), otherKiller },
             ME, prefixAliases, 20f, SELF_ID));
 
-        // Positive control: a full team-rendered alias still matches without hover.
+        // Positive control: a full team-rendered alias with profile insertion still matches.
         Set<String> teamAliases = Set.of(ME, DISPLAY);
         assertEquals("kill", ClipEventRules.fromMessageWithAliases(
-            "death.attack.player", new Object[] { team("PvpVictim"), team(ME) },
+            "death.attack.player", new Object[] { team("PvpVictim"), withInsertion(team(ME), ME) },
             ME, teamAliases, 20f, SELF_ID));
     }
 
@@ -548,9 +558,10 @@ final class ClipEventRulesTest {
         Component victim = Component.empty()
             .append(Component.literal("PvpVictim"))
             .append(Component.literal(ME));
-        Component selfKiller = Component.empty()
+        Component bareSelfKiller = Component.empty()
             .append(Component.literal(ME))
             .append(Component.literal(ME));
+        Component selfKiller = withInsertion(bareSelfKiller, ME);
         Set<String> suffixAliases = Set.of(ME, ME + ME);
         assertEquals("kill", ClipEventRules.fromMessageWithAliases(
             "death.attack.arrow", new Object[] { victim, selfKiller },
@@ -558,6 +569,9 @@ final class ClipEventRulesTest {
         assertEquals("clutch", ClipEventRules.fromMessageWithAliases(
             "death.attack.arrow", new Object[] { victim, selfKiller },
             ME, suffixAliases, 4f, SELF_ID));
+        assertNull(ClipEventRules.fromMessageWithAliases(
+            "death.attack.arrow", new Object[] { victim, bareSelfKiller },
+            ME, suffixAliases, 20f, SELF_ID));
 
         // Another shooter whose decorated name ends with our name is still not us.
         Component otherKiller = Component.empty()
@@ -628,11 +642,56 @@ final class ClipEventRulesTest {
         assertNull(ClipEventRules.fromMessageWithAliases(
             "death.attack.indirectMagic", new Object[] { selfVictim, realPlayer },
             ME, bothSidesAliases, 20f, SELF_ID));
-        // Legacy/plugin components without insertion metadata keep the full-alias fallback.
-        assertEquals("kill", ClipEventRules.fromMessageWithAliases(
+        // Bare text with no hover or insertion has no player proof on the UUID path.
+        assertNull(ClipEventRules.fromMessageWithAliases(
             "death.attack.indirectMagic",
             new Object[] { victim, Component.literal(triple) },
             ME, bothSidesAliases, 20f, SELF_ID));
+        // The legacy overload without our UUID keeps the original full-alias fallback.
+        assertEquals("kill", ClipEventRules.fromMessageWithAliases(
+            "death.attack.indirectMagic",
+            new Object[] { name("PvpVictim"), Component.literal(triple) },
+            ME, bothSidesAliases, 20f));
+    }
+
+    @Test
+    void plainTextHoverlessInsertionlessIndirectMagicSpoofFailsClosed() {
+        // A server plugin can flatten the whole death message to unstyled literals. With both
+        // ShowEntity hover and Style.insertion gone, a custom-named zombie whose literal name
+        // equals the client's full decorated alias is textually indistinguishable from a real
+        // player killer. The UUID-aware path must fail closed instead of guessing the kill.
+        String triple = ME + ME + ME;
+        Set<String> bothSidesAliases = Set.of(ME, triple);
+        Component victim = Component.empty()
+            .append(Component.literal(ME))
+            .append(Component.literal("PvpVictim"))
+            .append(Component.literal(ME));
+        Component plainZombie = Component.literal(triple);
+        assertNull(ClipEventRules.fromMessageWithAliases(
+            "death.attack.indirectMagic", new Object[] { victim, plainZombie },
+            ME, bothSidesAliases, 20f, SELF_ID));
+        // An insertion equal to a decorated alias is not the profile-name insertion that
+        // 26.1.2 Player.getDisplayName() writes; it is not proof of a player killer.
+        Component wrongInsertion = withInsertion(Component.literal(triple), triple);
+        assertNull(ClipEventRules.fromMessageWithAliases(
+            "death.attack.indirectMagic", new Object[] { victim, wrongInsertion },
+            ME, bothSidesAliases, 20f, SELF_ID));
+
+        // Either surviving player marker is enough proof: self player hover or profile insertion.
+        Component hoverOnlyPlayer = withEntityHover(
+            Component.literal(triple), EntityType.PLAYER, SELF_ID);
+        assertEquals("kill", ClipEventRules.fromMessageWithAliases(
+            "death.attack.indirectMagic", new Object[] { victim, hoverOnlyPlayer },
+            ME, bothSidesAliases, 20f, SELF_ID));
+        Component insertionOnlyPlayer = withInsertion(Component.literal(triple), ME);
+        assertEquals("clutch", ClipEventRules.fromMessageWithAliases(
+            "death.attack.indirectMagic", new Object[] { victim, insertionOnlyPlayer },
+            ME, bothSidesAliases, 4f, SELF_ID));
+
+        // The legacy overload without our UUID keeps the original text-alias fallback.
+        assertEquals("kill", ClipEventRules.fromMessageWithAliases(
+            "death.attack.indirectMagic", new Object[] { name("PvpVictim"), plainZombie },
+            ME, bothSidesAliases, 20f));
     }
 
     @Test

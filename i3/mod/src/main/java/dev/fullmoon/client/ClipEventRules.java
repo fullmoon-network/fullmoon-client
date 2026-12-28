@@ -57,7 +57,9 @@ public final class ClipEventRules {
      * string, never by individual decoration leaves, so the same collision cannot return.
      * The companion {@code Style.insertion} survives hover-only stripping: 26.1.2 players insert
      * their profile name while non-player entities insert their entity UUID, so a custom-named
-     * mob whose literal name equals our whole decorated alias is still rejected.
+     * mob whose literal name equals our whole decorated alias is still rejected. If a server
+     * strips both the hover and insertion down to bare text, a kill is not credited without
+     * player proof: a literal alias is indistinguishable from a renamed mob or projectile.
      */
     public static String fromMessageWithAliases(
         String key, Object[] args, String me, Set<String> aliases, float health, UUID selfId) {
@@ -82,6 +84,11 @@ public final class ClipEventRules {
             if (matches(args, 0, names, selfId)) return null;
             if (isNonPlayerEntity(args)) return null;
             if (!matches(args, 1, names, selfId)) return null;
+            // With our entity UUID available, never infer a kill from a bare literal:
+            // a custom-named mob/arrow/cloud can render exactly like our full alias when
+            // the server strips both ShowEntity hover and Style.insertion. Require either
+            // our player hover or the profile-name insertion written by Player.getDisplayName().
+            if (selfId != null && !hasPlayerKillerProof(args[1], selfId, me)) return null;
             return health <= 4 ? "clutch" : "kill";
         }
         return null;
@@ -244,6 +251,19 @@ public final class ClipEventRules {
             return containsName(component, aliases);
         }
         return arg instanceof String text && aliases.contains(text);
+    }
+
+    /**
+     * A 26.1.2 player display name proves identity either through its ShowEntity(player UUID)
+     * hover or through Player.decorateDisplayNameComponent's profile-name insertion. With
+     * both stripped there is no way to distinguish a real player killer from a renamed mob.
+     */
+    private static boolean hasPlayerKillerProof(Object arg, UUID selfId, String me) {
+        if (!(arg instanceof Component component)) return false;
+        UUID hovered = hoveredPlayerId(component);
+        if (hovered != null) return hovered.equals(selfId);
+        String insertion = firstInsertion(component);
+        return insertion != null && insertion.equals(me);
     }
 
     /**
