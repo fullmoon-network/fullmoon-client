@@ -639,3 +639,8 @@ E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 �
 
 - `moveClip`에 `NaN`/`±Infinity` 시작 좌표가 들어오면 `Math.max(0, start)` → `normalizeProject`가 클립을 0초(타깃 트랙을 지정한 경우 해당 트랙 0초)로 순간이동시키던 경계를 수정했다. 이제 비유한 이동 요청은 원본 프로젝트를 그대로 반환하는 no-op이며, 유한 이동과 음수 시작의 0초 클램프는 유지된다.
 - 단위 검증: `node --experimental-strip-types --test scripts/studio-contract.test.ts` **60/60 pass**(신규 `E3: non-finite clip moves are no-ops instead of teleporting to zero` 포함), `tsc --noEmit` 통과. 로그: `/mnt/ssd120/evidence/fullmoon-studio/move-nonfinite-unit.log`, `move-nonfinite-tsc.log`.
+
+### 경계 수정: 누락·비유한 임포트 클립 길이 메타데이터 정규화 (2026-12-29)
+
+- `createProjectFromClip`이 소스 클립의 `durationSec`에 `NaN`/`±Infinity`가 들어오면 `Math.max(0.5, …)`를 그대로 통과시켜 자산 `durationSec`이 비유한 값이 되고 클립 길이와 어긋나던 경계를 수정했다. 이제 누락·비유한 길이는 기본 30초로 폴백하며, 유한 길이는 기존 0.5초 하한을 유지한다.
+- 단위 검증: `node --experimental-strip-types --test scripts/studio-contract.test.ts` **61/61 pass**(신규 `E1: missing or non-finite imported clip durations fall back to safe asset metadata` 포함), `tsc --noEmit` 통과. 로그: `/mnt/ssd120/evidence/fullmoon-studio/import-duration-unit.log`, `import-duration-tsc.log`.

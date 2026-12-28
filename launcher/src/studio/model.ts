@@ -568,7 +568,11 @@ export function createProjectFromClip(
   name?: string,
 ): StudioProject {
   const base = createBlankProject(name ?? "Studio project");
-  const duration = Math.max(0.5, clip.durationSec ?? 30);
+  const sourceDuration = clip.durationSec;
+  const duration = Math.max(
+    0.5,
+    typeof sourceDuration === "number" && Number.isFinite(sourceDuration) ? sourceDuration : 30,
+  );
   const asset: StudioAsset = {
     id: `asset-${clip.id}`,
     name: `${clip.id.length > 18 ? `${clip.id.slice(0, 18)}…` : clip.id}.mp4`,

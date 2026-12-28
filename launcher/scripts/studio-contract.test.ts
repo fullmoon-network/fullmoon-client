@@ -573,6 +573,34 @@ test("E1: non-destructive JSON save/restore round-trip + normalization", () => {
   assert.equal(JSON.stringify(model.normalizeProject(JSON.parse(JSON.stringify(restored)))), JSON.stringify(restored));
 });
 
+test("E1: missing or non-finite imported clip durations fall back to safe asset metadata", () => {
+  let index = 0;
+  for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, null]) {
+    const project = model.createProjectFromClip({
+      id: `import-boundary-${index}`,
+      path: `/media/import-boundary-${index}.mp4`,
+      durationSec: bad,
+    });
+    const asset = project.assets[0];
+    assert.equal(asset.durationSec, 30, "invalid source duration must use the metadata fallback");
+    assert.ok(Number.isFinite(asset.durationSec));
+    const clip = model.locateClip(project, `clip-import-boundary-${index}`)!.clip;
+    assert.ok(Number.isFinite(clip.duration) && clip.duration > 0);
+    assert.ok(Number.isFinite(clip.sourceSpan) && clip.sourceSpan > 0);
+    index++;
+  }
+
+  // Finite source durations keep their value above the minimum clip floor.
+  assert.equal(
+    model.createProjectFromClip({ id: "short", path: "/short.mp4", durationSec: 0.1 }).assets[0].durationSec,
+    0.5,
+  );
+  assert.equal(
+    model.createProjectFromClip({ id: "exact", path: "/exact.mp4", durationSec: 12.5 }).assets[0].durationSec,
+    12.5,
+  );
+});
+
 test("E1: non-finite source ranges are normalized before they can poison edits", () => {
   const raw = model.createBlankProject("source-range");
   raw.tracks[0].clips.push({
