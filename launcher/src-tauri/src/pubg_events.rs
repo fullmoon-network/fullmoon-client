@@ -670,7 +670,10 @@ impl Vision {
                 (0.62 + center.gold * 10.0).min(0.99),
                 "banner",
             ))
-        } else if center_present && center.red > 0.0025 && center.span_x >= 0.24 {
+        } else if center_present && center.red > 0.0025 && center.span_x >= 0.24 && !darkened {
+            // A held death overlay keeps red centre text on a darkened frame;
+            // only the darkening transition may report Death, so the red
+            // banner gate stays off while the frame still reads as darkened.
             Some((EventKind::Kill, (0.56 + center.red * 18.0).min(0.96), "banner"))
         } else if center_present
             && (center.white > 0.010 || center.cyan > 0.0025)
@@ -2774,6 +2777,40 @@ mod tests {
                     "rotated banner {text:?} was not detected as {expected:?} for {content:?}: {kinds:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn vision_death_overlay_does_not_emit_kill_banner_on_held_frames() {
+        // A held death overlay keeps the window dark and its red "YOU DIED"
+        // text on every frame. Only the darkening transition is Death; the
+        // following static frames must not be reclassified as a red kill
+        // banner from CENTER_ROI (the Wayland content-mapped path used to
+        // emit Death then Kill for the same overlay).
+        let cases = [
+            plain_content(0, 0, 320, 180),
+            plain_content(80, 45, 240, 135),
+            ContentMap {
+                x: 175,
+                y: -11,
+                w: 225,
+                h: 400,
+                rotation: 90,
+                flipped: false,
+            },
+        ];
+        for content in cases {
+            let warm = with_window_background(320, 180, content);
+            let event = with_window_death(320, 180, content);
+            let kinds = analyze_with_content(content, &warm, &event);
+            assert!(
+                kinds.contains(&EventKind::Death),
+                "death overlay was not detected for {content:?}: {kinds:?}"
+            );
+            assert!(
+                !kinds.contains(&EventKind::Kill),
+                "held death overlay was reclassified as Kill for {content:?}: {kinds:?}"
+            );
         }
     }
 
