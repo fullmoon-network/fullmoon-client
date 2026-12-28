@@ -94,13 +94,13 @@ pub async fn session(uuid: &str) -> Option<Session> {
 async fn put_session(s: Session) -> Result<()> {
     let mut map: SessionMap = store::read_or(&paths::sessions_file(), BTreeMap::new).await;
     map.insert(s.uuid.clone(), s);
-    store::write(&paths::sessions_file(), &map).await
+    store::write_private(&paths::sessions_file(), &map).await
 }
 
 pub async fn forget_session(uuid: &str) -> Result<()> {
     let mut map: SessionMap = store::read_or(&paths::sessions_file(), BTreeMap::new).await;
     if map.remove(uuid).is_some() {
-        store::write(&paths::sessions_file(), &map).await?;
+        store::write_private(&paths::sessions_file(), &map).await?;
     }
     Ok(())
 }
@@ -871,6 +871,43 @@ mod tests {
             prompt.verification_uri
         );
         assert!(!flow.device_code.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stored_sessions_are_private_to_the_user() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!(
+            "fullmoon-auth-sessions-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let previous = std::env::var_os("FULLMOON_DATA_ROOT");
+        std::env::set_var("FULLMOON_DATA_ROOT", &root);
+
+        put_session(Session {
+            uuid: "unit-user".into(),
+            access_token: "unit-token".into(),
+            refresh_token: Some("unit-refresh".into()),
+            xuid: None,
+            expires_at: 0,
+        })
+        .await
+        .expect("write session");
+        let path = paths::sessions_file();
+        let mode = std::fs::metadata(&path)
+            .expect("session metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+
+        match previous {
+            Some(value) => std::env::set_var("FULLMOON_DATA_ROOT", value),
+            None => std::env::remove_var("FULLMOON_DATA_ROOT"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert_eq!(mode, 0o600, "sessions.json carries bearer tokens");
     }
 
     #[test]

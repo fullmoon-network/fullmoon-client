@@ -425,3 +425,9 @@
 - 수정: `asset_items_from_index`로 순수 조립부를 분리하고, 각 객체 해시가 정확히 40자의 소문자 ASCII hex인지 슬라이스 전에 검증해 아니면 `Error::Invalid`로 거부한다.
 - 검증: `cargo test --offline -j 2 --manifest-path launcher/src-tauri/Cargo.toml --bin fullmoon -- --test-threads=1` **165 passed / 0 failed / 51 ignored**(9.83 s). 게이트 io some avg10=11.40·MemAvailable 8.4 GiB, `CARGO_TARGET_DIR=/mnt/ssd120/build/fullmoon-pubg/cargo-target`. 증거 `/mnt/ssd120/evidence/fullmoon-pubg/asset-hash/`.
 - 한계(정직): 합성 `AssetIndex`의 비정상 해시 4건과 정상 해시 1건만 단위 검증했다. 실제 Mojang/Fabric asset index 다운로드·설치 전체, UI 설치 경로는 미검증이다.
+
+## 후속 수정: Microsoft 세션 토큰 파일이 기본 umask 권한으로 저장됨 (2026-12-29 KST)
+- 대상: `auth::put_session`/`forget_session`이 access/refresh token을 담는 `sessions.json`을 범용 `store::write`로 저장해, 새 파일이 기본 umask 권한(환경 `0664`)으로 생성됐다. pre-fix 신규 테스트 `stored_sessions_are_private_to_the_user` **0 passed / 1 failed**: `left: 436` vs `right: 384`.
+- 수정: `store::write_private`를 추가해 Unix에서 tmp를 `mode(0o600)`으로 열고 연 핸들에도 `set_permissions(0o600)`을 적용한 뒤 atomic rename한다. `auth`의 세션 쓰기 두 경로를 이 함수로 교체했다.
+- 검증: `cargo test --offline -j 2 --manifest-path launcher/src-tauri/Cargo.toml --bin fullmoon -- --test-threads=1` **166 passed / 0 failed / 51 ignored**(10.68 s). 게이트 io some avg10=13.75·MemAvailable 7.7 GiB, `CARGO_TARGET_DIR=/mnt/ssd120/build/fullmoon-pubg/cargo-target`. 증거 `/mnt/ssd120/evidence/fullmoon-pubg/auth-session-perms/`.
+- 한계(정직): 합성 세션 1건의 쓰기 권한만 단위 검증했다. 기존 `0644` `sessions.json`의 소급 chmod, Windows ACL, 실제 Microsoft 로그인·토큰 갱신 E2E는 미검증이다.
