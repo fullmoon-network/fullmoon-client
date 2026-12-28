@@ -109,7 +109,7 @@ interface Store {
   serverStatus: Record<string, ServerStatus>;
   pingingServers: boolean;
   refreshServers: () => Promise<void>;
-  addServer: (name: string, address: string) => Promise<void>;
+  addServer: (name: string, address: string) => Promise<boolean>;
   removeServer: (id: string) => Promise<void>;
 
   game: GameState;
@@ -543,20 +543,30 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         hue: (Math.abs(hashCode(address)) % 36) * 10,
       };
       const next = [...serversRef.current, entry];
-      setServers(next);
-      await core.servers_save(next);
-      void refreshServers();
+      try {
+        await core.servers_save(next);
+        serversRef.current = next;
+        setServers(next);
+        void refreshServers();
+        return true;
+      } catch {
+        toast("error", t("home.serverSaveError"));
+        return false;
+      }
     },
-    [refreshServers],
+    [refreshServers, toast, t],
   );
 
   const removeServer = useCallback(async (id: string) => {
-    setServers((s) => {
-      const next = s.filter((x) => x.id !== id);
-      void core.servers_save(next);
-      return next;
-    });
-  }, []);
+    const next = serversRef.current.filter((x) => x.id !== id);
+    try {
+      await core.servers_save(next);
+      serversRef.current = next;
+      setServers(next);
+    } catch {
+      toast("error", t("home.serverSaveError"));
+    }
+  }, [toast, t]);
 
   const launch = useCallback(
     async (instanceId: string, server?: string) => {

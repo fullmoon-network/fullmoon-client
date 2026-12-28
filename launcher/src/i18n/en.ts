@@ -95,6 +95,7 @@ const en: Dict = {
     serverChecking: "Checking",
     join: "Join",
     removeServer: "Remove server",
+    serverSaveError: "Couldn’t save the server list. Try again in a moment.",
     addNamePh: "Server name (e.g. Friends' server)",
     addAddrPh: "Server address (e.g. play.fullmoon.ink)",
     addSubmit: "Add server",

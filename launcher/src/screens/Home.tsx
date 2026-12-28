@@ -41,6 +41,7 @@ export function HomeScreen() {
   const { t } = useT();
   const [tab, setTab] = useState<Tab>("servers");
   const [draft, setDraft] = useState({ name: "", address: "" });
+  const [adding, setAdding] = useState(false);
 
   const target = useMemo(() => versions.find((v) => v.isTarget), [versions]);
   const installedAny = instances.some((i) => i.installed);
@@ -216,9 +217,13 @@ export function HomeScreen() {
                 className="realm-add"
                 onSubmit={(e) => {
                   e.preventDefault();
-                  if (!draft.address.trim()) return;
-                  void addServer(draft.name || draft.address, draft.address);
-                  setDraft({ name: "", address: "" });
+                  if (!draft.address.trim() || adding) return;
+                  setAdding(true);
+                  void addServer(draft.name || draft.address, draft.address)
+                    .then((saved) => {
+                      if (saved) setDraft({ name: "", address: "" });
+                    })
+                    .finally(() => setAdding(false));
                 }}
               >
                 <input
@@ -235,7 +240,7 @@ export function HomeScreen() {
                   placeholder={t("home.addAddrPh")}
                   spellCheck={false}
                 />
-                <Button variant="soft" icon="plus" type="submit" disabled={!draft.address.trim()}>
+                <Button variant="soft" icon="plus" type="submit" loading={adding} disabled={!draft.address.trim() || adding}>
                   {t("home.addSubmit")}
                 </Button>
               </form>

@@ -1243,3 +1243,9 @@
 - 수정: 메뉴가 열려 있을 때만 `document`에 `keydown` 리스너를 추가해 `Escape`에서 `setOpen(false)`를 호출하고, 닫힘·언마운트 시 `mousedown`과 `keydown`을 모두 해제한다.
 - 검증(오프라인): 실행 직전 `/proc/pressure/io` some avg10=10.35로 높아 부하 게이트에 따라 브라우저 실측·대형 빌드는 시작하지 않았다. 새 `launcher/scripts/dock-menu-keyboard.test.ts`는 수정 전 **0 passed / 1 failed**, 수정 후 **1 passed / 0 failed**; 전체 `npm test` **88 passed / 0 failed**, `tsc --noEmit` exit 0. 대형 빌드·cargo 없음. 증거는 레포 밖 `/mnt/ssd120/evidence/fullmoon-clips/dock-menu-escape-offline.json`.
 - 한계(정직): 실제 브라우저/headless에서 Escape 키 입력을 관찰하지 않았고, 포커스 복원·스크린리더 낭독은 확인하지 않았다. `TopMenu`와 동일하게 문서 레벨 리스너를 사용한다.
+
+## 후속 수정: 서버 목록 저장 실패의 무처리 거부와 낙관적 이탈 (2026-12-29 06:16 KST)
+- 대상/결함: `launcher/src/state/store.tsx`의 `addServer`/`removeServer`는 `core.servers_save` 거부를 처리하지 않았다. 두 동작 모두 UI 목록을 먼저 바꾸고 저장을 기다려, 저장이 실패해도 서버가 등록·삭제된 것처럼 남고 오류 피드백이 없었다. `Home.tsx`는 등록 실패 여부와 무관하게 입력 초안을 즉시 비웠다.
+- 수정: 두 동작 모두 `servers_save` 성공 후에만 `serversRef`/`servers`를 갱신하고, 실패 시 `home.serverSaveError` 토스트를 띄운다. `addServer`는 boolean 성공 여부를 반환하고 `Home.tsx`는 성공 시에만 입력 초안을 비우며 `adding` 상태로 저장 중 중복 제출을 막는다. ko/en 키 추가.
+- 검증(오프라인): 실행 직전 `/proc/pressure/io` some avg10=3.40이었으나 이번 watch는 오프라인 수정·검증으로 마감했다. 새 `launcher/scripts/home-servers-contract.test.ts`는 수정 전 **0 passed / 1 failed**, 수정 후 **1 passed / 0 failed**; 전체 `npm test` **89 passed / 0 failed**, `tsc --noEmit` exit 0. 대형 빌드·cargo 없음. 증거는 레포 밖 `/mnt/ssd120/evidence/fullmoon-clips/home-server-save-error-offline.json`.
+- 한계(정직): 실제 브라우저/headless에서 합성 거부로 UI를 관찰하지 않았고 실제 Rust `servers_save` 오류도 재현하지 않았다. add와 remove가 거의 동시에 발생하는 경합은 직렬화하지 않았으며, `refreshServers` 핑 실패는 기존처럼 조용히 무시한다.

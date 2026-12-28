@@ -93,6 +93,7 @@ const ko = {
     serverChecking: "확인 중",
     join: "입장",
     removeServer: "서버 제거",
+    serverSaveError: "서버 목록을 저장하지 못했어요. 잠시 후 다시 시도해 주세요.",
     addNamePh: "서버 이름 (예: 친구 서버)",
     addAddrPh: "서버 주소 (예: play.fullmoon.ink)",
     addSubmit: "서버 등록",
