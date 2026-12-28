@@ -1,5 +1,6 @@
 import {
   useEffect,
+  useRef,
   useState,
   useSyncExternalStore,
   type KeyboardEvent as ReactKeyboardEvent,
@@ -229,10 +230,12 @@ export function ClipConnection({ close }: { close: () => void }) {
 function ShareLink({ url }: { url: string }) {
   const { toast } = useStore();
   const { t } = useT();
+  const link = useRef<HTMLInputElement>(null);
   async function copy(discord: boolean) {
     try {
       await navigator.clipboard.writeText(url);
     } catch {
+      link.current?.focus();
       toast("info", t("clips.copyManual"));
       return;
     }
@@ -249,6 +252,7 @@ function ShareLink({ url }: { url: string }) {
   return (
     <>
       <input
+        ref={link}
         aria-label={t("clips.shareLink")}
         readOnly
         value={url}

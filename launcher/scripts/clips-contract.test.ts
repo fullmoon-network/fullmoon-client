@@ -319,6 +319,18 @@ test("the clips hotkey field saves on a plain Enter and leaves a composing Enter
   assert.doesNotMatch(screen, /onKeyDown=\{\(e\) => void saveSettings\(\)\}/);
 });
 
+test("a refused clipboard write focuses the share link for manual copying", () => {
+  assert.match(social, /import \{[\s\S]*?useRef[\s\S]*?\} from "react";/);
+  const start = social.indexOf("function ShareLink(");
+  assert.ok(start > 0, "ShareLink is missing");
+  const end = social.indexOf("export function UploadQueue", start);
+  assert.ok(end > start, "ShareLink block is not delimited");
+  const body = social.slice(start, end);
+  assert.match(body, /const link = useRef<HTMLInputElement>\(null\);/);
+  assert.match(body, /ref=\{link\}/);
+  assert.match(body, /catch \{\n\s+link\.current\?\.focus\(\);\n\s+toast\("info", t\("clips\.copyManual"\)\);/);
+});
+
 test("an upload 503 is reported as temporarily unavailable instead of a lost network response", async () => {
   const rust = source("src-tauri/src/social.rs");
   assert.match(rust, /401 => return Err\(invalid\("token"\)\),/);
