@@ -132,6 +132,8 @@ export function ModsScreen() {
   const { t } = useT();
   const [mods, setMods] = useState<InstalledMod[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadFailed, setLoadFailed] = useState(false);
+  const [attempt, setAttempt] = useState(0);
   const [filter, setFilter] = useState<Filter>("all");
   const [query, setQuery] = useState("");
   const [shaderTick, setShaderTick] = useState(0);
@@ -140,13 +142,17 @@ export function ModsScreen() {
     if (!selectedInstanceId) return;
     let live = true;
     setLoading(true);
+    setLoadFailed(false);
+    setMods([]);
     core
       .mods_list(selectedInstanceId)
       .then((list) => {
         if (live) setMods(list);
       })
-      .catch((e) => {
-        if (live) toast("error", errText(e));
+      .catch(() => {
+        if (!live) return;
+        setLoadFailed(true);
+        toast("error", t("mods.loadError"));
       })
       .finally(() => {
         if (live) setLoading(false);
@@ -154,7 +160,7 @@ export function ModsScreen() {
     return () => {
       live = false;
     };
-  }, [selectedInstanceId, shaderTick, toast]);
+  }, [attempt, selectedInstanceId, shaderTick, t, toast]);
 
   const toggle = async (modId: string, enabled: boolean, name: string) => {
     if (!selectedInstanceId) return;
@@ -279,7 +285,22 @@ export function ModsScreen() {
 
           <div className="mod-layout">
             <div className="mod-main">
-          {shown.length === 0 && !loading ? (
+          {loadFailed ? (
+            <Empty
+              icon="refresh"
+              title={t("mods.loadError")}
+              hint={t("mods.loadHint")}
+              action={
+                <Button
+                  variant="outline"
+                  icon="refresh"
+                  onClick={() => setAttempt((n) => n + 1)}
+                >
+                  {t("mods.reload")}
+                </Button>
+              }
+            />
+          ) : shown.length === 0 && !loading ? (
             <Empty icon="search" title={t("mods.noMatch")} hint={t("mods.noMatchHint")} />
           ) : (
             <div className="mod-grid stagger">

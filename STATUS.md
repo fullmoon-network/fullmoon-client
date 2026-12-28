@@ -1291,3 +1291,10 @@
 - 수정: `syncAccounts()`를 try/catch로 감싸 실패 시 마운트 상태에서 `fail(e)`로 오류를 알리고 닫도록 했다. 성공 토스트와 닫기는 `alive.current` 확인 뒤에만 수행한다. `account-contract.test.ts`에 완료 분기 계약을 추가했다.
 - 검증(오프라인): 착수 시 `/proc/pressure/io` some avg10=13.47(검증 직전 8.85)이었으며 오프라인 소스/단위 검증으로 마감했다. 신규 계약은 수정 전 **7 passed / 1 failed**(예상), 수정 후 **8 passed / 0 failed**; 전체 `npm test` **97 passed / 0 failed**, `tsc --noEmit` exit 0. 대형 빌드·cargo 없음. 증거는 레포 밖 `/mnt/ssd120/evidence/fullmoon-clips/device-login-sync-error-offline.json`.
 - 한계(정직): 실제 브라우저/headless에서 로그인 완료 후 동기화 거부 UI를 관찰하지 않았고 실제 Rust `auth_list` 실패도 재현하지 않았다. 동기화 실패 시 모달은 오류 토스트와 함께 닫히며 같은 모달 안에서 목록 재조회를 재시도하지는 않는다.
+
+## 후속 수정: 인스턴스 전환 후 모드 목록 실패가 이전 카드로 남던 경계 (2026-12-29 08:16b KST)
+- 대상/결함: `launcher/src/screens/Mods.tsx`의 `ModsScreen`은 `mods_list`가 거부되면 원시 `errText` 토스트만 띄우고 이전 `mods` 상태를 지우지 않았다. 인스턴스 A의 모드 카드를 보던 중 B로 전환했는데 B의 `mods_list`가 실패하면 A의 카드가 B 아래에 그대로 남았고, 오류 상태나 재시도 버튼도 없었다.
+- 수정: 목록 effect 시작 시 `loadFailed` 초기화와 `mods` 비우기를 수행하고, 거부 시 `mods.loadError` 토스트와 오류 `Empty`(`mods.loadHint` + `mods.reload`)를 표시한다. 재시도 버튼은 `attempt`를 증가시켜 `mods_list`를 다시 호출한다. ko/en 키와 `shaders-contract.test.ts` 계약 추가.
+- 격리 실측(headless Chromium 1280×820, ko/dark·en/light, 합성 Tauri invoke mock, 이미지 열람 없음): 인스턴스 A→B 전환에서 B의 `mods_list` 거부 시 수정 전 `mods-load-error-ux-before.json` — 활성 인스턴스 B인데 카드 `Sodium` 유지, 오류 빈 상태/재시도 없음, 원시 `mods read failed` 토스트. 수정 후 `mods-load-error-ux-after.json` — 카드 0, 현지화 오류 제목·힌트·`다시 불러오기`/`Reload mods` 표시, 클릭 후 `Lithium` 카드 복구가 **2/2** 일치, `pageErrors:0`. 실행 직전 io some avg10=3.97(재실행 4.54).
+- 단위 검증: `shaders-contract` 수정 전 **4 passed / 1 failed**, 수정 후 **5 passed / 0 failed**; 전체 `npm test` **98 passed / 0 failed**, `tsc --noEmit` exit 0. 대형 빌드·cargo 없음. 증거는 레포 밖 `/mnt/ssd120/evidence/fullmoon-clips/mods-load-error-ux.mjs`, `mods-load-error-ux-before.json`, `mods-load-error-ux-after.json`, `mods-load-error-ux-summary.json`.
+- 한계(정직): 합성 Tauri invoke mock으로 격리한 headless Chromium 실측이며 실제 Rust `mods_list` 실패는 재현하지 않았다. 인스턴스 2개 시나리오만 측정했고, 재시도 성공 후에도 기존 오류 토스트는 정상 만료 시간까지 남는다.

@@ -57,3 +57,19 @@ test("shader commands exist on the core contract in browser and desktop", () => 
   assert.match(client, /shaders_install = \(instanceId: string\)/);
   assert.match(mock, /async shaders_install\(instanceId: string\)/);
 });
+
+test("a failed mod list read clears stale cards and offers a retry", () => {
+  const start = mods.indexOf("export function ModsScreen(");
+  assert.ok(start > 0, "ModsScreen is missing");
+  const body = mods.slice(start);
+  assert.match(body, /const \[loadFailed, setLoadFailed\] = useState\(false\)/);
+  assert.match(body, /const \[attempt, setAttempt\] = useState\(0\)/);
+  assert.match(body, /setMods\(\[\]\)/);
+  assert.match(body, /setLoadFailed\(true\)/);
+  assert.match(body, /setAttempt\(\(n\) => n \+ 1\)/);
+  assert.match(body, /\[attempt, selectedInstanceId, shaderTick, t, toast\]/);
+  assert.match(body, /toast\("error", t\("mods\.loadError"\)\)/);
+  assert.match(body, /t\("mods\.reload"\)/);
+  assert.match(ko, /loadError:\s*"모드 목록을 불러오지 못했어요/);
+  assert.match(en, /loadError:\s*"Couldn’t load the mod list/);
+});
