@@ -89,13 +89,17 @@ fn expand(args: &[Arg], vars: &HashMap<&str, String>) -> Vec<String> {
 
 pub fn classpath(v: &VersionJson) -> String {
     let root = paths::libraries_dir();
+    // `Vec::dedup` only drops adjacent repeats, so an overlay that relists a
+    // parent library with others in between kept both. Keep the first
+    // occurrence (the child still shadows the parent) and drop later copies.
+    let mut seen = std::collections::HashSet::new();
     let mut entries: Vec<String> = v
         .usable_libraries()
         .filter(|l| !l.is_native())
         .filter_map(|l| l.rel_path())
         .map(|p| root.join(p).to_string_lossy().into_owned())
+        .filter(|p| seen.insert(p.clone()))
         .collect();
-    entries.dedup();
     entries.push(
         crate::version::client_jar_file(&v.id)
             .to_string_lossy()
@@ -358,6 +362,51 @@ fn watch(
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn classpath_drops_duplicate_library_paths_even_when_not_adjacent() {
+        use crate::version::Library;
+        let lib = |name: &str| Library {
+            name: name.into(),
+            downloads: Default::default(),
+            url: None,
+            sha1: None,
+            size: None,
+            rules: None,
+            natives: None,
+        };
+        // A child overlay repeats a library its parent already lists, with
+        // other libraries in between: `Vec::dedup` only removes neighbours.
+        let v = VersionJson {
+            id: "1.21.4".into(),
+            main_class: None,
+            inherits_from: None,
+            asset_index: None,
+            assets: None,
+            downloads: BTreeMap::new(),
+            libraries: vec![
+                lib("com.example:dup:1.0"),
+                lib("com.example:other:1.0"),
+                lib("com.example:dup:1.0"),
+            ],
+            arguments: None,
+            minecraft_arguments: None,
+            java_version: None,
+        };
+        let cp = classpath(&v);
+        let parts: Vec<&str> = cp.split(sep()).collect();
+        let mut unique = parts.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(
+            parts.len(),
+            unique.len(),
+            "classpath kept a non-adjacent duplicate: {parts:?}"
+        );
+        assert!(parts[0].ends_with("dup-1.0.jar"));
+        assert!(parts[1].ends_with("other-1.0.jar"));
+        assert!(parts[2].ends_with("1.21.4.jar"));
+    }
 
     #[test]
     fn substitutes_known_keys() {
