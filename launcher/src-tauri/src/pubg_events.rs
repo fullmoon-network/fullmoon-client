@@ -155,7 +155,8 @@ const CENTER_ROI: Rect = Rect {
 };
 
 /// Placement of the game window inside the captured (buffer-oriented) frame,
-/// plus the rotation of the window's own 320x180 HUD axes in that frame.
+/// plus the rotation and flip state of the window's own 320x180 HUD axes in
+/// that frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ContentMap {
     x: usize,
@@ -163,6 +164,7 @@ struct ContentMap {
     w: usize,
     h: usize,
     rotation: u16,
+    flipped: bool,
 }
 
 impl ContentMap {
@@ -171,31 +173,32 @@ impl ContentMap {
     fn point(&self, u: f64, v: f64) -> (f64, f64) {
         let fu = u / CANON_W as f64;
         let fv = v / CANON_H as f64;
-        match self.rotation {
-            90 => (
-                self.x as f64 + (1.0 - fv) * self.w as f64,
-                self.y as f64 + fu * self.h as f64,
-            ),
-            180 => (
-                self.x as f64 + (1.0 - fu) * self.w as f64,
-                self.y as f64 + (1.0 - fv) * self.h as f64,
-            ),
-            270 => (
-                self.x as f64 + fv * self.w as f64,
-                self.y as f64 + (1.0 - fu) * self.h as f64,
-            ),
-            _ => (
-                self.x as f64 + fu * self.w as f64,
-                self.y as f64 + fv * self.h as f64,
-            ),
-        }
+        let (ux, vy) = if self.flipped {
+            match self.rotation {
+                90 => (1.0 - fv, 1.0 - fu),
+                180 => (fu, 1.0 - fv),
+                270 => (fv, fu),
+                _ => (1.0 - fu, fv),
+            }
+        } else {
+            match self.rotation {
+                90 => (1.0 - fv, fu),
+                180 => (1.0 - fu, 1.0 - fv),
+                270 => (fv, 1.0 - fu),
+                _ => (fu, fv),
+            }
+        };
+        (
+            self.x as f64 + ux * self.w as f64,
+            self.y as f64 + vy * self.h as f64,
+        )
     }
 }
 
 /// Map a canonical 320x180 HUD ROI into the window area of the captured frame.
 /// Wayland captures the whole output, so a window on a differently sized,
-/// offset, scaled or rotated monitor does not line up with the PUBG HUD
-/// anchors unless the ROI follows the view's placement and rotation.
+/// offset, scaled or transformed monitor does not line up with the PUBG HUD
+/// anchors unless the ROI follows the view's placement and orientation.
 fn map_roi(roi: Rect, content: ContentMap) -> Option<Rect> {
     let corners = [
         content.point(roi.x as f64, roi.y as f64),
@@ -223,7 +226,11 @@ fn map_roi(roi: Rect, content: ContentMap) -> Option<Rect> {
 /// Convert the buffer-oriented window fraction (see
 /// `wayland_capture::buffer_fraction`) into the detector's canonical 320x180
 /// frame, clipped to the visible output.
-fn canonical_content_rect(fraction: (f64, f64, f64, f64), rotation: u16) -> Option<ContentMap> {
+fn canonical_content_rect(
+    fraction: (f64, f64, f64, f64),
+    rotation: u16,
+    flipped: bool,
+) -> Option<ContentMap> {
     let clamp = |value: f64, limit: usize| value.clamp(0.0, limit as f64).round() as usize;
     let x0 = clamp(fraction.0 * CANON_W as f64, CANON_W);
     let y0 = clamp(fraction.1 * CANON_H as f64, CANON_H);
@@ -235,6 +242,7 @@ fn canonical_content_rect(fraction: (f64, f64, f64, f64), rotation: u16) -> Opti
         w: x1 - x0,
         h: y1 - y0,
         rotation,
+        flipped,
     })
 }
 
@@ -1356,7 +1364,9 @@ async fn run_wayland_target(
             .await
             .ok()
             .flatten()
-            .and_then(|(fraction, rotation)| canonical_content_rect(fraction, rotation)),
+            .and_then(|(fraction, rotation, flipped)| {
+                canonical_content_rect(fraction, rotation, flipped)
+            }),
             None => None,
         };
         let content = Arc::new(Mutex::new(initial_content));
@@ -1418,9 +1428,11 @@ async fn run_wayland_target(
                         // Keep the last known window placement when sway IPC is
                         // transiently unavailable instead of re-seeding the
                         // baseline against the whole output.
-                        if let Some(content) = fraction
-                            .and_then(|(fraction, rotation)| canonical_content_rect(fraction, rotation))
-                        {
+                        if let Some(content) = fraction.and_then(
+                            |(fraction, rotation, flipped)| {
+                                canonical_content_rect(fraction, rotation, flipped)
+                            },
+                        ) {
                             *content_worker.lock().unwrap() = Some(content);
                         }
                     }
@@ -1851,6 +1863,7 @@ mod tests {
             w,
             h,
             rotation: 0,
+            flipped: false,
         }
     }
 
@@ -1867,7 +1880,7 @@ mod tests {
         )
         .expect("view fraction");
         assert_eq!(
-            canonical_content_rect(fraction, 0),
+            canonical_content_rect(fraction, 0, false),
             Some(plain_content(80, 45, 240, 135))
         );
         // A view on another output has no mapping for the captured one.
@@ -1879,7 +1892,7 @@ mod tests {
         )
         .is_none());
         // Partly off-screen content is clipped to the visible canonical frame.
-        let clipped = canonical_content_rect((-0.125, 0.5, 0.5, 0.75), 0).unwrap();
+        let clipped = canonical_content_rect((-0.125, 0.5, 0.5, 0.75), 0, false).unwrap();
         assert_eq!(clipped, plain_content(0, 90, 120, 90));
         // 1280x720 output rotated 90 => 720x1280 logical. A 480x270 view at
         // logical (161, 91) lands at buffer (920, 160) with swapped axes.
@@ -1892,13 +1905,14 @@ mod tests {
         .expect("rotated view fraction");
         let buffer = crate::wayland_capture::buffer_fraction(logical, "90").expect("90");
         assert_eq!(
-            canonical_content_rect(buffer, 90),
+            canonical_content_rect(buffer, 90, false),
             Some(ContentMap {
                 x: 230,
                 y: 40,
                 w: 68,
                 h: 120,
-                rotation: 90
+                rotation: 90,
+                flipped: false,
             })
         );
     }
@@ -1919,6 +1933,7 @@ mod tests {
             w: 68,
             h: 120,
             rotation: 90,
+            flipped: false,
         };
         assert_eq!(
             map_roi(FEED_ROI, rotated).unwrap(),
@@ -1931,6 +1946,7 @@ mod tests {
             w: 320,
             h: 180,
             rotation: 180,
+            flipped: false,
         };
         assert_eq!(
             map_roi(FEED_ROI, flipped).unwrap(),
@@ -1996,6 +2012,7 @@ mod tests {
                 w: 68,
                 h: 120,
                 rotation: 90,
+                flipped: false,
             },
             ContentMap {
                 x: 160,
@@ -2003,6 +2020,7 @@ mod tests {
                 w: 120,
                 h: 68,
                 rotation: 180,
+                flipped: false,
             },
             ContentMap {
                 x: 90,
@@ -2010,6 +2028,7 @@ mod tests {
                 w: 68,
                 h: 120,
                 rotation: 270,
+                flipped: false,
             },
         ];
         let base = neutral(320, 180, 3);
@@ -2056,6 +2075,94 @@ mod tests {
                 assert!(
                     kinds.contains(&EventKind::Headshot) && kinds.contains(&EventKind::Kill),
                     "rotated window ROIs did not detect the headshot kill feed for {content:?}: {kinds:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn vision_maps_feed_roi_into_flipped_window_content() {
+        // Measured 480x270 windows in a 1280x720 wlr-screencopy buffer map to
+        // these 320x180 canonical rects for flipped output transforms.
+        let cases = [
+            ContentMap {
+                x: 160,
+                y: 23,
+                w: 120,
+                h: 67,
+                rotation: 0,
+                flipped: true,
+            },
+            ContentMap {
+                x: 230,
+                y: 20,
+                w: 68,
+                h: 120,
+                rotation: 90,
+                flipped: true,
+            },
+            ContentMap {
+                x: 40,
+                y: 90,
+                w: 120,
+                h: 68,
+                rotation: 180,
+                flipped: true,
+            },
+            ContentMap {
+                x: 23,
+                y: 40,
+                w: 67,
+                h: 120,
+                rotation: 270,
+                flipped: true,
+            },
+        ];
+        let base = neutral(320, 180, 3);
+        let warm = [base.clone(), base.clone()];
+        fn frame_size(bytes: &[u8]) -> Frame<'_> {
+            Frame {
+                width: 320,
+                height: 180,
+                rgb: bytes,
+            }
+        }
+        let now = Instant::now();
+        for content in cases {
+            let event = with_window_killfeed(320, 180, content, true);
+            // Treating the flipped window as upright (pre-fix) misses the feed.
+            let mut wrong = Vision::with_content(Some(ContentMap {
+                flipped: false,
+                ..content
+            }));
+            for f in &warm {
+                let _ = wrong.analyze(&frame_size(f), now);
+            }
+            let missed: Vec<EventKind> = wrong
+                .analyze(&frame_size(&event), now)
+                .into_iter()
+                .map(|d| d.kind)
+                .collect();
+            assert!(
+                missed.is_empty(),
+                "upright ROIs must not fire from a flipped window: {missed:?}"
+            );
+            for _ in 0..3 {
+                let mut mapped = Vision::with_content(Some(content));
+                for f in &warm {
+                    let _ = mapped.analyze(&frame_size(f), now);
+                }
+                let mut kinds = Vec::new();
+                for _ in 0..3 {
+                    for d in mapped.analyze(&frame_size(&event), now) {
+                        if !kinds.contains(&d.kind) {
+                            kinds.push(d.kind);
+                        }
+                    }
+                }
+                assert!(
+                    kinds.contains(&EventKind::Headshot) && kinds.contains(&EventKind::Kill),
+                    "flipped window ROIs did not detect the headshot kill feed for {content:?}: {kinds:?}"
                 );
             }
         }
@@ -3595,7 +3702,9 @@ mod tests {
         let fraction = crate::wayland_capture::sway_content_fraction_for_pid(pid, &output);
         println!(
             "wayland_offset_scaled_roi_map output={output} fraction={fraction:?} content={:?}",
-            fraction.and_then(|(fraction, rotation)| canonical_content_rect(fraction, rotation))
+            fraction.and_then(|(fraction, rotation, flipped)| {
+                canonical_content_rect(fraction, rotation, flipped)
+            })
         );
         let ffmpeg = clips::tool_for(&clips::load_settings().await, "ffmpeg");
         let task =

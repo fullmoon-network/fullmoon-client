@@ -603,8 +603,9 @@ fn sway_output_rects() -> Option<Vec<(String, SwayOutput)>> {
 
 /// Convert a fraction of the output's logical rect into the orientation of the
 /// wlr-screencopy buffer. wlroots renders rotated outputs into the unrotated
-/// mode-sized buffer, so 90/270 swap axes (and 90/270/180 reverse one or both
-/// axes). Mirrored transforms return `None` so callers keep whole-output ROIs.
+/// mode-sized buffer, so 90/270 swap axes and flipped transforms mirror one
+/// axis in addition to the rotation. Unknown transforms return `None` so
+/// callers keep whole-output ROIs.
 pub(crate) fn buffer_fraction(
     fraction: (f64, f64, f64, f64),
     transform: &str,
@@ -615,37 +616,46 @@ pub(crate) fn buffer_fraction(
         "90" => (1.0 - y - h, x, h, w),
         "180" => (1.0 - x - w, 1.0 - y - h, w, h),
         "270" => (y, 1.0 - x - w, h, w),
+        "flipped" => (1.0 - x - w, y, w, h),
+        "flipped-90" => (1.0 - y - h, 1.0 - x - w, h, w),
+        "flipped-180" => (x, 1.0 - y - h, w, h),
+        "flipped-270" => (y, x, h, w),
         _ => return None,
     })
 }
 
-/// Rotation (degrees) of the captured frame relative to the window's own
-/// canonical 320x180 layout for a sway output transform.
-pub(crate) fn transform_rotation(transform: &str) -> Option<u16> {
+/// Rotation (degrees) and transform flip flag of the captured frame relative
+/// to the window's own canonical 320x180 layout for a sway output transform.
+pub(crate) fn transform_orientation(transform: &str) -> Option<(u16, bool)> {
     match transform {
-        "normal" => Some(0),
-        "90" => Some(90),
-        "180" => Some(180),
-        "270" => Some(270),
+        "normal" => Some((0, false)),
+        "90" => Some((90, false)),
+        "180" => Some((180, false)),
+        "270" => Some((270, false)),
+        "flipped" => Some((0, true)),
+        "flipped-90" => Some((90, true)),
+        "flipped-180" => Some((180, true)),
+        "flipped-270" => Some((270, true)),
         _ => None,
     }
 }
 
 /// Fraction of the captured frame occupied by `pid`'s view in buffer
-/// orientation, plus the window's rotation inside that frame. `None` when sway
-/// cannot attribute the view to that output (first-output fallback).
+/// orientation, plus the window's rotation and flip state inside that frame.
+/// `None` when sway cannot attribute the view to that output (first-output
+/// fallback).
 pub(crate) fn sway_content_fraction_for_pid(
     pid: u32,
     output_name: &str,
-) -> Option<((f64, f64, f64, f64), u16)> {
+) -> Option<((f64, f64, f64, f64), u16, bool)> {
     let tree = sway_tree()?;
     let (view_output, view_rect) = sway_view_layout_in_tree(&tree, pid)?;
     let outputs = sway_output_rects()?;
     let (_, output) = outputs.into_iter().find(|(name, _)| name == output_name)?;
     let logical = view_fraction_in_output(view_rect, &view_output, output_name, output.rect)?;
-    let rotation = transform_rotation(&output.transform)?;
+    let (rotation, flipped) = transform_orientation(&output.transform)?;
     let fraction = buffer_fraction(logical, &output.transform)?;
-    Some((fraction, rotation))
+    Some((fraction, rotation, flipped))
 }
 
 pub(crate) fn sway_view_for_pid(pid: u32) -> SwayView {
@@ -1333,12 +1343,37 @@ mod tests {
         assert!((f180.2 * 1280.0 - 480.0).abs() < 1e-9);
         assert!((f180.3 * 720.0 - 270.0).abs() < 1e-9);
         assert_eq!(buffer_fraction(n180, "normal"), Some(n180));
-        assert_eq!(buffer_fraction(n180, "flipped-90"), None);
-        assert_eq!(transform_rotation("normal"), Some(0));
-        assert_eq!(transform_rotation("90"), Some(90));
-        assert_eq!(transform_rotation("180"), Some(180));
-        assert_eq!(transform_rotation("270"), Some(270));
-        assert_eq!(transform_rotation("flipped-270"), None);
+        // Flipped transforms first mirror vertically, then rotate; expected
+        // rects match measured wlr-screencopy window bounding boxes.
+        let ff0 = buffer_fraction(n180, "flipped").expect("flipped");
+        assert!((ff0.0 * 1280.0 - 640.0).abs() < 1e-9);
+        assert!((ff0.1 * 720.0 - 90.0).abs() < 1e-9);
+        assert!((ff0.2 * 1280.0 - 480.0).abs() < 1e-9);
+        assert!((ff0.3 * 720.0 - 270.0).abs() < 1e-9);
+        let ff90 = buffer_fraction(rot, "flipped-90").expect("flipped-90");
+        assert!((ff90.0 * 1280.0 - 920.0).abs() < 1e-9);
+        assert!((ff90.1 * 720.0 - 80.0).abs() < 1e-9);
+        assert!((ff90.2 * 1280.0 - 270.0).abs() < 1e-9);
+        assert!((ff90.3 * 720.0 - 480.0).abs() < 1e-9);
+        let ff180 = buffer_fraction(n180, "flipped-180").expect("flipped-180");
+        assert!((ff180.0 * 1280.0 - 160.0).abs() < 1e-9);
+        assert!((ff180.1 * 720.0 - 360.0).abs() < 1e-9);
+        assert!((ff180.2 * 1280.0 - 480.0).abs() < 1e-9);
+        assert!((ff180.3 * 720.0 - 270.0).abs() < 1e-9);
+        let ff270 = buffer_fraction(rot, "flipped-270").expect("flipped-270");
+        assert!((ff270.0 * 1280.0 - 90.0).abs() < 1e-9);
+        assert!((ff270.1 * 720.0 - 160.0).abs() < 1e-9);
+        assert!((ff270.2 * 1280.0 - 270.0).abs() < 1e-9);
+        assert!((ff270.3 * 720.0 - 480.0).abs() < 1e-9);
+        assert_eq!(transform_orientation("normal"), Some((0, false)));
+        assert_eq!(transform_orientation("90"), Some((90, false)));
+        assert_eq!(transform_orientation("180"), Some((180, false)));
+        assert_eq!(transform_orientation("270"), Some((270, false)));
+        assert_eq!(transform_orientation("flipped"), Some((0, true)));
+        assert_eq!(transform_orientation("flipped-90"), Some((90, true)));
+        assert_eq!(transform_orientation("flipped-180"), Some((180, true)));
+        assert_eq!(transform_orientation("flipped-270"), Some((270, true)));
+        assert_eq!(transform_orientation("mirrored"), None);
     }
 
     #[test]
