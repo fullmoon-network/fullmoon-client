@@ -13,6 +13,7 @@ import type { Account, AuthStatus, DeviceCodePrompt } from "../core/bindings";
 import { useStore } from "../state/store";
 import { useT } from "../i18n";
 import { composing } from "../core/keys";
+import { copyText } from "../core/clipboard";
 
 /* ── device-code flow ── */
 
@@ -20,6 +21,10 @@ function DeviceCodeModal({ open, onClose }: { open: boolean; onClose: () => void
   const { syncAccounts, toast } = useStore();
   const { t } = useT();
   const [prompt, setPrompt] = useState<DeviceCodePrompt | null>(null);
+  const copy = async (value: string) => {
+    if (await copyText(value)) toast("info", t("common.copied"));
+    else toast("error", t("accounts.copyError"));
+  };
   const [dots, setDots] = useState(1);
   const alive = useRef(false);
 
@@ -105,10 +110,7 @@ function DeviceCodeModal({ open, onClose }: { open: boolean; onClose: () => void
             variant="outline"
             icon="copy"
             size="sm"
-            onClick={() => {
-              void navigator.clipboard?.writeText(prompt.userCode);
-              toast("info", t("common.copied"));
-            }}
+            onClick={() => void copy(prompt.userCode)}
           >
             {t("common.copy")}
           </Button>
@@ -240,6 +242,10 @@ function ActiveHero({ account, onAdd }: { account: Account; onAdd: () => void })
   const { cosmetics, loadout, refreshAccount, setScreen, toast } = useStore();
   const { t } = useT();
   const [busy, setBusy] = useState(false);
+  const copy = async (value: string) => {
+    if (await copyText(value)) toast("info", t("common.copied"));
+    else toast("error", t("accounts.copyError"));
+  };
 
   const cape = useMemo(() => cosmetics.find((c) => c.id === loadout?.cape) ?? null, [cosmetics, loadout]);
 
@@ -291,10 +297,7 @@ function ActiveHero({ account, onAdd }: { account: Account; onAdd: () => void })
               <IconButton
                 icon="copy"
                 label={t("common.copy")}
-                onClick={() => {
-                  void navigator.clipboard?.writeText(account.uuid);
-                  toast("info", t("common.copied"));
-                }}
+                onClick={() => void copy(account.uuid)}
               />
             </dd>
           </div>

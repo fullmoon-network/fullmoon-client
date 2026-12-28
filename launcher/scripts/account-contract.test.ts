@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 
+import { copyText } from "../src/core/clipboard.ts";
+
 const source = (path: string) =>
   readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
 
@@ -65,4 +67,50 @@ test("the browser verification drives the clean-profile local account journey", 
   assert.match(verify, /로컬 테스트 계정 만들기/);
   assert.match(verify, /FullmoonTest/);
   assert.match(verify, /09-offline-account/);
+});
+
+test("account copy actions report clipboard failure instead of claiming success", () => {
+  const deviceStart = accounts.indexOf("function DeviceCodeModal(");
+  const deviceEnd = accounts.indexOf("function AddAccountModal(", deviceStart);
+  const heroStart = accounts.indexOf("function ActiveHero(");
+  const heroEnd = accounts.indexOf("function AccountCard(", heroStart);
+  assert.ok(
+    deviceStart > 0 && deviceEnd > deviceStart && heroStart > 0 && heroEnd > heroStart,
+    "account copy surfaces are missing or not delimited",
+  );
+  for (const [name, body] of [
+    ["device code", accounts.slice(deviceStart, deviceEnd)],
+    ["account uuid", accounts.slice(heroStart, heroEnd)],
+  ] as const) {
+    assert.doesNotMatch(
+      body,
+      /void navigator\.clipboard\?\.writeText/,
+      `${name} must await the clipboard write before reporting success`,
+    );
+    assert.match(body, /await copyText\(/, `${name} must route through copyText`);
+    assert.match(
+      body,
+      /toast\("error", t\("accounts\.copyError"\)\)/,
+      `${name} must report a rejected clipboard write`,
+    );
+  }
+  assert.match(ko, /copyError:\s*"복사하지 못했어요/);
+  assert.match(en, /copyError:\s*"Couldn’t copy it/);
+});
+
+test("copyText distinguishes a completed clipboard write from a rejection", async () => {
+  let written = "";
+  assert.equal(
+    await copyText("CODE-123", async (value) => {
+      written = value;
+    }),
+    true,
+  );
+  assert.equal(written, "CODE-123");
+  assert.equal(
+    await copyText("CODE-123", async () => {
+      throw new Error("clipboard denied");
+    }),
+    false,
+  );
 });

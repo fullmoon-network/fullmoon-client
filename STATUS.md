@@ -1273,3 +1273,9 @@
 - 수정: `game.sessionId`가 없으면 조기 반환하고, `game_kill`과 성공 토스트를 `try/catch`로 묶어 실패 시 `errText(e)`를 포함한 `launchov.killError` 오류 토스트를 띄운다. ko/en 키 추가 및 `launch-overlay-contract.test.ts` 신규 계약을 `npm test`에 등록했다.
 - 검증(오프라인): 착수 시 `/proc/pressure/io` some avg10=17.06으로 높아 브라우저 실측·대형 빌드는 시작하지 않았다. 신규 계약은 수정 전 **0 passed / 1 failed**(예상), 수정 후 **1 passed / 0 failed**; 전체 `npm test` **93 passed / 0 failed**, `tsc --noEmit` exit 0. 대형 빌드·cargo 없음. 증거는 레포 밖 `/mnt/ssd120/evidence/fullmoon-clips/game-kill-error-offline.json`.
 - 한계(정직): 실제 브라우저/headless에서 합성 거부 UI를 관찰하지 않았고 실제 Rust/Tauri `game_kill` 오류도 재현하지 않았다. 종료 요청 중 버튼 잠금·로딩 표시는 추가하지 않았다.
+
+## 후속 수정: 계정 복사 실패 시에도 성공 토스트가 뜨던 경계 (2026-12-29 07:46 KST)
+- 대상/결함: `launcher/src/screens/Accounts.tsx`의 디바이스 코드 복사와 계정 UUID 복사가 `void navigator.clipboard?.writeText(...)`를 기다리지 않고 곧바로 "복사됨" 토스트를 띄웠다. 클립보드 API가 없거나 쓰기가 거부되면 실제로 복사되지 않았는데도 성공을 표시하고 미처리 거부가 남았다.
+- 수정: `core/clipboard.ts`에 쓰기 완료/거부를 boolean으로 돌려주는 `copyText`를 추가하고 두 복사 버튼이 이를 await하도록 변경했다. 성공 시에만 `common.copied`, 실패 시 `accounts.copyError`로 직접 선택해 복사하도록 안내한다. ko/en 키와 계약·런타임 단위 테스트 추가.
+- 검증(오프라인): 착수 시 `/proc/pressure/io` some avg10=8.93이었으며 오프라인 소스/단위 검증으로 마감했다. 신규 계약은 수정 전 **5 passed / 1 failed**(예상), 수정 후 런타임 `copyText` 성공/거부 테스트 포함 **7 passed / 0 failed**; 전체 `npm test` **95 passed / 0 failed**, `tsc --noEmit` exit 0. 대형 빌드·cargo 없음. 증거는 레포 밖 `/mnt/ssd120/evidence/fullmoon-clips/account-clipboard-error-offline.json`.
+- 한계(정직): 실제 브라우저/headless에서 클립보드 권한 거부 UI를 관찰하지 않았고 실제 WebView/OS 클립보드 거부도 재현하지 않았다. `ClipSocial.tsx`의 자체 복사 흐름은 이번 범위 밖이다.
