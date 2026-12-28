@@ -1475,19 +1475,6 @@ async fn run_wayland_target(
                         if !capture.output_matches_pid(pid) {
                             return Ok(Some(WaylandReaderExit::OutputChanged));
                         }
-                        let fraction = output_worker.as_deref().and_then(|name| {
-                            crate::wayland_capture::sway_content_fraction_for_pid(pid, name)
-                        });
-                        // Keep the last known window placement when sway IPC is
-                        // transiently unavailable instead of re-seeding the
-                        // baseline against the whole output.
-                        if let Some(content) = fraction.and_then(
-                            |(fraction, rotation, flipped)| {
-                                canonical_content_rect(fraction, rotation, flipped)
-                            },
-                        ) {
-                            *content_worker.lock().unwrap() = Some(content);
-                        }
                     }
                     let frame = match capture.capture() {
                         Ok(frame) => frame,
@@ -1503,6 +1490,26 @@ async fn run_wayland_target(
                     };
                     if frame.info != info {
                         return Ok(Some(WaylandReaderExit::Changed));
+                    }
+                    // Refresh the ROI mapping for the frame we just captured,
+                    // not once per second. A stale mapping can still overlap a
+                    // freshly moved HUD on rotated/flipped outputs and report
+                    // the in-flight feed as a new row before the re-seat warm-up
+                    // starts. Querying after capture keeps the mapping at least
+                    // as fresh as the frame; a one-frame transition is absorbed
+                    // by the re-seat warm-up instead of being mistaken for an
+                    // event. Keep the last known placement when sway IPC is
+                    // transiently unavailable instead of re-seeding against the
+                    // whole output.
+                    let fraction = output_worker.as_deref().and_then(|name| {
+                        crate::wayland_capture::sway_content_fraction_for_pid(pid, name)
+                    });
+                    if let Some(content) = fraction.and_then(
+                        |(fraction, rotation, flipped)| {
+                            canonical_content_rect(fraction, rotation, flipped)
+                        },
+                    ) {
+                        *content_worker.lock().unwrap() = Some(content);
                     }
                     handle
                         .block_on(crate::wayland_capture::write_packed_async(
@@ -4106,9 +4113,17 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[ignore = "needs sway headless outputs and a native Wayland HUD window moved or resized mid-session"]
-    async fn real_wayland_mid_session_roi_reseed_keeps_event_detection() {
+    #[derive(Clone)]
+    struct WaylandReseedCase {
+        action: String,
+        move_position: (i32, i32),
+        reseed_delay: Duration,
+        initial_transform: Option<&'static str>,
+        expected_orientation: Option<(u16, bool)>,
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn run_wayland_mid_session_roi_reseed(case: WaylandReseedCase) {
         assert!(std::env::var_os("WAYLAND_DISPLAY").is_some());
         assert!(
             std::env::var_os("DISPLAY").is_none(),
@@ -4122,8 +4137,6 @@ mod tests {
             std::env::var("CAPTURE_ROI_GO_FILE").expect("CAPTURE_ROI_GO_FILE"),
         );
         let output = std::env::var("CAPTURE_OUTPUT").unwrap_or_else(|_| "HEADLESS-2".to_string());
-        let action =
-            std::env::var("CAPTURE_ROI_ACTION").unwrap_or_else(|_| "fullscreen".to_string());
         let _ = std::fs::remove_file(&ready_file);
         let _ = std::fs::remove_file(&go_file);
         let mut client = tokio::process::Command::new(&helper)
@@ -4172,11 +4185,49 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         assert!(placed, "Wayland ROI window did not land on {output}");
+
+        if let Some(transform) = case.initial_transform {
+            let status = tokio::process::Command::new("swaymsg")
+                .args(["--", "output", &output, "transform", transform])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .await
+                .expect("swaymsg initial transform");
+            assert!(
+                status.success(),
+                "swaymsg initial output transform failed: {transform}"
+            );
+            let mut transformed = false;
+            for _ in 0..60 {
+                if let Some(content) = wayland_content_for_pid(pid, &output).await {
+                    if case.expected_orientation.is_none_or(|orientation| {
+                        (content.rotation, content.flipped) == orientation
+                    }) {
+                        transformed = true;
+                        break;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            assert!(
+                transformed,
+                "sway did not report transform {transform} for the view"
+            );
+        }
         tokio::time::sleep(Duration::from_millis(400)).await;
 
         let Some(before) = wayland_content_for_pid(pid, &output).await else {
             panic!("initial Wayland ROI content map missing");
         };
+        if let Some(orientation) = case.expected_orientation {
+            assert_eq!(
+                (before.rotation, before.flipped),
+                orientation,
+                "unexpected initial output orientation: before={before:?}"
+            );
+        }
 
         reset_session();
         crate::recorder::set_test_session(true, Some(GameKind::Pubg), 2);
@@ -4219,13 +4270,16 @@ mod tests {
             "in-flight feed was not detected before the geometry change"
         );
 
-        // Let the per-event cooldown expire while the feed stays on screen,
+        // Keep the feed on screen for the configured pre-reseed window,
         // then clear the tracker so only emissions caused by the ROI re-seat
         // are counted.
-        tokio::time::sleep(Duration::from_millis(1700)).await;
+        tokio::time::sleep(case.reseed_delay).await;
         reset_session();
-        let command = match action.as_str() {
-            "move" => format!("[pid={pid}] move position 640 180"),
+        let command = match case.action.as_str() {
+            "move" => format!(
+                "[pid={pid}] move position {} {}",
+                case.move_position.0, case.move_position.1
+            ),
             "resize" => format!("[pid={pid}] resize set 640 360"),
             _ => format!("[pid={pid}] fullscreen enable"),
         };
@@ -4255,8 +4309,16 @@ mod tests {
         let reseed_ms = change_at.elapsed().as_millis();
         assert_ne!(
             after, before,
-            "sway did not report a new window rect after {action}"
+            "sway did not report a new window rect after {}",
+            case.action
         );
+        if let Some(orientation) = case.expected_orientation {
+            assert_eq!(
+                (after.rotation, after.flipped),
+                orientation,
+                "re-seat changed the output orientation unexpectedly: after={after:?}"
+            );
+        }
         // Let the running capture loop consume the new ROI mapping and
         // analyse several frames while the feed is still on screen.
         tokio::time::sleep(Duration::from_millis(2600)).await;
@@ -4320,7 +4382,48 @@ mod tests {
             "Wayland ROI re-seat did not detect a fresh event with the new mapping"
         );
         println!(
-            "wayland_mid_session_roi_reseed action={action} before={before:?} after={after:?} reseed_ms={reseed_ms} first_detected={first_detected:?} first_ms={first_ms} duplicates={duplicates:?} next_detected={next_detected:?} restarts={restarts} elapsed_ms={elapsed_ms}"
+            "wayland_mid_session_roi_reseed action={} before={:?} after={:?} reseed_delay_ms={} reseed_ms={} first_detected={:?} first_ms={} duplicates={:?} next_detected={:?} restarts={} elapsed_ms={}",
+            case.action,
+            before,
+            after,
+            case.reseed_delay.as_millis(),
+            reseed_ms,
+            first_detected,
+            first_ms,
+            duplicates,
+            next_detected,
+            restarts,
+            elapsed_ms
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs sway headless outputs and a native Wayland HUD window moved or resized mid-session"]
+    async fn real_wayland_mid_session_roi_reseed_keeps_event_detection() {
+        let action =
+            std::env::var("CAPTURE_ROI_ACTION").unwrap_or_else(|_| "fullscreen".to_string());
+        run_wayland_mid_session_roi_reseed(WaylandReseedCase {
+            action,
+            move_position: (640, 180),
+            reseed_delay: Duration::from_millis(1700),
+            initial_transform: None,
+            expected_orientation: None,
+        })
+        .await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs a sway headless output and a native Wayland HUD window nudged mid-session after rotate+flip"]
+    async fn real_wayland_rotated_mid_session_roi_reseed_keeps_event_detection() {
+        run_wayland_mid_session_roi_reseed(WaylandReseedCase {
+            action: "move".to_string(),
+            move_position: (220, 90),
+            reseed_delay: Duration::from_millis(850),
+            initial_transform: Some("flipped-90"),
+            expected_orientation: Some((90, true)),
+        })
+        .await;
     }
 }
