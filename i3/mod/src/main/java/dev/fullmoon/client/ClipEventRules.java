@@ -53,6 +53,7 @@ public final class ClipEventRules {
             return matches(args, 0, names) ? "advancement" : null;
         }
         if (key.startsWith("death.attack.") || isFellByKill(key)) {
+            if (isEnvironmentDeath(key)) return null;
             // A dispenser projectile has no player owner, so 26.1.2 puts the direct
             // entity's display name in slot 1. That is a vanilla entity.translation
             // component (entity.minecraft.arrow -> "Arrow"), not a player display name.
@@ -82,6 +83,20 @@ public final class ClipEventRules {
                  "death.fell.finish", "death.fell.finish.item" -> true;
             default -> false;
         };
+    }
+
+    /**
+     * Ownerless environmental deaths whose second argument is a badge, not a killer.
+     * 26.1.2 {@code CombatTracker.getDeathMessage} builds
+     * {@code death.attack.badRespawnPoint.message} for INTENTIONAL_GAME_DESIGN damage (a bed
+     * or respawn anchor used in the wrong dimension) as
+     * {@code [victim, wrapInSquareBrackets(Component.translatable(
+     * "death.attack.badRespawnPoint.link"))]}. The square-bracketed link badge is rendered
+     * in the client's own locale and carries a bug-tracker click event, never an entity
+     * name, yet a server-chosen tab-list display name can render to exactly that text.
+     */
+    static boolean isEnvironmentDeath(String key) {
+        return "death.attack.badRespawnPoint.message".equals(key);
     }
 
     /** Only accepted server notices; never inspect players' free-form chat. */

@@ -507,6 +507,38 @@ final class ClipEventRulesTest {
     }
 
     @Test
+    void ownerlessBadRespawnPointBadgeIsNeverAKill() {
+        // A bed or respawn anchor used in the wrong dimension is an ownerless environmental
+        // death. 26.1.2 CombatTracker builds death.attack.badRespawnPoint.message as
+        // [victim, wrapInSquareBrackets(Component.translatable(
+        // "death.attack.badRespawnPoint.link"))]; the second argument is the localized
+        // "Intentional Game Design" link badge (ClickEvent.OpenUrl + HoverEvent.ShowText),
+        // never a killer. A server-chosen tab-list display name can render to exactly the
+        // same text (the ko_kr client showed "[의도적 게임 설계]"), so the key must never be
+        // credited to a player even when it matches one of the client's aliases.
+        Component badge = Component.empty()
+            .append(Component.literal("["))
+            .append(Component.translatable("death.attack.badRespawnPoint.link"))
+            .append(Component.literal("]"));
+        Set<String> badgeAliases = new LinkedHashSet<>(Set.of(ME, badge.getString()));
+        assertNull(ClipEventRules.fromMessageWithAliases(
+            "death.attack.badRespawnPoint.message",
+            new Object[] { name("PvpVictim"), badge }, ME, badgeAliases, 20f));
+        // The already-localized literal rendering is rejected the same way.
+        Component literalBadge = Component.literal("[의도적 게임 설계]");
+        assertNull(ClipEventRules.fromMessageWithAliases(
+            "death.attack.badRespawnPoint.message",
+            new Object[] { name("PvpVictim"), literalBadge }, ME,
+            Set.of("[의도적 게임 설계]"), 4f));
+        assertTrue(ClipEventRules.isEnvironmentDeath("death.attack.badRespawnPoint.message"));
+        assertFalse(ClipEventRules.isEnvironmentDeath("death.attack.player"));
+        assertFalse(ClipEventRules.isEnvironmentDeath("death.fell.assist"));
+        // Positive control: a real player killer is still a kill.
+        Object[] player = { name("PvpVictim"), withEntityHover(Component.literal(ME), EntityType.PLAYER) };
+        assertEquals("kill", ClipEventRules.fromMessage("death.attack.player", player, ME, 20f));
+    }
+
+    @Test
     void onlyApprovedServerNoticesMapToKinds() {
         assertEquals("boss", ClipEventRules.fromNotice("boss_kill:fullmoon-clips-e2e"));
         assertEquals("boss", ClipEventRules.fromNotice("boss.1"));
