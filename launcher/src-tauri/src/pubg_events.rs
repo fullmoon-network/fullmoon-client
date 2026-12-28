@@ -199,6 +199,42 @@ impl ContentMap {
             self.y as f64 + vy * self.h as f64,
         )
     }
+
+    /// Inverse of `point`: map a captured-frame point back into the window's
+    /// own canonical 320x180 space. An affine transform stays exact even when
+    /// the window is rotated/flipped and partly outside the output.
+    fn local_point(&self, x: f64, y: f64) -> Option<(f64, f64)> {
+        if self.w <= 0 || self.h <= 0 {
+            return None;
+        }
+        let ux = (x - self.x as f64) / self.w as f64;
+        let vy = (y - self.y as f64) / self.h as f64;
+        let (fu, fv) = if self.flipped {
+            match self.rotation {
+                90 => (1.0 - vy, 1.0 - ux),
+                180 => (ux, 1.0 - vy),
+                270 => (vy, ux),
+                _ => (1.0 - ux, vy),
+            }
+        } else {
+            match self.rotation {
+                90 => (vy, 1.0 - ux),
+                180 => (1.0 - ux, 1.0 - vy),
+                270 => (1.0 - vy, ux),
+                _ => (ux, vy),
+            }
+        };
+        Some((fu * CANON_W as f64, fv * CANON_H as f64))
+    }
+
+    /// Whether a captured-frame point lies inside the window's own canonical
+    /// content. Callers pass points inside the output frame; the result is
+    /// false for desktop pixels outside a partially offscreen window.
+    fn covers_output_point(&self, x: f64, y: f64) -> bool {
+        self.local_point(x, y).is_some_and(|(u, v)| {
+            (0.0..CANON_W as f64).contains(&u) && (0.0..CANON_H as f64).contains(&v)
+        })
+    }
 }
 
 /// Map a canonical 320x180 HUD ROI into the window area of the captured frame.
@@ -319,18 +355,16 @@ impl Vision {
         if frame.rows().is_none() {
             return None;
         }
-        let mut sum = 0u64;
         for y in 0..CANON_H {
             let sy = y * frame.height / CANON_H;
             for x in 0..CANON_W {
                 let sx = x * frame.width / CANON_W;
                 let src = (sy * frame.width + sx) * 3;
-                let yv = luma(frame.rgb[src], frame.rgb[src + 1], frame.rgb[src + 2]);
-                self.luma[y * CANON_W + x] = yv;
-                sum += yv as u64;
+                self.luma[y * CANON_W + x] =
+                    luma(frame.rgb[src], frame.rgb[src + 1], frame.rgb[src + 2]);
             }
         }
-        let global_luma = sum as f32 / (CANON_W * CANON_H) as f32;
+        let global_luma = self.visible_luma();
         if self.frames == 0 {
             // Conservative seed; the moving model learns the real HUD scene
             // after two neutral frames.
@@ -346,6 +380,32 @@ impl Vision {
             };
         }
         Some(())
+    }
+
+    /// Mean luma of the game window's visible content. When a Wayland output
+    /// is captured, desktop pixels outside a partially offscreen window must
+    /// not dilute the darkening signal used to recognise the death overlay.
+    fn visible_luma(&self) -> f32 {
+        let whole_frame =
+            || self.luma.iter().map(|&v| v as u64).sum::<u64>() as f32 / (CANON_W * CANON_H) as f32;
+        let Some(content) = self.content else {
+            return whole_frame();
+        };
+        let mut sum = 0u64;
+        let mut count = 0usize;
+        for y in 0..CANON_H {
+            for x in 0..CANON_W {
+                if content.covers_output_point(x as f64 + 0.5, y as f64 + 0.5) {
+                    sum += self.luma[y * CANON_W + x] as u64;
+                    count += 1;
+                }
+            }
+        }
+        if count == 0 {
+            whole_frame()
+        } else {
+            sum as f32 / count as f32
+        }
     }
 
     fn feature(
@@ -497,8 +557,7 @@ impl Vision {
                 self.feature(frame, CENTER_ROI, None, previous_same),
             ),
         };
-        let cur_luma = self.luma.iter().map(|&v| v as u64).sum::<u64>() as f32
-            / (CANON_W * CANON_H) as f32;
+        let cur_luma = self.visible_luma();
         if reseating {
             // The ROI mapping just moved: the rendered frame can still trail
             // the new rect for a frame, and the HUD ratios differ from the old
@@ -1948,6 +2007,44 @@ mod tests {
         f
     }
 
+    fn with_window_death(w: usize, h: usize, content: ContentMap) -> Vec<u8> {
+        let mut f = with_window_background(w, h, content);
+        if let Some(roi) = map_roi(
+            Rect {
+                x: 0,
+                y: 0,
+                w: CANON_W,
+                h: CANON_H,
+            },
+            content,
+        ) {
+            fill(&mut f, w, roi.x, roi.y, roi.w, roi.h, [0, 0, 0]);
+        }
+        let value = "YOU DIED";
+        let mut cx = (CANON_W - value.chars().count() * 12) / 2;
+        for ch in value.chars() {
+            for (gy, row) in glyph(ch).iter().enumerate() {
+                for gx in 0..5 {
+                    if row[gx] != 0 {
+                        fill_scaled(
+                            &mut f,
+                            w,
+                            content,
+                            cx + gx * 2,
+                            72 + gy * 2,
+                            2,
+                            2,
+                            [240, 72, 62],
+                        );
+                    }
+                }
+            }
+            cx += 12;
+        }
+        fill_scaled(&mut f, w, content, 112, 92, 96, 2, [180, 50, 45]);
+        f
+    }
+
     fn plain_content(x: i32, y: i32, w: i32, h: i32) -> ContentMap {
         ContentMap {
             x,
@@ -2050,6 +2147,38 @@ mod tests {
             map_roi(FEED_ROI, flipped).unwrap(),
             Rect { x: 2, y: 128, w: 106, h: 50 }
         );
+    }
+
+    #[test]
+    fn content_local_point_inverts_all_orientations() {
+        let bases = [
+            plain_content(80, 45, 240, 135),
+            plain_content(-60, 140, 120, 68),
+            plain_content(260, -20, 120, 68),
+        ];
+        for base in bases {
+            for rotation in [0u16, 90, 180, 270] {
+                for flipped in [false, true] {
+                    let content = ContentMap {
+                        rotation,
+                        flipped,
+                        ..base
+                    };
+                    for (u, v) in [(0.0, 0.0), (78.0, 60.0), (242.0, 114.0), (319.0, 179.0)] {
+                        let (x, y) = content.point(u, v);
+                        let (got_u, got_v) = content.local_point(x, y).expect("inverse point");
+                        assert!((got_u - u).abs() < 1e-9, "{content:?}: u {got_u} != {u}");
+                        assert!((got_v - v).abs() < 1e-9, "{content:?}: v {got_v} != {v}");
+                    }
+                }
+            }
+        }
+        let full = plain_content(0, 0, 320, 180);
+        assert!(full.covers_output_point(160.0, 90.0));
+        assert!(!full.covers_output_point(320.0, 180.0));
+        let cropped = plain_content(260, 140, 120, 68);
+        assert!(cropped.covers_output_point(300.0, 170.0));
+        assert!(!cropped.covers_output_point(250.0, 130.0));
     }
 
     #[test]
@@ -2455,6 +2584,22 @@ mod tests {
         assert!(
             kinds.contains(&EventKind::Kill),
             "partially visible right-edge banner was not detected: {kinds:?}"
+        );
+    }
+
+    #[test]
+    fn vision_detects_death_overlay_in_right_bottom_cropped_window() {
+        // A 480x270 window at logical (1040, 560) on a 1280x720 output leaves
+        // only its top-left 240x160 px visible. The desktop outside the window
+        // stays bright, so whole-output luminance barely moves when the death
+        // overlay darkens the game; the visible window content still must.
+        let content = plain_content(260, 140, 120, 67);
+        let warm = with_window_background(320, 180, content);
+        let event = with_window_death(320, 180, content);
+        let kinds = analyze_with_content(content, &warm, &event);
+        assert!(
+            kinds.contains(&EventKind::Death),
+            "right/bottom cropped death overlay was not classified as Death: {kinds:?}"
         );
     }
 
@@ -4096,6 +4241,144 @@ mod tests {
         );
         println!(
             "wayland_offset_scaled_roi_event output={output} target={width}x{height} select_ms={select_ms} detected={detected:?} elapsed_ms={elapsed_ms}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs a sway headless output with a native Wayland HUD window cropped on the right and bottom edges"]
+    async fn real_wayland_cropped_window_death_overlay_is_detected() {
+        assert!(std::env::var_os("WAYLAND_DISPLAY").is_some());
+        assert!(
+            std::env::var_os("DISPLAY").is_none(),
+            "this measurement targets native Wayland output capture"
+        );
+        assert_eq!(
+            std::env::var("CAPTURE_ROI_HELPER_MODE").as_deref(),
+            Ok("death"),
+            "the cropped death-overlay measurement needs the death helper"
+        );
+        let helper = std::env::var("CAPTURE_ROI_BIN").expect("CAPTURE_ROI_BIN");
+        let ready_file = std::path::PathBuf::from(
+            std::env::var("CAPTURE_ROI_READY_FILE").expect("CAPTURE_ROI_READY_FILE"),
+        );
+        let go_file = std::path::PathBuf::from(
+            std::env::var("CAPTURE_ROI_GO_FILE").expect("CAPTURE_ROI_GO_FILE"),
+        );
+        let output = std::env::var("CAPTURE_OUTPUT").unwrap_or_else(|_| "HEADLESS-2".to_string());
+        let _ = std::fs::remove_file(&ready_file);
+        let _ = std::fs::remove_file(&go_file);
+        let mut client = tokio::process::Command::new(&helper)
+            .args([
+                ready_file.to_str().expect("ready file"),
+                go_file.to_str().expect("go file"),
+                "480",
+                "270",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("Wayland ROI window helper");
+        let pid = client.id().unwrap_or(0);
+        let mut ready = false;
+        for _ in 0..80 {
+            if let Ok(text) = tokio::fs::read_to_string(&ready_file).await {
+                if text.trim().parse::<u32>().ok() == Some(pid) {
+                    ready = true;
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(ready, "Wayland ROI window helper did not become ready");
+        let output_for_view = output.clone();
+        let mut placed = false;
+        for _ in 0..80 {
+            let view =
+                tokio::task::spawn_blocking(move || crate::wayland_capture::sway_view_for_pid(pid))
+                    .await
+                    .unwrap_or(crate::wayland_capture::SwayView::Unavailable);
+            if let crate::wayland_capture::SwayView::Found {
+                output: view_output,
+                native: true,
+                ..
+            } = view
+            {
+                if view_output == output_for_view {
+                    placed = true;
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(placed, "Wayland ROI window did not land on {output}");
+        tokio::time::sleep(Duration::from_millis(400)).await;
+
+        reset_session();
+        crate::recorder::set_test_session(true, Some(GameKind::Pubg), 2);
+        let started = Instant::now();
+        let (target, first) = select_linux_target(pid, GameKind::Pubg)
+            .await
+            .expect("Wayland output event target");
+        let select_ms = started.elapsed().as_millis();
+        let (width, height) = match &target {
+            CaptureTarget::Wayland { width, height, .. } => (*width, *height),
+            other => panic!("expected Wayland output target, got {}", other.label()),
+        };
+        let fraction = crate::wayland_capture::sway_content_fraction_for_pid(pid, &output);
+        println!(
+            "wayland_cropped_death_map output={output} fraction={fraction:?} content={:?}",
+            fraction.and_then(|(fraction, rotation, flipped)| {
+                canonical_content_rect(fraction, rotation, flipped)
+            })
+        );
+        let ffmpeg = clips::tool_for(&clips::load_settings().await, "ffmpeg");
+        let task =
+            tokio::spawn(async move { run_wayland_target(&ffmpeg, &target, pid, first).await });
+        tokio::time::sleep(Duration::from_millis(1600)).await;
+        tokio::fs::write(&go_file, b"go\n").await.unwrap();
+        let mut detected: Option<&'static str> = None;
+        for _ in 0..40 {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            if let Some(kind) = TRACK
+                .lock()
+                .unwrap()
+                .events
+                .iter()
+                .map(|event| event.kind.as_str())
+                .find(|kind| *kind == "death")
+            {
+                detected = Some(kind);
+                break;
+            }
+        }
+        let elapsed_ms = started.elapsed().as_millis();
+        let events: Vec<&'static str> = TRACK
+            .lock()
+            .unwrap()
+            .events
+            .iter()
+            .map(|event| event.kind.as_str())
+            .collect();
+        crate::recorder::set_test_session(false, None, 0);
+        let stopped = tokio::time::timeout(Duration::from_secs(5), task).await;
+        let _ = client.kill().await;
+        let _ = client.wait().await;
+        let _ = std::fs::remove_file(&go_file);
+        match stopped {
+            Ok(Ok(Ok(()))) => {}
+            Ok(Ok(Err(e))) => panic!("Wayland death event detector failed: {e}"),
+            other => panic!("Wayland death event detector did not stop cleanly: {other:?}"),
+        }
+        assert_eq!(
+            detected,
+            Some("death"),
+            "a cropped death overlay was not reported as Death (events={events:?})"
+        );
+        println!(
+            "wayland_cropped_death_event output={output} target={width}x{height} select_ms={select_ms} detected={detected:?} events={events:?} elapsed_ms={elapsed_ms}"
         );
     }
 
