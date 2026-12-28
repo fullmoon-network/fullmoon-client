@@ -2604,6 +2604,69 @@ mod tests {
     }
 
     #[test]
+    fn vision_detects_death_overlay_in_flipped_cropped_window() {
+        // Measured 480x270 windows in a 1280x720 wlr-screencopy buffer on
+        // flipped outputs, moved so the window is cropped by the output edge
+        // while the death banner stays visible. The bright desktop outside the
+        // window must not dilute the darkening, and the flipped HUD axes must
+        // still map the visible banner into the centre ROI.
+        let cases = [
+            // 480x270 at logical (1040, 560) on a flipped 1280x720 output:
+            // buffer fraction (-0.1875, 0.7778, 0.375, 0.375) keeps the
+            // top-right 60x40 canonical pixels inside the output.
+            ContentMap {
+                x: -60,
+                y: 140,
+                w: 120,
+                h: 68,
+                rotation: 0,
+                flipped: true,
+            },
+            ContentMap {
+                x: 220,
+                y: 23,
+                w: 120,
+                h: 67,
+                rotation: 0,
+                flipped: true,
+            },
+            ContentMap {
+                x: 270,
+                y: 20,
+                w: 68,
+                h: 120,
+                rotation: 90,
+                flipped: true,
+            },
+            ContentMap {
+                x: -20,
+                y: 90,
+                w: 120,
+                h: 68,
+                rotation: 180,
+                flipped: true,
+            },
+            ContentMap {
+                x: 23,
+                y: 100,
+                w: 67,
+                h: 120,
+                rotation: 270,
+                flipped: true,
+            },
+        ];
+        for content in cases {
+            let warm = with_window_background(320, 180, content);
+            let event = with_window_death(320, 180, content);
+            let kinds = analyze_with_content(content, &warm, &event);
+            assert!(
+                kinds.contains(&EventKind::Death),
+                "flipped/cropped death overlay was not classified as Death for {content:?}: {kinds:?}"
+            );
+        }
+    }
+
+    #[test]
     fn vision_reseat_keeps_in_flight_state_and_detects_new_events() {
         let full = plain_content(0, 0, 320, 180);
         let moved = plain_content(40, 45, 240, 135);
