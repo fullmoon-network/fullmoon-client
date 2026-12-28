@@ -34,11 +34,14 @@ function ShaderEasy({
   const { toast } = useStore();
   const { t } = useT();
   const [status, setStatus] = useState<ShaderStatus | null>(null);
+  const [loadFailed, setLoadFailed] = useState(false);
+  const [attempt, setAttempt] = useState(0);
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
     let live = true;
     setStatus(null);
+    setLoadFailed(false);
     setBusy(false);
     void core
       .shaders_status(instanceId)
@@ -46,12 +49,14 @@ function ShaderEasy({
         if (live) setStatus(s);
       })
       .catch((e) => {
-        if (live) toast("error", errText(e));
+        if (!live) return;
+        setLoadFailed(true);
+        toast("error", errText(e));
       });
     return () => {
       live = false;
     };
-  }, [instanceId, toast]);
+  }, [attempt, instanceId, toast]);
 
   const run = async (action: "install" | "on" | "off") => {
     setBusy(true);
@@ -91,6 +96,14 @@ function ShaderEasy({
       <div className="shader-easy-actions">
         {vanilla ? (
           <p className="shader-easy-hint">{t("mods.shaderNeedFabric")}</p>
+        ) : loadFailed ? (
+          <Button
+            variant="outline"
+            icon="refresh"
+            onClick={() => setAttempt((n) => n + 1)}
+          >
+            {t("mods.shaderRetry")}
+          </Button>
         ) : !status ? (
           <Button variant="primary" loading disabled>
             {t("mods.shaderInstall")}

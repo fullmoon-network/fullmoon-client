@@ -284,6 +284,7 @@ const en: Dict = {
     shaderDisable: "Turn off",
     shaderReady: "{name} applied",
     shaderNeedFabric: "Shaders need a Fabric instance.",
+    shaderRetry: "Retry shader check",
     shaderInstalled: "Shaders installed and turned on",
     shaderEnabled: "Shaders turned on",
     shaderDisabled: "Shaders turned off",

@@ -1261,3 +1261,9 @@
 - 수정: try/catch로 감싸 성공 시에만 `setActiveUuid`를 갱신하고, 실패 시 `accounts.switchError` 오류 토스트를 띄운다. ko/en 키 추가.
 - 검증(오프라인): 실행 직전 `/proc/pressure/io` some avg10=7.72였으며 오프라인 수정·검증으로 마감했다. `account-contract.test.ts`의 새 케이스는 수정 전 **4 passed / 1 failed**, 수정 후 **5 passed / 0 failed**; 전체 `npm test` **91 passed / 0 failed**, `tsc --noEmit` exit 0. 대형 빌드·cargo 없음. 증거는 레포 밖 `/mnt/ssd120/evidence/fullmoon-clips/account-switch-error-offline.json`.
 - 한계(정직): 실제 브라우저/headless에서 합성 거부를 관찰하지 않았고, 실제 Rust `auth_select` 오류도 재현하지 않았다. 전환 중 버튼 잠금·로딩 표시는 추가하지 않았다.
+
+## 후속 수정: 셰이더 상태 조회 실패 후 재시도 경로 부재 (2026-12-29 07:16 KST)
+- 대상/결함: `launcher/src/screens/Mods.tsx`의 `ShaderEasy`에서 `core.shaders_status(instanceId)`가 거부되면 `status`가 `null`인 채 남아, UI가 영구 로딩/비활성 "Install shaders" 버튼으로 표시되고 재시도 경로가 없었다.
+- 수정: `loadFailed`·`attempt` 상태를 추가해 조회 거부 시 오류 토스트와 함께 실패 상태를 기록하고, 실패 시 `mods.shaderRetry` outline 새로고침 버튼으로 `attempt`를 증가시켜 상태를 다시 조회하게 했다. ko/en 사전에 키를 추가하고 `shaders-contract.test.ts`에 재시도 계약을 추가했다.
+- 검증(오프라인): 실행 전 `/proc/pressure/io` some avg10=6.82였으며 오프라인 소스/단위 검증으로 마감했다. 신규 계약은 수정 전 **3 passed / 1 failed**(예상), 수정 후 **4 passed / 0 failed**; 전체 `npm test` **92 passed / 0 failed**, `tsc --noEmit` exit 0. 대형 빌드·cargo 없음. 증거는 레포 밖 `/mnt/ssd120/evidence/fullmoon-clips/shader-status-retry-offline.json`.
+- 한계(정직): 실제 브라우저/headless에서 합성 거부 UI를 관찰하지 않았고 실제 Rust/Tauri `shaders_status` 오류도 재현하지 않았다. 재시도는 상태 조회만 다시 실행하며 오류 원인별 안내는 구분하지 않는다.

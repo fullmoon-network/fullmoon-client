@@ -38,6 +38,20 @@ test("mod toggle and favorite writes roll back and report when the core rejects"
   assert.match(en, /saveError:\s*"Couldn’t save the mod setting/);
 });
 
+test("a failed shader status read offers a retry instead of an endless loading button", () => {
+  const start = mods.indexOf("function ShaderEasy(");
+  const end = mods.indexOf("export function ModsScreen", start);
+  assert.ok(start > 0 && end > start, "ShaderEasy block is missing or not delimited");
+  const body = mods.slice(start, end);
+  assert.match(body, /const \[loadFailed, setLoadFailed\] = useState\(false\)/);
+  assert.match(body, /setLoadFailed\(true\)/);
+  assert.match(body, /setAttempt\(\(n\) => n \+ 1\)/);
+  assert.match(body, /t\("mods\.shaderRetry"\)/);
+  assert.match(body, /\[attempt, instanceId, toast\]/);
+  assert.match(ko, /shaderRetry:\s*"셰이더 상태 다시 확인"/);
+  assert.match(en, /shaderRetry:\s*"Retry shader check"/);
+});
+
 test("shader commands exist on the core contract in browser and desktop", () => {
   assert.match(bindings, /shaders_install\(instanceId: string\): Promise<ShaderStatus>/);
   assert.match(client, /shaders_install = \(instanceId: string\)/);

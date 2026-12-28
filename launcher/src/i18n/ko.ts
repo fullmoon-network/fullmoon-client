@@ -282,6 +282,7 @@ const ko = {
     shaderDisable: "끄기",
     shaderReady: "{name} 적용됨",
     shaderNeedFabric: "Fabric 인스턴스에서만 설치할 수 있습니다.",
+    shaderRetry: "셰이더 상태 다시 확인",
     shaderInstalled: "쉐이더를 설치하고 켰습니다",
     shaderEnabled: "쉐이더를 켰습니다",
     shaderDisabled: "쉐이더를 껐습니다",
