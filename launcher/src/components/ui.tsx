@@ -11,6 +11,7 @@ import {
 } from "react";
 import { Icon, type IconName } from "./Icon";
 import { useT } from "../i18n";
+import { composing } from "../core/keys";
 
 /* ── Button ── */
 
@@ -232,6 +233,8 @@ export function Modal({
         : [];
     dialog?.focus();
     const onKey = (e: KeyboardEvent) => {
+      // Hangul IME composition owns Escape/Tab until the syllable is committed.
+      if (composing(e)) return;
       if (e.key === "Escape") {
         close.current();
         return;

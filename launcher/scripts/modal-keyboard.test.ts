@@ -55,3 +55,17 @@ test("the close button label is localised, not hard-coded English", () => {
   assert.equal(ko.common.close, "닫기");
   assert.equal(en.common.close, "Close");
 });
+
+test("Escape and Tab during IME composition are left to the IME", () => {
+  assert.match(ui, /import \{ composing \} from "\.\.\/core\/keys"/);
+  const guard = modal.indexOf("if (composing(e)) return;");
+  assert.ok(guard > 0, "the modal key handler needs the IME guard");
+  assert.ok(
+    guard < modal.indexOf('e.key === "Escape"'),
+    "the IME guard must run before Escape closes the dialog",
+  );
+  assert.ok(
+    guard < modal.indexOf('e.key !== "Tab"'),
+    "the IME guard must run before Tab moves focus",
+  );
+});
