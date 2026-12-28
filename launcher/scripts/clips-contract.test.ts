@@ -352,3 +352,16 @@ test("a saved clip setting still reports success when the status refresh fails",
     "an awaited status refresh would turn a saved setting into an error toast",
   );
 });
+
+test("a failed clip settings read retries from the setup toggle instead of opening an empty panel", () => {
+  assert.match(screen, /aria-expanded=\{setupOpen && draft !== null\}/);
+  const start = screen.indexOf('className="clip-setup-toggle"');
+  assert.ok(start > 0, "the setup toggle is missing");
+  const end = screen.indexOf("</button>", start);
+  const body = screen.slice(start, end);
+  assert.match(body, /if \(settings\) \{\n\s+setDraft\(settings\);\n\s+setSetupOpen\(true\);/);
+  assert.match(body, /core\s*\.clips_settings_get\(\)/);
+  assert.match(body, /\.then\(\(cfg\) => \{/);
+  assert.match(body, /setSettings\(cfg\);/);
+  assert.match(body, /catch\(\(\) => toast\("error", t\("clips\.settingsError"\)\)\)/);
+});

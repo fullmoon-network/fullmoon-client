@@ -398,10 +398,27 @@ export function ClipsScreen() {
       <section className={`clip-setup card ${setupOpen ? "open" : ""}`}>
         <button
           className="clip-setup-toggle"
-          aria-expanded={setupOpen}
+          aria-expanded={setupOpen && draft !== null}
           onClick={() => {
-            if (!setupOpen && settings) setDraft(settings);
-            setSetupOpen((v) => !v);
+            if (setupOpen) {
+              setSetupOpen(false);
+              return;
+            }
+            if (settings) {
+              setDraft(settings);
+              setSetupOpen(true);
+              return;
+            }
+            /* the first settings read failed: retry it instead of opening an
+               aria-expanded panel with nothing inside */
+            void core
+              .clips_settings_get()
+              .then((cfg) => {
+                setSettings(cfg);
+                setDraft(cfg);
+                setSetupOpen(true);
+              })
+              .catch(() => toast("error", t("clips.settingsError")));
           }}
         >
           <Icon name="gear" size={16} />
