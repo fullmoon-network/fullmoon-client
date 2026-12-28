@@ -166,6 +166,24 @@ pub fn allowed(rules: &Option<Vec<Rule>>) -> bool {
     ok
 }
 
+fn safe_library_path(path: String) -> Option<String> {
+    if path.is_empty() || path.contains('\\') {
+        return None;
+    }
+    let path_ref = std::path::Path::new(&path);
+    if path_ref.is_absolute() {
+        return None;
+    }
+    let mut has_normal = false;
+    for component in path_ref.components() {
+        match component {
+            std::path::Component::Normal(_) => has_normal = true,
+            _ => return None,
+        }
+    }
+    has_normal.then_some(path)
+}
+
 impl Library {
     /// `group:artifact:version[:classifier]` → `group/artifact/version/artifact-version[-classifier].jar`
     pub fn maven_path(&self) -> Option<String> {
@@ -181,13 +199,16 @@ impl Library {
         Some(format!("{group}/{artifact}/{version}/{file}"))
     }
 
-    /// Where this library lands under `shared/libraries`.
+    /// Where this library lands under `shared/libraries`. A manifest path
+    /// that could climb out of that tree is not a usable library location.
     pub fn rel_path(&self) -> Option<String> {
-        self.downloads
+        let path = self
+            .downloads
             .artifact
             .as_ref()
             .and_then(|a| a.path.clone())
-            .or_else(|| self.maven_path())
+            .or_else(|| self.maven_path())?;
+        safe_library_path(path)
     }
 
     /// Fabric ships `url` (a maven root) instead of a downloads block.
@@ -387,6 +408,53 @@ mod tests {
         assert_eq!(x86.matches_arch(), os_arch() == "x86");
         // the rules alone would have let all three through
         assert!(allowed(&arm.rules) || os_name() != "windows");
+    }
+
+    #[test]
+    fn library_paths_cannot_escape_the_libraries_directory() {
+        let with_path = |path: &str| Library {
+            name: "com.example:good:1.0".into(),
+            downloads: LibDownloads {
+                artifact: Some(Artifact {
+                    path: Some(path.into()),
+                    sha1: String::new(),
+                    size: 0,
+                    url: String::new(),
+                }),
+                classifiers: BTreeMap::new(),
+            },
+            url: None,
+            sha1: None,
+            size: None,
+            rules: None,
+            natives: None,
+        };
+        for path in [
+            "../escape.jar",
+            "a/../../escape.jar",
+            "/etc/escape.jar",
+            "a\\..\\escape.jar",
+            "",
+        ] {
+            assert!(with_path(path).rel_path().is_none(), "accepted {path:?}");
+        }
+        assert_eq!(
+            with_path("com/example/good/1.0/good-1.0.jar")
+                .rel_path()
+                .as_deref(),
+            Some("com/example/good/1.0/good-1.0.jar")
+        );
+
+        let coordinate_escape = Library {
+            name: "com.example:..:1.0".into(),
+            downloads: LibDownloads::default(),
+            url: None,
+            sha1: None,
+            size: None,
+            rules: None,
+            natives: None,
+        };
+        assert!(coordinate_escape.rel_path().is_none());
     }
 
     #[test]

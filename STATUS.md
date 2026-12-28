@@ -434,3 +434,6 @@
 ## 후속 수정: 동시 다운로드가 같은 .part 임시 파일을 공유 (2026-12-29 KST)
 - 대상/수정: `download::fetch_one`이 `item.path.with_extension("part")`를 써서 동일 target(중복 asset hash·라이브러리) 동시 다운로드가 같은 임시 파일을 truncate/rename했다. target별 `pid+uuid` `.part` 경로로 분리하고 실패 시 guard로 정리한다.
 - 검증/한계: `cargo test --offline -j 2 --manifest-path launcher/src-tauri/Cargo.toml --bin fullmoon -- --test-threads=1` **167 passed / 0 failed / 51 ignored**(9.56 s), 게이트 io avg10=7.19·MemAvailable 5.4 GiB, 증거 `/mnt/ssd120/evidence/fullmoon-pubg/download-part-unique/`. 합성 target 경로 1건으로 `.part` 분리만 단위 검증했고 실제 중복 asset hash 동시 다운로드·설치 E2E는 미검증이다.
+## 후속 수정: 라이브러리 manifest 경로가 libraries 디렉터리 밖으로 이탈 가능 (2026-12-29 KST)
+- 대상/수정: `version::Library::rel_path`가 manifest의 `downloads.artifact.path`/좌표 유래 경로를 검증 없이 반환해 `shared/libraries` 밖 쓰기·classpath 주입이 가능했다. 비어 있지 않고 backslash·absolute·parent/root 컴포넌트가 없는 Normal 경로만 허용하는 `safe_library_path`를 추가했다.
+- 검증/한계: `cargo test --offline -j 2 --manifest-path launcher/src-tauri/Cargo.toml --bin fullmoon -- --test-threads=1` **168 passed / 0 failed / 51 ignored**(9.58 s), 게이트 io avg10=11.27·MemAvailable 7.9 GiB, 증거 `/mnt/ssd120/evidence/fullmoon-pubg/library-path-containment/`. 합성 Library 경로 6건만 단위 검증했고 실제 악성 manifest 설치·JVM classpath 실행은 미검증이다.
