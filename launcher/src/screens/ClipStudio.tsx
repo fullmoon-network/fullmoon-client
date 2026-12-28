@@ -467,6 +467,7 @@ function ExportDialog({
           </div>
         ) : (
           <>
+            <div className="studio-export-split">
             <div className="studio-export-presets" role="radiogroup" aria-label={t("studio.exportTitle")}>
               {EXPORT_PRESETS.map((item) => (
                 <button
@@ -511,6 +512,7 @@ function ExportDialog({
                 {cap && <span><Icon name="refresh" size={12} /> {t("studio.twoPass")} · {cap} MB</span>}
                 <span><Icon name="clips" size={12} /> {t("studio.projectStats", { tracks: project.tracks.length, clips: clipCount, duration: `${duration.toFixed(1)}s` })}</span>
               </div>
+            </div>
             </div>
 
             {running ? (

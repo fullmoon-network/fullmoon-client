@@ -2355,3 +2355,162 @@
   opacity: 1;
   color: var(--text-2);
 }
+
+/* ═══ OPUS 5.6 PASS 5: MEDIA IMPORT BUTTON, CLIP HEADER BAND & 2-PANE EXPORT DIALOG ═══ */
+
+/* 1. Fix Media Import button clipping inside docked panel header + clean single-line drop strip */
+.studio-shell .studio-panel-head,
+.studio-shell .studio-timeline-bar {
+  height: 28px !important;
+  min-height: 28px !important;
+}
+.studio-shell .studio-panel-head > strong,
+.studio-shell .studio-panel-head h2,
+.studio-shell .studio-panel-title,
+.studio-shell .studio-timeline-title {
+  height: 28px !important;
+}
+.studio-shell .studio-panel-head .btn,
+.studio-shell .studio-panel-head [data-studio-import] {
+  height: 20px !important;
+  min-height: 20px !important;
+  padding: 0 7px !important;
+  gap: 4px !important;
+  border-radius: 2px !important;
+  border: 1px solid var(--line-strong) !important;
+  background: var(--studio-elevated) !important;
+  color: var(--text) !important;
+  font-size: 10.5px !important;
+  font-weight: 500 !important;
+  line-height: 1 !important;
+  box-shadow: none !important;
+  white-space: nowrap !important;
+  flex-shrink: 0 !important;
+}
+.studio-shell .studio-panel-head .btn:hover:not(:disabled),
+.studio-shell .studio-panel-head [data-studio-import]:hover:not(:disabled) {
+  background: var(--studio-hover) !important;
+  border-color: var(--accent-line) !important;
+}
+.studio-shell .studio-panel-head .btn svg,
+.studio-shell .studio-panel-head [data-studio-import] svg {
+  width: 11px !important;
+  height: 11px !important;
+}
+.studio-shell .studio-dropzone {
+  padding: 5px 8px !important;
+  min-height: 26px !important;
+}
+.studio-shell .studio-dropzone > div {
+  display: flex !important;
+  align-items: center !important;
+  gap: 6px !important;
+  min-width: 0;
+}
+.studio-shell .studio-dropzone > div > strong {
+  font-size: 10.5px !important;
+  font-weight: 500 !important;
+  color: var(--text-2) !important;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.studio-shell .studio-dropzone > div > span {
+  display: none !important;
+}
+
+/* 2. Align timeline clip title squarely inside 16px 2-tone top header band */
+.studio-shell .studio-clip::before {
+  height: 16px !important;
+  z-index: 1 !important;
+  background: rgba(0, 0, 0, 0.24) !important;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.12) !important;
+}
+[data-theme="light"] .studio-shell .studio-clip::before {
+  background: rgba(0, 0, 0, 0.08) !important;
+  border-bottom: 1px solid rgba(0, 0, 0, 0.08) !important;
+}
+.studio-shell .studio-clip-main {
+  z-index: 3 !important;
+  justify-content: space-between !important;
+  padding: 0 6px 3px !important;
+  gap: 0 !important;
+}
+.studio-shell .studio-clip-title {
+  height: 16px !important;
+  line-height: 16px !important;
+  font-size: 10.5px !important;
+}
+.studio-shell .studio-clip-meta {
+  line-height: 14px !important;
+}
+.studio-shell .studio-clip.kind-audio .studio-clip-main {
+  flex-direction: row !important;
+  align-items: center !important;
+  justify-content: flex-start !important;
+  height: 16px !important;
+  padding: 0 6px !important;
+  gap: 6px !important;
+}
+
+/* 3. Native 2-pane desktop Export Dialog (left preset list + right config/specs) */
+.studio-export-dialog {
+  width: min(760px, 100%) !important;
+  border-radius: 4px !important;
+}
+.studio-export-split {
+  display: grid;
+  grid-template-columns: 270px minmax(0, 1fr);
+  border-bottom: 1px solid var(--line);
+}
+.studio-export-split .studio-export-presets {
+  display: flex !important;
+  flex-direction: column !important;
+  gap: 2px !important;
+  padding: 8px !important;
+  border-right: 1px solid var(--line);
+  background: var(--studio-head-bg);
+}
+.studio-export-split .studio-export-preset {
+  border-radius: 2px !important;
+  padding: 7px 8px !important;
+  border: 1px solid transparent !important;
+  background: transparent !important;
+  align-items: center !important;
+}
+.studio-export-split .studio-export-preset:hover:not(:disabled) {
+  background: var(--studio-hover) !important;
+}
+.studio-export-split .studio-export-preset.is-active {
+  background: var(--accent-soft) !important;
+  border-color: var(--accent-line) !important;
+}
+.studio-export-split .studio-export-config {
+  padding: 14px 16px !important;
+  gap: 12px !important;
+  align-content: start;
+}
+.studio-export-split .studio-export-facts {
+  grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+  gap: 6px !important;
+}
+.studio-export-split .studio-export-facts > div {
+  border-radius: 2px !important;
+  border: 1px solid var(--line) !important;
+  padding: 8px 10px !important;
+}
+.studio-export-dialog .studio-dialog-actions {
+  border-top: 0 !important;
+}
+.studio-export-dialog .studio-dialog-actions .btn {
+  border-radius: 2px !important;
+}
+@media (max-width: 720px) {
+  .studio-export-split {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .studio-export-split .studio-export-presets {
+    border-right: 0;
+    border-bottom: 1px solid var(--line);
+  }
+}
