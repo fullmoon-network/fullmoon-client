@@ -1032,6 +1032,20 @@ test("E3: audio mix parity contract is shared by the preview and the Rust render
   assert.equal(model.normalizeGainForPeak(0.01), 4);
   assert.equal(model.normalizeGainForPeak(10), 0.25);
   assert.equal(model.peakFromBuckets([0.2, 0.75, Number.NaN]), 0.75);
+  assert.ok(
+    Math.abs(
+      model.peakAcrossChannels([
+        new Float32Array([0.35, -0.35, 0.1]),
+        new Float32Array([-0.35, 0.35, 0.1]),
+      ]) - 0.35,
+    ) < 1e-6,
+    "anti-phase stereo must keep the per-channel peak instead of cancelling",
+  );
+  assert.ok(
+    Math.abs(
+      model.peakAcrossChannels([new Float32Array([0, 0]), new Float32Array([0.6, -0.6])]) - 0.6,
+    ) < 1e-6,
+  );
 
   assert.equal(model.studioLimiterSample(0.5), 0.5);
   assert.equal(model.studioLimiterSample(-0.92), -0.92);
@@ -1056,6 +1070,9 @@ test("E3: audio mix parity contract is shared by the preview and the Rust render
   assert.ok(studioRs.includes("gain *= normalize_gain_for_peak(asset.peak);"));
   assert.ok(studioRs.includes("fn audio_limiter_expr("));
   assert.ok(studioRs.includes("aeval=exprs='{}':c=stereo"));
+  assert.ok(studioRs.includes("astats=metadata=0:reset=0"));
+  assert.ok(!studioRs.includes("aformat=channel_layouts=mono,astats"), "normalize must not mono-downmix stereo");
+  assert.ok(mock.includes("peakAcrossChannels(channels)"), "browser peak must use per-channel max");
   const studioProd = studioRs.slice(0, studioRs.indexOf("#[cfg(test)]"));
   assert.ok(studioProd.length > 1000, "studio.rs production section missing");
   for (const banned of ["sidechaincompress=", "dynaudnorm=", "alimiter="]) {

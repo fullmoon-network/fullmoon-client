@@ -1229,6 +1229,20 @@ export function peakFromBuckets(buckets: readonly number[]): number {
   return Math.min(1, Math.max(0, peak));
 }
 
+/** Maximum absolute sample across every channel. A mono downmix can cancel
+ *  anti-phase stereo (L=+x, R=-x) and understate the peak the per-channel
+ *  preview and FFmpeg limiter actually process. */
+export function peakAcrossChannels(channels: readonly Float32Array[]): number {
+  let peak = 0;
+  for (const channel of channels) {
+    for (let index = 0; index < channel.length; index++) {
+      const level = Math.abs(channel[index]);
+      if (Number.isFinite(level) && level > peak) peak = level;
+    }
+  }
+  return peak;
+}
+
 export function normalizeGainForPeak(peak: number): number {
   if (!Number.isFinite(peak) || peak <= 0.0001) return 1;
   return clamp(

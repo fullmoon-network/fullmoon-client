@@ -1419,6 +1419,9 @@ fn peak_from_buckets(buckets: &[f64]) -> f64 {
 }
 
 async fn analyze_audio_peak(ffmpeg: &Path, source: &Path) -> Result<f64> {
+    /* Keep channels separate: the preview and FFmpeg mixer process stereo
+     * channels independently, so anti-phase L/R must not cancel in normalize.
+     * astats reports Overall Peak level dB as the maximum across all channels. */
     let args: Vec<OsString> = vec![
         "-hide_banner".into(),
         "-nostats".into(),
@@ -1427,7 +1430,7 @@ async fn analyze_audio_peak(ffmpeg: &Path, source: &Path) -> Result<f64> {
         source.as_os_str().into(),
         "-vn".into(),
         "-af".into(),
-        "aformat=channel_layouts=mono,astats=metadata=0:reset=0".into(),
+        "astats=metadata=0:reset=0".into(),
         "-f".into(),
         "null".into(),
         "-".into(),
@@ -5250,6 +5253,17 @@ mod tests {
                     "pcm_s16le",
                 ],
             ),
+            (
+                "stereo-antiphase-4s.wav",
+                vec![
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "aevalsrc=0.35*sin(2*PI*1000*t)|-0.35*sin(2*PI*1000*t):s=48000:d=4",
+                    "-c:a",
+                    "pcm_s16le",
+                ],
+            ),
         ];
         for (name, args) in cases {
             let target = dir.join(name);
@@ -5762,21 +5776,39 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
 
-        let assets =
-            imported_assets(&root, &fixtures, &["music.wav", "voice.wav", "sine025-4s.wav"]).await;
+        let assets = imported_assets(
+            &root,
+            &fixtures,
+            &[
+                "music.wav",
+                "voice.wav",
+                "sine025-4s.wav",
+                "stereo-antiphase-4s.wav",
+            ],
+        )
+        .await;
         let music_asset = asset_by_name(&assets, "music.wav").id.clone();
         let voice_asset = asset_by_name(&assets, "voice.wav").id.clone();
         let sine_asset = asset_by_name(&assets, "sine025-4s.wav").id.clone();
+        let antiphase_asset = asset_by_name(&assets, "stereo-antiphase-4s.wav").id.clone();
 
         let music_probe = peaks_for(&root, asset_by_name(&assets, "music.wav")).await.unwrap();
         let voice_probe = peaks_for(&root, asset_by_name(&assets, "voice.wav")).await.unwrap();
         let sine_probe = peaks_for(&root, asset_by_name(&assets, "sine025-4s.wav")).await.unwrap();
+        let antiphase_probe =
+            peaks_for(&root, asset_by_name(&assets, "stereo-antiphase-4s.wav")).await.unwrap();
         let music_peak = music_probe.peak.unwrap_or(0.0);
         let voice_peak = voice_probe.peak.unwrap_or(0.0);
         let sine_peak = sine_probe.peak.unwrap_or(0.0);
+        let antiphase_peak = antiphase_probe.peak.unwrap_or(0.0);
         assert!(music_peak > 0.0 && voice_peak > 0.0 && sine_peak > 0.0);
+        assert!(
+            (antiphase_peak - 0.35).abs() < 0.002,
+            "anti-phase stereo must keep the per-channel 0.35 peak, got {antiphase_peak}"
+        );
         let music_gain = normalize_gain_for_peak(music_peak);
         let sine_gain = normalize_gain_for_peak(sine_peak);
+        let antiphase_gain = normalize_gain_for_peak(antiphase_peak);
         let sine_limiter_gain = sine_gain * 1.2;
 
         let make_clip = |id: &str,
@@ -5856,6 +5888,20 @@ mod tests {
                 Some(sine_limiter_gain),
                 4.0,
             ),
+            (
+                "mix-parity-antiphase",
+                vec![make_clip(
+                    "antiphase",
+                    &antiphase_asset,
+                    0.0,
+                    4.0,
+                    1.0,
+                    false,
+                    true,
+                )],
+                Some(antiphase_gain),
+                4.0,
+            ),
         ];
 
         let mut cases = Vec::new();
@@ -5929,6 +5975,20 @@ mod tests {
             &fixtures.join("sine025-4s.wav"),
             &outputs.join("mix-parity-sine-limiter.filter.txt"),
         );
+        let antiphase_pre_aac = ffmpeg_filter_audio_peak(
+            &fixtures.join("stereo-antiphase-4s.wav"),
+            &outputs.join("mix-parity-antiphase.filter.txt"),
+        );
+        assert!(
+            (antiphase_pre_aac - AUDIO_NORMALIZE_TARGET_PEAK).abs() < 0.002,
+            "anti-phase stereo normalize peak {antiphase_pre_aac:.4} != target {}",
+            AUDIO_NORMALIZE_TARGET_PEAK
+        );
+        assert!(
+            cases[7]["hasNormalizeGain"].as_bool().unwrap_or(false),
+            "anti-phase stereo normalize gain must be emitted: {}",
+            antiphase_gain
+        );
 
         let base_window = cases[0]["windowDb"].as_f64().unwrap();
         let quiet_window = cases[1]["windowDb"].as_f64().unwrap();
@@ -5959,6 +6019,9 @@ mod tests {
             "sineLimiterPreAacPeak": sine_limiter_pre_aac,
             "sineLimiterDecodedMaxDb": sine_limiter_decoded_max,
             "sineLimiterSteadyPeakDb": sine_limiter_steady_peak,
+            "antiphasePeak": antiphase_peak,
+            "antiphaseNormalizeGain": antiphase_gain,
+            "antiphasePreAacPeak": antiphase_pre_aac,
             "duckGainDb": duck_gain_db,
             "expectedDuckDb": expected_duck_db,
             "musicNormalizeGainDb": normalize_gain_db,

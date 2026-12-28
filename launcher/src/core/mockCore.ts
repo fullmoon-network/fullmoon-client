@@ -52,6 +52,7 @@ import { isAnchor } from "./hud";
 import { levelOf } from "./logLevel";
 import { loadState, saveState } from "./persistence";
 import BRAND from "../brand";
+import { peakAcrossChannels } from "../studio/model";
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 const latency = () => sleep(90 + Math.random() * 160);
@@ -86,14 +87,18 @@ async function decodedAudioPeaks(
     const bytes = await response.arrayBuffer();
     const decoded = await ctx.decodeAudioData(bytes.slice(0));
     if (!decoded.length) return null;
-    const left = decoded.getChannelData(0);
-    const right = decoded.numberOfChannels > 1 ? decoded.getChannelData(1) : null;
+    const channels = Array.from({ length: decoded.numberOfChannels }, (_, index) =>
+      decoded.getChannelData(index),
+    );
+    const peak = peakAcrossChannels(channels);
+    /* Keep the 160-bucket waveform mono-compatible like Rust's -ac 1 peaks
+     * extraction, but normalize must use the per-channel peak above. */
     const buckets = new Array<number>(bucketCount).fill(0);
-    let peak = 0;
+    const scale = channels.length ? 1 / channels.length : 0;
     for (let frame = 0; frame < decoded.length; frame++) {
-      const sample = right ? (left[frame] + right[frame]) * 0.5 : left[frame];
+      let sample = 0;
+      for (const channel of channels) sample += channel[frame] * scale;
       const level = Math.abs(sample);
-      if (level > peak) peak = level;
       const bucket = Math.min(bucketCount - 1, Math.floor((frame * bucketCount) / decoded.length));
       if (level > buckets[bucket]) buckets[bucket] = level;
     }
