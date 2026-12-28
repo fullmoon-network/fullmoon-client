@@ -100,11 +100,9 @@ pub fn classpath(v: &VersionJson) -> String {
         .map(|p| root.join(p).to_string_lossy().into_owned())
         .filter(|p| seen.insert(p.clone()))
         .collect();
-    entries.push(
-        crate::version::client_jar_file(&v.id)
-            .to_string_lossy()
-            .into_owned(),
-    );
+    if let Some(jar) = crate::version::client_jar_file(&v.id) {
+        entries.push(jar.to_string_lossy().into_owned());
+    }
     entries.join(sep())
 }
 
@@ -127,6 +125,12 @@ pub fn plan(
         .java_path
         .clone()
         .ok_or_else(|| Error::Invalid("no Java runtime is selected in settings".into()))?;
+    if !crate::version::safe_version_id(&v.id) {
+        return Err(Error::Invalid(format!(
+            "version id {:?} is not a plain folder name",
+            v.id
+        )));
+    }
 
     let game_dir = paths::instance_minecraft_dir(&inst.id);
     let natives = install::natives_dir(&inst.id);
@@ -406,6 +410,75 @@ mod tests {
         assert!(parts[0].ends_with("dup-1.0.jar"));
         assert!(parts[1].ends_with("other-1.0.jar"));
         assert!(parts[2].ends_with("1.21.4.jar"));
+    }
+
+    fn version_with_id(id: &str) -> VersionJson {
+        use crate::version::{Arguments, Artifact};
+        let mut downloads = BTreeMap::new();
+        downloads.insert(
+            "client".to_string(),
+            Artifact { path: None, sha1: String::new(), size: 0, url: String::new() },
+        );
+        VersionJson {
+            id: id.into(),
+            main_class: Some("net.minecraft.client.main.Main".into()),
+            inherits_from: None,
+            asset_index: None,
+            assets: None,
+            downloads,
+            libraries: vec![],
+            arguments: Some(Arguments { jvm: vec![], game: vec![] }),
+            minecraft_arguments: None,
+            java_version: None,
+        }
+    }
+
+    #[test]
+    fn a_version_id_cannot_smuggle_a_path_into_the_classpath() {
+        let v = version_with_id("../../escape");
+        let cp = classpath(&v);
+        assert!(
+            cp.is_empty(),
+            "a path-like version id reached the classpath: {cp}"
+        );
+    }
+
+    #[test]
+    fn plan_refuses_a_version_id_that_is_a_path() {
+        let inst = Instance {
+            id: "test-instance".into(),
+            name: "Test Instance".into(),
+            version_id: "../../escape".into(),
+            loader: "vanilla".into(),
+            installed: true,
+            installing: None,
+            memory_mb: 1024,
+            icon_hue: 200,
+            created_at: "2026-08-29T00:00:00Z".into(),
+            last_played_at: None,
+            quick_play_server: None,
+        };
+        let settings = Settings {
+            java_path: Some("/usr/bin/java".into()),
+            java_args: String::new(),
+            memory_mb: 1024,
+            concurrency: 4,
+            theme: "dark".into(),
+            accent: "#F5D06E".into(),
+            language: "ko".into(),
+            telemetry: false,
+        };
+        let account = Account {
+            uuid: "00000000-0000-0000-0000-000000000000".into(),
+            username: "Player123".into(),
+            skin_hue: 200,
+            skin_url: None,
+            source: "offline".into(),
+            capes: vec![],
+        };
+        let v = version_with_id("../../escape");
+        let out = plan(&v, &inst, &settings, &account, None, None);
+        assert!(out.is_err(), "a path-like version id must not plan a launch");
     }
 
     #[test]

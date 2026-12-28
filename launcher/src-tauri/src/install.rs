@@ -60,7 +60,9 @@ pub async fn version_json(client: &reqwest::Client, id: &str) -> Result<VersionJ
     let entry = meta::find(&manifest, id)
         .ok_or_else(|| Error::NotFound(format!("version {id} in the Mojang manifest")))?;
 
-    let file = version::json_file(id);
+    let file = version::json_file(id).ok_or_else(|| {
+        Error::Invalid(format!("version id {id:?} is not a plain folder name"))
+    })?;
     let item = Item {
         url: entry.url.clone(),
         path: file.clone(),
@@ -104,7 +106,7 @@ fn client_item(v: &VersionJson) -> Option<Item> {
     let a: &Artifact = v.client_jar()?;
     Some(Item {
         url: a.url.clone(),
-        path: version::client_jar_file(&v.id),
+        path: version::client_jar_file(&v.id)?,
         sha1: Some(a.sha1.clone()),
         size: a.size,
     })

@@ -311,12 +311,24 @@ impl VersionJson {
 
 /* ── on-disk cache ─────────────────────────────────────────────── */
 
-pub fn json_file(id: &str) -> std::path::PathBuf {
-    paths::versions_dir().join(id).join(format!("{id}.json"))
+/// A version id names one folder inside `versions/`. Remote manifests and saved
+/// instances supply it, so it must never be a path.
+pub fn safe_version_id(id: &str) -> bool {
+    !id.is_empty()
+        && id != "."
+        && id != ".."
+        && !id.contains('/')
+        && !id.contains('\\')
+        && !id.contains('\0')
+        && !id.chars().any(|c| c.is_control() || c == ':')
 }
 
-pub fn client_jar_file(id: &str) -> std::path::PathBuf {
-    paths::versions_dir().join(id).join(format!("{id}.jar"))
+pub fn json_file(id: &str) -> Option<std::path::PathBuf> {
+    safe_version_id(id).then(|| paths::versions_dir().join(id).join(format!("{id}.json")))
+}
+
+pub fn client_jar_file(id: &str) -> Option<std::path::PathBuf> {
+    safe_version_id(id).then(|| paths::versions_dir().join(id).join(format!("{id}.jar")))
 }
 
 
@@ -473,5 +485,18 @@ mod tests {
             "com/mojang/jtracy/1.0.37/jtracy-1.0.37-natives-windows.jar"
         );
         assert!(lib.is_native());
+    }
+
+    #[test]
+    fn version_ids_are_plain_folder_names() {
+        assert!(safe_version_id("26.1.2"));
+        assert!(safe_version_id("23w45a"));
+        assert!(safe_version_id("1.21.4-pre1"));
+        assert!(json_file("26.1.2").is_some());
+        for bad in ["", ".", "..", "../../evil", "a/b", r"a\b", "C:evil", "a\nb"] {
+            assert!(!safe_version_id(bad), "accepted {bad:?}");
+            assert!(json_file(bad).is_none(), "json_file accepted {bad:?}");
+            assert!(client_jar_file(bad).is_none(), "client_jar_file accepted {bad:?}");
+        }
     }
 }
