@@ -1296,6 +1296,59 @@ test("E3: chroma key preview matches FFmpeg limited-range Euclidean keying", () 
   assert.deepEqual(chroma.chromaKeyRamp(2, 0), { slope: "10000.0000000", intercept: "-8000.0000000" });
 });
 
+test("E3: persisted chroma-key settings are normalized before the preview filter", () => {
+  const project = model.createBlankProject("chroma-guard");
+  const trackId = project.tracks[0].id;
+  const clip = model.blankClip({
+    id: "keyed",
+    start: 0,
+    duration: 4,
+    chromaKey: { enabled: true, color: "#0f0", similarity: Number.NaN, blend: Number.POSITIVE_INFINITY },
+  });
+  const withClip = model.addClip(project, trackId, clip);
+  const normalized = model.locateClip(withClip, "keyed")!.clip;
+  assert.deepEqual(normalized.chromaKey, {
+    enabled: true,
+    color: "#00FF00",
+    similarity: 0.28,
+    blend: 1,
+  });
+  const ramp = chroma.chromaKeyRamp(normalized.chromaKey.similarity, normalized.chromaKey.blend);
+  assert.ok(!ramp.slope.includes("NaN") && !ramp.intercept.includes("NaN"));
+
+  // Missing/garbage chroma blocks from older or hand-edited project JSON.
+  const dirty = model.cloneProject(withClip);
+  const dirtyClip = model.locateClip(dirty, "keyed")!.clip;
+  delete (dirtyClip as unknown as Record<string, unknown>).chromaKey;
+  const repaired = model.locateClip(model.normalizeProject(dirty), "keyed")!.clip;
+  assert.deepEqual(repaired.chromaKey, { enabled: false, color: "#00FF00", similarity: 0.28, blend: 0.08 });
+  const outOfRange = model.normalizeProject({
+    ...dirty,
+    tracks: dirty.tracks.map((t) => ({
+      ...t,
+      clips: t.clips.map((c) => ({
+        ...c,
+        chromaKey: { enabled: true, color: "not-a-color", similarity: 9, blend: -4 },
+      })),
+    })),
+  });
+  assert.deepEqual(model.locateClip(outOfRange, "keyed")!.clip.chromaKey, {
+    enabled: true,
+    color: "#00FF00",
+    similarity: 0.8,
+    blend: 0,
+  });
+
+  // The key math itself never emits NaN into SVG feComponentTransfer attributes,
+  // and CSS shorthand keys expand to the 6-digit hex both renderers expect.
+  assert.deepEqual(chroma.chromaKeyRamp(Number.NaN, Number.NaN), { slope: "12.5000000", intercept: "-3.5000000" });
+  assert.deepEqual(chroma.chromaKeyRamp(Number.POSITIVE_INFINITY, 0), { slope: "10000.0000000", intercept: "-8000.0000000" });
+  assert.deepEqual(chroma.ffmpegChromaKeyUV("#0f0"), chroma.ffmpegChromaKeyUV("#00FF00"));
+  assert.equal(chroma.normalizeChromaColor("#0f0"), "#00FF00");
+  assert.equal(chroma.normalizeChromaColor("#abc"), "#AABBCC");
+  assert.equal(chroma.normalizeChromaColor("bogus"), "#00FF00");
+});
+
 test("E3: shorts background blur mirrors media transport and clip fades", () => {
   const clip = model.blankClip({
     id: "blur-fade",

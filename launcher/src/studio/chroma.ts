@@ -26,9 +26,21 @@ function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
 }
 
+/** Chroma colors arrive from color inputs, presets and imported project JSON.
+ *  CSS also allows #rgb/#rgba shorthand; both the FFmpeg key UV and the SVG
+ *  matrix expect a 6-digit hex, so anything else falls back to the default
+ *  green instead of silently keying a different hue. */
+export function normalizeChromaColor(color: unknown): string {
+  const raw = (typeof color === "string" ? color : "").trim().replace(/^#/, "");
+  const expanded = /^[0-9a-fA-F]{3,4}$/.test(raw)
+    ? raw.split("").map((ch) => ch + ch).join("")
+    : raw;
+  const hex = expanded.slice(0, 6);
+  return /^[0-9a-fA-F]{6}$/.test(hex) ? `#${hex.toUpperCase()}` : "#00FF00";
+}
+
 function hexChannels(color: string): [number, number, number] {
-  const value = Number.parseInt(color.replace("#", "").slice(0, 6), 16);
-  if (!Number.isFinite(value)) return [0, 255, 0];
+  const value = Number.parseInt(normalizeChromaColor(color).slice(1), 16);
   return [(value >> 16) & 255, (value >> 8) & 255, value & 255];
 }
 
@@ -62,8 +74,10 @@ export const CHROMA_SQUARE_TABLE = Array.from({ length: 129 }, (_, i) => {
 
 /** Linear feComponentTransfer ramp matching chromakey's similarity/blend. */
 export function chromaKeyRamp(similarity: number, blend: number): ChromaKeyRamp {
-  const threshold = clamp(similarity, 0.01, 0.8);
-  const feather = Math.max(0.0001, clamp(blend, 0, 1));
+  // Imported JSON turns NaN into null; a NaN reaching `slope`/`intercept`
+  // writes "NaN" into the SVG feComponentTransfer and breaks the whole key.
+  const threshold = clamp(typeof similarity === "number" && !Number.isNaN(similarity) ? similarity : 0.28, 0.01, 0.8);
+  const feather = Math.max(0.0001, clamp(typeof blend === "number" && !Number.isNaN(blend) ? blend : 0.08, 0, 1));
   return {
     slope: (1 / feather).toFixed(7),
     intercept: (-threshold / feather).toFixed(7),

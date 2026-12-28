@@ -679,3 +679,8 @@ E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 �
 
 - `snapTime`이 비유한 `candidate`(NaN/±Infinity)를 받으면 `Math.max(0, NaN)`이 NaN을 그대로 반환해 클립 시작 시각으로 NaN이 유출되던 경계를 수정했다. 이제 비유한 후보는 타임라인 원점(0)에 스냅 없음으로 귀결되고, 비유한 `thresholdSec`(pps가 0으로 읽힐 때 `8 / pps`가 Infinity가 되는 경우 포함)은 스냅을 꺼서 타임라인 전체의 임의 에지로 끌려가지 않는다. `snapCandidates`도 비유한 플레이헤드·클립 에지·마커 시각을 후보에서 제외한다.
 - 단위 검증: `node --experimental-strip-types --test scripts/studio-contract.test.ts` **68/68 pass**(신규 `E3: magnetic snap rejects non-finite candidates, thresholds and playheads` 포함), `tsc --noEmit` 통과. 로그: `/mnt/ssd120/evidence/fullmoon-studio/snap-guard-unit.log`, `snap-guard-tsc.log`.
+
+### 경계 수정: 저장/임포트된 크로마키 설정 정규화 (2026-12-29)
+
+- `normalizeProject`가 `clip.chromaKey`를 전혀 정규화하지 않아, (1) 크로마키 블록이 없는 구버전/수기 편집 JSON을 열면 프리뷰의 `clip.chromaKey.enabled` 접근이 예외로 죽고, (2) JSON에서 `null`로 직렬화된 NaN/범위 밖 similarity·blend가 SVG `feComponentTransfer`의 `slope`/`intercept`에 "NaN" 문자열로 들어가 키 필터 전체를 무효화했으며, (3) `#0f0` 같은 CSS 단축 hex가 다른 색상으로 파싱되던 경계를 수정했다. 이제 `normalizeProject`가 enabled/color/similarity(0.01–0.8, NaN은 0.28)/blend(0–1, NaN은 0.08)를 정규화하고, `normalizeChromaColor`가 3·4자리 hex를 6자리로 확장하며 잘못된 색은 기본 그린으로 폴백한다. `chromaKeyRamp`도 NaN 입력에서 기본값으로 폴백한다.
+- 단위 검증: `node --experimental-strip-types --test scripts/studio-contract.test.ts` **69/69 pass**(신규 `E3: persisted chroma-key settings are normalized before the preview filter` 포함), `tsc --noEmit` 통과. 로그: `/mnt/ssd120/evidence/fullmoon-studio/chroma-normalize-unit.log`, `chroma-normalize-tsc.log`.

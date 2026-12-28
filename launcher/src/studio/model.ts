@@ -4,6 +4,7 @@ import type {
   StudioAsset,
   StudioBlend,
   StudioClip,
+  StudioChromaKey,
   StudioClipKind,
   StudioCodec,
   StudioColorPreset,
@@ -20,6 +21,7 @@ import type {
   StudioTrackKind,
   StudioTransform,
 } from "./types.ts";
+import { normalizeChromaColor } from "./chroma.ts";
 
 export const MIN_CLIP_SEC = 0.1;
 export const MIN_SPEED = 0.25;
@@ -1086,6 +1088,28 @@ export function normalizeProject(project: StudioProject): StudioProject {
       );
       clip.fadeIn = clamp(Number.isFinite(clip.fadeIn) ? clip.fadeIn : 0, 0, 5);
       clip.fadeOut = clamp(Number.isFinite(clip.fadeOut) ? clip.fadeOut : 0, 0, 5);
+      // Chroma-key settings are persisted too: a missing block crashed the
+      // preview (`clip.chromaKey.enabled`), and null/NaN reads from imported
+      // JSON wrote "NaN" into the SVG filter ramp and keyed the wrong hue.
+      const rawChroma = (clip.chromaKey && typeof clip.chromaKey === "object"
+        ? clip.chromaKey
+        : {}) as Partial<StudioChromaKey>;
+      clip.chromaKey = {
+        enabled: rawChroma.enabled === true,
+        color: normalizeChromaColor(rawChroma.color),
+        similarity: clamp(
+          typeof rawChroma.similarity === "number" && !Number.isNaN(rawChroma.similarity)
+            ? rawChroma.similarity
+            : 0.28,
+          0.01,
+          0.8,
+        ),
+        blend: clamp(
+          typeof rawChroma.blend === "number" && !Number.isNaN(rawChroma.blend) ? rawChroma.blend : 0.08,
+          0,
+          1,
+        ),
+      };
       clip.crossfade = 0;
       // Persisted/imported keyframes need the same finite/range guarantees as
       // clip transforms; a single NaN `at` otherwise poisons transformAt().
