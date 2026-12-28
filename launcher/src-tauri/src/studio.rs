@@ -2380,6 +2380,10 @@ const AUDIO_AAC_TRUE_PEAK_TARGET_DB: f64 = -0.25;
 const AUDIO_AAC_TRIM_SAFETY: f64 = 0.96;
 const AUDIO_AAC_TRIM_MIN: f64 = 0.25;
 const AUDIO_AAC_TRIM_ATTEMPTS: usize = 4;
+/// Hard cap on audio-only AAC probe encodes. The first `ATTEMPTS` probes step
+/// toward the target; any remaining probes halve the trim so a non-monotonic
+/// AAC reconstruction bump can never leave the delivered master above target.
+const AUDIO_AAC_TRIM_MAX_PROBES: usize = 6;
 
 fn normalize_gain_for_peak(peak: f64) -> f64 {
     if !peak.is_finite() || peak <= 0.0001 {
@@ -3315,7 +3319,7 @@ async fn compute_aac_audio_trim(
     let mut best_trim = 1.0_f64;
     let mut best_peak = f64::INFINITY;
     let mut has_audio = false;
-    for attempt in 0..AUDIO_AAC_TRIM_ATTEMPTS {
+    for attempt in 0..AUDIO_AAC_TRIM_MAX_PROBES {
         let plan = build_render_plan_with_audio(
             project, resolved, job_dir, width, height, fps, total, true, trim,
         )?;
@@ -3341,6 +3345,7 @@ async fn compute_aac_audio_trim(
             script_path.as_os_str().to_os_string(),
             "-map".into(),
             "[aout]".into(),
+            "-vn".into(),
             "-c:a".into(),
             "aac".into(),
             "-aac_pns".into(),
@@ -3387,28 +3392,47 @@ async fn compute_aac_audio_trim(
             best_peak = true_peak;
             best_trim = trim;
         }
-        if true_peak <= AUDIO_AAC_TRUE_PEAK_TARGET_DB {
-            break;
-        }
-        if attempt + 1 == AUDIO_AAC_TRIM_ATTEMPTS {
-            break;
-        }
         // Native AAC-LC's reconstruction is slightly non-monotonic with input
         // level on pathological high-frequency/noise material. Keep a small
-        // safety step, and remember the best already-measured trim so a later
-        // probe can never regress a passing baseline.
-        let scale = 10_f64.powf((AUDIO_AAC_TRUE_PEAK_TARGET_DB - true_peak) / 20.0)
-            * AUDIO_AAC_TRIM_SAFETY;
-        let max_trim = (trim - 0.005).max(AUDIO_AAC_TRIM_MIN);
-        let next = (trim * scale).clamp(AUDIO_AAC_TRIM_MIN, max_trim);
-        if next >= trim - 1e-4 {
+        // safety step, remember the best already-measured trim so a later
+        // probe can never regress a passing baseline, and fall back to a
+        // bounded halving sweep when the targeted steps bounce.
+        let Some(next) = next_aac_trim(attempt, trim, true_peak) else {
             break;
-        }
+        };
         trim = next;
     }
     let _ = tokio::fs::remove_file(&script_path).await;
     let _ = tokio::fs::remove_file(&probe_path).await;
     Ok(if has_audio { best_trim } else { 1.0 })
+}
+
+/// Pick the next AAC preflight trim after `true_peak_db` was measured at
+/// `trim`. Returns `None` once the probe budget is spent or the measured peak
+/// is already at/below target. The first `AUDIO_AAC_TRIM_ATTEMPTS` probes take
+/// a targeted step toward the true-peak target; later probes halve the trim
+/// (still bounded by `AUDIO_AAC_TRIM_MAX_PROBES`) so non-monotonic AAC
+/// reconstruction cannot end with a master that still exceeds the target.
+fn next_aac_trim(attempt: usize, trim: f64, true_peak_db: f64) -> Option<f64> {
+    if true_peak_db <= AUDIO_AAC_TRUE_PEAK_TARGET_DB || !trim.is_finite() {
+        return None;
+    }
+    if attempt + 1 >= AUDIO_AAC_TRIM_MAX_PROBES {
+        return None;
+    }
+    let next = if attempt + 1 < AUDIO_AAC_TRIM_ATTEMPTS {
+        let scale = 10_f64.powf((AUDIO_AAC_TRUE_PEAK_TARGET_DB - true_peak_db) / 20.0)
+            * AUDIO_AAC_TRIM_SAFETY;
+        let max_trim = (trim - 0.005).max(AUDIO_AAC_TRIM_MIN);
+        (trim * scale).clamp(AUDIO_AAC_TRIM_MIN, max_trim)
+    } else {
+        (trim * 0.5).max(AUDIO_AAC_TRIM_MIN)
+    };
+    if next.is_finite() && next < trim - 1e-4 {
+        Some(next)
+    } else {
+        None
+    }
 }
 
 fn input_args(inputs: &[RenderInput], fps: u32) -> Vec<OsString> {
@@ -4970,11 +4994,44 @@ mod tests {
         assert_eq!(AUDIO_AAC_TRIM_SAFETY, 0.96);
         assert_eq!(AUDIO_AAC_TRIM_MIN, 0.25);
         assert_eq!(AUDIO_AAC_TRIM_ATTEMPTS, 4);
+        assert_eq!(AUDIO_AAC_TRIM_MAX_PROBES, 6);
         assert_eq!(delivery_audio_bitrate(false), "160k");
         assert_eq!(delivery_audio_bitrate(true), "128k");
         let parsed = parse_ebur128_true_peak_db(b"True peak:\n  Peak:       +1.1 dBFS\n");
         assert!((parsed - 1.1).abs() < 1e-9);
         assert!(parse_ebur128_true_peak_db(b"no peak summary").is_nan());
+    }
+
+    #[test]
+    fn aac_trim_search_is_bounded_and_steps_down() {
+        assert!(next_aac_trim(0, 1.0, AUDIO_AAC_TRUE_PEAK_TARGET_DB).is_none());
+        assert!(next_aac_trim(0, 1.0, -1.0).is_none());
+        // Targeted steps shrink the trim toward the target and never below the
+        // floor; the search is capped by AUDIO_AAC_TRIM_MAX_PROBES.
+        let mut trim = 1.0_f64;
+        for attempt in 0..AUDIO_AAC_TRIM_ATTEMPTS - 1 {
+            let scale = 10_f64.powf((AUDIO_AAC_TRUE_PEAK_TARGET_DB - 0.6) / 20.0)
+                * AUDIO_AAC_TRIM_SAFETY;
+            let expected = (trim * scale)
+                .clamp(AUDIO_AAC_TRIM_MIN, (trim - 0.005).max(AUDIO_AAC_TRIM_MIN));
+            let next = next_aac_trim(attempt, trim, 0.6).expect("targeted step");
+            assert!((next - expected).abs() < 1e-12);
+            assert!(next < trim && next >= AUDIO_AAC_TRIM_MIN);
+            trim = next;
+        }
+        // A still-hot probe after the targeted attempts halves the trim
+        // instead of stopping with a master that exceeds the true-peak target.
+        let fallback =
+            next_aac_trim(AUDIO_AAC_TRIM_ATTEMPTS - 1, trim, 0.6).expect("fallback step");
+        assert!((fallback - (trim * 0.5).max(AUDIO_AAC_TRIM_MIN)).abs() < 1e-12);
+        let fallback2 =
+            next_aac_trim(AUDIO_AAC_TRIM_ATTEMPTS, fallback, 0.6).expect("second fallback");
+        assert!(fallback2 <= fallback && fallback2 >= AUDIO_AAC_TRIM_MIN);
+        assert!(
+            next_aac_trim(AUDIO_AAC_TRIM_MAX_PROBES - 1, fallback2, 0.6).is_none(),
+            "probe budget must be hard-capped"
+        );
+        assert!(next_aac_trim(0, AUDIO_AAC_TRIM_MIN, 3.0).is_none());
     }
 
     #[test]
@@ -6302,12 +6359,13 @@ mod tests {
             project
         };
 
-        let specs: Vec<(&str, Vec<StudioClip>, Option<f64>, f64)> = vec![
+        let specs: Vec<(&str, Vec<StudioClip>, Option<f64>, f64, Option<u32>)> = vec![
             (
                 "mix-parity-bed",
                 vec![make_clip("bed", &music_asset, 0.0, 8.0, 1.0, false, false)],
                 None,
                 8.0,
+                None,
             ),
             (
                 "mix-parity-duck-quietvoice",
@@ -6317,12 +6375,14 @@ mod tests {
                 ],
                 None,
                 8.0,
+                None,
             ),
             (
                 "mix-parity-normalize-clamped",
                 vec![make_clip("bed", &music_asset, 0.0, 8.0, 1.0, false, true)],
                 Some(music_gain),
                 8.0,
+                None,
             ),
             (
                 "mix-parity-duck-voice",
@@ -6332,24 +6392,28 @@ mod tests {
                 ],
                 None,
                 8.0,
+                None,
             ),
             (
                 "mix-parity-sine-bed",
                 vec![make_clip("sine", &sine_asset, 0.0, 4.0, 1.0, false, false)],
                 None,
                 4.0,
+                None,
             ),
             (
                 "mix-parity-sine-normalize",
                 vec![make_clip("sine", &sine_asset, 0.0, 4.0, 1.0, false, true)],
                 Some(sine_gain),
                 4.0,
+                None,
             ),
             (
                 "mix-parity-sine-limiter",
                 vec![make_clip("sine", &sine_asset, 0.0, 4.0, 1.2, false, true)],
                 Some(sine_limiter_gain),
                 4.0,
+                None,
             ),
             (
                 "mix-parity-antiphase",
@@ -6364,23 +6428,40 @@ mod tests {
                 )],
                 Some(antiphase_gain),
                 4.0,
+                None,
             ),
             (
                 "mix-parity-tone16k-normalize",
                 vec![make_clip("tone16k", &tone_asset, 0.0, 4.0, 1.0, false, true)],
                 Some(tone_gain),
                 4.0,
+                None,
             ),
             (
                 "mix-parity-noise-normalize",
                 vec![make_clip("noise", &noise_asset, 0.0, 4.0, 1.0, false, true)],
                 Some(noise_gain),
                 4.0,
+                None,
+            ),
+            (
+                "mix-parity-tone16k-capped-128k",
+                vec![make_clip("tone16k", &tone_asset, 0.0, 4.0, 1.0, false, true)],
+                Some(tone_gain),
+                4.0,
+                Some(1),
+            ),
+            (
+                "mix-parity-noise-capped-128k",
+                vec![make_clip("noise", &noise_asset, 0.0, 4.0, 1.0, false, true)],
+                Some(noise_gain),
+                4.0,
+                Some(1),
             ),
         ];
 
         let mut cases = Vec::new();
-        for (name, clips, expected_gain, expected_duration) in specs {
+        for (name, clips, expected_gain, expected_duration, cap_mb) in specs {
             let destination = outputs.join(format!("{name}.mp4"));
             let _ = std::fs::remove_file(&destination);
             let req = StudioRenderRequest {
@@ -6390,7 +6471,7 @@ mod tests {
                 width: 640,
                 height: 360,
                 fps: 30,
-                cap_mb: None,
+                cap_mb,
                 bitrate_kbps: 1000,
                 destination: Some(destination.to_string_lossy().into_owned()),
             };
@@ -6408,6 +6489,12 @@ mod tests {
                 .and_then(|streams| streams.iter().find(|s| s["codec_type"] == "audio"))
                 .and_then(|s| s["duration"].as_str())
                 .and_then(|d| d.parse::<f64>().ok())
+                .unwrap_or(f64::NAN);
+            let audio_bitrate = probe["streams"]
+                .as_array()
+                .and_then(|streams| streams.iter().find(|s| s["codec_type"] == "audio"))
+                .and_then(|s| s["bit_rate"].as_str())
+                .and_then(|b| b.parse::<f64>().ok())
                 .unwrap_or(f64::NAN);
             let window_db = ffmpeg_segment_mean_db(&destination, 0.5, 3.0);
             let steady_peak_db = ffmpeg_segment_peak_db(&destination, 0.5, 3.0);
@@ -6439,6 +6526,8 @@ mod tests {
                 "hasSidechain": graph.contains("sidechaincompress="),
                 "hasDynaudnorm": graph.contains("dynaudnorm="),
                 "sizeBytes": result.size_bytes,
+                "capMb": cap_mb,
+                "audioBitrate": audio_bitrate,
                 "audioDurationSec": audio_duration,
                 "meanDb": mean,
                 "maxDb": max,
@@ -6462,10 +6551,11 @@ mod tests {
                 "{name}: audio trim {audio_trim} outside [{AUDIO_AAC_TRIM_MIN}, 1.0]"
             );
             assert!(has_audio_trim, "{name}: final filter graph is missing the computed audio trim");
-            // All ten cases must survive the native AAC-LC round trip below
+            // Every case must survive the native AAC-LC round trip below
             // 0 dBFS. The 16 kHz tone and white-noise fixtures exercise the
             // 4x limiter plus the audio-only AAC true-peak preflight trim,
-            // which compensates for codec reconstruction overshoot.
+            // which compensates for codec reconstruction overshoot, both at
+            // the default 160k bitrate and on the capped 128k delivery path.
             assert!(
                 decoded_peak < 0.0,
                 "{name}: decoded sample peak {decoded_peak:.2} dBFS must stay below 0 dBFS"
@@ -6478,6 +6568,18 @@ mod tests {
                 assert!(
                     audio_trim < 1.0,
                     "{name}: pathological AAC fixture must apply a true-peak preflight trim"
+                );
+            }
+            if let Some(cap) = case["capMb"].as_u64() {
+                let size = case["sizeBytes"].as_u64().unwrap_or(u64::MAX);
+                assert!(
+                    size <= cap * 1_000_000,
+                    "{name}: capped export wrote {size} bytes past the {cap} MB cap"
+                );
+                let audio_bitrate = case["audioBitrate"].as_f64().unwrap_or(f64::NAN);
+                assert!(
+                    audio_bitrate.is_finite() && audio_bitrate < 150_000.0,
+                    "{name}: capped export audio bitrate {audio_bitrate} did not use the 128k track"
                 );
             }
         }
@@ -6559,7 +6661,7 @@ mod tests {
         let sine_limiter_decoded_peak = cases[6]["decodedPeakDb"].as_f64().unwrap();
         let sine_limiter_true_peak = cases[6]["truePeakDb"].as_f64().unwrap();
         let sine_limiter_steady_peak = cases[6]["steadyPeakDb"].as_f64().unwrap();
-        let summary = serde_json::json!({
+        let mut summary = serde_json::json!({
             "at": now_iso(),
             "cases": cases,
             "musicPeak": music_peak,
@@ -6599,6 +6701,24 @@ mod tests {
             "sineNormalizeGainDb": sine_normalize_db,
             "expectedSineNormalizeDb": expected_sine_db,
             "duckVoiceMixMeanDb": cases[3]["meanDb"],
+        });
+        // Built after the main object so the flat `json!` stays under
+        // serde_json's macro recursion limit.
+        summary["capped128k"] = serde_json::json!({
+            "tone16k": {
+                "decodedPeakDb": cases[10]["decodedPeakDb"],
+                "truePeakDb": cases[10]["truePeakDb"],
+                "audioTrim": cases[10]["audioTrim"],
+                "sizeBytes": cases[10]["sizeBytes"],
+                "audioBitrate": cases[10]["audioBitrate"],
+            },
+            "noise": {
+                "decodedPeakDb": cases[11]["decodedPeakDb"],
+                "truePeakDb": cases[11]["truePeakDb"],
+                "audioTrim": cases[11]["audioTrim"],
+                "sizeBytes": cases[11]["sizeBytes"],
+                "audioBitrate": cases[11]["audioBitrate"],
+            },
         });
         std::fs::write(
             evidence.join("mix-parity-ffmpeg.json"),

@@ -1075,6 +1075,9 @@ test("E3: audio mix parity contract is shared by the preview and the Rust render
   assert.ok(studioRs.includes("const AUDIO_AAC_TRIM_SAFETY: f64 = 0.96;"));
   assert.ok(studioRs.includes("const AUDIO_AAC_TRIM_MIN: f64 = 0.25;"));
   assert.ok(studioRs.includes("const AUDIO_AAC_TRIM_ATTEMPTS: usize = 4;"));
+  assert.ok(studioRs.includes("const AUDIO_AAC_TRIM_MAX_PROBES: usize = 6;"));
+  assert.ok(studioRs.includes("fn next_aac_trim("));
+  assert.ok(studioRs.includes("for attempt in 0..AUDIO_AAC_TRIM_MAX_PROBES {"));
   assert.ok(studioRs.includes("fn parse_ebur128_true_peak_db("));
   assert.ok(studioRs.includes("async fn compute_aac_audio_trim("));
   assert.ok(studioRs.includes("let audio_trim = compute_aac_audio_trim("));
