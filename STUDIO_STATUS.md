@@ -695,3 +695,8 @@ E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 �
 - `ClipStudio`의 `seek`가 플레이헤드를 `projectDuration(project)`로 클램프해, 빈 프로젝트에서는 플레이헤드가 0에 고정되고 마지막 클립 이후 구간(레인은 최소 12초)에는 클릭/드래그가 전부 콘텐츠 끝으로 되돌아가던 경계를 수정했다. 이제 순수 헬퍼 `clampPlayhead`가 `timelineLength`(가시 레인) 범위로 스크럽을 허용한다(비유한 입력은 0). 재생 루프와 종료 조건은 여전히 `projectDuration` 기준이라 재생은 콘텐츠 끝에서 멈춘다.
 - 이 변경으로 마지막 클립 이후에 자막·스티커·마커를 배치하거나(플레이헤드를 읽는 `addTextAt`/`addStickerAt`/`handleAddMarker`), 콘텐츠 밖 마커로 시크하는 경로가 동작한다.
 - 단위 검증: `node --experimental-strip-types --test scripts/studio-contract.test.ts` **71/71 pass**(신규 `E3: the playhead scrubs over the visible lane instead of stopping at the last clip` 포함), `tsc --noEmit` 통과. 로그: `/mnt/ssd120/evidence/fullmoon-studio/playhead-range-unit.log`, `playhead-range-tsc.log`.
+
+### 경계 수정: 콘텐츠 끝 이후에서 시작한 전방 재생이 되감기지 않도록 (2026-12-29)
+
+- 플레이헤드가 가시 레인까지 스크럽되므로(직전 수정) 마지막 클립 이후에 놓인 상태에서 J/K/L의 전방 재생(`L`)을 시작하면, rAF 틱의 `next >= total → next = total` 규칙이 플레이헤드를 콘텐츠 끝으로 되감아 버리던 회귀 경계를 수정했다. 순수 헬퍼 `advancePlayhead(playhead, dt, rate, contentEnd)`로 전송 스텝을 분리해, 콘텐츠 내부에서는 기존처럼 정확히 끝에서 멈추고, 콘텐츠 끝을 넘어선 위치에서는 그 자리에서 정지하며(되감기 없음), 역방향은 0에서 멈춘다. 프레임 갭은 0.1초로 제한하고 비유한 입력은 0으로 폴백한다.
+- 단위 검증: `node --experimental-strip-types --test scripts/studio-contract.test.ts` **72/72 pass**(신규 `E3: transport stops in place when playback starts past the content end` 포함), `tsc --noEmit` 통과. 로그: `/mnt/ssd120/evidence/fullmoon-studio/transport-step-unit.log`, `transport-step-tsc.log`.

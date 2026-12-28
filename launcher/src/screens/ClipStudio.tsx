@@ -37,6 +37,7 @@ import {
   commitHistory,
   createBlankProject,
   createHistory,
+  advancePlayhead,
   clampPlayhead,
   createProjectFromClip,
   createStressProject,
@@ -668,17 +669,11 @@ export function ClipStudio({
       last = now;
       const rate = shuttleRate === 0 ? 1 : shuttleRate;
       const total = Math.max(0.1, projectDuration(projectRef.current));
-      let next = playheadRef.current + dt * rate;
-      if (rate > 0 && next >= total) {
-        next = total;
-        setPlaying(false);
-      } else if (rate < 0 && next <= 0) {
-        next = 0;
-        setPlaying(false);
-      }
-      playheadRef.current = next;
-      playheadClock.set(next);
-      if (rate > 0 ? next < total : next > 0) frame = requestAnimationFrame(tick);
+      const step = advancePlayhead(playheadRef.current, dt, rate, total);
+      playheadRef.current = step.time;
+      playheadClock.set(step.time);
+      if (!step.playing) setPlaying(false);
+      if (step.playing) frame = requestAnimationFrame(tick);
     };
     frame = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(frame);

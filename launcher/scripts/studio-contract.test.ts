@@ -1204,6 +1204,20 @@ test("E3: the playhead scrubs over the visible lane instead of stopping at the l
   assert.ok(clipStudio.includes("clampPlayhead(projectRef.current, time)"));
 });
 
+test("E3: transport stops in place when playback starts past the content end", () => {
+  assert.deepEqual(model.advancePlayhead(0.5, 0.05, 1, 4), { time: 0.55, playing: true });
+  assert.deepEqual(model.advancePlayhead(3.98, 0.05, 1, 4), { time: 4, playing: false });
+  // Scrubbing can park the playhead past the last clip; pressing L there must
+  // not teleport it back to the content end.
+  assert.deepEqual(model.advancePlayhead(8, 0.05, 1, 4), { time: 8, playing: false });
+  assert.deepEqual(model.advancePlayhead(8, 0.05, -1, 4), { time: 7.95, playing: true });
+  assert.deepEqual(model.advancePlayhead(0.02, 0.05, -1, 4), { time: 0, playing: false });
+  // Oversized frame gaps stay capped at 0.1 s and non-finite input is safe.
+  assert.deepEqual(model.advancePlayhead(1, 5, 1, 4), { time: 1.1, playing: true });
+  assert.deepEqual(model.advancePlayhead(Number.NaN, 0.05, 1, 4), { time: 0.05, playing: true });
+  assert.ok(clipStudio.includes("advancePlayhead(playheadRef.current, dt, rate, total)"));
+});
+
 test("E3: preview alpha honors explicit fades and matches render max semantics", () => {
   const clip = model.blankClip({ id: "fade", start: 0, duration: 4, fadeIn: 1, fadeOut: 2 });
   const siblings = [clip];

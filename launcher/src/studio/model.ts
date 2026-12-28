@@ -1070,6 +1070,31 @@ export function clampPlayhead(project: StudioProject, time: number): number {
   return clamp(Number.isFinite(time) ? time : 0, 0, timelineLength(project));
 }
 
+export interface StudioPlaybackStep {
+  time: number;
+  playing: boolean;
+}
+
+/** One transport tick. Forward playback stops exactly at the content end, but
+ *  a playhead parked past that end (scrubbing the visible lane) has to stop in
+ *  place instead of rewinding to the last clip; reverse playback is bounded at
+ *  0. Frame gaps are capped at 0.1 s like the rAF loop's dt guard. */
+export function advancePlayhead(
+  playhead: number,
+  dt: number,
+  rate: number,
+  contentEnd: number,
+): StudioPlaybackStep {
+  const from = Number.isFinite(playhead) ? Math.max(0, playhead) : 0;
+  const step = Math.min(0.1, Math.max(0, Number.isFinite(dt) ? dt : 0));
+  const speed = Number.isFinite(rate) ? rate : 0;
+  const end = Number.isFinite(contentEnd) ? Math.max(0.1, contentEnd) : 0.1;
+  const next = from + step * speed;
+  if (speed > 0 && next >= end) return { time: Math.max(end, from), playing: false };
+  if (speed < 0 && next <= 0) return { time: 0, playing: false };
+  return { time: next, playing: true };
+}
+
 export function normalizeProject(project: StudioProject): StudioProject {
   const next = project;
   for (const track of next.tracks) {
