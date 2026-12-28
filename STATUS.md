@@ -1219,3 +1219,9 @@
 - 수정: `loadFailed`·`attempt` 상태를 추가해 읽기 실패 시 편집 무대 대신 `Empty` 오류 화면(`settings.hudReadFailed`+`settings.hudReadHint`)과 `settings.hudReload` 버튼을 표시하고, 버튼이 `attempt`를 증가시켜 `core.hud_get`을 다시 실행하게 했다. `cfg`가 없는 초기 로드/재시도 중에는 `settings.hudLoading` 안내만 보여 편집·초기화가 끼어들지 않게 했다. ko/en 키 3개씩 추가.
 - 검증(오프라인): 실행 직전 `/proc/pressure/io` some avg10=12.90으로 높아 부하 게이트에 따라 브라우저 실측·cargo 빌드는 시작하지 않았다. 추가한 `hud-contract` 재시도 계약 테스트는 수정 전 **25 passed / 1 failed**, 수정 후 **26 passed / 0 failed**; 전체 `npm test` **84 passed / 0 failed**, `tsc --noEmit` exit 0. 대형 빌드·cargo 없음. 증거는 레포 밖 `/mnt/ssd120/evidence/fullmoon-clips/hud-load-retry-offline.json`.
 - 한계(정직): 이번 검증은 정적 소스 계약 테스트·전체 단위 테스트·타입 검사이며, 합성 거부를 사용한 브라우저 실측이나 실제 Tauri/Rust 파일 오류 재현은 하지 않았다. 실제 `hud_get` 실패 원인(권한·손상 등)과 재시도 성공 시 실제 파일 재읽기는 미확인이다.
+
+## 후속 수정: M1 사이드바 계정 요약의 키보드 활성화 불가 (2026-12-29 05:31 KST)
+- 대상/결함: `launcher/src/components/Sidebar.tsx`의 계정 요약은 `<div role="button" tabIndex={0} onClick=...>`였지만 Enter/Space 핸들러가 없어, 키보드 사용자는 포커스만 잡고 계정 화면으로 이동할 수 없었다.
+- 수정: 계정 요약을 `type="button"` 네이티브 `<button>`으로 전환해 Enter/Space 활성화와 버튼 시맨틱을 확보했다. 내부 블록 `div`는 `<span>`으로 바꿔 버튼의 phrasing content 규칙을 지켰고, 기존 className·onClick은 유지했다.
+- 검증(오프라인): 실행 직전 `/proc/pressure/io` some avg10=9.29로 높아 부하 게이트에 따라 브라우저 실측·대형 빌드는 시작하지 않았다. 새 `launcher/scripts/sidebar-keyboard.test.ts`는 수정 전 **0 passed / 1 failed**, 수정 후 **1 passed / 0 failed**; 전체 `npm test` **85 passed / 0 failed**, `tsc --noEmit` exit 0. 대형 빌드·cargo 없음. 증거는 레포 밖 `/mnt/ssd120/evidence/fullmoon-clips/sidebar-keyboard-offline.json`.
+- 한계(정직): 이번 검증은 소스 계약 테스트·전체 단위 테스트·타입 검사이며, 실제 브라우저에서 Tab/Enter/Space로 계정 화면 전환을 관찰하거나 스크린리더 낭독을 확인하지 않았다. 네이티브 `<button>`의 키보드 동작은 브라우저 표준에 의존한다.

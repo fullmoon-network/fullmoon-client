@@ -60,29 +60,29 @@ export function Sidebar() {
           <span>{t("nav.settings")}</span>
         </button>
 
-        <div className="sidebar-account" onClick={() => setScreen("accounts")} role="button" tabIndex={0}>
+        <button type="button" className="sidebar-account" onClick={() => setScreen("accounts")}>
           {activeAccount ? (
             <>
               <SkinFace hue={activeAccount.skinHue} size={34} />
-              <div className="sidebar-account-meta">
+              <span className="sidebar-account-meta">
                 <strong>{activeAccount.username}</strong>
                 <span>{t(`accounts.source.${activeAccount.source}`)}</span>
-              </div>
+              </span>
               {accounts.length > 1 && (
                 <span className="account-count num">{accounts.length}</span>
               )}
             </>
           ) : (
             <>
-              <div className="sidebar-account-empty">
+              <span className="sidebar-account-empty">
                 <Icon name="user" size={16} />
-              </div>
-              <div className="sidebar-account-meta">
+              </span>
+              <span className="sidebar-account-meta">
                 <strong>{t("dock.needsAccount")}</strong>
-              </div>
+              </span>
             </>
           )}
-        </div>
+        </button>
         {/* quick-switch strip for multi-account */}
         {accounts.length > 1 && (
           <div className="account-strip">
