@@ -156,13 +156,14 @@ const CENTER_ROI: Rect = Rect {
 
 /// Placement of the game window inside the captured (buffer-oriented) frame,
 /// plus the rotation and flip state of the window's own 320x180 HUD axes in
-/// that frame.
+/// that frame. Coordinates are unclipped so a partially off-screen window keeps
+/// its HUD anchors aligned with the client surface.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ContentMap {
-    x: usize,
-    y: usize,
-    w: usize,
-    h: usize,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
     rotation: u16,
     flipped: bool,
 }
@@ -212,7 +213,11 @@ fn map_roi(roi: Rect, content: ContentMap) -> Option<Rect> {
     let x1 = xs.iter().copied().fold(f64::NEG_INFINITY, f64::max).round() as i64;
     let y0 = ys.iter().copied().fold(f64::INFINITY, f64::min).round() as i64;
     let y1 = ys.iter().copied().fold(f64::NEG_INFINITY, f64::max).round() as i64;
-    if x0 < 0 || y0 < 0 || x1 > CANON_W as i64 || y1 > CANON_H as i64 || x1 <= x0 || y1 <= y0 {
+    let x0 = x0.clamp(0, CANON_W as i64);
+    let x1 = x1.clamp(0, CANON_W as i64);
+    let y0 = y0.clamp(0, CANON_H as i64);
+    let y1 = y1.clamp(0, CANON_H as i64);
+    if x1 <= x0 || y1 <= y0 {
         return None;
     }
     Some(Rect {
@@ -225,22 +230,24 @@ fn map_roi(roi: Rect, content: ContentMap) -> Option<Rect> {
 
 /// Convert the buffer-oriented window fraction (see
 /// `wayland_capture::buffer_fraction`) into the detector's canonical 320x180
-/// frame, clipped to the visible output.
+/// frame. Keep the unclipped window geometry so ROI sampling follows the
+/// client surface even when part of the window is outside the output.
 fn canonical_content_rect(
     fraction: (f64, f64, f64, f64),
     rotation: u16,
     flipped: bool,
 ) -> Option<ContentMap> {
-    let clamp = |value: f64, limit: usize| value.clamp(0.0, limit as f64).round() as usize;
-    let x0 = clamp(fraction.0 * CANON_W as f64, CANON_W);
-    let y0 = clamp(fraction.1 * CANON_H as f64, CANON_H);
-    let x1 = clamp((fraction.0 + fraction.2) * CANON_W as f64, CANON_W);
-    let y1 = clamp((fraction.1 + fraction.3) * CANON_H as f64, CANON_H);
-    (x1 > x0 && y1 > y0).then(|| ContentMap {
+    let x0 = (fraction.0 * CANON_W as f64).round() as i32;
+    let y0 = (fraction.1 * CANON_H as f64).round() as i32;
+    let x1 = ((fraction.0 + fraction.2) * CANON_W as f64).round() as i32;
+    let y1 = ((fraction.1 + fraction.3) * CANON_H as f64).round() as i32;
+    let intersects =
+        x1 > 0 && y1 > 0 && x0 < CANON_W as i32 && y0 < CANON_H as i32 && x1 > x0 && y1 > y0;
+    intersects.then(|| ContentMap {
         x: x0,
         y: y0,
-        w: x1 - x0,
-        h: y1 - y0,
+        w: x1.saturating_sub(x0),
+        h: y1.saturating_sub(y0),
         rotation,
         flipped,
     })
@@ -1835,15 +1842,17 @@ mod tests {
 
     fn with_window_killfeed(w: usize, h: usize, content: ContentMap, headshot: bool) -> Vec<u8> {
         let mut f = neutral(w, h, 3);
-        fill(
-            &mut f,
-            w,
-            content.x,
-            content.y,
-            content.w,
-            content.h,
-            [18, 24, 34],
-        );
+        if let Some(roi) = map_roi(
+            Rect {
+                x: 0,
+                y: 0,
+                w: CANON_W,
+                h: CANON_H,
+            },
+            content,
+        ) {
+            fill(&mut f, w, roi.x, roi.y, roi.w, roi.h, [18, 24, 34]);
+        }
         fill_scaled(&mut f, w, content, 208, 4, 108, 42, [8, 12, 18]);
         let white = [245, 245, 245];
         text_scaled(&mut f, w, content, 216, 9, "ALPHA", white);
@@ -1856,7 +1865,7 @@ mod tests {
         f
     }
 
-    fn plain_content(x: usize, y: usize, w: usize, h: usize) -> ContentMap {
+    fn plain_content(x: i32, y: i32, w: i32, h: i32) -> ContentMap {
         ContentMap {
             x,
             y,
@@ -1891,9 +1900,15 @@ mod tests {
             (0, 0, 1600, 900),
         )
         .is_none());
-        // Partly off-screen content is clipped to the visible canonical frame.
+        // Partly off-screen content keeps its full unclipped geometry so
+        // HUD anchors stay aligned with the client surface.
         let clipped = canonical_content_rect((-0.125, 0.5, 0.5, 0.75), 0, false).unwrap();
-        assert_eq!(clipped, plain_content(0, 90, 120, 90));
+        assert_eq!(clipped, plain_content(-40, 90, 160, 135));
+        assert_eq!(
+            map_roi(FEED_ROI, clipped),
+            Some(Rect { x: 66, y: 92, w: 53, h: 37 })
+        );
+        assert!(canonical_content_rect((-2.0, 0.0, 1.0, 1.0), 0, false).is_none());
         // 1280x720 output rotated 90 => 720x1280 logical. A 480x270 view at
         // logical (161, 91) lands at buffer (920, 160) with swapped axes.
         let logical = crate::wayland_capture::view_fraction_in_output(
@@ -2166,6 +2181,61 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn vision_maps_roi_for_partially_offscreen_window() {
+        // A 480x270 window at logical (-240, 90) on a 1280x720 output leaves
+        // only its right half visible. Its unclipped canonical rect starts at
+        // x=-60, so the headshot marker remains inside FEED_ROI.
+        let content = plain_content(-60, 23, 120, 67);
+        assert_eq!(
+            map_roi(FEED_ROI, content),
+            Some(Rect { x: 20, y: 24, w: 39, h: 18 })
+        );
+        let base = neutral(320, 180, 3);
+        let warm = [base.clone(), base.clone()];
+        let event = with_window_killfeed(320, 180, content, true);
+        fn frame_size(bytes: &[u8]) -> Frame<'_> {
+            Frame {
+                width: 320,
+                height: 180,
+                rgb: bytes,
+            }
+        }
+        let now = Instant::now();
+        // The previous clipped content rect (x=0..60) drops the gold marker
+        // and misclassifies the headshot as a kill.
+        let clipped = plain_content(0, 23, 60, 67);
+        let mut wrong = Vision::with_content(Some(clipped));
+        for f in &warm {
+            let _ = wrong.analyze(&frame_size(f), now);
+        }
+        let wrong_kinds: Vec<EventKind> = wrong
+            .analyze(&frame_size(&event), now)
+            .into_iter()
+            .map(|d| d.kind)
+            .collect();
+        assert!(
+            !wrong_kinds.contains(&EventKind::Headshot),
+            "clipped content must not see the offscreen headshot marker: {wrong_kinds:?}"
+        );
+        let mut mapped = Vision::with_content(Some(content));
+        for f in &warm {
+            let _ = mapped.analyze(&frame_size(f), now);
+        }
+        let mut kinds = Vec::new();
+        for _ in 0..3 {
+            for d in mapped.analyze(&frame_size(&event), now) {
+                if !kinds.contains(&d.kind) {
+                    kinds.push(d.kind);
+                }
+            }
+        }
+        assert!(
+            kinds.contains(&EventKind::Headshot) && kinds.contains(&EventKind::Kill),
+            "offscreen window ROIs did not detect the headshot kill feed: {kinds:?}"
+        );
     }
 
     /// Ground-truth accuracy (14 event cases across 1080p/1440p + quiet
@@ -3737,9 +3807,10 @@ mod tests {
             Ok(Ok(Err(e))) => panic!("Wayland ROI event detector failed: {e}"),
             other => panic!("Wayland ROI event detector did not stop cleanly: {other:?}"),
         }
-        assert!(
-            detected.is_some(),
-            "no kill-feed event detected inside the offset/scaled output window"
+        assert_eq!(
+            detected,
+            Some("headshot"),
+            "Wayland ROI mapping did not preserve the kill-feed headshot marker"
         );
         println!(
             "wayland_offset_scaled_roi_event output={output} target={width}x{height} select_ms={select_ms} detected={detected:?} elapsed_ms={elapsed_ms}"
