@@ -121,7 +121,7 @@ async fn probe(exe: &Path) -> Option<JavaRuntime> {
     let arch = property(&text, "os.arch").unwrap_or_else(|| "unknown".into());
 
     Some(JavaRuntime {
-        path: exe.to_string_lossy().replace('/', "\\"),
+        path: host_path(exe),
         version,
         vendor,
         arch,
@@ -156,6 +156,17 @@ pub fn major_of(version: &str) -> u32 {
     head.parse().unwrap_or(0)
 }
 
+/// Windows tools take backslashes; on Unix the detected path must keep its
+/// `/` separators or `Command::new` cannot find the runtime.
+fn host_path(exe: &Path) -> String {
+    let raw = exe.to_string_lossy();
+    if cfg!(windows) {
+        raw.replace('/', "\\")
+    } else {
+        raw.into_owned()
+    }
+}
+
 /// `std::fs::canonicalize` on Windows yields `\\?\` paths that then leak into
 /// the UI and into process arguments; keep the plain form.
 fn dunce_canonicalize(p: &Path) -> std::io::Result<PathBuf> {
@@ -164,4 +175,34 @@ fn dunce_canonicalize(p: &Path) -> std::io::Result<PathBuf> {
     Ok(PathBuf::from(
         s.strip_prefix(r"\\?\").map(str::to_owned).unwrap_or_else(|| s.to_string()),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_path_uses_the_platform_separator() {
+        let raw = host_path(Path::new("/usr/bin/java"));
+        if cfg!(windows) {
+            assert!(!raw.contains('/'), "{raw}");
+        } else {
+            assert_eq!(raw, "/usr/bin/java");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_detected_java_path_keeps_the_hosts_separators() {
+        let exe = Path::new("/usr/bin/java");
+        if !exe.is_file() {
+            return;
+        }
+        let runtime = probe(exe).await.expect("probe /usr/bin/java");
+        assert!(
+            !runtime.path.contains('\\'),
+            "detected java path lost its separators: {}",
+            runtime.path
+        );
+        assert_eq!(Path::new(&runtime.path), exe);
+    }
 }
