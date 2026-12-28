@@ -1023,6 +1023,12 @@ pub async fn write_packed_async<W: tokio::io::AsyncWrite + Unpin>(
             "short Wayland frame",
         ));
     }
+    if stride < row {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Wayland frame stride is smaller than one row",
+        ));
+    }
     if stride == row {
         return sink.write_all(&data[..info.bytes()]).await;
     }
@@ -1279,6 +1285,26 @@ mod tests {
         assert!(write_packed_async(&mut writer, info, &[0; 15])
             .await
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn packed_writer_rejects_a_stride_smaller_than_one_row() {
+        // wl_shm rows are width * 4 bytes; a malformed stride below that
+        // used to slice past the buffer on the last row and panic instead of
+        // reporting invalid data.
+        let info = FrameInfo {
+            width: 4,
+            height: 2,
+            stride: 8,
+            format: PixelFormat::Bgr0,
+        };
+        let data = vec![0u8; info.bytes()];
+        let mut sink = Vec::new();
+        let err = write_packed_async(&mut sink, info, &data)
+            .await
+            .expect_err("stride below one row must be refused");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(sink.is_empty());
     }
 
     #[test]

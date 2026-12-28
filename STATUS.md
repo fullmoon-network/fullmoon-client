@@ -389,3 +389,9 @@
 - 수정: `strip_prefix("wss://").or_else(|| strip_prefix("ws://"))`로 스킴을 떼어낸 뒤 host가 비어 있지 않은지 검사한다.
 - 검증: `cargo test --offline -j 2 --bin fullmoon -- --test-threads=1` **159 passed / 0 failed / 51 ignored**(9.52 s). 게이트 io some avg10=9.28·MemAvailable 8.5 GiB, `CARGO_TARGET_DIR=/mnt/ssd120/build/fullmoon-pubg/cargo-target`. 증거 `/mnt/ssd120/evidence/fullmoon-pubg/obs-url-scheme/`.
 - 한계(정직): `valid_obs_url`/`apply_patch` 단위 경계만 검증했고 실제 OBS WebSocket 서버 연결, host 형식 오류(포트 범위·경로), UI 저장 흐름은 미검증이다.
+
+## 후속 수정: `write_packed_async`가 행 폭보다 작은 stride에서 슬라이스 패닉 (2026-12-29 KST)
+- 대상: `wayland_capture::write_packed_async`가 `data.len() < info.bytes()`는 `UnexpectedEof`로 거부했지만 `stride < row`(width*4)는 검사하지 않아 마지막 행 `data[start..start+row]`가 버퍼를 넘어 패닉했다. `capture()`(943행)는 자체 검사하지만 `FrameInfo`는 pub이고 `xreplay`/`pubg_events`가 이 함수를 직접 호출한다. pre-fix 신규 테스트 `packed_writer_rejects_a_stride_smaller_than_one_row` **0 passed / 1 failed**: `range end index 24 out of range for slice of length 16`.
+- 수정: `stride < row`이면 `InvalidData`("Wayland frame stride is smaller than one row")로 거부한다.
+- 검증: `cargo test --offline -j 2 --bin fullmoon -- --test-threads=1` **160 passed / 0 failed / 51 ignored**(9.72 s). 게이트 io some avg10=6.42·MemAvailable 8.4 GiB, `CARGO_TARGET_DIR=/mnt/ssd120/build/fullmoon-pubg/cargo-target`. 증거 `/mnt/ssd120/evidence/fullmoon-pubg/wayland-short-stride/`.
+- 한계(정직): 합성 `FrameInfo` 1건만 단위 검증했다. 실제 wlroots가 `stride < width*4`를 보내는 경우(스펙 위반), 스트림 재기동 시 동작, 실제 PUBG/Proton/BattlEye Wayland는 미검증이다.
