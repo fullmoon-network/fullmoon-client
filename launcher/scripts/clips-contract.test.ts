@@ -336,3 +336,19 @@ test("a cancelled upload stays cancelled after a restart instead of becoming int
   assert.equal(working.error, "interrupted");
   assert.equal(working.url, undefined);
 });
+
+test("a saved clip setting still reports success when the status refresh fails", () => {
+  const start = screen.indexOf("const saveSettings = async () => {");
+  assert.ok(start > 0, "saveSettings is missing");
+  const end = screen.indexOf("const patchDraft", start);
+  assert.ok(end > start, "saveSettings block is not delimited");
+  const body = screen.slice(start, end);
+  assert.match(body, /const state = await core\.clips_status\(\)\.catch\(\(\) => null\);/);
+  assert.match(body, /if \(state\) setStatus\(state\);/);
+  assert.match(body, /toast\("success", t\("clips\.settingsSaved"\)\);/);
+  assert.doesNotMatch(
+    body,
+    /setStatus\(await core\.clips_status\(\)\)/,
+    "an awaited status refresh would turn a saved setting into an error toast",
+  );
+});

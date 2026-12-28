@@ -266,7 +266,10 @@ export function ClipsScreen() {
       });
       setSettings(next);
       setDraft(next);
-      setStatus(await core.clips_status());
+      /* the save already succeeded: a status refresh hiccup must not turn it
+         into an "invalid hotkey" error toast */
+      const state = await core.clips_status().catch(() => null);
+      if (state) setStatus(state);
       toast("success", t("clips.settingsSaved"));
     } catch (e) {
       toast("error", t("clips.invalid"));
