@@ -129,7 +129,12 @@ fn pack_filename(name: &str) -> Result<String> {
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("");
-    if base.is_empty() || base != name {
+    // the name becomes `shaderPack=<name>` in iris.properties and a file inside
+    // `shaderpacks/`, so a separator, a newline or `=` must never get through
+    let plain = !name
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '=' | '/' | '\\' | '\0'));
+    if base.is_empty() || base != name || !plain {
         return Err(Error::Invalid("shader pack file name is not a plain file".into()));
     }
     Ok(base.to_string())
@@ -233,5 +238,15 @@ mod tests {
         );
         assert!(pack_filename("../evil.zip").is_err());
         assert!(pack_filename("packs/evil.zip").is_err());
+    }
+
+    #[test]
+    fn pack_filenames_cannot_inject_properties_lines_or_paths() {
+        // the name lands in iris.properties as `shaderPack=<name>`
+        assert!(pack_filename("pack\nenableShaders=true").is_err());
+        assert!(pack_filename("pack\r.zip").is_err());
+        assert!(pack_filename("pack\0.zip").is_err());
+        assert!(pack_filename("a=b.zip").is_err());
+        assert!(pack_filename(r"..\evil.zip").is_err());
     }
 }
