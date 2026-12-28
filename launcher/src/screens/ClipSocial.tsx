@@ -1,4 +1,9 @@
-import { useEffect, useState, useSyncExternalStore } from "react";
+import {
+  useEffect,
+  useState,
+  useSyncExternalStore,
+  type KeyboardEvent as ReactKeyboardEvent,
+} from "react";
 import { Button, IconButton, Modal } from "../components/ui";
 import { openExternal } from "../core/client";
 import { connection, uploads, type Edit } from "../core/video";
@@ -113,7 +118,9 @@ export function PublishForm({
   const duplicate = useUploads().some(
     (j) => pending(j) && j.publication.edit.id === edit.id,
   );
+  const ready = !duplicate && Boolean(server.trim() && world.trim());
   function submit() {
+    if (!ready) return;
     uploads.add({
       edit: { ...edit, cap: 300, codec: "h264" },
       server: server.trim(),
@@ -126,6 +133,13 @@ export function PublishForm({
         .querySelector(".clip-queue")
         ?.scrollIntoView({ block: "nearest" }),
     );
+  }
+  function onEnter(e: ReactKeyboardEvent<HTMLInputElement>) {
+    // Hangul IME composition owns Enter until the syllable is committed.
+    if (composing(e) || e.key !== "Enter") return;
+    if (!ready) return;
+    e.preventDefault();
+    submit();
   }
   return (
     <div className="clip-form">
@@ -149,6 +163,7 @@ export function PublishForm({
               maxLength={80}
               placeholder={t("clips.autoTitle")}
               onChange={(e) => setTitle(e.target.value)}
+              onKeyDown={onEnter}
             />
           </label>
           <div className="clip-places">
@@ -161,6 +176,7 @@ export function PublishForm({
                 required
                 placeholder={t("clips.serverExample")}
                 onChange={(e) => setServer(e.target.value)}
+                onKeyDown={onEnter}
               />
             </label>
             <label>
@@ -172,6 +188,7 @@ export function PublishForm({
                 required
                 placeholder={t("clips.worldExample")}
                 onChange={(e) => setWorld(e.target.value)}
+                onKeyDown={onEnter}
               />
             </label>
           </div>
@@ -182,7 +199,7 @@ export function PublishForm({
             </Button>
             <Button
               variant="primary"
-              disabled={duplicate || !server.trim() || !world.trim()}
+              disabled={!ready}
               onClick={submit}
             >
               {t(duplicate ? "clips.queued" : "clips.publish")}

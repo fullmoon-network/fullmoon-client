@@ -291,3 +291,21 @@ test("the connect token field submits on a plain Enter and leaves a composing En
   );
   assert.doesNotMatch(social, /onKeyDown=\{\(e\) => void save\(/);
 });
+
+test("the publish fields submit on a plain Enter and leave a composing Enter to the IME", () => {
+  assert.match(
+    social,
+    /function onEnter\(e: ReactKeyboardEvent<HTMLInputElement>\)/,
+  );
+  assert.match(social, /if \(composing\(e\) \|\| e\.key !== "Enter"\) return;/);
+  assert.match(social, /const ready = !duplicate && Boolean\(server\.trim\(\) && world\.trim\(\)\);/);
+  assert.match(social, /if \(!ready\) return;/);
+  assert.match(social, /e\.preventDefault\(\);\n\s+submit\(\);/);
+  assert.equal(
+    social.match(/onKeyDown=\{onEnter\}/g)?.length,
+    3,
+    "title, server and world all need the IME-safe Enter handler",
+  );
+  assert.match(social, /disabled=\{!ready\}/);
+  assert.doesNotMatch(social, /onKeyDown=\{\(e\) => submit\(\)\}/);
+});
