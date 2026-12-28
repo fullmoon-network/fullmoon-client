@@ -569,7 +569,12 @@ fn sway_tree() -> Option<serde_json::Value> {
     serde_json::from_slice::<serde_json::Value>(&bytes).ok()
 }
 
-fn sway_output_rects() -> Option<Vec<(String, (i64, i64, i64, i64))>> {
+struct SwayOutput {
+    rect: (i64, i64, i64, i64),
+    transform: String,
+}
+
+fn sway_output_rects() -> Option<Vec<(String, SwayOutput)>> {
     let bytes = sway_command_bytes(&["-t", "get_outputs", "-r"])?;
     let outputs = serde_json::from_slice::<serde_json::Value>(&bytes).ok()?;
     let mut rects = Vec::new();
@@ -580,22 +585,67 @@ fn sway_output_rects() -> Option<Vec<(String, (i64, i64, i64, i64))>> {
         let y = rect.get("y").and_then(serde_json::Value::as_i64)?;
         let width = rect.get("width").and_then(serde_json::Value::as_i64)?;
         let height = rect.get("height").and_then(serde_json::Value::as_i64)?;
-        rects.push((name.to_owned(), (x, y, width, height)));
+        let transform = output
+            .get("transform")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("normal")
+            .to_owned();
+        rects.push((
+            name.to_owned(),
+            SwayOutput {
+                rect: (x, y, width, height),
+                transform,
+            },
+        ));
     }
     Some(rects)
 }
 
-/// Fraction of the captured output occupied by `pid`'s view, or `None` when
-/// sway cannot attribute the view to that output (first-output fallback).
+/// Convert a fraction of the output's logical rect into the orientation of the
+/// wlr-screencopy buffer. wlroots renders rotated outputs into the unrotated
+/// mode-sized buffer, so 90/270 swap axes (and 90/270/180 reverse one or both
+/// axes). Mirrored transforms return `None` so callers keep whole-output ROIs.
+pub(crate) fn buffer_fraction(
+    fraction: (f64, f64, f64, f64),
+    transform: &str,
+) -> Option<(f64, f64, f64, f64)> {
+    let (x, y, w, h) = fraction;
+    Some(match transform {
+        "normal" => (x, y, w, h),
+        "90" => (1.0 - y - h, x, h, w),
+        "180" => (1.0 - x - w, 1.0 - y - h, w, h),
+        "270" => (y, 1.0 - x - w, h, w),
+        _ => return None,
+    })
+}
+
+/// Rotation (degrees) of the captured frame relative to the window's own
+/// canonical 320x180 layout for a sway output transform.
+pub(crate) fn transform_rotation(transform: &str) -> Option<u16> {
+    match transform {
+        "normal" => Some(0),
+        "90" => Some(90),
+        "180" => Some(180),
+        "270" => Some(270),
+        _ => None,
+    }
+}
+
+/// Fraction of the captured frame occupied by `pid`'s view in buffer
+/// orientation, plus the window's rotation inside that frame. `None` when sway
+/// cannot attribute the view to that output (first-output fallback).
 pub(crate) fn sway_content_fraction_for_pid(
     pid: u32,
     output_name: &str,
-) -> Option<(f64, f64, f64, f64)> {
+) -> Option<((f64, f64, f64, f64), u16)> {
     let tree = sway_tree()?;
     let (view_output, view_rect) = sway_view_layout_in_tree(&tree, pid)?;
     let outputs = sway_output_rects()?;
-    let (_, output_rect) = outputs.into_iter().find(|(name, _)| name == output_name)?;
-    view_fraction_in_output(view_rect, &view_output, output_name, output_rect)
+    let (_, output) = outputs.into_iter().find(|(name, _)| name == output_name)?;
+    let logical = view_fraction_in_output(view_rect, &view_output, output_name, output.rect)?;
+    let rotation = transform_rotation(&output.transform)?;
+    let fraction = buffer_fraction(logical, &output.transform)?;
+    Some((fraction, rotation))
 }
 
 pub(crate) fn sway_view_for_pid(pid: u32) -> SwayView {
@@ -1257,6 +1307,38 @@ mod tests {
             (1600, 0, 0, 360),
         )
         .is_none());
+    }
+
+    #[test]
+    fn buffer_fraction_follows_sway_output_transform() {
+        // Logical fractions for a 480x270 view at logical (160, 90): the output
+        // is 720x1280 logical for a 1280x720 mode rotated 90/270, and 1280x720
+        // for 180. Expected buffer rects match the measured wlr-screencopy
+        // window bounding boxes (1280x720 frame, 1 px padding included).
+        let rot = (160.0 / 720.0, 90.0 / 1280.0, 480.0 / 720.0, 270.0 / 1280.0);
+        let f90 = buffer_fraction(rot, "90").expect("90");
+        assert!((f90.0 * 1280.0 - 920.0).abs() < 1e-9);
+        assert!((f90.1 * 720.0 - 160.0).abs() < 1e-9);
+        assert!((f90.2 * 1280.0 - 270.0).abs() < 1e-9);
+        assert!((f90.3 * 720.0 - 480.0).abs() < 1e-9);
+        let f270 = buffer_fraction(rot, "270").expect("270");
+        assert!((f270.0 * 1280.0 - 90.0).abs() < 1e-9);
+        assert!((f270.1 * 720.0 - 80.0).abs() < 1e-9);
+        assert!((f270.2 * 1280.0 - 270.0).abs() < 1e-9);
+        assert!((f270.3 * 720.0 - 480.0).abs() < 1e-9);
+        let n180 = (160.0 / 1280.0, 90.0 / 720.0, 480.0 / 1280.0, 270.0 / 720.0);
+        let f180 = buffer_fraction(n180, "180").expect("180");
+        assert!((f180.0 * 1280.0 - 640.0).abs() < 1e-9);
+        assert!((f180.1 * 720.0 - 360.0).abs() < 1e-9);
+        assert!((f180.2 * 1280.0 - 480.0).abs() < 1e-9);
+        assert!((f180.3 * 720.0 - 270.0).abs() < 1e-9);
+        assert_eq!(buffer_fraction(n180, "normal"), Some(n180));
+        assert_eq!(buffer_fraction(n180, "flipped-90"), None);
+        assert_eq!(transform_rotation("normal"), Some(0));
+        assert_eq!(transform_rotation("90"), Some(90));
+        assert_eq!(transform_rotation("180"), Some(180));
+        assert_eq!(transform_rotation("270"), Some(270));
+        assert_eq!(transform_rotation("flipped-270"), None);
     }
 
     #[test]

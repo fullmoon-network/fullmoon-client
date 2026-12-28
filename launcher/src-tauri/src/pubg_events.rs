@@ -121,9 +121,9 @@ pub struct Vision {
     feed_last_emit: Option<Instant>,
     center_state: Option<EventKind>,
     center_quiet: u8,
-    /// Output-canonical rect occupied by the game window. `None` means the
-    /// frame is the window itself (X11) or the view/output mapping is unknown.
-    content: Option<Rect>,
+    /// Placement of the game window inside the captured frame. `None` means
+    /// the frame is the window itself (X11) or the mapping is unknown.
+    content: Option<ContentMap>,
 }
 
 impl Default for Vision {
@@ -154,17 +154,61 @@ const CENTER_ROI: Rect = Rect {
     h: 54,
 };
 
-/// Map a canonical 320x180 ROI into the part of the captured output covered by
-/// the game window (`content`, also canonical). Wayland captures the whole
-/// output, so a window on a differently sized, offset or scaled monitor does
-/// not line up with the 16:9 PUBG HUD anchors unless the ROI follows the view.
-fn map_roi(roi: Rect, content: Rect) -> Option<Rect> {
-    let map_x = |value: usize| content.x as f64 + value as f64 * content.w as f64 / CANON_W as f64;
-    let map_y = |value: usize| content.y as f64 + value as f64 * content.h as f64 / CANON_H as f64;
-    let x0 = map_x(roi.x).round() as i64;
-    let y0 = map_y(roi.y).round() as i64;
-    let x1 = map_x(roi.x + roi.w).round() as i64;
-    let y1 = map_y(roi.y + roi.h).round() as i64;
+/// Placement of the game window inside the captured (buffer-oriented) frame,
+/// plus the rotation of the window's own 320x180 HUD axes in that frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ContentMap {
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    rotation: u16,
+}
+
+impl ContentMap {
+    /// Map a point in the window's own canonical 320x180 space into the
+    /// captured frame's canonical 320x180 space.
+    fn point(&self, u: f64, v: f64) -> (f64, f64) {
+        let fu = u / CANON_W as f64;
+        let fv = v / CANON_H as f64;
+        match self.rotation {
+            90 => (
+                self.x as f64 + (1.0 - fv) * self.w as f64,
+                self.y as f64 + fu * self.h as f64,
+            ),
+            180 => (
+                self.x as f64 + (1.0 - fu) * self.w as f64,
+                self.y as f64 + (1.0 - fv) * self.h as f64,
+            ),
+            270 => (
+                self.x as f64 + fv * self.w as f64,
+                self.y as f64 + (1.0 - fu) * self.h as f64,
+            ),
+            _ => (
+                self.x as f64 + fu * self.w as f64,
+                self.y as f64 + fv * self.h as f64,
+            ),
+        }
+    }
+}
+
+/// Map a canonical 320x180 HUD ROI into the window area of the captured frame.
+/// Wayland captures the whole output, so a window on a differently sized,
+/// offset, scaled or rotated monitor does not line up with the PUBG HUD
+/// anchors unless the ROI follows the view's placement and rotation.
+fn map_roi(roi: Rect, content: ContentMap) -> Option<Rect> {
+    let corners = [
+        content.point(roi.x as f64, roi.y as f64),
+        content.point((roi.x + roi.w) as f64, roi.y as f64),
+        content.point(roi.x as f64, (roi.y + roi.h) as f64),
+        content.point((roi.x + roi.w) as f64, (roi.y + roi.h) as f64),
+    ];
+    let xs = corners.map(|p| p.0);
+    let ys = corners.map(|p| p.1);
+    let x0 = xs.iter().copied().fold(f64::INFINITY, f64::min).round() as i64;
+    let x1 = xs.iter().copied().fold(f64::NEG_INFINITY, f64::max).round() as i64;
+    let y0 = ys.iter().copied().fold(f64::INFINITY, f64::min).round() as i64;
+    let y1 = ys.iter().copied().fold(f64::NEG_INFINITY, f64::max).round() as i64;
     if x0 < 0 || y0 < 0 || x1 > CANON_W as i64 || y1 > CANON_H as i64 || x1 <= x0 || y1 <= y0 {
         return None;
     }
@@ -176,19 +220,21 @@ fn map_roi(roi: Rect, content: Rect) -> Option<Rect> {
     })
 }
 
-/// Convert sway's output-relative window fraction into the detector's
-/// canonical 320x180 space, clipped to the visible output.
-fn canonical_content_rect(fraction: (f64, f64, f64, f64)) -> Option<Rect> {
+/// Convert the buffer-oriented window fraction (see
+/// `wayland_capture::buffer_fraction`) into the detector's canonical 320x180
+/// frame, clipped to the visible output.
+fn canonical_content_rect(fraction: (f64, f64, f64, f64), rotation: u16) -> Option<ContentMap> {
     let clamp = |value: f64, limit: usize| value.clamp(0.0, limit as f64).round() as usize;
     let x0 = clamp(fraction.0 * CANON_W as f64, CANON_W);
     let y0 = clamp(fraction.1 * CANON_H as f64, CANON_H);
     let x1 = clamp((fraction.0 + fraction.2) * CANON_W as f64, CANON_W);
     let y1 = clamp((fraction.1 + fraction.3) * CANON_H as f64, CANON_H);
-    (x1 > x0 && y1 > y0).then(|| Rect {
+    (x1 > x0 && y1 > y0).then(|| ContentMap {
         x: x0,
         y: y0,
         w: x1 - x0,
         h: y1 - y0,
+        rotation,
     })
 }
 
@@ -214,7 +260,7 @@ impl Vision {
         Self::with_content(None)
     }
 
-    fn with_content(content: Option<Rect>) -> Self {
+    fn with_content(content: Option<ContentMap>) -> Self {
         Self {
             previous: vec![0; CANON_W * CANON_H],
             luma: vec![0; CANON_W * CANON_H],
@@ -229,7 +275,7 @@ impl Vision {
         }
     }
 
-    fn set_content(&mut self, content: Option<Rect>) -> bool {
+    fn set_content(&mut self, content: Option<ContentMap>) -> bool {
         if self.content == content {
             return false;
         }
@@ -270,7 +316,13 @@ impl Vision {
         Some(())
     }
 
-    fn feature(&self, frame: &Frame, roi: Rect, previous_same: bool) -> Features {
+    fn feature(
+        &self,
+        frame: &Frame,
+        roi: Rect,
+        content: Option<ContentMap>,
+        previous_same: bool,
+    ) -> Features {
         let count = (roi.w * roi.h) as f32;
         let mut fg = 0usize;
         let mut white = 0usize;
@@ -282,14 +334,41 @@ impl Vision {
         let mut min_x = roi.w;
         let mut max_x = 0usize;
         let mut rows = [0u16; CANON_H];
+        // The mask is kept in the window's upright canonical orientation so
+        // span/bands/edges keep their meaning for 90/180/270-degree outputs.
         let mut mask = [false; CANON_W * CANON_H];
         for yy in 0..roi.h {
             for xx in 0..roi.w {
-                let cx = roi.x + xx;
-                let cy = roi.y + yy;
-                let ci = cy * CANON_W + cx;
-                let sy = cy * frame.height / CANON_H;
-                let sx = cx * frame.width / CANON_W;
+                let (sx, sy, ci) = match content {
+                    Some(content) => {
+                        let (x, y) = content.point(
+                            (roi.x + xx) as f64 + 0.5,
+                            (roi.y + yy) as f64 + 0.5,
+                        );
+                        if x < 0.0
+                            || y < 0.0
+                            || x >= CANON_W as f64
+                            || y >= CANON_H as f64
+                        {
+                            continue;
+                        }
+                        let sx = (x * frame.width as f64 / CANON_W as f64).floor() as usize;
+                        let sy = (y * frame.height as f64 / CANON_H as f64).floor() as usize;
+                        if sx >= frame.width || sy >= frame.height {
+                            continue;
+                        }
+                        let cx = x.floor() as usize;
+                        let cy = y.floor() as usize;
+                        (sx, sy, cy * CANON_W + cx)
+                    }
+                    None => {
+                        let cx = roi.x + xx;
+                        let cy = roi.y + yy;
+                        let sx = cx * frame.width / CANON_W;
+                        let sy = cy * frame.height / CANON_H;
+                        (sx, sy, cy * CANON_W + cx)
+                    }
+                };
                 let src = (sy * frame.width + sx) * 3;
                 let (r, g, b) = (frame.rgb[src], frame.rgb[src + 1], frame.rgb[src + 2]);
                 let (f, w, go, re, cya) = classify(r, g, b);
@@ -299,7 +378,7 @@ impl Vision {
                     fg += 1;
                     min_x = min_x.min(xx);
                     max_x = max_x.max(xx);
-                    rows[cy] = rows[cy].saturating_add(1);
+                    rows[yy] = rows[yy].saturating_add(1);
                 }
                 white += w as usize;
                 gold += go as usize;
@@ -330,7 +409,7 @@ impl Vision {
         let mut bands = 0u8;
         let mut in_band = false;
         for yy in 0..roi.h {
-            let on = rows[roi.y + yy] >= row_min;
+            let on = rows[yy] >= row_min;
             if on && !in_band {
                 bands = bands.saturating_add(1);
             }
@@ -358,15 +437,21 @@ impl Vision {
         if self.sample_canonical(frame).is_none() {
             return Vec::new();
         }
-        let (feed_roi, center_roi) = match self.content {
-            Some(content) => match (map_roi(FEED_ROI, content), map_roi(CENTER_ROI, content)) {
-                (Some(feed), Some(center)) => (feed, center),
-                _ => return Vec::new(),
-            },
-            None => (FEED_ROI, CENTER_ROI),
+        let (feed, center) = match self.content {
+            Some(content) => {
+                if map_roi(FEED_ROI, content).is_none() || map_roi(CENTER_ROI, content).is_none() {
+                    return Vec::new();
+                }
+                (
+                    self.feature(frame, FEED_ROI, Some(content), self.frames > 0),
+                    self.feature(frame, CENTER_ROI, Some(content), self.frames > 0),
+                )
+            }
+            None => (
+                self.feature(frame, FEED_ROI, None, self.frames > 0),
+                self.feature(frame, CENTER_ROI, None, self.frames > 0),
+            ),
         };
-        let feed = self.feature(frame, feed_roi, self.frames > 0);
-        let center = self.feature(frame, center_roi, self.frames > 0);
         let cur_luma = self.luma.iter().map(|&v| v as u64).sum::<u64>() as f32
             / (CANON_W * CANON_H) as f32;
         let global_delta = cur_luma - self.baseline.global_luma;
@@ -939,7 +1024,7 @@ async fn run_target(exe: &Path, target: &CaptureTarget, pid: u32) -> Result<()> 
 
 async fn analyse_stream(
     stdout: &mut tokio::process::ChildStdout,
-    content: Option<Arc<Mutex<Option<Rect>>>>,
+    content: Option<Arc<Mutex<Option<ContentMap>>>>,
 ) {
     let mut vision = Vision::new();
     let mut frame = vec![0u8; FRAME_BYTES];
@@ -1271,7 +1356,7 @@ async fn run_wayland_target(
             .await
             .ok()
             .flatten()
-            .and_then(canonical_content_rect),
+            .and_then(|(fraction, rotation)| canonical_content_rect(fraction, rotation)),
             None => None,
         };
         let content = Arc::new(Mutex::new(initial_content));
@@ -1330,11 +1415,13 @@ async fn run_wayland_target(
                         let fraction = output_worker.as_deref().and_then(|name| {
                             crate::wayland_capture::sway_content_fraction_for_pid(pid, name)
                         });
-                        // Keep the last known window rect when sway IPC is
+                        // Keep the last known window placement when sway IPC is
                         // transiently unavailable instead of re-seeding the
                         // baseline against the whole output.
-                        if let Some(rect) = fraction.and_then(canonical_content_rect) {
-                            *content_worker.lock().unwrap() = Some(rect);
+                        if let Some(content) = fraction
+                            .and_then(|(fraction, rotation)| canonical_content_rect(fraction, rotation))
+                        {
+                            *content_worker.lock().unwrap() = Some(content);
                         }
                     }
                     let frame = match capture.capture() {
@@ -1692,31 +1779,32 @@ mod tests {
     fn fill_scaled(
         frame: &mut [u8],
         w: usize,
-        content: Rect,
-        x: f64,
-        y: f64,
-        rw: f64,
-        rh: f64,
+        content: ContentMap,
+        x: usize,
+        y: usize,
+        rw: usize,
+        rh: usize,
         c: [u8; 3],
     ) {
-        let sx = content.w as f64 / CANON_W as f64;
-        let sy = content.h as f64 / CANON_H as f64;
-        let x0 = (content.x as f64 + x * sx).round() as usize;
-        let y0 = (content.y as f64 + y * sy).round() as usize;
-        let x1 = (content.x as f64 + (x + rw) * sx).round() as usize;
-        let y1 = (content.y as f64 + (y + rh) * sy).round() as usize;
-        if x1 > x0 && y1 > y0 {
-            fill(frame, w, x0, y0, x1 - x0, y1 - y0, c);
+        if let Some(roi) = map_roi(
+            Rect {
+                x,
+                y,
+                w: rw,
+                h: rh,
+            },
+            content,
+        ) {
+            fill(frame, w, roi.x, roi.y, roi.w, roi.h, c);
         }
     }
 
     fn text_scaled(
         frame: &mut [u8],
         w: usize,
-        content: Rect,
-        x: f64,
-        y: f64,
-        px: f64,
+        content: ContentMap,
+        x: usize,
+        y: usize,
         value: &str,
         c: [u8; 3],
     ) {
@@ -1725,24 +1813,15 @@ mod tests {
             for (gy, row) in glyph(ch).iter().enumerate() {
                 for gx in 0..5 {
                     if row[gx] != 0 {
-                        fill_scaled(
-                            frame,
-                            w,
-                            content,
-                            cx + gx as f64 * px,
-                            y + gy as f64 * px,
-                            px,
-                            px,
-                            c,
-                        );
+                        fill_scaled(frame, w, content, cx + gx, y + gy, 1, 1, c);
                     }
                 }
             }
-            cx += 6.0 * px;
+            cx += 6;
         }
     }
 
-    fn with_window_killfeed(w: usize, h: usize, content: Rect, headshot: bool) -> Vec<u8> {
+    fn with_window_killfeed(w: usize, h: usize, content: ContentMap, headshot: bool) -> Vec<u8> {
         let mut f = neutral(w, h, 3);
         fill(
             &mut f,
@@ -1753,16 +1832,26 @@ mod tests {
             content.h,
             [18, 24, 34],
         );
-        fill_scaled(&mut f, w, content, 208.0, 4.0, 108.0, 42.0, [8, 12, 18]);
+        fill_scaled(&mut f, w, content, 208, 4, 108, 42, [8, 12, 18]);
         let white = [245, 245, 245];
-        text_scaled(&mut f, w, content, 216.0, 9.0, 1.0, "ALPHA", white);
-        text_scaled(&mut f, w, content, 268.0, 9.0, 1.0, "BETA", white);
+        text_scaled(&mut f, w, content, 216, 9, "ALPHA", white);
+        text_scaled(&mut f, w, content, 268, 9, "BETA", white);
         if headshot {
-            fill_scaled(&mut f, w, content, 252.0, 8.0, 5.0, 8.0, [255, 190, 55]);
+            fill_scaled(&mut f, w, content, 252, 8, 5, 8, [255, 190, 55]);
         }
-        text_scaled(&mut f, w, content, 222.0, 23.0, 1.0, "GAMMA", white);
-        text_scaled(&mut f, w, content, 276.0, 23.0, 1.0, "DELTA", white);
+        text_scaled(&mut f, w, content, 222, 23, "GAMMA", white);
+        text_scaled(&mut f, w, content, 276, 23, "DELTA", white);
         f
+    }
+
+    fn plain_content(x: usize, y: usize, w: usize, h: usize) -> ContentMap {
+        ContentMap {
+            x,
+            y,
+            w,
+            h,
+            rotation: 0,
+        }
     }
 
     #[test]
@@ -1778,13 +1867,8 @@ mod tests {
         )
         .expect("view fraction");
         assert_eq!(
-            canonical_content_rect(fraction),
-            Some(Rect {
-                x: 80,
-                y: 45,
-                w: 240,
-                h: 135
-            })
+            canonical_content_rect(fraction, 0),
+            Some(plain_content(80, 45, 240, 135))
         );
         // A view on another output has no mapping for the captured one.
         assert!(crate::wayland_capture::view_fraction_in_output(
@@ -1795,67 +1879,68 @@ mod tests {
         )
         .is_none());
         // Partly off-screen content is clipped to the visible canonical frame.
-        let clipped = canonical_content_rect((-0.125, 0.5, 0.5, 0.75)).unwrap();
+        let clipped = canonical_content_rect((-0.125, 0.5, 0.5, 0.75), 0).unwrap();
+        assert_eq!(clipped, plain_content(0, 90, 120, 90));
+        // 1280x720 output rotated 90 => 720x1280 logical. A 480x270 view at
+        // logical (161, 91) lands at buffer (920, 160) with swapped axes.
+        let logical = crate::wayland_capture::view_fraction_in_output(
+            (1760, 90, 480, 270),
+            "HEADLESS-2",
+            "HEADLESS-2",
+            (1600, 0, 720, 1280),
+        )
+        .expect("rotated view fraction");
+        let buffer = crate::wayland_capture::buffer_fraction(logical, "90").expect("90");
         assert_eq!(
-            clipped,
-            Rect {
-                x: 0,
-                y: 90,
-                w: 120,
-                h: 90
-            }
+            canonical_content_rect(buffer, 90),
+            Some(ContentMap {
+                x: 230,
+                y: 40,
+                w: 68,
+                h: 120,
+                rotation: 90
+            })
         );
     }
 
     #[test]
     fn map_roi_maps_hud_anchors_inside_window_content() {
-        let content = Rect {
-            x: 80,
-            y: 45,
-            w: 240,
-            h: 135,
-        };
+        let content = plain_content(80, 45, 240, 135);
         let feed = map_roi(FEED_ROI, content).unwrap();
-        assert_eq!(
-            feed,
-            Rect {
-                x: 239,
-                y: 47,
-                w: 80,
-                h: 37
-            }
-        );
+        assert_eq!(feed, Rect { x: 239, y: 47, w: 80, h: 37 });
         let center = map_roi(CENTER_ROI, content).unwrap();
-        assert_eq!(
-            center,
-            Rect {
-                x: 139,
-                y: 90,
-                w: 123,
-                h: 41
-            }
-        );
+        assert_eq!(center, Rect { x: 139, y: 90, w: 123, h: 41 });
         // A window too small to contain the HUD anchor collapses and is skipped.
-        assert!(map_roi(
-            FEED_ROI,
-            Rect {
-                x: 80,
-                y: 45,
-                w: 1,
-                h: 1
-            }
-        )
-        .is_none());
+        assert!(map_roi(FEED_ROI, plain_content(80, 45, 1, 1)).is_none());
+        // 90-degree rotated window: the HUD anchor turns with the window.
+        let rotated = ContentMap {
+            x: 230,
+            y: 40,
+            w: 68,
+            h: 120,
+            rotation: 90,
+        };
+        assert_eq!(
+            map_roi(FEED_ROI, rotated).unwrap(),
+            Rect { x: 278, y: 120, w: 19, h: 39 }
+        );
+        // 180-degree rotation mirrors both axes inside a full-frame window.
+        let flipped = ContentMap {
+            x: 0,
+            y: 0,
+            w: 320,
+            h: 180,
+            rotation: 180,
+        };
+        assert_eq!(
+            map_roi(FEED_ROI, flipped).unwrap(),
+            Rect { x: 2, y: 128, w: 106, h: 50 }
+        );
     }
 
     #[test]
     fn vision_maps_feed_roi_into_window_content_rect() {
-        let content = Rect {
-            x: 80,
-            y: 45,
-            w: 240,
-            h: 135,
-        };
+        let content = plain_content(80, 45, 240, 135);
         let base = neutral(320, 180, 3);
         let warm = [base.clone(), base.clone()];
         let event = with_window_killfeed(320, 180, content, true);
@@ -1898,6 +1983,82 @@ mod tests {
             kinds.contains(&EventKind::Headshot) && kinds.contains(&EventKind::Kill),
             "mapped window ROIs did not detect the headshot kill feed: {kinds:?}"
         );
+    }
+
+    #[test]
+    fn vision_maps_feed_roi_into_rotated_window_content() {
+        // Measured 480x270 windows in a 1280x720 wlr-screencopy buffer map to
+        // these 320x180 canonical rects for 90/180/270-degree output transforms.
+        let cases = [
+            ContentMap {
+                x: 230,
+                y: 40,
+                w: 68,
+                h: 120,
+                rotation: 90,
+            },
+            ContentMap {
+                x: 160,
+                y: 90,
+                w: 120,
+                h: 68,
+                rotation: 180,
+            },
+            ContentMap {
+                x: 90,
+                y: 40,
+                w: 68,
+                h: 120,
+                rotation: 270,
+            },
+        ];
+        let base = neutral(320, 180, 3);
+        let warm = [base.clone(), base.clone()];
+        fn frame_size(bytes: &[u8]) -> Frame<'_> {
+            Frame {
+                width: 320,
+                height: 180,
+                rgb: bytes,
+            }
+        }
+        let now = Instant::now();
+        for content in cases {
+            let event = with_window_killfeed(320, 180, content, true);
+            // Treating the rotated window as unrotated (pre-fix) misses the feed.
+            let mut wrong = Vision::with_content(Some(plain_content(
+                content.x, content.y, content.w, content.h,
+            )));
+            for f in &warm {
+                let _ = wrong.analyze(&frame_size(f), now);
+            }
+            let missed: Vec<EventKind> = wrong
+                .analyze(&frame_size(&event), now)
+                .into_iter()
+                .map(|d| d.kind)
+                .collect();
+            assert!(
+                missed.is_empty(),
+                "unrotated ROIs must not fire from a rotated window: {missed:?}"
+            );
+            for _ in 0..3 {
+                let mut mapped = Vision::with_content(Some(content));
+                for f in &warm {
+                    let _ = mapped.analyze(&frame_size(f), now);
+                }
+                let mut kinds = Vec::new();
+                for _ in 0..3 {
+                    for d in mapped.analyze(&frame_size(&event), now) {
+                        if !kinds.contains(&d.kind) {
+                            kinds.push(d.kind);
+                        }
+                    }
+                }
+                assert!(
+                    kinds.contains(&EventKind::Headshot) && kinds.contains(&EventKind::Kill),
+                    "rotated window ROIs did not detect the headshot kill feed for {content:?}: {kinds:?}"
+                );
+            }
+        }
     }
 
     /// Ground-truth accuracy (14 event cases across 1080p/1440p + quiet
@@ -3434,7 +3595,7 @@ mod tests {
         let fraction = crate::wayland_capture::sway_content_fraction_for_pid(pid, &output);
         println!(
             "wayland_offset_scaled_roi_map output={output} fraction={fraction:?} content={:?}",
-            fraction.and_then(canonical_content_rect)
+            fraction.and_then(|(fraction, rotation)| canonical_content_rect(fraction, rotation))
         );
         let ffmpeg = clips::tool_for(&clips::load_settings().await, "ffmpeg");
         let task =
