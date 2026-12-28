@@ -101,12 +101,27 @@ public final class ClipEventRules {
 
     /** Only accepted server notices; never inspect players' free-form chat. */
     public static String fromNotice(String id) {
+        return fromNotice(id, null);
+    }
+
+    /**
+     * Same as {@link #fromNotice(String)} plus every alias the client knows for this player.
+     * A server that broadcasts {@code pvp_kill:<killer>} reaches every client, so the suffix is
+     * credited only when it is one of this player's own names (the profile name, the rendered
+     * display name or the player-list display name). A suffix naming somebody else is ignored
+     * rather than credited. A bare {@code pvp_kill} names nobody and stays a per-player notice,
+     * and without client-known aliases an attributed notice is rejected rather than guessed.
+     */
+    public static String fromNotice(String id, Set<String> aliases) {
         if (id == null) return null;
-        return switch (id.split("[.:/]", 2)[0]) {
+        String[] parts = id.split("[.:/]", 2);
+        return switch (parts[0]) {
             case "boss", "boss_kill" -> "boss";
             case "casino_win", "jackpot" -> "casino";
             case "rare_drop" -> "rare_drop";
-            case "pvp_kill" -> "kill";
+            case "pvp_kill" -> parts.length < 2 || parts[1].isBlank()
+                ? "kill"
+                : aliases != null && aliases.contains(parts[1]) ? "kill" : null;
             case "highlight" -> "highlight";
             default -> null;
         };

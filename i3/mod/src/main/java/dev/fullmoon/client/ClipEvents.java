@@ -45,23 +45,34 @@ public final class ClipEvents {
         ClientReceiveMessageEvents.GAME.register((message, overlay) -> {
             var player = Minecraft.getInstance().player;
             if (player == null || !(message.getContents() instanceof TranslatableContents tr)) return;
-            Set<String> aliases = new LinkedHashSet<>();
-            ClipEventRules.collectAliases(player.getName(), aliases);
-            ClipEventRules.collectAliases(player.getDisplayName(), aliases);
-            var connection = Minecraft.getInstance().getConnection();
-            if (connection != null) {
-                var info = connection.getPlayerInfo(player.getUUID());
-                if (info != null) ClipEventRules.collectAliases(info.getTabListDisplayName(), aliases);
-            }
             String kind = ClipEventRules.fromMessageWithAliases(
-                tr.getKey(), tr.getArgs(), player.getName().getString(), aliases, player.getHealth());
+                tr.getKey(), tr.getArgs(), player.getName().getString(), selfAliases(), player.getHealth());
             if (kind != null) OUT.offer(kind);
         });
     }
 
+    /**
+     * Every name the client can confirm as this player: profile name, rendered display name and
+     * player-list display name. Leaves of a decorated name are deliberately not promoted, so a
+     * shared team prefix or rank never becomes a match key.
+     */
+    private static Set<String> selfAliases() {
+        Set<String> aliases = new LinkedHashSet<>();
+        var player = Minecraft.getInstance().player;
+        if (player == null) return aliases;
+        ClipEventRules.collectAliases(player.getName(), aliases);
+        ClipEventRules.collectAliases(player.getDisplayName(), aliases);
+        var connection = Minecraft.getInstance().getConnection();
+        if (connection != null) {
+            var info = connection.getPlayerInfo(player.getUUID());
+            if (info != null) ClipEventRules.collectAliases(info.getTabListDisplayName(), aliases);
+        }
+        return aliases;
+    }
+
     /** Only accepted server notices; never inspect players' free-form chat. */
     public static void notice(String id) {
-        String kind = ClipEventRules.fromNotice(id);
+        String kind = ClipEventRules.fromNotice(id, selfAliases());
         if (kind != null) OUT.offer(kind);
     }
 

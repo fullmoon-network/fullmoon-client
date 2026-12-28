@@ -542,8 +542,9 @@ final class ClipEventRulesTest {
     void onlyApprovedServerNoticesMapToKinds() {
         assertEquals("boss", ClipEventRules.fromNotice("boss_kill:fullmoon-clips-e2e"));
         assertEquals("boss", ClipEventRules.fromNotice("boss.1"));
-        assertEquals("kill", ClipEventRules.fromNotice("pvp_kill:Player825"));
-        assertEquals("kill", ClipEventRules.fromNotice("pvp_kill/Player825"));
+        assertEquals("kill", ClipEventRules.fromNotice("pvp_kill"));
+        assertEquals("kill", ClipEventRules.fromNotice("pvp_kill:Player825", Set.of("Player825")));
+        assertEquals("kill", ClipEventRules.fromNotice("pvp_kill/Player825", Set.of("Player825")));
         assertEquals("casino", ClipEventRules.fromNotice("casino_win"));
         assertEquals("casino", ClipEventRules.fromNotice("jackpot:100"));
         assertEquals("rare_drop", ClipEventRules.fromNotice("rare_drop:netherite"));
@@ -551,5 +552,33 @@ final class ClipEventRulesTest {
         assertNull(ClipEventRules.fromNotice("chat:hello"));
         assertNull(ClipEventRules.fromNotice(""));
         assertNull(ClipEventRules.fromNotice(null));
+    }
+
+    @Test
+    void pvpKillNoticeMustNameThisPlayer() {
+        Set<String> aliases = Set.of(ME, DISPLAY);
+        // A broadcast notice that names another player must never credit this client.
+        assertNull(ClipEventRules.fromNotice("pvp_kill:Player825", aliases));
+        assertNull(ClipEventRules.fromNotice("pvp_kill/Player825", aliases));
+        assertNull(ClipEventRules.fromNotice("pvp_kill:PvpVictim", Set.of()));
+        // Without client-known aliases an attributed notice is unverifiable: reject, never guess.
+        assertNull(ClipEventRules.fromNotice("pvp_kill:Player825"));
+        // This player's own name and full team-decorated display name are credited.
+        assertEquals("kill", ClipEventRules.fromNotice("pvp_kill:" + ME, aliases));
+        assertEquals("kill", ClipEventRules.fromNotice("pvp_kill:" + DISPLAY, aliases));
+        assertEquals("kill", ClipEventRules.fromNotice("pvp_kill/" + ME, aliases));
+        // Leaves of a decorated name are not match keys: a shared prefix or rank alone is not me.
+        assertNull(ClipEventRules.fromNotice("pvp_kill:[RED] ", aliases));
+        assertNull(ClipEventRules.fromNotice("pvp_kill:Player767", Set.of("Player767 | [RED]")));
+        // A bare pvp_kill names nobody and stays a per-player notice.
+        assertEquals("kill", ClipEventRules.fromNotice("pvp_kill", aliases));
+        assertEquals("kill", ClipEventRules.fromNotice("pvp_kill:", aliases));
+        // Other approved notices keep their meaning regardless of aliases.
+        assertEquals("boss", ClipEventRules.fromNotice("boss_kill:fullmoon-clips-e2e", aliases));
+        assertEquals("casino", ClipEventRules.fromNotice("jackpot:100", aliases));
+        assertEquals("rare_drop", ClipEventRules.fromNotice("rare_drop:netherite", aliases));
+        assertEquals("highlight", ClipEventRules.fromNotice("highlight", aliases));
+        assertNull(ClipEventRules.fromNotice("chat:hello", aliases));
+        assertNull(ClipEventRules.fromNotice(null, aliases));
     }
 }
