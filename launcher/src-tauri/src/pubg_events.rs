@@ -717,7 +717,11 @@ impl Vision {
                 self.baseline.center_red = self.baseline.center_red * 0.95 + center.red * 0.05;
                 self.baseline.center_white = self.baseline.center_white * 0.95 + center.white * 0.05;
             }
-            if !death_visual {
+            // A centre banner on screen (notably the held death overlay) must
+            // not let the global luma baseline drift down to the darkened
+            // frame, or `darkened` would clear while the overlay is still
+            // shown and its red text could be read as a kill banner.
+            if !death_visual && !center_present {
                 self.baseline.global_luma =
                     self.baseline.global_luma * 0.97 + cur_luma * 0.03;
             }
@@ -2812,6 +2816,46 @@ mod tests {
                 "held death overlay was reclassified as Kill for {content:?}: {kinds:?}"
             );
         }
+    }
+
+    #[test]
+    fn vision_long_held_death_overlay_stays_death_and_never_kills() {
+        // The moving luma baseline used to drift toward the darkened death
+        // frame; after ~12 sampled frames `darkened` cleared and the red
+        // "YOU DIED" text on the still-held overlay was reclassified as a
+        // Kill banner. A centre banner on screen must keep the baseline from
+        // adapting so the overlay keeps reading as darkened while shown.
+        let content = plain_content(0, 0, 320, 180);
+        let warm = with_window_background(320, 180, content);
+        let event = with_window_death(320, 180, content);
+        fn frame(bytes: &[u8]) -> Frame<'_> {
+            Frame {
+                width: 320,
+                height: 180,
+                rgb: bytes,
+            }
+        }
+        let now = Instant::now();
+        let mut vision = Vision::with_content(Some(content));
+        for _ in 0..2 {
+            let _ = vision.analyze(&frame(&warm), now);
+        }
+        let mut kinds = Vec::new();
+        for _ in 0..30 {
+            for d in vision.analyze(&frame(&event), now) {
+                if !kinds.contains(&d.kind) {
+                    kinds.push(d.kind);
+                }
+            }
+        }
+        assert!(
+            kinds.contains(&EventKind::Death),
+            "held death overlay was not detected: {kinds:?}"
+        );
+        assert!(
+            !kinds.contains(&EventKind::Kill),
+            "long held death overlay was reclassified as Kill: {kinds:?}"
+        );
     }
 
     #[test]
