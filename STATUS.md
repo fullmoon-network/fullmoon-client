@@ -1279,3 +1279,9 @@
 - 수정: `core/clipboard.ts`에 쓰기 완료/거부를 boolean으로 돌려주는 `copyText`를 추가하고 두 복사 버튼이 이를 await하도록 변경했다. 성공 시에만 `common.copied`, 실패 시 `accounts.copyError`로 직접 선택해 복사하도록 안내한다. ko/en 키와 계약·런타임 단위 테스트 추가.
 - 검증(오프라인): 착수 시 `/proc/pressure/io` some avg10=8.93이었으며 오프라인 소스/단위 검증으로 마감했다. 신규 계약은 수정 전 **5 passed / 1 failed**(예상), 수정 후 런타임 `copyText` 성공/거부 테스트 포함 **7 passed / 0 failed**; 전체 `npm test` **95 passed / 0 failed**, `tsc --noEmit` exit 0. 대형 빌드·cargo 없음. 증거는 레포 밖 `/mnt/ssd120/evidence/fullmoon-clips/account-clipboard-error-offline.json`.
 - 한계(정직): 실제 브라우저/headless에서 클립보드 권한 거부 UI를 관찰하지 않았고 실제 WebView/OS 클립보드 거부도 재현하지 않았다. `ClipSocial.tsx`의 자체 복사 흐름은 이번 범위 밖이다.
+
+## 후속 수정: 외부 링크 열기 실패가 무처리로 남던 경계 (2026-12-29 08:01 KST)
+- 대상/결함: `Home.tsx` 뉴스 행, `Play.tsx` 추천 뉴스, `TopBar.tsx` 알림, `Accounts.tsx` 디바이스 코드 인증 링크가 `void openExternal(...)`만 호출해 브라우저 열기 거부가 미처리로 남고 사용자 피드백이 없었다.
+- 수정: 네 진입점 모두 `openExternal(...).catch(() => toast("error", t("common.linkError")))`로 실패를 알리도록 변경하고 ko/en `common.linkError`를 추가했다. `external-links-contract.test.ts` 신규 계약을 `npm test`에 등록했다.
+- 검증(오프라인): 착수 시 `/proc/pressure/io` some avg10=10.98(검증 직전 14.07)이었으며 오프라인 소스/단위 검증으로 마감했다. 신규 계약은 수정 전 **0 passed / 1 failed**(예상), 수정 후 **1 passed / 0 failed**; 전체 `npm test` **96 passed / 0 failed**, `tsc --noEmit` exit 0. 대형 빌드·cargo 없음. 증거는 레포 밖 `/mnt/ssd120/evidence/fullmoon-clips/external-link-open-error-offline.json`.
+- 한계(정직): 실제 브라우저/headless에서 링크 열기 거부 UI를 관찰하지 않았고 실제 Tauri/OS 브라우저 오프너 오류도 재현하지 않았다. 실패 시 URL을 클립보드로 자동 복사하는 폴백은 추가하지 않았다.

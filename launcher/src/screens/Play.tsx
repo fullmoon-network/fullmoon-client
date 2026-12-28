@@ -260,7 +260,13 @@ export function PlayScreen() {
         {featuredNews && (
           <button
             className="play-featured card"
-            onClick={() => (featuredUrl ? void openExternal(featuredUrl) : setScreen("dashboard"))}
+            onClick={() =>
+              featuredUrl
+                ? void openExternal(featuredUrl).catch(() =>
+                    toast("error", t("common.linkError")),
+                  )
+                : setScreen("dashboard")
+            }
           >
             <div className="play-featured-top">
               <Badge tone="accent">{t("home.featured")}</Badge>

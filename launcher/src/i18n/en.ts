@@ -17,6 +17,7 @@ const en: Dict = {
     disabled: "Off",
     copied: "Copied",
     copy: "Copy",
+    linkError: "Could not open your browser.",
   },
   nav: {
     play: "Play",

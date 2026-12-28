@@ -42,7 +42,7 @@ function TopMenu({
 }
 
 export function TopBar({ onPalette }: { onPalette: () => void }) {
-  const { screen, setScreen, news, accounts, activeAccount, selectAccount, importOfficial } =
+  const { screen, setScreen, news, accounts, activeAccount, selectAccount, importOfficial, toast } =
     useStore();
   const { t } = useT();
   const [bellOpen, setBellOpen] = useState(false);
@@ -87,8 +87,11 @@ export function TopBar({ onPalette }: { onPalette: () => void }) {
                   setBellOpen(false);
                   /* a feed item points at its source post; a bundled one
                      lands on the dashboard where the ledger lives */
-                  if (n.url) void openExternal(n.url);
-                  else setScreen("home");
+                  if (n.url) {
+                    void openExternal(n.url).catch(() =>
+                      toast("error", t("common.linkError")),
+                    );
+                  } else setScreen("home");
                 }}
               >
                 <span className="topmenu-swatch" style={{ "--h": n.hue }} />

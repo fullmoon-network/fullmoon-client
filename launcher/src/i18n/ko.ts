@@ -15,6 +15,7 @@ const ko = {
     disabled: "꺼짐",
     copied: "복사됨",
     copy: "복사",
+    linkError: "브라우저를 열지 못했어요.",
   },
   nav: {
     play: "플레이",

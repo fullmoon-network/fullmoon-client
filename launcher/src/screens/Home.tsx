@@ -330,7 +330,11 @@ export function HomeScreen() {
                       key={n.id}
                       className="news-row"
                       title={url}
-                      onClick={() => void openExternal(url)}
+                      onClick={() =>
+                        void openExternal(url).catch(() =>
+                          toast("error", t("common.linkError")),
+                        )
+                      }
                     >
                       <span className="news-swatch" style={{ "--h": n.hue }} />
                       <div>

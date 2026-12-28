@@ -92,7 +92,9 @@ function DeviceCodeModal({ open, onClose }: { open: boolean; onClose: () => void
               href={prompt.verificationUri}
               onClick={(e) => {
                 e.preventDefault();
-                void openExternal(prompt.verificationUri);
+                void openExternal(prompt.verificationUri).catch(() =>
+                  toast("error", t("common.linkError")),
+                );
               }}
             >
               {prompt.verificationUri}
