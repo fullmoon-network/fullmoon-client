@@ -413,3 +413,9 @@
 - 수정: `HashSet`으로 첫 등장만 유지하며 걸러낸다(자식 라이브러리가 부모보다 앞선 순서 보존). 클라이언트 jar 추가와 구분자 처리는 그대로다.
 - 검증: `cargo test --offline -j 2 --bin fullmoon -- --test-threads=1` **163 passed / 0 failed / 51 ignored**(9.80 s). 게이트 io some avg10=3.71·MemAvailable 8.2 GiB, `CARGO_TARGET_DIR=/mnt/ssd120/build/fullmoon-pubg/cargo-target`. 증거 `/mnt/ssd120/evidence/fullmoon-pubg/classpath-nonadjacent-dup/`.
 - 한계(정직): 합성 `VersionJson` 라이브러리 3개만 단위 검증했다. 실제 Mojang/Fabric manifest에서 같은 라이브러리가 중복되는 빈도, JVM 실행과 클래스패스 로딩 순서, 실제 게임 실행은 미검증이다.
+
+## 후속 수정: 기존 권한 넓은 임시 파일이 비밀 OBS 설정 권한을 이어받음 (2026-12-29 KST)
+- 대상: `obs_runtime::write_private_json`은 `runtime.json.tmp`를 `OpenOptions::mode(0o600)`로 열지만 Unix에서 `mode`는 새 파일 생성 시에만 적용된다. 이전 크래시로 `0644`인 `.json.tmp`가 남아 있으면 truncate 후 비밀 OBS websocket 설정(`runtime.json`)으로 rename되어 권한이 계속 `0644`가 된다. pre-fix 신규 테스트 `private_json_repairs_a_preexisting_world_readable_temp_file` **0 passed / 1 failed**: `runtime.json must be private` (`left: 420`, `right: 384`, 즉 `0644` vs `0600`).
+- 수정: 연 파일 핸들에 Unix에서 쓰기 전에 `set_permissions(0o600)`을 명시 적용해 기존 tmp의 넓은 권한을 좁힌 뒤 내용을 기록·rename한다. 새 파일 생성 시 `mode(0o600)`은 그대로 유지한다.
+- 검증: `cargo test --offline -j 2 --manifest-path launcher/src-tauri/Cargo.toml --bin fullmoon -- --test-threads=1` **164 passed / 0 failed / 51 ignored**(9.47 s). 게이트 io some avg10=4.90·MemAvailable 9.0 GiB, `CARGO_TARGET_DIR=/mnt/ssd120/build/fullmoon-pubg/cargo-target`. 증거 `/mnt/ssd120/evidence/fullmoon-pubg/obs-tmp-perms/`.
+- 한계(정직): 합성 `0644` tmp 1건만 단위 검증했다. 실제 크래시 재기동, Windows ACL, symlink/디렉터리 경쟁, 실제 OBS 실행은 미검증이다.
