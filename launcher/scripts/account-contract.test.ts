@@ -42,6 +42,23 @@ test("a failed account removal reports an error instead of dropping the rejectio
   assert.match(en, /removeError:\s*"Couldn’t remove the account/);
 });
 
+test("a failed account switch reports an error instead of dropping the rejection", () => {
+  const start = store.indexOf("const selectAccount = useCallback(");
+  const end = store.indexOf("const removeAccount", start);
+  assert.ok(start > 0 && end > start, "selectAccount block is missing or not delimited");
+  const body = store.slice(start, end);
+  assert.match(body, /try \{/);
+  assert.match(body, /catch \{/);
+  assert.match(body, /toast\("error", t\("accounts\.switchError"\)\)/);
+  assert.match(
+    body,
+    /try \{\s*await core\.auth_select\(uuid\);\s*setActiveUuid\(uuid\);\s*\} catch \{/,
+    "both the switch call and the active-account update must stay inside the try block",
+  );
+  assert.match(ko, /switchError:\s*"계정을 전환하지 못했어요/);
+  assert.match(en, /switchError:\s*"Couldn’t switch accounts/);
+});
+
 test("the browser verification drives the clean-profile local account journey", () => {
   assert.match(verify, /accounts:\s*\[\]/);
   assert.match(verify, /activeUuid:\s*null/);

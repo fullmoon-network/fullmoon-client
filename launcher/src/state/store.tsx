@@ -388,9 +388,13 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   /* ── actions ── */
 
   const selectAccount = useCallback(async (uuid: string) => {
-    await core.auth_select(uuid);
-    setActiveUuid(uuid);
-  }, []);
+    try {
+      await core.auth_select(uuid);
+      setActiveUuid(uuid);
+    } catch {
+      toast("error", t("accounts.switchError"));
+    }
+  }, [toast, t]);
 
   const removeAccount = useCallback(
     async (uuid: string) => {

@@ -192,6 +192,7 @@ const ko = {
     loggedIn: "{name} 계정으로 로그인했습니다",
     removed: "계정을 제거했습니다",
     removeError: "계정을 제거하지 못했어요. 잠시 후 다시 시도해 주세요.",
+    switchError: "계정을 전환하지 못했어요. 잠시 후 다시 시도해 주세요.",
     heroKicker: "이 계정으로 실행됩니다",
     uuid: "UUID",
     clientCape: "클라이언트 케이프",

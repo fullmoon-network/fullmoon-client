@@ -194,6 +194,7 @@ const en: Dict = {
     loggedIn: "Signed in as {name}",
     removed: "Account removed",
     removeError: "Couldn’t remove the account. Try again in a moment.",
+    switchError: "Couldn’t switch accounts. Try again in a moment.",
     heroKicker: "The game launches as this account",
     uuid: "UUID",
     clientCape: "Client cape",

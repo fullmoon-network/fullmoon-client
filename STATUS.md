@@ -1255,3 +1255,9 @@
 - 수정: `titlebar.minimize`, 상태별 `titlebar.restore`/`titlebar.maximize`, 기존 `common.close`로 `aria-label`을 현지화했다. ko/en에 최소화·최대화·복원 문구를 추가했다.
 - 검증(오프라인): 실행 직전 `/proc/pressure/io` some avg10=4.02였으며 오프라인 수정·검증으로 마감했다. 새 `launcher/scripts/titlebar-accessibility.test.ts`는 수정 전 **0 passed / 1 failed**, 수정 후 **1 passed / 0 failed**; 전체 `npm test` **90 passed / 0 failed**, `tsc --noEmit` exit 0. 대형 빌드·cargo 없음. 증거는 레포 밖 `/mnt/ssd120/evidence/fullmoon-clips/titlebar-accessibility-offline.json`.
 - 한계(정직): 실제 브라우저/스크린리더에서 낭독을 확인하지 않았고, Tauri 네이티브 창 제어 동작 자체는 변경·검증하지 않았다.
+
+## 후속 수정: 계정 전환 실패의 무처리 거부 (2026-12-29 07:01 KST)
+- 대상/결함: `launcher/src/state/store.tsx`의 `selectAccount`가 `core.auth_select` 거부를 catch하지 않아, 사이드바 빠른 전환·PlayDock·TopBar·Accounts의 전환 버튼에서 실패 시 미처리 거부만 남기고 사용자 피드백이 없었다.
+- 수정: try/catch로 감싸 성공 시에만 `setActiveUuid`를 갱신하고, 실패 시 `accounts.switchError` 오류 토스트를 띄운다. ko/en 키 추가.
+- 검증(오프라인): 실행 직전 `/proc/pressure/io` some avg10=7.72였으며 오프라인 수정·검증으로 마감했다. `account-contract.test.ts`의 새 케이스는 수정 전 **4 passed / 1 failed**, 수정 후 **5 passed / 0 failed**; 전체 `npm test` **91 passed / 0 failed**, `tsc --noEmit` exit 0. 대형 빌드·cargo 없음. 증거는 레포 밖 `/mnt/ssd120/evidence/fullmoon-clips/account-switch-error-offline.json`.
+- 한계(정직): 실제 브라우저/headless에서 합성 거부를 관찰하지 않았고, 실제 Rust `auth_select` 오류도 재현하지 않았다. 전환 중 버튼 잠금·로딩 표시는 추가하지 않았다.
