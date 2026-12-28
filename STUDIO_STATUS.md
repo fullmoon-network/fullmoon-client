@@ -689,3 +689,9 @@ E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 �
 
 - `coversPreviewStage`가 프리뷰 URL이 있는 에셋의 `width`/`height`가 NaN/Infinity이면 `NaN <= 0`과 `Math.abs(NaN - stageAspect) > 0.01`이 모두 false가 되어 "스테이지와 동일 비율의 불투명 풀프레임"으로 오인, 아래 트랙 전체를 컬링해 숨기던 경계를 수정했다. 이제 유한·양수 크기를 증명할 수 없으면 컬링하지 않으며, `path`가 없는 구버전/브라우저 에셋 레코드에서 `toLowerCase()`가 던지던 렌더 예외도 방어한다. 알려진 16:9 MP4의 정상 컬링은 그대로다.
 - 단위 검증: `node --experimental-strip-types --test scripts/studio-contract.test.ts` **70/70 pass**(신규 `E2: occlusion culling keeps lower layers when asset dimensions or path are unknown` 포함), `tsc --noEmit` 통과. 로그: `/mnt/ssd120/evidence/fullmoon-studio/cull-guard-unit.log`, `cull-guard-tsc.log`.
+
+### 경계 수정: 플레이헤드 스크럽 범위를 콘텐츠 끝이 아닌 가시 레인으로 확장 (2026-12-29)
+
+- `ClipStudio`의 `seek`가 플레이헤드를 `projectDuration(project)`로 클램프해, 빈 프로젝트에서는 플레이헤드가 0에 고정되고 마지막 클립 이후 구간(레인은 최소 12초)에는 클릭/드래그가 전부 콘텐츠 끝으로 되돌아가던 경계를 수정했다. 이제 순수 헬퍼 `clampPlayhead`가 `timelineLength`(가시 레인) 범위로 스크럽을 허용한다(비유한 입력은 0). 재생 루프와 종료 조건은 여전히 `projectDuration` 기준이라 재생은 콘텐츠 끝에서 멈춘다.
+- 이 변경으로 마지막 클립 이후에 자막·스티커·마커를 배치하거나(플레이헤드를 읽는 `addTextAt`/`addStickerAt`/`handleAddMarker`), 콘텐츠 밖 마커로 시크하는 경로가 동작한다.
+- 단위 검증: `node --experimental-strip-types --test scripts/studio-contract.test.ts` **71/71 pass**(신규 `E3: the playhead scrubs over the visible lane instead of stopping at the last clip` 포함), `tsc --noEmit` 통과. 로그: `/mnt/ssd120/evidence/fullmoon-studio/playhead-range-unit.log`, `playhead-range-tsc.log`.

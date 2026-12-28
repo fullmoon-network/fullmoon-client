@@ -1185,6 +1185,25 @@ test("E3: magnetic snap rejects non-finite candidates, thresholds and playheads"
   );
 });
 
+test("E3: the playhead scrubs over the visible lane instead of stopping at the last clip", () => {
+  const blank = model.createBlankProject("seek-range");
+  assert.equal(model.projectDuration(blank), 0);
+  assert.equal(model.timelineLength(blank), 12);
+  assert.equal(model.clampPlayhead(blank, 8), 8, "an empty project must still scrub to place a caption");
+  assert.equal(model.clampPlayhead(blank, 11.5), 11.5);
+  assert.equal(model.clampPlayhead(blank, 999), 12);
+  assert.equal(model.clampPlayhead(blank, -4), 0);
+  assert.equal(model.clampPlayhead(blank, Number.NaN), 0);
+
+  let short = model.createBlankProject("seek-short");
+  short = model.addClip(short, short.tracks[0].id, model.blankClip({ id: "only", start: 0, duration: 4 }));
+  assert.equal(model.projectDuration(short), 4, "playback still stops at the content end");
+  assert.equal(model.clampPlayhead(short, 7.5), 7.5, "a marker/caption can be placed after the last clip");
+  assert.equal(model.clampPlayhead(short, 50), 12);
+  assert.equal(model.makeTextClip(model.clampPlayhead(short, 7.5)).start, 7.5);
+  assert.ok(clipStudio.includes("clampPlayhead(projectRef.current, time)"));
+});
+
 test("E3: preview alpha honors explicit fades and matches render max semantics", () => {
   const clip = model.blankClip({ id: "fade", start: 0, duration: 4, fadeIn: 1, fadeOut: 2 });
   const siblings = [clip];

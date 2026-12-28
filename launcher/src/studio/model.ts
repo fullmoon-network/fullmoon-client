@@ -1061,6 +1061,15 @@ export function timelineLength(project: StudioProject, minimum = 12): number {
   return Math.max(minimum, projectDuration(project) + 2);
 }
 
+/** Scrubbable playhead range: the whole visible timeline lane (at least 12 s,
+ *  plus two seconds past the content), not just the content end. Playback still
+ *  stops at `projectDuration()`, but the playhead has to be able to sit past
+ *  the last clip so captions, stickers, markers and split targets can be placed
+ *  there — and so an empty project can scrub at all. */
+export function clampPlayhead(project: StudioProject, time: number): number {
+  return clamp(Number.isFinite(time) ? time : 0, 0, timelineLength(project));
+}
+
 export function normalizeProject(project: StudioProject): StudioProject {
   const next = project;
   for (const track of next.tracks) {

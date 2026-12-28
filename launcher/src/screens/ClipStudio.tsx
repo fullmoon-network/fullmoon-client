@@ -37,6 +37,7 @@ import {
   commitHistory,
   createBlankProject,
   createHistory,
+  clampPlayhead,
   createProjectFromClip,
   createStressProject,
   historyFlags,
@@ -645,7 +646,10 @@ export function ClipStudio({
 
   const seek = useCallback(
     (time: number) => {
-      const next = clamp(time, 0, Math.max(0, projectDuration(projectRef.current)));
+      // Ruler/playhead scrubbing runs over the visible lane, not the content
+      // end: clamping to projectDuration() snapped every click past the last
+      // clip back to it and froze the playhead at 0 on an empty project.
+      const next = clampPlayhead(projectRef.current, time);
       playheadRef.current = next;
       playheadClock.set(next);
     },
