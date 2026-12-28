@@ -79,7 +79,7 @@ pub async fn installed(instance_id: &str) -> BTreeMap<String, String> {
     let dir = paths::instance_mods_dir(instance_id);
     let mut present = BTreeMap::new();
     for (id, file) in state(instance_id).await.managed {
-        if tokio::fs::metadata(dir.join(&file)).await.is_ok() {
+        if safe_jar_file(&file) && tokio::fs::metadata(dir.join(&file)).await.is_ok() {
             present.insert(id, file);
         }
     }
@@ -96,6 +96,20 @@ pub fn version_from_file(file: &str) -> Option<String> {
         .windows(2)
         .position(|w| w[0] == b'-' && w[1].is_ascii_digit())
         .map(|i| stem[i + 1..].to_string())
+}
+
+/// A managed jar is one plain file name inside `mods/`. Remote metadata
+/// (Modrinth filenames, maven versions) and the saved state must never be able
+/// to name a path that leaves that folder.
+fn safe_jar_file(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && name.len() > 4
+        && name.ends_with(".jar")
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains('\0')
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -125,6 +139,11 @@ pub async fn resolve(
 ) -> Result<Option<Resolved>> {
     match source {
         ModSource::Bundled { file } => {
+            if !safe_jar_file(file) {
+                return Err(Error::Invalid(format!(
+                    "bundled mod {file} is not a plain jar file name"
+                )));
+            }
             let local = resources.join("mods").join(file);
             if !local.is_file() {
                 return Err(Error::NotFound(format!(
@@ -182,6 +201,11 @@ async fn maven(
     };
 
     let file = format!("{artifact}-{version}.jar");
+    if !safe_jar_file(&file) {
+        return Err(Error::Invalid(format!(
+            "{group}:{artifact} maven metadata produced an unsafe jar name: {file}"
+        )));
+    }
     let url = format!("{base}/{version}/{file}");
     let sha1 = client
         .get(format!("{url}.sha1"))
@@ -232,6 +256,12 @@ fn modrinth_loaders_query(loaders: &[&str]) -> String {
     format!("%5B{inner}%5D")
 }
 
+/// The primary Modrinth file, or the first one, but only among safe names.
+fn choose_jar(files: &[MrFile]) -> Option<&MrFile> {
+    let safe: Vec<&MrFile> = files.iter().filter(|f| safe_jar_file(&f.filename)).collect();
+    safe.iter().copied().find(|f| f.primary).or_else(|| safe.first().copied())
+}
+
 async fn modrinth(client: &reqwest::Client, project: &str, game: &str) -> Result<Option<Resolved>> {
     modrinth_with(client, project, game, &["fabric"]).await
 }
@@ -258,12 +288,7 @@ pub(crate) async fn modrinth_with(
     let Some(first) = versions.into_iter().next() else {
         return Ok(None);
     };
-    let Some(file) = first
-        .files
-        .iter()
-        .find(|f| f.primary)
-        .or_else(|| first.files.first())
-    else {
+    let Some(file) = choose_jar(&first.files) else {
         return Ok(None);
     };
 
@@ -352,6 +377,12 @@ async fn sync(
             let Some(res) = res else {
                 continue; // no build for this game version
             };
+            if !safe_jar_file(&res.file) {
+                return Err(Error::Invalid(format!(
+                    "mod {id} resolved to an unsafe file name: {}",
+                    res.file
+                )));
+            }
             let target = dir.join(&res.file);
             next.insert(id.clone(), res.file.clone());
 
@@ -371,7 +402,7 @@ async fn sync(
     // anything we put there before and no longer want goes away; a jar the user
     // dropped in by hand was never ours and is left alone
     for (id, file) in managed {
-        if next.get(id).map(String::as_str) != Some(file.as_str()) {
+        if safe_jar_file(file) && next.get(id).map(String::as_str) != Some(file.as_str()) {
             let _ = tokio::fs::remove_file(dir.join(file)).await;
         }
     }
@@ -398,6 +429,81 @@ async fn sync(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "fullmoon-mods-{name}-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        dir
+    }
+
+    #[tokio::test]
+    async fn a_bundled_mod_name_cannot_escape_the_mods_folder() {
+        let root = scratch("escape");
+        let mods = root.join("mods");
+        std::fs::create_dir_all(&mods).expect("mods dir");
+        // `resources/mods/../escape.jar` exists, so only name validation can stop it
+        std::fs::write(root.join("escape.jar"), b"jar").expect("outside jar");
+        std::fs::write(mods.join("ok.jar"), b"jar").expect("inside jar");
+
+        let client = reqwest::Client::new();
+        let bad = resolve(
+            &client,
+            &ModSource::Bundled { file: "../escape.jar".into() },
+            "26.1.2",
+            &root,
+        )
+        .await;
+        assert!(bad.is_err(), "traversal name must be rejected");
+
+        let good = resolve(
+            &client,
+            &ModSource::Bundled { file: "ok.jar".into() },
+            "26.1.2",
+            &root,
+        )
+        .await
+        .expect("resolve")
+        .expect("present");
+        assert_eq!(good.file, "ok.jar");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn jar_file_names_stay_inside_the_mods_folder() {
+        assert!(safe_jar_file("sodium-fabric-0.9.1+mc26.1.2.jar"));
+        assert!(safe_jar_file("mod.jar"));
+        assert!(!safe_jar_file("../escape.jar"));
+        assert!(!safe_jar_file("..\\escape.jar"));
+        assert!(!safe_jar_file("/etc/cron.d/evil.jar"));
+        assert!(!safe_jar_file("sub/dir.jar"));
+        assert!(!safe_jar_file("mod.zip"));
+        assert!(!safe_jar_file(""));
+        assert!(!safe_jar_file(".jar"));
+        assert!(!safe_jar_file(".."));
+    }
+
+    #[test]
+    fn modrinth_picks_only_safe_file_names() {
+        let mk = |filename: &str, primary: bool| MrFile {
+            url: format!("https://cdn.example/{filename}"),
+            filename: filename.to_string(),
+            primary,
+            hashes: MrHashes { sha1: None },
+            size: 1,
+        };
+        let files = vec![mk("../evil.jar", true), mk("good.jar", false)];
+        assert_eq!(
+            choose_jar(&files).map(|f| f.filename.as_str()),
+            Some("good.jar")
+        );
+        let files = vec![mk("../evil.jar", true)];
+        assert!(choose_jar(&files).is_none());
+    }
 
     #[test]
     fn fabric_and_iris_loader_queries_match_modrinth() {
