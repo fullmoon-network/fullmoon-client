@@ -616,6 +616,29 @@ pub struct StudioRenderResult {
     pub audio_trim: f64,
 }
 
+/// Preview-side AAC trim probe request. `capped` mirrors whether the selected
+/// delivery preset reserves the 128k capped audio track instead of 160k.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StudioPreviewTrimRequest {
+    #[serde(default)]
+    pub project: StudioProject,
+    #[serde(default)]
+    pub capped: bool,
+}
+
+/// Post-limiter delivery trim the preview should apply so its level matches
+/// the AAC master. `probed=false` means the preview deliberately kept unity
+/// (no audio, unmeasured timeline, or the bounded probe timed out).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StudioPreviewTrimResult {
+    pub audio_trim: f64,
+    pub capped: bool,
+    pub has_audio: bool,
+    pub probed: bool,
+}
+
 // ── paths / small helpers ────────────────────────────────────
 
 fn studio_root(root: &Path) -> PathBuf {
@@ -2408,6 +2431,11 @@ const AUDIO_AAC_TRIM_ATTEMPTS: usize = 4;
 /// toward the target; any remaining probes halve the trim so a non-monotonic
 /// AAC reconstruction bump can never leave the delivered master above target.
 const AUDIO_AAC_TRIM_MAX_PROBES: usize = 6;
+/// Preview probes re-run the same audio-only AAC round trip as export, so the
+/// preview's post-limiter gain matches the delivered master. Bound the
+/// timeline and wall time to keep editing responsive on long timelines.
+const AUDIO_PREVIEW_TRIM_MAX_DURATION: f64 = 180.0;
+const AUDIO_PREVIEW_TRIM_TIMEOUT: Duration = Duration::from_secs(20);
 
 fn normalize_gain_for_peak(peak: f64) -> f64 {
     if !peak.is_finite() || peak <= 0.0001 {
@@ -4079,6 +4107,164 @@ async fn validate_destination(
     Ok(destination)
 }
 
+/// Resolve every asset referenced by a project into the shared render-ready
+/// media map. Export and the preview AAC trim probe both use this so they
+/// consume identical has_audio flags and normalize peaks.
+async fn resolve_project_media(
+    root: &Path,
+    project: &StudioProject,
+    settings: &crate::model::ClipSettings,
+) -> Result<HashMap<String, ResolvedMedia>> {
+    let mut needed = HashSet::new();
+    for track in &project.tracks {
+        for clip in &track.clips {
+            if let Some(asset_id) = clip.asset_id.as_deref() {
+                needed.insert(asset_id.to_string());
+            }
+        }
+    }
+    let mut resolved: HashMap<String, ResolvedMedia> = HashMap::new();
+    for asset_id in needed {
+        let Some(asset) = project.assets.iter().find(|a| a.id == asset_id) else {
+            return Err(Error::Invalid(format!(
+                "project references missing media asset {asset_id}"
+            )));
+        };
+        let path = resolve_asset_in(root, asset).await.map_err(|_| {
+            Error::Invalid(format!(
+                "media file for '{}' is missing or was not imported through Studio",
+                asset.name
+            ))
+        })?;
+        let probe = probe_media(settings, &path, asset.kind).await?;
+        let normalize_needed = project.tracks.iter().any(|track| {
+            track
+                .clips
+                .iter()
+                .any(|clip| clip.normalize && clip.asset_id.as_deref() == Some(asset_id.as_str()))
+        });
+        let peak = if probe.has_audio && normalize_needed {
+            let peaks = peaks_for(root, asset).await?;
+            peaks
+                .peak
+                .filter(|value| value.is_finite())
+                .unwrap_or_else(|| peak_from_buckets(&peaks.buckets))
+        } else {
+            0.0
+        };
+        resolved.insert(
+            asset_id,
+            ResolvedMedia {
+                path,
+                kind: probe.kind,
+                duration_sec: probe.duration_sec,
+                has_audio: probe.has_audio,
+                peak,
+            },
+        );
+    }
+    Ok(resolved)
+}
+
+/// Measure the same audio-only AAC true-peak trim the exporter will put after
+/// the limiter, so the preview can apply the matching post-limiter gain.
+async fn preview_trim_core(
+    project: &StudioProject,
+    capped: bool,
+    root: &Path,
+) -> Result<StudioPreviewTrimResult> {
+    let make = |audio_trim: f64, has_audio: bool, probed: bool| StudioPreviewTrimResult {
+        audio_trim,
+        capped,
+        has_audio,
+        probed,
+    };
+    let mut project = project.clone();
+    normalize_project(&mut project);
+    let duration = project_duration(&project);
+    if duration < 0.1 || project.tracks.iter().all(|t| t.clips.is_empty()) {
+        return Ok(make(1.0, false, false));
+    }
+    let solo_any = project.tracks.iter().any(|track| track.solo);
+    let declared_audio = project.tracks.iter().any(|track| {
+        !track.muted
+            && (!solo_any || track.solo)
+            && track.clips.iter().any(|clip| {
+                if clip.volume <= 0.0001
+                    || matches!(clip.kind, StudioClipKind::Text | StudioClipKind::Sticker)
+                {
+                    return false;
+                }
+                clip.asset_id
+                    .as_deref()
+                    .and_then(|id| project.assets.iter().find(|a| a.id == id))
+                    .map(|asset| asset.has_audio)
+                    .unwrap_or(false)
+            })
+    });
+    if !declared_audio {
+        return Ok(make(1.0, false, false));
+    }
+    if duration > AUDIO_PREVIEW_TRIM_MAX_DURATION {
+        return Ok(make(1.0, true, false));
+    }
+    let settings = clips::load_settings().await;
+    let resolved = resolve_project_media(root, &project, &settings).await?;
+    let has_audio = project.tracks.iter().any(|track| {
+        !track.muted
+            && (!solo_any || track.solo)
+            && track.clips.iter().any(|clip| {
+                if clip.volume <= 0.0001
+                    || matches!(clip.kind, StudioClipKind::Text | StudioClipKind::Sticker)
+                {
+                    return false;
+                }
+                clip.asset_id
+                    .as_deref()
+                    .and_then(|id| resolved.get(id))
+                    .map(|asset| asset.has_audio)
+                    .unwrap_or(false)
+            })
+    });
+    if !has_audio {
+        return Ok(make(1.0, false, false));
+    }
+    let ffmpeg = clips::tool_for(&settings, "ffmpeg");
+    let job_dir = renders_dir(root).join(format!(
+        "preview-trim-{}-{}",
+        sanitize_key(&project.id, "project"),
+        uuid::Uuid::new_v4()
+            .simple()
+            .to_string()
+            .chars()
+            .take(8)
+            .collect::<String>()
+    ));
+    paths::ensure_dir(&job_dir).await?;
+    let probe = tokio::time::timeout(
+        AUDIO_PREVIEW_TRIM_TIMEOUT,
+        compute_aac_audio_trim(
+            &ffmpeg,
+            &project,
+            &resolved,
+            &job_dir,
+            project.width,
+            project.height,
+            project.fps,
+            duration,
+            capped,
+        ),
+    )
+    .await;
+    let _ = tokio::fs::remove_dir_all(&job_dir).await;
+    match probe {
+        Ok(Ok(trim)) => Ok(make(trim.clamp(AUDIO_AAC_TRIM_MIN, 1.0), true, true)),
+        // Preview must never fail to play because the optional delivery probe
+        // was too slow or ffmpeg hiccuped: keep unity until the next edit.
+        Ok(Err(_)) | Err(_) => Ok(make(1.0, true, false)),
+    }
+}
+
 async fn render_core<P>(
     req: &StudioRenderRequest,
     root: &Path,
@@ -4133,54 +4319,7 @@ where
 
     let settings = clips::load_settings().await;
     let ffmpeg = clips::tool_for(&settings, "ffmpeg");
-    let mut needed = HashSet::new();
-    for track in &project.tracks {
-        for clip in &track.clips {
-            if let Some(asset_id) = clip.asset_id.as_deref() {
-                needed.insert(asset_id.to_string());
-            }
-        }
-    }
-    let mut resolved: HashMap<String, ResolvedMedia> = HashMap::new();
-    for asset_id in needed {
-        let Some(asset) = project.assets.iter().find(|a| a.id == asset_id) else {
-            return Err(Error::Invalid(format!(
-                "project references missing media asset {asset_id}"
-            )));
-        };
-        let path = resolve_asset_in(root, asset).await.map_err(|_| {
-            Error::Invalid(format!(
-                "media file for '{}' is missing or was not imported through Studio",
-                asset.name
-            ))
-        })?;
-        let probe = probe_media(&settings, &path, asset.kind).await?;
-        let normalize_needed = project.tracks.iter().any(|track| {
-            track
-                .clips
-                .iter()
-                .any(|clip| clip.normalize && clip.asset_id.as_deref() == Some(asset_id.as_str()))
-        });
-        let peak = if probe.has_audio && normalize_needed {
-            let peaks = peaks_for(root, asset).await?;
-            peaks
-                .peak
-                .filter(|value| value.is_finite())
-                .unwrap_or_else(|| peak_from_buckets(&peaks.buckets))
-        } else {
-            0.0
-        };
-        resolved.insert(
-            asset_id,
-            ResolvedMedia {
-                path,
-                kind: probe.kind,
-                duration_sec: probe.duration_sec,
-                has_audio: probe.has_audio,
-                peak,
-            },
-        );
-    }
+    let resolved = resolve_project_media(root, &project, &settings).await?;
 
     let destination = match req.destination.as_deref() {
         Some(raw) if !raw.trim().is_empty() => Some(validate_destination(raw, &resolved, root).await?),
@@ -4510,6 +4649,11 @@ pub async fn studio_render(
         let _ = progress.send(pct);
     })
     .await
+}
+
+#[tauri::command]
+pub async fn studio_preview_trim(req: StudioPreviewTrimRequest) -> Result<StudioPreviewTrimResult> {
+    preview_trim_core(&req.project, req.capped, &paths::root()).await
 }
 
 
@@ -5084,6 +5228,56 @@ mod tests {
             "probe budget must be hard-capped"
         );
         assert!(next_aac_trim(0, AUDIO_AAC_TRIM_MIN, 3.0).is_none());
+    }
+
+    #[tokio::test]
+    async fn preview_trim_contract_reuses_export_probe_and_bounds_work() {
+        let root = scratch_dir("preview-trim-contract");
+        let empty = base_project("preview-empty", 640, 360, 30);
+        let res = preview_trim_core(&empty, false, &root).await.unwrap();
+        assert_eq!(res.audio_trim, 1.0);
+        assert!(!res.has_audio && !res.probed && !res.capped);
+
+        // A silent visual-only project must not invoke the AAC probe.
+        let mut silent = base_project("preview-silent", 640, 360, 30);
+        let mut visual = StudioAsset::default();
+        visual.id = "vis".into();
+        visual.name = "vis.mp4".into();
+        visual.path = "/nonexistent.mp4".into();
+        visual.has_audio = false;
+        silent.assets.push(visual);
+        silent.tracks.push(StudioTrack {
+            id: "t-video".into(),
+            kind: StudioTrackKind::Video,
+            name: "Video".into(),
+            clips: vec![video_clip("v", Some("vis"), 0.0, 4.0)],
+            ..StudioTrack::default()
+        });
+        let res = preview_trim_core(&silent, true, &root).await.unwrap();
+        assert_eq!(res.audio_trim, 1.0);
+        assert!(res.capped);
+        assert!(!res.has_audio && !res.probed);
+
+        // Over the preview ceiling: keep unity without resolving/encoding.
+        let mut long = base_project("preview-long", 640, 360, 30);
+        let mut audio = StudioAsset::default();
+        audio.id = "aud".into();
+        audio.name = "aud.wav".into();
+        audio.kind = StudioAssetKind::Audio;
+        audio.has_audio = true;
+        long.assets.push(audio);
+        long.tracks.push(StudioTrack {
+            id: "t-audio".into(),
+            kind: StudioTrackKind::Audio,
+            name: "Audio".into(),
+            clips: vec![audio_clip("a", "aud", 0.0, AUDIO_PREVIEW_TRIM_MAX_DURATION + 1.0)],
+            ..StudioTrack::default()
+        });
+        let res = preview_trim_core(&long, false, &root).await.unwrap();
+        assert_eq!(res.audio_trim, 1.0);
+        assert!(res.has_audio);
+        assert!(!res.probed);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -6833,6 +7027,108 @@ mod tests {
             assert!(!case["hasSidechain"].as_bool().unwrap_or(true), "sidechain must be gone: {case}");
             assert!(!case["hasDynaudnorm"].as_bool().unwrap_or(true), "dynaudnorm must be gone: {case}");
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    #[ignore = "runs real FFmpeg preview-trim probes and renders, writes evidence"]
+    async fn preview_trim_evidence() {
+        let evidence = evidence_dir();
+        let fixtures = evidence.join("fixtures");
+        ensure_fixtures(&fixtures);
+        let outputs = evidence.join("outputs");
+        std::fs::create_dir_all(&outputs).unwrap();
+        let root = evidence.join("preview-trim-root");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let assets = imported_assets(&root, &fixtures, &["tone16k-4s.wav", "noise-4s.wav"]).await;
+        let cases = [
+            ("tone16k-160k", "tone16k-4s.wav", "preview-trim-tone16k-160k", None),
+            ("noise-160k", "noise-4s.wav", "preview-trim-noise-160k", None),
+            ("tone16k-128k", "tone16k-4s.wav", "preview-trim-tone16k-128k", Some(1)),
+            ("noise-128k", "noise-4s.wav", "preview-trim-noise-128k", Some(1)),
+        ];
+        let mut log = Vec::new();
+        for (label, file_name, output_stem, cap_mb) in cases {
+            let asset_id = asset_by_name(&assets, file_name).id.clone();
+            let mut clip = audio_clip("clip", &asset_id, 0.0, 4.0);
+            clip.volume = 1.0;
+            clip.normalize = true;
+            let mut project = base_project("preview-trim", 640, 360, 30);
+            project.assets = assets.clone();
+            project.tracks = vec![StudioTrack {
+                id: "t-audio".into(),
+                kind: StudioTrackKind::Audio,
+                name: "Audio".into(),
+                clips: vec![clip],
+                ..StudioTrack::default()
+            }];
+            normalize_project(&mut project);
+
+            let capped = cap_mb.is_some();
+            let started = Instant::now();
+            let preview = preview_trim_core(&project, capped, &root).await.unwrap();
+            let probe_ms = started.elapsed().as_millis() as u64;
+            assert!(preview.probed, "{label}: preview trim probe did not run");
+            assert!(preview.has_audio, "{label}: preview probe missed the audio clip");
+            assert_eq!(preview.capped, capped, "{label}: capped flag drifted");
+
+            let destination = outputs.join(format!("{output_stem}.mp4"));
+            let _ = std::fs::remove_file(&destination);
+            let req = StudioRenderRequest {
+                project,
+                preset: "local".into(),
+                codec: StudioCodec::H264,
+                width: 640,
+                height: 360,
+                fps: 30,
+                cap_mb,
+                bitrate_kbps: 1000,
+                destination: Some(destination.to_string_lossy().into_owned()),
+            };
+            let rendered = render_core(&req, &root, |_| {}).await.unwrap();
+            assert!(
+                (preview.audio_trim - rendered.audio_trim).abs() < 1e-12,
+                "{label}: preview trim {} != export trim {}",
+                preview.audio_trim,
+                rendered.audio_trim
+            );
+            assert!(
+                preview.audio_trim < 1.0,
+                "{label}: pathological fixture must need a delivery trim"
+            );
+            let true_peak = ffmpeg_true_peak_db(&destination);
+            assert!(
+                true_peak < 0.0,
+                "{label}: rendered AAC true peak {true_peak} dBFS must stay below 0 dBFS"
+            );
+            log.push(serde_json::json!({
+                "case": label,
+                "audioFile": file_name,
+                "capped": capped,
+                "capMb": cap_mb,
+                "previewTrim": preview.audio_trim,
+                "exportTrim": rendered.audio_trim,
+                "trimsMatch": true,
+                "probed": preview.probed,
+                "probeMs": probe_ms,
+                "truePeakDb": true_peak,
+                "sizeBytes": rendered.size_bytes,
+                "output": destination.to_string_lossy(),
+            }));
+        }
+        std::fs::write(
+            evidence.join("preview-trim-evidence.json"),
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "at": "2026-12-28",
+                "cases": log,
+                "previewDurationCeilingSec": AUDIO_PREVIEW_TRIM_MAX_DURATION,
+                "previewTimeoutSec": AUDIO_PREVIEW_TRIM_TIMEOUT.as_secs(),
+            }))
+            .unwrap(),
+        )
+        .unwrap();
         let _ = std::fs::remove_dir_all(&root);
     }
 

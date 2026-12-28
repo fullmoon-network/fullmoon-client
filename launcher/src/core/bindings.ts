@@ -17,6 +17,8 @@ import type {
   StudioProxy,
   StudioRenderRequest,
   StudioRenderResult,
+  StudioPreviewTrimRequest,
+  StudioPreviewTrimResult,
 } from "../studio/types";
 
 // ── auth ──────────────────────────────────────────────────────
@@ -423,6 +425,8 @@ export interface PinionCore {
     progress: (pct: number) => void,
     destination?: string | null,
   ): Promise<StudioRenderResult>;
+  /** post-limiter AAC delivery trim for the current preview mix */
+  studio_preview_trim(req: StudioPreviewTrimRequest): Promise<StudioPreviewTrimResult>;
 
   // event subscription — returns an unsubscribe fn
   on<E extends CoreEventName>(event: E, cb: (payload: CoreEvents[E]) => void): () => void;

@@ -18,7 +18,9 @@ import {
   audioMixAt,
   formatStudioTime,
   peakFromBuckets,
+  previewAudioSignature,
   previewMediaRate,
+  projectHasAudio,
   STUDIO_LIMITER_OVERSAMPLE,
   studioLimiterCurve,
   transformAt,
@@ -404,9 +406,19 @@ function previewAudioContext(): AudioContext | null {
  * limiter. The shaper runs 4x oversampled, matching FFmpeg's 192k aeval stage,
  * so inter-sample peaks from high-frequency or dense material are limited too.
  * WaveShaper clamps inputs outside [-1, 1] to the curve endpoints, so even
- * large stacked gains land on the shared ceiling like the exported mix. */
-let previewMixMaster: { ctx: AudioContext; input: GainNode; limiter: WaveShaperNode } | null = null;
+ * large stacked gains land on the shared ceiling like the exported mix.
+ * A final GainNode applies the measured AAC delivery trim after the limiter,
+ * mirroring the exporter's `aresample=48000,volume={trim}` stage. */
+let previewMixMaster: {
+  ctx: AudioContext;
+  input: GainNode;
+  limiter: WaveShaperNode | null;
+  trim: GainNode;
+} | null = null;
+let previewTrimValue = 1;
 const previewPeakCache = new Map<string, number>();
+const previewTrimCache = new Map<string, number>();
+let previewTrimInFlight = false;
 
 function previewMixInput(ctx: AudioContext): AudioNode {
   if (previewMixMaster && previewMixMaster.ctx === ctx && previewMixMaster.ctx.state !== "closed") {
@@ -414,23 +426,38 @@ function previewMixInput(ctx: AudioContext): AudioNode {
   }
   const input = ctx.createGain();
   input.gain.value = 1;
+  const trim = ctx.createGain();
+  trim.gain.value = previewTrimValue;
   if (typeof ctx.createWaveShaper !== "function") {
-    input.connect(ctx.destination);
+    input.connect(trim);
+    trim.connect(ctx.destination);
+    previewMixMaster = { ctx, input, limiter: null, trim };
     return input;
   }
   const limiter = ctx.createWaveShaper();
   limiter.curve = studioLimiterCurve();
   limiter.oversample = STUDIO_LIMITER_OVERSAMPLE;
   input.connect(limiter);
-  limiter.connect(ctx.destination);
-  previewMixMaster = { ctx, input, limiter };
+  limiter.connect(trim);
+  trim.connect(ctx.destination);
+  previewMixMaster = { ctx, input, limiter, trim };
   return input;
+}
+
+/** Apply the measured AAC delivery trim after the shared limiter. */
+function setPreviewMixTrim(trim: number): number {
+  const next = Number.isFinite(trim) ? Math.min(1, Math.max(0.25, trim)) : 1;
+  previewTrimValue = next;
+  const master = previewMixMaster;
+  if (master && master.ctx.state !== "closed") master.trim.gain.value = next;
+  return next;
 }
 
 function PreviewAudio({
   clip,
   localTime,
   gain,
+  trim,
   url,
   playing,
   playbackRate,
@@ -438,6 +465,7 @@ function PreviewAudio({
   clip: StudioClip;
   localTime: number;
   gain: number;
+  trim: number;
   url: string;
   playing: boolean;
   playbackRate: number;
@@ -458,7 +486,9 @@ function PreviewAudio({
   const reverse = playing && playbackRate < 0;
   const signedMediaRate = reverse ? -mediaRate : mediaRate;
   const shouldPlay = playing && !frozen && playbackRate >= 0;
-  const volume = Math.min(1, Math.max(0, gain));
+  /* Native (WebKitGTK) fallback has no WebAudio master limiter/trim chain;
+   * fold the delivery trim into the element volume so both routes stay close. */
+  const volume = Math.min(1, Math.max(0, gain * trim));
   const syncAudio = (el: HTMLAudioElement) => {
     const now = performance.now();
     const timelineJump = isPreviewTimelineJump(lastAudioTarget.current, target, now, signedMediaRate);
@@ -539,7 +569,7 @@ function PreviewAudio({
    * playbackRate values, so reverse shuttle pauses and tracks the clock. */
   useEffect(() => {
     if (audio.current) syncAudio(audio.current);
-  }, [gain, mediaRate, reverse, shouldPlay, target, url, volume]);
+  }, [gain, mediaRate, reverse, shouldPlay, target, trim, url, volume]);
 
   return (
     <audio
@@ -548,6 +578,7 @@ function PreviewAudio({
       preload="auto"
       data-studio-audio={clip.id}
       data-audio-gain={gain.toFixed(3)}
+      data-audio-trim={trim.toFixed(6)}
       onLoadedMetadata={(event) => syncAudio(event.currentTarget)}
       onSeeked={(event) => syncAudio(event.currentTarget)}
       style={{ display: "none" }}
@@ -562,6 +593,8 @@ export interface StudioPreviewProps {
   playheadClock: PlayheadClock;
   playing: boolean;
   shuttleRate: number;
+  /** selected delivery preset reserves the 128k capped AAC track */
+  capped?: boolean;
   previewScale: 1 | 0.5 | 0.25;
   proxyLabel: string;
   onSeek: (time: number) => void;
@@ -644,6 +677,7 @@ function PreviewStage({
   clock,
   playing,
   playbackRate,
+  trim,
   previewScale,
   shorts,
   onTogglePlay,
@@ -655,6 +689,7 @@ function PreviewStage({
   clock: PlayheadClock;
   playing: boolean;
   playbackRate: number;
+  trim: number;
   previewScale: 1 | 0.5 | 0.25;
   shorts: boolean;
   onTogglePlay: () => void;
@@ -694,6 +729,7 @@ function PreviewStage({
               clip={clip}
               localTime={localTime}
               gain={gain}
+              trim={trim}
               url={url}
               playing={playing}
               playbackRate={playbackRate}
@@ -739,6 +775,7 @@ export function StudioPreview(props: StudioPreviewProps) {
     playheadClock,
     playing,
     shuttleRate,
+    capped = false,
     previewScale,
     proxyLabel,
     onTogglePlay,
@@ -753,6 +790,9 @@ export function StudioPreview(props: StudioPreviewProps) {
   } = props;
   const { t } = useT();
   const [assetPeaks, setAssetPeaks] = useState<Record<string, number>>({});
+  const [previewTrim, setPreviewTrim] = useState(1);
+  const audioSignature = useMemo(() => previewAudioSignature(project, capped), [project, capped]);
+  const hasAudio = useMemo(() => projectHasAudio(project, assets), [project, assets]);
   useEffect(() => {
     let live = true;
     const audioAssets = project.assets.filter((asset) => asset.hasAudio);
@@ -789,6 +829,57 @@ export function StudioPreview(props: StudioPreviewProps) {
       live = false;
     };
   }, [project.assets]);
+  /* Preview applies the AAC master's post-limiter trim. The native probe runs
+   * the same audio-only FFmpeg round trip as export, debounced and cached by
+   * audio-mix signature so visual edits never re-encode and rapid slider drags
+   * cannot stack probes. */
+  useEffect(() => {
+    if (!hasAudio) {
+      setPreviewTrim(1);
+      return;
+    }
+    const cached = previewTrimCache.get(audioSignature);
+    if (cached !== undefined) {
+      setPreviewTrim(cached);
+      return;
+    }
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      void (async () => {
+        while (previewTrimInFlight) {
+          await new Promise((resolve) => window.setTimeout(resolve, 150));
+          if (cancelled) return;
+        }
+        if (cancelled) return;
+        previewTrimInFlight = true;
+        try {
+          const result = await core.studio_preview_trim({ project, capped });
+          const trim = Number.isFinite(result.audioTrim)
+            ? Math.min(1, Math.max(0.25, result.audioTrim))
+            : 1;
+          if (previewTrimCache.size >= 32) previewTrimCache.clear();
+          previewTrimCache.set(audioSignature, trim);
+          if (!cancelled) setPreviewTrim(trim);
+        } catch {
+          if (previewTrimCache.size >= 32) previewTrimCache.clear();
+          previewTrimCache.set(audioSignature, 1);
+          if (!cancelled) setPreviewTrim(1);
+        } finally {
+          previewTrimInFlight = false;
+        }
+      })();
+    }, 600);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [audioSignature, capped, hasAudio, project]);
+  useEffect(() => {
+    setPreviewMixTrim(previewTrim);
+  }, [previewTrim]);
+  useEffect(() => () => {
+    setPreviewMixTrim(1);
+  }, []);
   const total = useMemo(() => {
     let end = 0;
     for (const track of project.tracks) for (const clip of track.clips) end = Math.max(end, clip.start + clip.duration);
@@ -798,7 +889,12 @@ export function StudioPreview(props: StudioPreviewProps) {
   const shuttleLabel = shuttleRate === 0 ? "K" : shuttleRate > 0 ? `${shuttleRate}× ▶` : `${Math.abs(shuttleRate)}× ◀`;
 
   return (
-    <section className="studio-panel studio-preview-panel" aria-label={t("studio.preview")}>
+    <section
+      className="studio-panel studio-preview-panel"
+      aria-label={t("studio.preview")}
+      data-preview-trim={previewTrim.toFixed(6)}
+      data-preview-capped={capped ? "1" : "0"}
+    >
       <div className="studio-panel-head studio-preview-head">
         <div className="studio-panel-title">
           <Icon name="play" size={15} />
@@ -809,6 +905,9 @@ export function StudioPreview(props: StudioPreviewProps) {
           <ActiveClipsBadge project={project} clock={playheadClock} />
           <span className="studio-chip" title={t("studio.proxyCached")}>
             <Icon name="cpu" size={12} /> {proxyLabel}
+          </span>
+          <span className="studio-chip" title={t("studio.aacTrimHint")}>
+            <Icon name="sliders" size={12} /> {t("studio.aacTrim", { trim: previewTrim.toFixed(3) })}
           </span>
           <span className="studio-chip studio-chip-accent">{t("studio.previewScale", { scale: previewScale === 1 ? "1×" : previewScale === 0.5 ? "1/2" : "1/4" })}</span>
         </div>
@@ -822,6 +921,7 @@ export function StudioPreview(props: StudioPreviewProps) {
         clock={playheadClock}
         playing={playing}
         playbackRate={shuttleRate || 1}
+        trim={previewTrim}
         previewScale={previewScale}
         shorts={shorts}
         onTogglePlay={onTogglePlay}

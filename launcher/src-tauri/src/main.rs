@@ -129,6 +129,7 @@ fn main() {
             studio::studio_peaks,
             studio::studio_frame,
             studio::studio_render,
+            studio::studio_preview_trim,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Fullmoon")

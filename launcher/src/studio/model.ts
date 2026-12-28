@@ -1344,6 +1344,51 @@ export function audioGainAt(
   return clamp(gain, 0, 2);
 }
 
+/** Audio-mix fingerprint used to cache the preview's AAC delivery-trim probe.
+ *  Visual edits (captions, transitions, effects) keep the fingerprint stable
+ *  so the preview does not re-run the FFmpeg probe for an unchanged mix. */
+export function previewAudioSignature(project: StudioProject, capped: boolean): string {
+  const tracks = project.tracks.map((track) => [
+    track.kind,
+    track.muted ? 1 : 0,
+    track.solo ? 1 : 0,
+    track.clips.map((clip) => [
+      clip.kind,
+      clip.assetId ?? "",
+      clip.start.toFixed(4),
+      clip.duration.toFixed(4),
+      clip.sourceStart.toFixed(4),
+      clip.sourceSpan.toFixed(4),
+      clip.speed.toFixed(4),
+      clip.freeze.toFixed(4),
+      clip.volume.toFixed(4),
+      clip.fadeIn.toFixed(4),
+      clip.fadeOut.toFixed(4),
+      clip.normalize ? 1 : 0,
+      clip.ducking ? 1 : 0,
+    ]),
+  ]);
+  return JSON.stringify([capped ? 1 : 0, tracks]);
+}
+
+/** True when at least one audible clip can contribute to the preview mix. */
+export function projectHasAudio(
+  project: StudioProject,
+  assets: Record<string, StudioAsset> = {},
+): boolean {
+  const soloAny = project.tracks.some((track) => track.solo);
+  return project.tracks.some(
+    (track) =>
+      !track.muted &&
+      (!soloAny || track.solo) &&
+      track.clips.some((clip) => {
+        if (clip.volume <= 0.0001 || clip.kind === "text" || clip.kind === "sticker") return false;
+        const asset = clip.assetId ? assets[clip.assetId] : undefined;
+        return asset ? asset.hasAudio : clip.kind === "audio";
+      }),
+  );
+}
+
 export function addKeyframeAt(
   project: StudioProject,
   clipId: string,

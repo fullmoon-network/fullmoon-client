@@ -554,6 +554,8 @@ const ko = {
     importError: "미디어를 가져오지 못했어요. 지원 형식과 파일 접근 권한을 확인해 주세요.",
     dragAssetHint: "끌어서 타임라인에 놓거나 +를 누르세요",
     preview: "프리뷰",
+    aacTrim: "AAC 트림 {trim}×",
+    aacTrimHint: "납품 AAC true-peak 실측으로 계산한 리미터 후 트림입니다. 프리뷰 레벨을 내보내기 마스터와 맞춥니다.",
     play: "재생",
     pause: "일시 정지",
     stop: "정지",

@@ -333,6 +333,8 @@ function ProjectDialog({
 function ExportDialog({
   open,
   project,
+  presetId,
+  onPresetChange,
   onClose,
   onShare,
   onBackToLibrary,
@@ -340,13 +342,14 @@ function ExportDialog({
 }: {
   open: boolean;
   project: StudioProject;
+  presetId: StudioExportPresetId;
+  onPresetChange: (id: StudioExportPresetId) => void;
   onClose: () => void;
   onShare: (clip: StudioRenderResult["clip"]) => void;
   onBackToLibrary: () => void;
   notify: (text: string, tone?: Notice["tone"]) => void;
 }) {
   const { t } = useT();
-  const [presetId, setPresetId] = useState<StudioExportPresetId>("youtube-1080p60");
   const [codec, setCodec] = useState<StudioCodec>("h264");
   const [running, setRunning] = useState(false);
   const [pct, setPct] = useState(0);
@@ -473,7 +476,7 @@ function ExportDialog({
                   className={`studio-export-preset ${presetId === item.id ? "is-active" : ""}`}
                   disabled={running}
                   onClick={() => {
-                    setPresetId(item.id);
+                    onPresetChange(item.id);
                     setCodec(item.codec);
                   }}
                 >
@@ -584,6 +587,7 @@ export function ClipStudio({
   const [importing, setImporting] = useState(false);
   const [projectsOpen, setProjectsOpen] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
+  const [exportPresetId, setExportPresetId] = useState<StudioExportPresetId>("youtube-1080p60");
   const [recovery, setRecovery] = useState<StudioProject | null>(null);
   const [notices, setNotices] = useState<Notice[]>([]);
   const noticeId = useRef(0);
@@ -1551,6 +1555,7 @@ export function ClipStudio({
           playheadClock={playheadClock}
           playing={playing}
           shuttleRate={shuttleRate}
+          capped={(EXPORT_PRESETS.find((item) => item.id === exportPresetId) ?? EXPORT_PRESETS[0]).capMb !== 0}
           previewScale={previewScale}
           proxyLabel={proxyLabel}
           onSeek={seek}
@@ -1643,6 +1648,8 @@ export function ClipStudio({
       <ExportDialog
         open={exportOpen}
         project={project}
+        presetId={exportPresetId}
+        onPresetChange={setExportPresetId}
         onClose={() => setExportOpen(false)}
         onShare={handleShare}
         onBackToLibrary={() => {

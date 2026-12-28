@@ -42,6 +42,8 @@ import type {
 import type {
   StudioAsset,
   StudioPeaks,
+  StudioPreviewTrimRequest,
+  StudioPreviewTrimResult,
   StudioProject,
   StudioProjectSummary,
   StudioProxy,
@@ -1368,6 +1370,42 @@ export class MockCore implements PinionCore {
       passes: req.capMb ? 2 : 1,
       filterGraphPath: "",
       audioTrim: 1,
+      simulated: true,
+    };
+  }
+
+  /* The browser demo has no FFmpeg AAC encoder, so it cannot measure codec
+   * reconstruction overshoot on its own. The preview still consumes the trim
+   * through the same `studio_preview_trim` call as Tauri; a deterministic
+   * harness can seed a real FFmpeg-measured trim in localStorage
+   * (`pinion.studio.previewTrim`) to exercise the post-limiter gain path.
+   * Without a seed the demo stays at unity. */
+  async studio_preview_trim(req: StudioPreviewTrimRequest): Promise<StudioPreviewTrimResult> {
+    await sleep(20);
+    const soloAny = req.project.tracks.some((track) => track.solo);
+    const hasAudio = req.project.tracks.some(
+      (track) =>
+        !track.muted &&
+        (!soloAny || track.solo) &&
+        track.clips.some((clip) => {
+          if (clip.volume <= 0.0001 || clip.kind === "text" || clip.kind === "sticker") return false;
+          if (clip.kind === "audio") return true;
+          return req.project.assets.find((asset) => asset.id === clip.assetId)?.hasAudio === true;
+        }),
+    );
+    let seeded = Number.NaN;
+    try {
+      const raw = localStorage.getItem("pinion.studio.previewTrim");
+      seeded = raw === null || raw.trim() === "" ? Number.NaN : Number(raw);
+    } catch {
+      /* storage unavailable */
+    }
+    const audioTrim = Number.isFinite(seeded) ? clamp(seeded, 0.25, 1) : 1;
+    return {
+      audioTrim,
+      capped: req.capped,
+      hasAudio,
+      probed: Number.isFinite(seeded) && hasAudio,
       simulated: true,
     };
   }

@@ -46,6 +46,8 @@ import type {
   StudioProject,
   StudioProjectSummary,
   StudioProxy,
+  StudioPreviewTrimRequest,
+  StudioPreviewTrimResult,
   StudioRenderRequest,
   StudioRenderResult,
 } from "../studio/types";
@@ -197,6 +199,8 @@ export class TauriCore implements PinionCore {
     const payload = destination === undefined ? req : { ...req, destination };
     return this.call<StudioRenderResult>("studio_render", { req: payload, progress: channel });
   };
+  studio_preview_trim = (req: StudioPreviewTrimRequest) =>
+    this.call<StudioPreviewTrimResult>("studio_preview_trim", { req });
 
   /* Events go through the event plugin, not the raw internals object — the
      internals only carry `invoke`. Registration is async while the store's

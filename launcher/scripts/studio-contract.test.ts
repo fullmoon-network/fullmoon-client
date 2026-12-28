@@ -54,6 +54,7 @@ const STUDIO_COMMANDS = [
   "studio_peaks",
   "studio_frame",
   "studio_render",
+  "studio_preview_trim",
 ] as const;
 
 function flatten(value: unknown, prefix = "", out: Record<string, string> = {}) {
@@ -71,7 +72,7 @@ function flatten(value: unknown, prefix = "", out: Record<string, string> = {}) 
 
 /* ───────────────────────── contract wiring ───────────────────────── */
 
-test("all 13 studio commands are declared, mocked, bridged and registered in Rust", () => {
+test("all 14 studio commands are declared, mocked, bridged and registered in Rust", () => {
   const section = bindings.slice(
     bindings.indexOf("// studio —"),
     bindings.indexOf("// event subscription"),
@@ -943,9 +944,20 @@ test("E3: preview audio mounts active clips with fades, ducking and shuttle rate
   assert.ok(preview.includes("audioMixAt(project, playhead, assets, assetPeaks)"));
   assert.ok(preview.includes("audioGainAt(project, playhead, assets, assetPeaks)"));
   assert.ok(audioPreview.includes("node.connect(previewMixInput(ctx))"));
-  assert.ok(audioPreview.includes("}, [gain, mediaRate, reverse, shouldPlay, target, url, volume]);"));
+  assert.ok(audioPreview.includes("}, [gain, mediaRate, reverse, shouldPlay, target, trim, url, volume]);"));
   assert.ok(preview.includes("createWaveShaper"));
   assert.ok(preview.includes("studioLimiterCurve()"));
+  assert.ok(audioPreview.includes("const volume = Math.min(1, Math.max(0, gain * trim));"));
+  assert.ok(audioPreview.includes("data-audio-trim={trim.toFixed(6)}"));
+  assert.ok(preview.includes("let previewTrimValue = 1;"));
+  assert.ok(preview.includes("limiter.connect(trim);"));
+  assert.ok(preview.includes("trim.connect(ctx.destination);"));
+  assert.ok(preview.includes("function setPreviewMixTrim("));
+  assert.ok(preview.includes("core.studio_preview_trim({ project, capped })"));
+  assert.ok(preview.includes("data-preview-trim={previewTrim.toFixed(6)}"));
+  assert.ok(preview.includes('data-preview-capped={capped ? "1" : "0"}'));
+  assert.ok(clipStudio.includes("capped={(EXPORT_PRESETS.find"));
+  assert.ok(clipStudio.includes("onPresetChange={setExportPresetId}"));
 });
 
 test("E3: preview ducking ignores muted and audio-less clips like the Rust mixer", () => {
@@ -1081,6 +1093,16 @@ test("E3: audio mix parity contract is shared by the preview and the Rust render
   assert.ok(studioRs.includes("fn parse_ebur128_true_peak_db("));
   assert.ok(studioRs.includes("async fn compute_aac_audio_trim("));
   assert.ok(studioRs.includes("let audio_trim = compute_aac_audio_trim("));
+  assert.ok(studioRs.includes("const AUDIO_PREVIEW_TRIM_MAX_DURATION: f64 = 180.0;"));
+  assert.ok(studioRs.includes("const AUDIO_PREVIEW_TRIM_TIMEOUT: Duration = Duration::from_secs(20);"));
+  assert.ok(studioRs.includes("async fn resolve_project_media("));
+  assert.ok(studioRs.includes("async fn preview_trim_core("));
+  assert.ok(studioRs.includes("pub async fn studio_preview_trim("));
+  assert.ok(studioRs.includes("resolve_project_media(root, &project, &settings).await?;"));
+  assert.ok(studioRs.includes("tokio::time::timeout(\n        AUDIO_PREVIEW_TRIM_TIMEOUT,"), "preview probe must be wall-clock bounded");
+  assert.ok(mock.includes("async studio_preview_trim("));
+  assert.ok(tauri.includes('"studio_preview_trim"'));
+  assert.ok(bindings.includes("studio_preview_trim(req: StudioPreviewTrimRequest)"));
   assert.ok(studioRs.includes('"ebur128=peak=true".into()'));
   assert.ok(studioRs.includes("fn build_render_plan_with_audio("));
   assert.ok(mock.includes("audioTrim: 1,"));
@@ -1155,6 +1177,57 @@ test("E3: audio mix parity contract is shared by the preview and the Rust render
     model.audioMixAt(silent, 2.5, {}, peaks).map((item) => [item.clip.id, item.gain]),
   );
   assert.ok(Math.abs(silentMix.bed - 0.5 * 3.52) < 1e-9, "clips at/below 0.0001 are dropped like Rust build_audio_node");
+});
+
+test("E3: preview AAC trim probe is keyed by the audio mix and delivery tier", () => {
+  let project = model.createBlankProject("preview-trim-signature");
+  const audioTrack = project.tracks.find((track) => track.kind === "audio")!;
+  project = model.addClip(project, audioTrack.id, {
+    ...model.blankClip({ id: "clip-a", start: 0, duration: 4 }),
+    kind: "audio",
+    assetId: "asset-a",
+    sourceSpan: 4,
+    volume: 1,
+    normalize: true,
+  });
+  const base = model.previewAudioSignature(project, false);
+  assert.notEqual(base, model.previewAudioSignature(project, true), "capped 128k tier must change the probe key");
+  assert.equal(
+    base,
+    model.previewAudioSignature({ ...project, name: "renamed", updatedAt: "2000-01-01T00:00:00.000Z" }, false),
+    "project name/metadata must not re-trigger the AAC probe",
+  );
+  assert.notEqual(
+    base,
+    model.previewAudioSignature(model.updateClip(project, "clip-a", { volume: 0.8 }), false),
+    "volume edits must invalidate the cached trim",
+  );
+  assert.notEqual(
+    base,
+    model.previewAudioSignature(model.updateClip(project, "clip-a", { normalize: false }), false),
+    "normalize edits must invalidate the cached trim",
+  );
+  const assets: Record<string, StudioAsset> = {
+    "asset-a": {
+      id: "asset-a",
+      name: "a.wav",
+      kind: "audio",
+      path: "mock://a.wav",
+      durationSec: 4,
+      width: 0,
+      height: 0,
+      fps: 0,
+      hasAudio: true,
+      sizeBytes: 0,
+    },
+  };
+  assert.equal(model.projectHasAudio(project, assets), true);
+  assert.equal(model.projectHasAudio(model.updateClip(project, "clip-a", { volume: 0 }), assets), false);
+  const muted = {
+    ...project,
+    tracks: project.tracks.map((track) => (track.id === audioTrack.id ? { ...track, muted: true } : track)),
+  };
+  assert.equal(model.projectHasAudio(muted, assets), false, "muted audio tracks must not trigger a probe");
 });
 
 test("E3: paused frame stepping seeks the preview video immediately", () => {

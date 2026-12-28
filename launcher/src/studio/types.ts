@@ -241,6 +241,20 @@ export interface StudioRenderResult {
   simulated?: boolean;
 }
 
+export interface StudioPreviewTrimRequest {
+  project: StudioProject;
+  capped: boolean;
+}
+
+/** Post-limiter delivery trim the preview should apply to match the AAC master. */
+export interface StudioPreviewTrimResult {
+  audioTrim: number;
+  capped: boolean;
+  hasAudio: boolean;
+  probed: boolean;
+  simulated?: boolean;
+}
+
 export interface StudioTransform {
   posX: number;
   posY: number;

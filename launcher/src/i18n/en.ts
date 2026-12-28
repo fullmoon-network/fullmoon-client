@@ -556,6 +556,8 @@ const en: Dict = {
     importError: "Couldn’t import media. Check the file type and access permission.",
     dragAssetHint: "Drag onto the timeline or press +",
     preview: "Preview",
+    aacTrim: "AAC trim {trim}×",
+    aacTrimHint: "Post-limiter delivery trim measured from the native AAC true-peak probe so preview matches the exported master.",
     play: "Play",
     pause: "Pause",
     stop: "Stop",
