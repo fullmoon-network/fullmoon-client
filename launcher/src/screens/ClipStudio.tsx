@@ -69,6 +69,7 @@ import {
   visualClipsAt,
 } from "../studio/model.ts";
 import { createPlayheadClock, type PlayheadClock } from "../studio/playhead.ts";
+import { decodeProjectValue } from "../studio/projectFile.ts";
 import type {
   StudioAsset,
   StudioClip,
@@ -297,7 +298,9 @@ function ProjectDialog({
                     void core
                       .studio_project_load(item.id)
                       .then((project) => {
-                        onLoad(project);
+                        const decoded = decodeProjectValue(project);
+                        if (!decoded.ok) throw new Error(decoded.code);
+                        onLoad(decoded.project);
                         notify(t("studio.toastLoaded"), "success");
                       })
                       .catch(() => notify(t("studio.importError"), "error"))
@@ -809,10 +812,13 @@ export function ClipStudio({
     void core
       .studio_recovery_load()
       .then((saved) => {
-        if (!live || !saved || saved.version !== 1) return;
-        const age = Date.now() - new Date(saved.updatedAt).getTime();
-        const hasWork = saved.tracks.some((track) => track.clips.length > 0);
-        if (hasWork && Number.isFinite(age) && age < 7 * 86400_000) setRecovery(saved);
+        if (!live || !saved) return;
+        const decoded = decodeProjectValue(saved);
+        if (!decoded.ok) return;
+        const candidate = decoded.project;
+        const age = Date.now() - new Date(candidate.updatedAt).getTime();
+        const hasWork = candidate.tracks.some((track) => track.clips.length > 0);
+        if (hasWork && Number.isFinite(age) && age < 7 * 86400_000) setRecovery(candidate);
       })
       .catch(() => {});
     return () => {
@@ -890,7 +896,9 @@ export function ClipStudio({
   const saveProject = useCallback(async () => {
     setSaving(true);
     try {
-      const saved: StudioProject = { ...projectRef.current, updatedAt: nowIso() };
+      const decoded = decodeProjectValue({ ...projectRef.current, updatedAt: nowIso() });
+      if (!decoded.ok) throw new Error(decoded.code);
+      const saved = decoded.project;
       await core.studio_project_save(saved);
       setHistory((current) => ({ ...current, present: saved }) as HistoryState);
       await core.studio_recovery_clear().catch(() => {});

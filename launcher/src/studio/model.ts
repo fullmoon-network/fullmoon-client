@@ -1153,6 +1153,14 @@ export function advancePlayhead(
 
 export function normalizeProject(project: StudioProject): StudioProject {
   const next = project;
+  // Legacy/imported projects may predate the version field or carry 0.
+  // Future versions are rejected by projectFile.decodeProjectValue before
+  // reaching the editor, so this only migrates older files forward.
+  if (!Number.isFinite(next.version) || next.version < PROJECT_VERSION) {
+    next.version = PROJECT_VERSION;
+  }
+  if (!Array.isArray(next.tracks)) next.tracks = [];
+  if (!Array.isArray(next.markers)) next.markers = [];
   for (const track of next.tracks) {
     for (const clip of track.clips) {
       clip.start = Math.max(0, Number.isFinite(clip.start) ? clip.start : 0);

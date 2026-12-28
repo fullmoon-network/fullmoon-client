@@ -55,6 +55,7 @@ import { levelOf } from "./logLevel";
 import { loadState, saveState } from "./persistence";
 import BRAND from "../brand";
 import { stereoDownmixPeak } from "../studio/model";
+import { decodeProjectFile, decodeProjectValue, encodeProjectFile } from "../studio/projectFile";
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 const latency = () => sleep(90 + Math.random() * 160);
@@ -1179,23 +1180,29 @@ export class MockCore implements PinionCore {
 
   /* ── studio: browser-safe persistence, demo media and honest simulated renders ── */
 
-  private studioProjectMap(): Record<string, StudioProject> {
+  /** The map holds legacy bare project objects and new `.fmproj` strings
+   *  side-by-side so upgrading does not orphan existing browser projects. */
+  private studioProjectMap(): Record<string, unknown> {
     if (typeof localStorage === "undefined") return {};
-    try {
-      const raw = localStorage.getItem("pinion.studio.projects.v1");
-      return raw ? (JSON.parse(raw) as Record<string, StudioProject>) : {};
-    } catch {
-      return {};
+    const raw = localStorage.getItem("pinion.studio.projects.v1");
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error("studio project store is corrupt");
     }
+    return parsed as Record<string, unknown>;
   }
 
-  private writeStudioProjects(map: Record<string, StudioProject>) {
+  private decodeStudioProject(value: unknown): StudioProject | null {
+    const decoded = typeof value === "string" ? decodeProjectFile(value) : decodeProjectValue(value);
+    return decoded.ok ? decoded.project : null;
+  }
+
+  private writeStudioProjects(map: Record<string, unknown>) {
     if (typeof localStorage === "undefined") return;
-    try {
-      localStorage.setItem("pinion.studio.projects.v1", JSON.stringify(map));
-    } catch {
-      /* quota-limited mock: the in-memory caller already has the project */
-    }
+    // Let quota/storage errors reject the caller instead of clearing recovery
+    // after a save that never reached storage.
+    localStorage.setItem("pinion.studio.projects.v1", JSON.stringify(map));
   }
 
   private studioSummary(project: StudioProject): StudioProjectSummary {
@@ -1213,9 +1220,12 @@ export class MockCore implements PinionCore {
 
   async studio_project_save(project: StudioProject): Promise<StudioProjectSummary> {
     await sleep(30);
-    const copy = JSON.parse(JSON.stringify(project)) as StudioProject;
+    const encoded = encodeProjectFile(project);
+    const decoded = decodeProjectFile(encoded);
+    if (!decoded.ok) throw new Error(`invalid project (${decoded.code}): ${decoded.message}`);
+    const copy = decoded.project;
     const map = this.studioProjectMap();
-    map[copy.id] = copy;
+    map[copy.id] = encoded;
     this.writeStudioProjects(map);
     return this.studioSummary(copy);
   }
@@ -1223,15 +1233,22 @@ export class MockCore implements PinionCore {
   async studio_project_list(): Promise<StudioProjectSummary[]> {
     await sleep(20);
     return Object.values(this.studioProjectMap())
-      .map((p) => this.studioSummary(p))
+      .map((raw) => this.decodeStudioProject(raw))
+      .filter((project): project is StudioProject => project !== null)
+      .map((project) => this.studioSummary(project))
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   }
 
   async studio_project_load(id: string): Promise<StudioProject> {
     await sleep(20);
-    const project = this.studioProjectMap()[id];
-    if (!project) throw `project ${id} not found`;
-    return JSON.parse(JSON.stringify(project)) as StudioProject;
+    const map = this.studioProjectMap();
+    if (!(id in map)) throw new Error(`project ${id} not found`);
+    const stored = map[id];
+    const decoded = typeof stored === "string" ? decodeProjectFile(stored) : decodeProjectValue(stored);
+    if (!decoded.ok) {
+      throw new Error(`project ${id} is corrupt (${decoded.code}): ${decoded.message}`);
+    }
+    return decoded.project;
   }
 
   async studio_project_delete(id: string): Promise<void> {
@@ -1243,21 +1260,15 @@ export class MockCore implements PinionCore {
 
   async studio_recovery_save(project: StudioProject): Promise<void> {
     if (typeof localStorage === "undefined") return;
-    try {
-      localStorage.setItem("pinion.studio.recovery.v1", JSON.stringify(project));
-    } catch {
-      /* synchronous draft lives in the UI's own key as a fallback */
-    }
+    localStorage.setItem("pinion.studio.recovery.v1", encodeProjectFile(project));
   }
 
   async studio_recovery_load(): Promise<StudioProject | null> {
     if (typeof localStorage === "undefined") return null;
-    try {
-      const raw = localStorage.getItem("pinion.studio.recovery.v1");
-      return raw ? (JSON.parse(raw) as StudioProject) : null;
-    } catch {
-      return null;
-    }
+    const raw = localStorage.getItem("pinion.studio.recovery.v1");
+    if (!raw) return null;
+    const decoded = decodeProjectFile(raw);
+    return decoded.ok ? decoded.project : null;
   }
 
   async studio_recovery_clear(): Promise<void> {

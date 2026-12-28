@@ -16,6 +16,7 @@ import test from "node:test";
 import en from "../src/i18n/en.ts";
 import ko from "../src/i18n/ko.ts";
 import * as model from "../src/studio/model.ts";
+import * as projectFile from "../src/studio/projectFile.ts";
 import { mediaElementHasAudio, webAudioRouteKeepsMediaClock } from "../src/studio/mediaProbe.ts";
 import type { StudioAsset } from "../src/studio/types.ts";
 import * as chroma from "../src/studio/chroma.ts";
@@ -607,6 +608,105 @@ test("E1: non-destructive JSON save/restore round-trip + normalization", () => {
   assert.equal(restored.assets.length, 1);
   // saving again from the restored copy is byte-identical (stable schema)
   assert.equal(JSON.stringify(model.normalizeProject(JSON.parse(JSON.stringify(restored)))), JSON.stringify(restored));
+});
+
+test("E1: .fmproj codec rejects corrupt/partial/future files and migrates legacy v0", () => {
+  const project = model.createProjectFromClip({
+    id: "fmproj-source",
+    path: "/media/fmproj.mp4",
+    durationSec: 8,
+    sizeBytes: 2048,
+  });
+  const encoded = projectFile.encodeProjectFile(project);
+  const envelope = JSON.parse(encoded) as {
+    format: string;
+    version: number;
+    project: Record<string, unknown>;
+  };
+  assert.equal(projectFile.PROJECT_FILE_EXTENSION, ".fmproj");
+  assert.equal(envelope.format, projectFile.PROJECT_FILE_FORMAT);
+  assert.equal(envelope.version, projectFile.PROJECT_FILE_VERSION);
+
+  const roundtrip = projectFile.decodeProjectFile(encoded);
+  if (!roundtrip.ok) assert.fail(`roundtrip failed: ${roundtrip.code}: ${roundtrip.message}`);
+  assert.equal(roundtrip.legacy, false);
+  assert.equal(roundtrip.migrated, false);
+  assert.equal(roundtrip.project.id, project.id);
+  assert.equal(roundtrip.project.tracks.length, project.tracks.length);
+  assert.equal(
+    JSON.stringify(projectFile.decodeProjectFile(projectFile.encodeProjectFile(roundtrip.project))),
+    JSON.stringify(roundtrip),
+    "encoding stays stable after normalization",
+  );
+
+  // Truncated/partial writes must fail closed instead of loading half a project.
+  const truncated = projectFile.decodeProjectFile(encoded.slice(0, Math.floor(encoded.length / 2)));
+  assert.equal(truncated.ok, false);
+  if (!truncated.ok) assert.equal(truncated.code, "malformed-json");
+  const empty = projectFile.decodeProjectFile("  \n");
+  assert.equal(empty.ok, false);
+  if (!empty.ok) assert.equal(empty.code, "empty");
+  const partialEnvelope = projectFile.decodeProjectValue({
+    format: projectFile.PROJECT_FILE_FORMAT,
+    version: projectFile.PROJECT_FILE_VERSION,
+  });
+  assert.equal(partialEnvelope.ok, false);
+  if (!partialEnvelope.ok) assert.equal(partialEnvelope.code, "partial");
+  const partialProject = projectFile.decodeProjectValue({
+    format: projectFile.PROJECT_FILE_FORMAT,
+    version: projectFile.PROJECT_FILE_VERSION,
+    project: { version: 1, id: "partial" },
+  });
+  assert.equal(partialProject.ok, false);
+  if (!partialProject.ok) assert.equal(partialProject.code, "partial");
+  const badClip = JSON.parse(JSON.stringify(envelope)) as typeof envelope;
+  (badClip.project.tracks as Array<{ clips: Array<{ id: string }> }>)[0].clips[0].id = "";
+  const badClipResult = projectFile.decodeProjectValue(badClip);
+  assert.equal(badClipResult.ok, false);
+  if (!badClipResult.ok) assert.equal(badClipResult.code, "invalid-project");
+
+  // Legacy bare project JSON (v0, missing optional blocks) migrates forward.
+  const legacyRaw = JSON.parse(JSON.stringify(project)) as Record<string, unknown>;
+  legacyRaw.version = 0;
+  delete legacyRaw.assets;
+  delete legacyRaw.markers;
+  const legacy = projectFile.decodeProjectValue(legacyRaw);
+  if (!legacy.ok) assert.fail(`legacy decode failed: ${legacy.code}: ${legacy.message}`);
+  assert.equal(legacy.legacy, true);
+  assert.equal(legacy.migrated, true);
+  assert.equal(legacy.project.version, model.PROJECT_VERSION);
+  assert.deepEqual(legacy.project.assets, []);
+  assert.deepEqual(legacy.project.markers, []);
+  assert.equal(
+    model.normalizeProject(JSON.parse(JSON.stringify(legacyRaw))).version,
+    model.PROJECT_VERSION,
+  );
+
+  // A file from a newer build must be rejected, never silently downgraded.
+  const futureEnvelope = projectFile.decodeProjectValue({
+    ...envelope,
+    version: projectFile.PROJECT_FILE_VERSION + 1,
+  });
+  assert.equal(futureEnvelope.ok, false);
+  if (!futureEnvelope.ok) assert.equal(futureEnvelope.code, "future-version");
+  const futureProject = projectFile.decodeProjectValue({
+    ...project,
+    version: model.PROJECT_VERSION + 1,
+  });
+  assert.equal(futureProject.ok, false);
+  if (!futureProject.ok) assert.equal(futureProject.code, "future-version");
+  assert.throws(
+    () => projectFile.encodeProjectFile({ ...project, version: model.PROJECT_VERSION + 1 }),
+    /future-version/,
+  );
+
+  // Recovery/load paths use the codec instead of accepting raw parsed JSON.
+  assert.match(clipStudio, /decodeProjectValue\(saved\)/);
+  assert.match(clipStudio, /decodeProjectValue\(project\)/);
+  assert.doesNotMatch(clipStudio, /saved\.version !== 1/);
+  assert.match(mock, /encodeProjectFile\(project\)/);
+  assert.match(mock, /decodeProjectFile\(raw\)/);
+  assert.match(mock, /studio project store is corrupt/);
 });
 
 test("E1: missing or non-finite imported clip durations fall back to safe asset metadata", () => {

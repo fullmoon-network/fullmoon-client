@@ -143,7 +143,7 @@ export interface StudioMarker {
 }
 
 export interface StudioProject {
-  version: 1;
+  version: number;
   id: string;
   name: string;
   sourceClipId: string | null;

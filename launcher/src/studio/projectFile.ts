@@ -1,0 +1,222 @@
+/* Fullmoon Clip Studio — versioned `.fmproj` envelope + legacy project JSON.
+ *
+ * Native and browser persistence hand raw JSON across an IPC/storage boundary.
+ * A truncated write, hand-edited file, or project from a newer build must be
+ * rejected before it reaches normalizeProject() or the editor. Legacy bare
+ * project JSON (the previous storage shape) and version 0 files migrate to v1.
+ */
+import { PROJECT_VERSION, normalizeProject } from "./model.ts";
+import type { StudioProject } from "./types.ts";
+
+export const PROJECT_FILE_EXTENSION = ".fmproj";
+export const PROJECT_FILE_FORMAT = "fullmoon-studio-project";
+export const PROJECT_FILE_VERSION = PROJECT_VERSION;
+
+export type ProjectFileErrorCode =
+  | "empty"
+  | "malformed-json"
+  | "unsupported-format"
+  | "future-version"
+  | "partial"
+  | "invalid-project";
+
+export type ProjectFileDecodeResult =
+  | { ok: true; project: StudioProject; legacy: boolean; migrated: boolean }
+  | { ok: false; code: ProjectFileErrorCode; message: string };
+
+const fail = (code: ProjectFileErrorCode, message: string): ProjectFileDecodeResult => ({
+  ok: false,
+  code,
+  message,
+});
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function positiveInteger(value: unknown, fallback: number): number {
+  return typeof value === "number" && Number.isFinite(value) && value > 0
+    ? Math.round(value)
+    : fallback;
+}
+
+function boundedNumber(value: unknown, fallback: number, lo: number, hi: number): number {
+  return typeof value === "number" && Number.isFinite(value)
+    ? Math.min(hi, Math.max(lo, value))
+    : fallback;
+}
+
+function validateProjectShape(raw: Record<string, unknown>): ProjectFileDecodeResult | null {
+  const id = raw.id;
+  if (id === undefined || id === null) return fail("partial", "project id is missing");
+  if (typeof id !== "string" || !id.trim()) {
+    return fail("invalid-project", "project id must be a non-empty string");
+  }
+
+  const tracks = raw.tracks;
+  if (tracks === undefined) return fail("partial", "project tracks are missing");
+  if (!Array.isArray(tracks)) return fail("invalid-project", "project tracks must be an array");
+  for (let trackIndex = 0; trackIndex < tracks.length; trackIndex++) {
+    const track = tracks[trackIndex];
+    if (!isRecord(track)) return fail("invalid-project", `track ${trackIndex} must be an object`);
+    if (track.id === undefined || track.id === null) {
+      return fail("partial", `track ${trackIndex} id is missing`);
+    }
+    if (typeof track.id !== "string" || !track.id.trim()) {
+      return fail("invalid-project", `track ${trackIndex} id must be a non-empty string`);
+    }
+    if (track.clips === undefined) return fail("partial", `track ${trackIndex} clips are missing`);
+    if (!Array.isArray(track.clips)) {
+      return fail("invalid-project", `track ${trackIndex} clips must be an array`);
+    }
+    for (let clipIndex = 0; clipIndex < track.clips.length; clipIndex++) {
+      const clip = track.clips[clipIndex];
+      if (!isRecord(clip)) {
+        return fail("invalid-project", `track ${trackIndex} clip ${clipIndex} must be an object`);
+      }
+      if (clip.id === undefined || clip.id === null) {
+        return fail("partial", `track ${trackIndex} clip ${clipIndex} id is missing`);
+      }
+      if (typeof clip.id !== "string" || !clip.id.trim()) {
+        return fail("invalid-project", `track ${trackIndex} clip ${clipIndex} id must be a non-empty string`);
+      }
+    }
+  }
+
+  if (raw.assets !== undefined) {
+    if (!Array.isArray(raw.assets)) return fail("invalid-project", "project assets must be an array");
+    for (let assetIndex = 0; assetIndex < raw.assets.length; assetIndex++) {
+      const asset = raw.assets[assetIndex];
+      if (!isRecord(asset) || typeof asset.id !== "string" || !asset.id.trim()) {
+        return fail("invalid-project", `asset ${assetIndex} must be an object with an id`);
+      }
+    }
+  }
+  if (raw.markers !== undefined && !Array.isArray(raw.markers)) {
+    return fail("invalid-project", "project markers must be an array");
+  }
+  return null;
+}
+
+/** Decode an already-parsed JSON value. `legacy` means the bare project shape
+ *  used before the `.fmproj` envelope; `migrated` means the schema version was
+ *  older than PROJECT_VERSION (or absent). */
+export function decodeProjectValue(
+  value: unknown,
+  now = new Date().toISOString(),
+): ProjectFileDecodeResult {
+  if (!isRecord(value)) return fail("invalid-project", "project file must be a JSON object");
+
+  let rawProject: unknown = value;
+  let legacy = true;
+
+  if ("format" in value) {
+    if (value.format !== PROJECT_FILE_FORMAT) {
+      return fail("unsupported-format", `unsupported project file format: ${String(value.format)}`);
+    }
+    const fileVersion = value.version;
+    if (typeof fileVersion !== "number" || !Number.isInteger(fileVersion) || fileVersion < 1) {
+      return fail("invalid-project", "project file version must be a positive integer");
+    }
+    if (fileVersion > PROJECT_FILE_VERSION) {
+      return fail(
+        "future-version",
+        `project file version ${fileVersion} is newer than supported version ${PROJECT_FILE_VERSION}`,
+      );
+    }
+    if (!("project" in value) || !isRecord(value.project)) {
+      return fail("partial", "project file envelope is missing its project payload");
+    }
+    rawProject = value.project;
+    legacy = false;
+  } else if ("project" in value && !("tracks" in value) && !("id" in value)) {
+    return fail("partial", "project file envelope is missing its format marker");
+  }
+
+  if (!isRecord(rawProject)) return fail("invalid-project", "project payload must be a JSON object");
+
+  const rawVersion = rawProject.version;
+  if (rawVersion !== undefined && rawVersion !== null) {
+    if (typeof rawVersion !== "number" || !Number.isInteger(rawVersion) || rawVersion < 0) {
+      return fail("invalid-project", "project version must be a non-negative integer");
+    }
+    if (rawVersion > PROJECT_VERSION) {
+      return fail(
+        "future-version",
+        `project version ${rawVersion} is newer than supported version ${PROJECT_VERSION}`,
+      );
+    }
+  }
+  const version = typeof rawVersion === "number" ? rawVersion : 0;
+  const migrated = version < PROJECT_VERSION;
+
+  const shapeError = validateProjectShape(rawProject);
+  if (shapeError) return shapeError;
+
+  let cloned: Record<string, unknown>;
+  try {
+    cloned = JSON.parse(JSON.stringify(rawProject)) as Record<string, unknown>;
+  } catch {
+    return fail("invalid-project", "project payload is not serializable JSON");
+  }
+
+  cloned.version = PROJECT_VERSION;
+  cloned.id = (cloned.id as string).trim();
+  const width = positiveInteger(cloned.width, 1920);
+  const height = positiveInteger(cloned.height, 1080);
+  cloned.width = width;
+  cloned.height = height;
+  cloned.fps = Math.round(boundedNumber(cloned.fps, 60, 15, 60));
+  const aspect = cloned.aspect;
+  cloned.aspect = aspect === "9:16" || aspect === "16:9"
+    ? aspect
+    : height > width
+      ? "9:16"
+      : "16:9";
+  cloned.lowSpec = cloned.lowSpec === true;
+  cloned.snap = typeof cloned.snap === "boolean" ? cloned.snap : true;
+  cloned.autoCrossfade = typeof cloned.autoCrossfade === "boolean" ? cloned.autoCrossfade : true;
+  cloned.sourceClipId = typeof cloned.sourceClipId === "string" ? cloned.sourceClipId : null;
+  cloned.assets = Array.isArray(cloned.assets) ? cloned.assets : [];
+  cloned.tracks = Array.isArray(cloned.tracks) ? cloned.tracks : [];
+  cloned.markers = Array.isArray(cloned.markers) ? cloned.markers : [];
+  const name = typeof cloned.name === "string" ? cloned.name.trim() : "";
+  cloned.name = name || "Untitled project";
+  const createdAt = typeof cloned.createdAt === "string" ? cloned.createdAt.trim() : "";
+  cloned.createdAt = createdAt || now;
+  const updatedAt = typeof cloned.updatedAt === "string" ? cloned.updatedAt.trim() : "";
+  cloned.updatedAt = updatedAt || now;
+
+  const project = normalizeProject(cloned as unknown as StudioProject);
+  return { ok: true, project, legacy, migrated };
+}
+
+/** Parse a project file string — either a `.fmproj` envelope or legacy bare
+ *  project JSON — without throwing on corrupt/truncated content. */
+export function decodeProjectFile(raw: string, now?: string): ProjectFileDecodeResult {
+  if (typeof raw !== "string" || !raw.trim()) return fail("empty", "project file is empty");
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return fail("malformed-json", "project file is not valid JSON (truncated or corrupted)");
+  }
+  return decodeProjectValue(parsed, now);
+}
+
+/** Serialize a canonical `.fmproj` envelope for storage/export. */
+export function encodeProjectFile(project: StudioProject): string {
+  const decoded = decodeProjectValue(project);
+  if (!decoded.ok) {
+    throw new Error(`cannot encode project file (${decoded.code}): ${decoded.message}`);
+  }
+  return JSON.stringify(
+    {
+      format: PROJECT_FILE_FORMAT,
+      version: PROJECT_FILE_VERSION,
+      project: decoded.project,
+    },
+    null,
+    2,
+  );
+}
