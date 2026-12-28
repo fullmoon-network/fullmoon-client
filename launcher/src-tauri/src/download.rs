@@ -76,12 +76,13 @@ async fn fetch_one(client: &reqwest::Client, item: &Item, progress: &Progress) -
         tokio::fs::create_dir_all(parent).await?;
     }
 
-    let tmp = item.path.with_extension("part");
     let res = client.get(&item.url).send().await?;
     if !res.status().is_success() {
         return Err(Error::Invalid(format!("{} → HTTP {}", item.url, res.status())));
     }
 
+    let tmp = part_path(&item.path)?;
+    let _cleanup = RemoveOnDrop(tmp.clone());
     let mut file = tokio::fs::File::create(&tmp).await?;
     let mut hasher = Sha1::new();
     let mut stream = res.bytes_stream();
@@ -97,7 +98,6 @@ async fn fetch_one(client: &reqwest::Client, item: &Item, progress: &Progress) -
     if let Some(want) = &item.sha1 {
         let got = hex::encode(hasher.finalize());
         if &got != want {
-            let _ = tokio::fs::remove_file(&tmp).await;
             return Err(Error::Invalid(format!(
                 "checksum mismatch for {}: expected {want}, got {got}",
                 item.path.display()
@@ -156,10 +156,56 @@ pub fn total_size(items: &[Item]) -> u64 {
     items.iter().map(|i| i.size).sum()
 }
 
+fn part_path(path: &Path) -> std::io::Result<PathBuf> {
+    let name = path.file_name().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "download target has no file name",
+        )
+    })?;
+    let mut temp = name.to_os_string();
+    temp.push(format!(
+        ".part-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    Ok(path.with_file_name(temp))
+}
+
+struct RemoveOnDrop(PathBuf);
+
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use sha1::{Digest, Sha1};
+
+    #[test]
+    fn concurrent_downloads_to_one_target_never_share_a_part_file() {
+        let target = Path::new("assets/objects/ab/0123456789abcdef0123456789abcdef01234567");
+        let first = part_path(target).unwrap();
+        let second = part_path(target).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(first.parent(), target.parent());
+        assert!(first
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("0123456789abcdef0123456789abcdef01234567.part-"));
+
+        let jar = Path::new("mods/example.jar");
+        let temp = part_path(jar).unwrap();
+        assert!(temp
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("example.jar.part-"));
+    }
 
     #[tokio::test]
     async fn sha1_of_calculates_correct_hash() {

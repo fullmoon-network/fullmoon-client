@@ -431,3 +431,6 @@
 - 수정: `store::write_private`를 추가해 Unix에서 tmp를 `mode(0o600)`으로 열고 연 핸들에도 `set_permissions(0o600)`을 적용한 뒤 atomic rename한다. `auth`의 세션 쓰기 두 경로를 이 함수로 교체했다.
 - 검증: `cargo test --offline -j 2 --manifest-path launcher/src-tauri/Cargo.toml --bin fullmoon -- --test-threads=1` **166 passed / 0 failed / 51 ignored**(10.68 s). 게이트 io some avg10=13.75·MemAvailable 7.7 GiB, `CARGO_TARGET_DIR=/mnt/ssd120/build/fullmoon-pubg/cargo-target`. 증거 `/mnt/ssd120/evidence/fullmoon-pubg/auth-session-perms/`.
 - 한계(정직): 합성 세션 1건의 쓰기 권한만 단위 검증했다. 기존 `0644` `sessions.json`의 소급 chmod, Windows ACL, 실제 Microsoft 로그인·토큰 갱신 E2E는 미검증이다.
+## 후속 수정: 동시 다운로드가 같은 .part 임시 파일을 공유 (2026-12-29 KST)
+- 대상/수정: `download::fetch_one`이 `item.path.with_extension("part")`를 써서 동일 target(중복 asset hash·라이브러리) 동시 다운로드가 같은 임시 파일을 truncate/rename했다. target별 `pid+uuid` `.part` 경로로 분리하고 실패 시 guard로 정리한다.
+- 검증/한계: `cargo test --offline -j 2 --manifest-path launcher/src-tauri/Cargo.toml --bin fullmoon -- --test-threads=1` **167 passed / 0 failed / 51 ignored**(9.56 s), 게이트 io avg10=7.19·MemAvailable 5.4 GiB, 증거 `/mnt/ssd120/evidence/fullmoon-pubg/download-part-unique/`. 합성 target 경로 1건으로 `.part` 분리만 단위 검증했고 실제 중복 asset hash 동시 다운로드·설치 E2E는 미검증이다.
