@@ -598,3 +598,8 @@ E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 �
 
 - `splitClipAt`이 컷 위치(`local`)와 정확히 같은 키프레임을 양쪽 필터(`< local`, `> local`)에서 모두 누락하던 경계 버그를 수정했다. 이제 컷 경계 키프레임은 왼쪽 마지막 프레임(`at = local`)과 오른쪽 첫 프레임(`at = 0`, 새 id)에 모두 보존되어 컷 전후 transform(스케일/위치/회전/opacity)이 연속된다. 그 외 키프레임은 기존처럼 한쪽에만 남는다.
 - 단위 검증: `node --experimental-strip-types --test scripts/studio-contract.test.ts` **50/50 pass**(신규 `E3: split exactly on a keyframe keeps the boundary keyframe on both halves` 포함), `tsc --noEmit` 통과. 로그: `/mnt/ssd120/evidence/fullmoon-studio/keyframe-split-unit.log`, `keyframe-split-tsc.log`.
+
+### 경계 수정: 트림 시작점 재확장 시 숨겨진 소스 복원 (2026-12-29)
+
+- 미디어/오디오 클립의 시작점을 트림한 뒤 왼쪽으로 다시 늘리면, 숨겨진 소스(`sourceStart` 이전 구간)를 복원하지 않고 꼬리 `freeze`를 늘려 콘텐츠가 밀리고 끝 프레임이 고정되던 경계 버그를 수정했다. 이제 재확장 시 `sourceStart`를 줄이고 `sourceSpan`을 늘려 원래 소스를 드러내며, 미디어 시작(`sourceStart=0`)이나 타임라인 0에서 멈춘다. 실제 꼬리 freeze는 그대로 보존된다. `time`이 non-finite면 no-op.
+- 단위 검증: `node --experimental-strip-types --test scripts/studio-contract.test.ts` **51/51 pass**(신규 `E3: re-extending a trimmed in-point...` 포함), `tsc --noEmit` 통과. 로그: `/mnt/ssd120/evidence/fullmoon-studio/trim-start-unit.log`, `trim-start-tsc.log`.

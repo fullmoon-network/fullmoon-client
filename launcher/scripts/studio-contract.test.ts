@@ -662,6 +662,62 @@ test("E3: split exactly on a keyframe keeps the boundary keyframe on both halves
   assert.equal(left.keyframes.length + right.keyframes.length, base.keyframes.length + 1);
 });
 
+test("E3: re-extending a trimmed in-point reveals hidden source instead of adding tail freeze", () => {
+  const asset = {
+    id: "a-trim",
+    name: "trim.mp4",
+    kind: "video" as const,
+    path: "/trim.mp4",
+    durationSec: 10,
+    width: 1920,
+    height: 1080,
+    fps: 60,
+    hasAudio: true,
+    sizeBytes: 10,
+  };
+  let project = model.createBlankProject();
+  const trackId = project.tracks[0].id;
+  project = model.addClip(project, trackId, model.mediaClipFromAsset(asset, "video", 0, "t1"));
+
+  // trim the in-point to +2s, then pull the edge back out to 0
+  project = model.trimClip(project, "t1", "start", 2);
+  project = model.trimClip(project, "t1", "start", 0);
+  let c = model.locateClip(project, "t1")!.clip;
+  assert.equal(c.start, 0);
+  assert.ok(Math.abs(c.duration - 10) < 1e-6, "duration must be restored");
+  assert.ok(Math.abs(c.sourceStart) < 1e-6, "sourceStart must return to the media start");
+  assert.ok(Math.abs(c.sourceSpan - 10) < 1e-6, "sourceSpan must be restored");
+  assert.ok(Math.abs(c.freeze) < 1e-6, "extending the head must not create a tail freeze");
+
+  // a real tail freeze (2s) must survive trimming the in-point in and back out
+  project = model.setClipFreeze(project, "t1", 2); // duration 12, base 10, freeze 2
+  project = model.trimClip(project, "t1", "start", 2); // source 2..10, base 8, freeze 2
+  c = model.locateClip(project, "t1")!.clip;
+  assert.ok(Math.abs(c.freeze - 2) < 1e-6);
+  project = model.trimClip(project, "t1", "start", 0);
+  c = model.locateClip(project, "t1")!.clip;
+  assert.equal(c.start, 0);
+  assert.ok(Math.abs(c.duration - 12) < 1e-6);
+  assert.ok(Math.abs(c.sourceStart) < 1e-6);
+  assert.ok(Math.abs(c.sourceSpan - 10) < 1e-6);
+  assert.ok(Math.abs(c.freeze - 2) < 1e-6, "existing tail freeze must survive");
+
+  // a clip already anchored at the media source start resists extending earlier
+  const anchored = model.addClip(project, trackId, {
+    ...model.blankClip({ id: "t2", start: 4, duration: 6 }),
+    kind: "media",
+    assetId: "a-trim",
+    sourceStart: 0,
+    sourceSpan: 6,
+    speed: 1,
+    freeze: 0,
+  });
+  const pinned = model.locateClip(model.trimClip(anchored, "t2", "start", 1), "t2")!.clip;
+  assert.equal(pinned.start, 4, "cannot reveal source before sourceStart 0");
+  assert.ok(Math.abs(pinned.duration - 6) < 1e-6);
+  assert.ok(Math.abs(pinned.freeze) < 1e-6);
+});
+
 test("E3: magnetic snap, ripple delete, auto crossfade and markers", () => {
   let project = model.createBlankProject("vegas");
   assert.equal(project.snap, true);

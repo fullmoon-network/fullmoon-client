@@ -878,17 +878,34 @@ export function trimClip(
   const found = locateClip(next, clipId);
   if (!found || found.track.locked) return project;
   const { clip } = found;
+  if (!Number.isFinite(time)) return project;
   const end = clip.start + clip.duration;
   if (edge === "start") {
-    const start = clamp(time, 0, end - MIN_CLIP_SEC);
+    let start = clamp(time, 0, end - MIN_CLIP_SEC);
+    const prevStart = clip.start;
+    if ((clip.kind === "media" || clip.kind === "audio") && start < prevStart) {
+      // Dragging the in-point back out reveals source hidden by an earlier
+      // trim instead of padding the clip: `freeze` holds the final frame, so
+      // extending the head into it shifted the content and added a tail hold.
+      // Stop where the source starts (sourceStart = 0) or the timeline starts.
+      const speed = clamp(clip.speed, MIN_SPEED, MAX_SPEED);
+      const requested = (prevStart - start) * speed;
+      const reveal = Math.min(clip.sourceStart, requested, prevStart * speed);
+      start = Math.max(0, prevStart - reveal / speed);
+      clip.sourceStart = Math.max(0, clip.sourceStart - reveal);
+      clip.sourceSpan = Math.max(0, clip.sourceSpan + reveal);
+    }
     const delta = start - clip.start;
     const nextDuration = end - start;
     if (clip.kind === "media" || clip.kind === "audio") {
-      const nextBase = Math.max(0, nextDuration - clip.freeze);
-      const consumed = Math.max(0, delta) * clamp(clip.speed, MIN_SPEED, MAX_SPEED);
-      clip.sourceStart = Math.max(0, clip.sourceStart + consumed);
-      clip.sourceSpan = Math.min(clip.sourceSpan, nextBase * clamp(clip.speed, MIN_SPEED, MAX_SPEED));
-      clip.freeze = Math.max(0, nextDuration - clip.sourceSpan / clamp(clip.speed, MIN_SPEED, MAX_SPEED));
+      const speed = clamp(clip.speed, MIN_SPEED, MAX_SPEED);
+      if (delta >= 0) {
+        const nextBase = Math.max(0, nextDuration - clip.freeze);
+        const consumed = delta * speed;
+        clip.sourceStart = Math.max(0, clip.sourceStart + consumed);
+        clip.sourceSpan = Math.min(clip.sourceSpan, nextBase * speed);
+      }
+      clip.freeze = Math.max(0, nextDuration - clip.sourceSpan / speed);
     }
     clip.start = start;
     clip.duration = nextDuration;
