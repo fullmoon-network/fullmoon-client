@@ -1527,7 +1527,6 @@ export function ClipStudio({
                   <div className="studio-media-info">
                     <strong title={asset.name}>{asset.name}</strong>
                     <span>{mediaSizeLabel(asset)}{mediaSizeLabel(asset) && " · "}{asset.kind === "image" ? t("studio.image") : asset.kind === "audio" ? t("studio.audio") : t("studio.video")}</span>
-                    <em>{asset.missing ? t("studio.missing") : t("studio.dragAssetHint")}</em>
                   </div>
                   <button
                     className="studio-media-add"

@@ -212,7 +212,7 @@ export function virtualRulerTicks(
   if (!Number.isFinite(viewStartSec) || !Number.isFinite(viewEndSec) || limit <= 0) return [];
   const lo = Math.max(0, Math.floor((viewStartSec - overscanSec) / step) * step);
   const hi = Math.min(limit, Math.ceil((viewEndSec + overscanSec) / step) * step);
-  const majorEvery = Math.max(1, Math.round(10 / step));
+  const majorEvery = Math.max(1, Math.round((step <= 1 ? 5 : 10) / step));
   const ticks: Array<{ at: number; major: boolean }> = [];
   for (let at = lo; at <= hi; at += step) {
     ticks.push({ at, major: at === 0 || at % majorEvery === 0 });

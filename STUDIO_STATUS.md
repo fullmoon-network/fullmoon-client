@@ -563,3 +563,33 @@ E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 �
 - 멀티채널 다운믹스·리미터: `multichannel-cargo-unit.log`, `multichannel-cargo-full.log`, `multichannel-npm-test.log`, `multichannel-npm-build.log`, `multichannel-render.log`, `multichannel-downmix-evidence.json`, `multichannel-downmix-topology.json`, `multichannel-topology.log`, `multichannel-preview.json`, `multichannel-app-measure.log`, `outputs/multichannel-*.{mp4,filter.txt}`, `fixtures/multich-{quad,51,71}-4s.wav`, `experiments/multichannel-{downmix-topology,app-measure}.mjs`
 - 장시간 프리뷰 AAC trim: `long-timeline-cargo-unit.log`, `long-timeline-cargo-full.log`, `long-timeline-npm-test.log`, `long-timeline-npm-build.log`, `long-timeline-render.log`, `long-timeline-preview-trim.json`, `outputs/long-timeline-190s.mp4`, `fixtures/long-noise-190s.wav`
 - 실험/디버그: `experiments/` (증거 전용, 저장소에 포함하지 않음)
+
+
+## Pro NLE UI 전면 리디자인 (2026-12-28)
+
+오너 지시(`/mnt/ssd120/evidence/fullmoon-studio/UI_REDESIGN_BRIEF.md`)에 따라 `.studio-shell` 내부만 자체 Studio 디자인 언어로 전면 재작성했다. 런처 전역 토큰·컴포넌트·스타일은 변경하지 않았고, Studio 기능·단축키·i18n·계약 테스트는 그대로 유지했다.
+
+### 변경 요약
+- **팔레트**: Light Studio Alabaster(`#DFE1E6` 배경 / `#F9F9FB` 패널 / `#F2F3F6` 헤더 / `#ECEEF2` 웰, cobalt `#2563EB`), Dark Studio Graphite(`#0E0F12` / `#17181C` / `#1D1F24` / `#121317`, blue `#3B82F6`). `--accent-wash` 제거, 체커보드 제거.
+- **도킹 레이아웃**: `.studio-workspace` `gap:1px; padding:0`, 도킹 패널 `border:0; border-radius:0; box-shadow:none`, 상단바 44px, 프리뷰 서라운드 다크 고정(`#1A1B1F` 라이트 / `#0D0E11` 다크), 인스펙터 섹션은 1px 하단 디바이더만 사용.
+- **컨트롤/타이포**: 11–12px 본문(눈금·배지 10px 하한), 16px tabular timecode, 커스텀 range(3px 트랙 / 12px 썸), 8px 씬 스크롤바, quiet hover 120ms.
+- **타임라인**: 48px 트랙 행 + 3px 컬러 스트립 + 248px 헤더 + 22×26px 트랙 버튼, 하단 정렬 눈금(4px/10px, 최대 줌에서 5초 라벨), 1.5px 붉은 플레이헤드 + 11×9 펜타곤 캡(0:00에서 헤더 스플리터에 가리지 않도록 nudge) + 글로우, 마커는 앰버(빨강은 플레이헤드 전용).
+- **클립**: 의미색 3px 상단 바, 라이트 클립 채움 강화(`#DCE7FC`/`#E3E4FD`/`#FAEBD5`/`#FBDDE6`/`#D8EFEC`), 2px cobalt 선택 링 + 1px 내부 링 + 16% white lift, 11px 메타 + 필드형 배지 필, 오디오 클립은 라벨 칩 배경 + 웨이브 opacity 0.42, 상·하단 하이라이트.
+- **기타**: 미정의 `.studio-audio-strip`/`.studio-meter`/`.studio-media-info em` 스타일링(중복 드래그 힌트 제거), 저사양 토글 cobalt, `StudioTimeline.tsx`(HEADER_W 248, 캡 nudge), `cache.ts`(ruler major 5s@max zoom), 계약 테스트 ROW_H 48 단언.
+
+### 검증 (실측)
+- `npm test`: **105 pass / 0 fail** (`ui-redesign-npm-test.log`)
+- `npm run build`(`tsc --noEmit && vite build`): 통과 — JS `index-G9KbOFCj.js` 472.26 kB(gzip 150.10 kB), CSS `index-LWteMhwI.css` 148.29 kB(gzip 25.18 kB) (`ui-redesign-npm-build.log`)
+- 헤드리스 UI 증거(최종 23:37 KST, `ui-redesign-evidence-final.log` / `studio-ui-final-summary.json`): **스크린샷 10장 재캡처**, **WCAG AA 위반 0건**(다크 최소 5.03:1, 라이트 최소 4.67:1, unparsed 0, 런타임 에러 0). `bench/studio-contrast-final.json` 갱신.
+- 계산 스타일 프로브(`ui-redesign-style-probe.log`): 상단바 44px, workspace gap 1px/padding 0/bgImage none, 패널 border 0·radius 0·shadow none, stage surround `rgb(26,27,31)`(라이트)/`rgb(13,14,17)`(다크), 트랙 헤더 48px·폭 248px, 클립 radius 4px·상단 바 3px·선택 2px 링+1px 내부 링, 눈금 4/10px, 플레이헤드 1.5px+캡 11×9·capNudge 5px, 마커 앰버, 오디오 스트립 22px/11px/미터 5px, range appearance none·트랙 3px·썸 12px, 폰트 10/11/12/16px.
+- 64트랙/256클립 벤치(21:59 전체 실행 `studio-evidence-summary.json`, 동일 ROW_H 48·가상화 코드): settled 60.6fps / scroll 50.1fps / play 60fps(2.77s 진행) / zoom 59.5fps, 8/64 트랙·24클립만 DOM 렌더, addTrack 32.4ms. 최종 CSS 폴리시 후 전체 벤치 재실행은 호스트 `io some avg10` 부하 게이트(9.7–26, 4코어 load 4–20)로 건너뛰고, UI 캡처·WCAG만 재실행했다.
+
+### Claude 디자인 자문
+- BEFORE: `claude-design-advise` 호출 2회 시도(opus-5.6 overload, opus-5.5 빈 응답) — 실패 헤더만 `ui-redesign-advise-before.txt`에 기록됨.
+- AFTER: `ui-redesign-advise-after.txt`(sonnet-5.5, 21:59 1차 스크린샷 검수)에서 지적된 5대 이슈(오디오 라벨/웨이브폼, 플레이헤드 캡·마커 충돌, 미정의 오디오 미터, 라이트 클립 대비/선택, 232px 헤더·희소 눈금)를 반영.
+- FINAL: `ui-redesign-advise-final.txt`(sonnet-5.5, 23:29 최종 스크린샷 검수) — 블로킹 결함 없음. 비블로킹 지적 중 라이트 선택 클립 lift(84% mix)와 트랙 버튼 아이콘 대비(text-2)를 추가 반영하고 23:37 스크린샷을 재캡처했다. snap/crossfade 중복 제거는 좁은 폭에서 접근성 저하를 막기 위해 보류.
+
+### 한계
+- 자동 WCAG·스크린샷·계산 스타일 검증과 Claude API 검수만 수행했고, 오너의 수동 시각 검수는 미수행.
+- Linux/Chromium headless만 검증(WebKit/Firefox, Windows/macOS 미검증).
+- 인스펙터 하단 부분행은 씬 스크롤바로 처리했고 페이드 마스크는 적용하지 않았다. 인스펙터 수치 스크러버 입력 등 추가 폴리시는 후속 과제.

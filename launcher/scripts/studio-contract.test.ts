@@ -1857,7 +1857,7 @@ test("theme: studio.css carries explicit dark and light token sets", () => {
   assert.match(studioCss, /:focus-visible/);
   assert.match(studioCss, /min-height: 0/);
   // timeline rows have a fixed height so virtualization math stays exact
-  assert.match(timeline, /const ROW_H = 40/);
+  assert.match(timeline, /const ROW_H = 48/);
   assert.match(timeline, /index \* ROW_H/);
   assert.match(studioCss, /\.studio-lane/);
 });

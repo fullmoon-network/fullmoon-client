@@ -5,6 +5,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type CSSProperties,
   type PointerEvent as ReactPointerEvent,
 } from "react";
 import { Icon, type IconName } from "../components/Icon";
@@ -33,8 +34,8 @@ import type {
   StudioTrackKind,
 } from "../studio/types.ts";
 
-const HEADER_W = 232;
-const ROW_H = 40;
+const HEADER_W = 248;
+const ROW_H = 48;
 
 const TRACK_ICON: Record<StudioTrackKind, IconName> = {
   video: "film",
@@ -908,7 +909,16 @@ function RulerTimecode({ clock }: { clock: PlayheadClock }) {
 
 function RulerPlayhead({ clock, pps, left }: { clock: PlayheadClock; pps: number; left: number }) {
   const playhead = usePlayhead(clock);
-  return <span className="studio-ruler-playhead" style={{ transform: `translateX(${playhead * pps - left}px)` }} aria-hidden />;
+  const x = playhead * pps - left;
+  // Nudge the 11px scrubber cap inward at 0:00 so it never hides behind the corner splitter.
+  const capNudge = Math.max(0, 5 - x);
+  return (
+    <span
+      className="studio-ruler-playhead"
+      style={{ transform: `translateX(${x}px)`, "--cap-nudge": `${capNudge}px` } as CSSProperties}
+      aria-hidden
+    />
+  );
 }
 
 function TimelinePlayheadLine({
