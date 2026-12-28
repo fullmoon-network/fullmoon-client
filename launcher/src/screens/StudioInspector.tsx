@@ -46,13 +46,25 @@ function RangeRow({
   onChange: (value: number) => void;
   disabled?: boolean;
 }) {
+  const span = Math.max(1e-6, max - min);
+  const pct = Math.max(0, Math.min(100, ((value - min) / span) * 100));
+  const bipolar = min < 0 && max > 0;
+  const zeroPct = bipolar ? Math.max(0, Math.min(100, ((0 - min) / span) * 100)) : 0;
+  const fillStart = bipolar ? Math.min(pct, zeroPct) : 0;
+  const fillEnd = bipolar ? Math.max(pct, zeroPct) : pct;
   return (
     <label className="studio-range-row">
       <span className="studio-range-head">
         <span>{label}</span>
         <strong className="num">{format ? format(value) : value.toFixed(2)}</strong>
       </span>
-      <input style={{ ["--pct" as string]: `${Math.max(0, Math.min(100, ((value - min) / Math.max(1e-6, max - min)) * 100)).toFixed(1)}%` }}
+      <input
+        style={{
+          ["--pct" as string]: `${pct.toFixed(1)}%`,
+          ["--fill-start" as string]: `${fillStart.toFixed(1)}%`,
+          ["--fill-end" as string]: `${fillEnd.toFixed(1)}%`,
+        }}
+        data-bipolar={bipolar ? "true" : undefined}
         type="range"
         min={min}
         max={max}

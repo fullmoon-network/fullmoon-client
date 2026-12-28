@@ -1953,9 +1953,11 @@
   border-radius: 2px;
   background: linear-gradient(
     to right,
-    var(--accent-fill) 0%,
-    var(--accent-fill) var(--pct, 50%),
-    var(--studio-track) var(--pct, 50%),
+    var(--studio-track) 0%,
+    var(--studio-track) var(--fill-start, 0%),
+    var(--accent-fill) var(--fill-start, 0%),
+    var(--accent-fill) var(--fill-end, var(--pct, 50%)),
+    var(--studio-track) var(--fill-end, var(--pct, 50%)),
     var(--studio-track) 100%
   );
   outline: none;
