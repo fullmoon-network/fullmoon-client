@@ -425,6 +425,7 @@ const en: Dict = {
     javaUnset: "no runtime picked",
     rescan: "Rescan",
     scanning: "Scanning…",
+    saveError: "Couldn’t save the setting. Try again in a moment.",
     recommended: "Recommended",
     javaArgs: "JVM arguments",
     memory: "Max memory",

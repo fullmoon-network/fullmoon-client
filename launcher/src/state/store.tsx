@@ -92,7 +92,7 @@ interface Store {
   cosmetics: Cosmetic[];
 
   settings: Settings | null;
-  patchSettings: (patch: Partial<Settings>) => Promise<void>;
+  patchSettings: (patch: Partial<Settings>) => Promise<boolean>;
 
   /** detected once at boot, shared by the settings picker and the summary strip */
   javaRuntimes: JavaRuntime[];
@@ -497,10 +497,16 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   }, [toast]);
 
   const patchSettings = useCallback(async (patch: Partial<Settings>) => {
-    const next = await core.settings_set(patch);
-    settingsRef.current = next;
-    setSettings(next);
-  }, []);
+    try {
+      const next = await core.settings_set(patch);
+      settingsRef.current = next;
+      setSettings(next);
+      return true;
+    } catch {
+      toast("error", t("settings.saveError"));
+      return false;
+    }
+  }, [toast, t]);
 
   /* The card shows what the server said, so the list is only as true as its
      last probe. Kept out of the boot bundle: a dead host must not hold up the

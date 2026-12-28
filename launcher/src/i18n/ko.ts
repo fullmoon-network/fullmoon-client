@@ -423,6 +423,7 @@ const ko = {
     javaUnset: "런타임 미선택",
     rescan: "다시 검색",
     scanning: "검색 중…",
+    saveError: "설정을 저장하지 못했어요. 잠시 후 다시 시도해 주세요.",
     recommended: "권장",
     javaArgs: "JVM 인수",
     memory: "최대 메모리",

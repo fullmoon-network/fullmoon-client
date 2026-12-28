@@ -224,8 +224,9 @@ export function SettingsScreen() {
                   ]}
                   value={settings.language}
                   onChange={(v) => {
-                    void patchSettings({ language: v });
-                    setLang(v);
+                    void patchSettings({ language: v }).then((saved) => {
+                      if (saved) setLang(v);
+                    });
                   }}
                 />
               </div>

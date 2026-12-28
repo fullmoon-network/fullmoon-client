@@ -1231,3 +1231,9 @@
 - 수정: `equip`에 try/catch를 추가해 성공 시에만 장착/해제 토스트를 띄우고(해제 성공 문구는 현재 장착 아이템 이름 사용), 실패 시 `cosmetics.saveError`를 띄운다. 성공 토스트는 `cosmetics_equipped` 재조회 후로 옮겼고, 화면의 조기 해제 토스트를 제거했다. ko/en 키 추가.
 - 검증(오프라인): 실행 직전 `/proc/pressure/io` some avg10=7.48로 높아 부하 게이트에 따라 브라우저 실측·대형 빌드는 시작하지 않았다. 새 `launcher/scripts/cosmetics-contract.test.ts`는 수정 전 **0 passed / 1 failed**, 수정 후 **1 passed / 0 failed**; 전체 `npm test` **86 passed / 0 failed**, `tsc --noEmit` exit 0. 대형 빌드·cargo 없음. 증거는 레포 밖 `/mnt/ssd120/evidence/fullmoon-clips/cosmetics-equip-error-offline.json`.
 - 한계(정직): 실제 브라우저/headless에서 합성 거부로 UI 토스트를 관찰하지 않았고, 실제 Rust 코어 파일 쓰기 오류도 재현하지 않았다. 동시 클릭 경합과 코어 쓰기 성공 후 재조회만 실패하는 부분 성공 케이스는 저장 실패 문구로 묶어 표시한다.
+
+## 후속 수정: 설정 저장 실패의 무처리 거부와 조기 언어 전환 (2026-12-29 06:01 KST)
+- 대상/결함: `launcher/src/state/store.tsx`의 `patchSettings`가 `core.settings_set` 거부를 catch하지 않아, Settings의 모든 `void patchSettings(...)` 호출에서 미처리 거부가 발생하고 오류 토스트가 없었다. 언어 세그먼트는 `setLang(v)`를 저장 요청보다 먼저 실행해, 저장이 실패해도 표시 언어만 바뀌는 불일치가 생겼다.
+- 수정: `patchSettings`에 try/catch를 추가해 성공 시 `true`, 실패 시 `settings.saveError` 토스트 후 `false`를 반환하게 했다. 언어 변경은 `patchSettings(...).then((saved) => { if (saved) setLang(v); })`로 저장 성공 후에만 적용한다. ko/en 키 추가.
+- 검증(오프라인): 실행 직전 `/proc/pressure/io` some avg10=25.58로 높아 부하 게이트에 따라 브라우저 실측·대형 빌드는 시작하지 않았다. 새 `launcher/scripts/settings-contract.test.ts`는 수정 전 **0 passed / 1 failed**, 수정 후 **1 passed / 0 failed**; 전체 `npm test` **87 passed / 0 failed**, `tsc --noEmit` exit 0. 대형 빌드·cargo 없음. 증거는 레포 밖 `/mnt/ssd120/evidence/fullmoon-clips/settings-save-error-offline.json`.
+- 한계(정직): 실제 브라우저/headless에서 합성 거부로 토스트와 언어 유지 UI를 관찰하지 않았고, 실제 Rust 설정 저장 오류(권한·디스크)도 재현하지 않았다. 빠른 연속 슬라이더 변경은 각각 별도 `settings_set`을 보내며 디바운스·요청 병합은 이번 범위 밖이다.
