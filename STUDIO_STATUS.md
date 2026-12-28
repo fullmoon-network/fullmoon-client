@@ -664,3 +664,8 @@ E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 �
 
 - `normalizeProject`가 `clip.keyframes`를 정제하지 않아 저장/임포트된 비유한 `at`(JSON에서는 `null`) 또는 범위 밖 transform이 `transformAt`의 NaN transform으로 전파되던 경계를 수정했다. 이제 비유한 `at` 엔트리는 제거하고, 유효한 키프레임은 `duration` 범위로 클램프·정렬하며, 비유한 transform 필드는 클립 기본값으로 폴백하고 범위를 제한한다.
 - 단위 검증: `node --experimental-strip-types --test scripts/studio-contract.test.ts` **65/65 pass**(신규 `E1: persisted keyframes are sanitized, clamped and sorted before transform use` 포함), `tsc --noEmit` 통과. 로그: `/mnt/ssd120/evidence/fullmoon-studio/kf-normalize-unit.log`, `kf-normalize-tsc.log`.
+
+### 경계 수정: 시킹 중 오디오를 비디오 싱크 클록으로 사용 금지 (2026-12-29)
+
+- `previewVideoSyncDecision`의 `useAudioClock` 판정이 `audioSeeking`을 확인하지 않아, 시킹 중 오디오의 stale/requested 시간이 전달되면 이를 비디오 동기 클록으로 채택해 `syncTarget`을 잘못 이끌던 경계를 수정했다. 이제 `audioSeeking`이 true이면 해당 `audioTime`을 무시하고 `input.target`을 사용한다.
+- 단위 검증: `node --experimental-strip-types --test scripts/studio-contract.test.ts` **66/66 pass**(신규 `E3: a seeking audio element is never used as the video sync clock` 포함), `tsc --noEmit` 통과. 로그: `/mnt/ssd120/evidence/fullmoon-studio/preview-seeking-audio-unit.log`, `preview-seeking-audio-tsc.log`.

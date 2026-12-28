@@ -139,6 +139,7 @@ export function previewVideoSyncDecision(input: PreviewVideoSyncInput): PreviewV
   const useAudioClock =
     !input.timelineJump &&
     !input.reverse &&
+    !input.audioSeeking &&
     audioTime !== null &&
     Math.abs(audioTime - input.target) <= previewAudioClockTolerance(input.mediaRate);
   const syncTarget = useAudioClock && audioTime !== null ? audioTime : input.target;

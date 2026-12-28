@@ -453,6 +453,42 @@ test("E3: reverse shuttle coalesces seeks without losing timeline jumps", () => 
   assert.equal(pausedStep.seek, true, "paused frame step keeps overriding an in-flight seek");
 });
 
+test("E3: a seeking audio element is never used as the video sync clock", () => {
+  // Mid-seek audio can report a stale/requested time near the target. The pure
+  // policy must ignore it instead of steering the video toward stale data.
+  const staleAudio = previewSync.previewVideoSyncDecision({
+    target: 5,
+    audioTime: 4.2,
+    audioSeeking: true,
+    currentTime: 5,
+    seeking: false,
+    mediaRate: 1,
+    shouldPlay: true,
+    reverse: false,
+    timelineJump: false,
+    msSinceLastSeek: 1000,
+  });
+  assert.equal(staleAudio.useAudioClock, false);
+  assert.ok(Math.abs(staleAudio.syncTarget - 5) < 1e-9);
+  assert.equal(staleAudio.seek, false, "stale seeking-audio time must not trigger a seek");
+
+  // Once the seek settles, the same nearby time is a valid audio clock again.
+  const settledAudio = previewSync.previewVideoSyncDecision({
+    target: 5,
+    audioTime: 4.2,
+    audioSeeking: false,
+    currentTime: 5,
+    seeking: false,
+    mediaRate: 1,
+    shouldPlay: true,
+    reverse: false,
+    timelineJump: false,
+    msSinceLastSeek: 1000,
+  });
+  assert.equal(settledAudio.useAudioClock, true);
+  assert.ok(Math.abs(settledAudio.syncTarget - 4.2) < 1e-9);
+});
+
 test("standalone project management: new/blank, save/load/delete, autosave + recovery", () => {
   assert.match(clipStudio, /createBlankProject/);
   assert.match(clipStudio, /studio_project_list/);
