@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { Icon, type IconName } from "./Icon";
 import { useStore, type Screen } from "../state/store";
 import { useT } from "../i18n";
+import { paletteKey } from "../core/paletteKeys";
 
 type Action = {
   id: string;
@@ -127,16 +128,15 @@ export function CommandPalette({ open, onClose }: { open: boolean; onClose: () =
             placeholder={t("palette.placeholder")}
             onChange={(e) => setQ(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === "Escape") onClose();
-              if (e.key === "ArrowDown") {
+              // Hangul IME composition owns Enter/Escape until the syllable is
+              // committed; see core/paletteKeys.ts for the rules.
+              const act = paletteKey(e, shown.length, cursor);
+              if (!act) return;
+              if (act.type === "close") onClose();
+              else if (act.type === "move") {
                 e.preventDefault();
-                setCursor((c) => Math.min(c + 1, shown.length - 1));
-              }
-              if (e.key === "ArrowUp") {
-                e.preventDefault();
-                setCursor((c) => Math.max(c - 1, 0));
-              }
-              if (e.key === "Enter" && shown[cursor]) pick(shown[cursor]);
+                setCursor(act.cursor);
+              } else pick(shown[act.index]);
             }}
           />
           <kbd>ESC</kbd>
