@@ -16,6 +16,7 @@ const source = (path: string) =>
 const bindings = source("src/core/bindings.ts");
 const mock = source("src/core/mockCore.ts");
 const screen = source("src/screens/Clips.tsx");
+const social = source("src/screens/ClipSocial.tsx");
 const sidebar = source("src/components/Sidebar.tsx");
 const palette = source("src/components/CommandPalette.tsx");
 const app = source("src/App.tsx");
@@ -275,4 +276,18 @@ test("a cancelled screen-sharing prompt is its own message and points back at th
   );
   assert.match(screen, /status\.message === "wayland-cancelled"/);
   assert.match(screen, /clips\.waylandCancelled/);
+});
+
+test("the connect token field submits on a plain Enter and leaves a composing Enter to the IME", () => {
+  assert.match(social, /import \{ composing \} from "\.\.\/core\/keys"/);
+  assert.match(social, /if \(composing\(e\) \|\| e\.key !== "Enter"\) return;/);
+  assert.match(social, /if \(busy \|\| locked \|\| !token\.trim\(\)\) return;/);
+  assert.match(social, /e\.preventDefault\(\);/);
+  assert.match(social, /void save\(token\.trim\(\)\);/);
+  assert.doesNotMatch(
+    social,
+    /onKeyDown=\{\(e\) => e\.key === "Enter" && void save/,
+    "a bare Enter keydown would submit mid-composition",
+  );
+  assert.doesNotMatch(social, /onKeyDown=\{\(e\) => void save\(/);
 });

@@ -3,6 +3,7 @@ import { Button, IconButton, Modal } from "../components/ui";
 import { openExternal } from "../core/client";
 import { connection, uploads, type Edit } from "../core/video";
 import { pending, type Job } from "../core/uploads";
+import { composing } from "../core/keys";
 import { useStore } from "../state/store";
 import { useT } from "../i18n";
 
@@ -56,6 +57,13 @@ function Connect({
           placeholder="fmc_…"
           value={token}
           onChange={(e) => setToken(e.target.value)}
+          onKeyDown={(e) => {
+            // Hangul IME composition owns Enter until the syllable is committed.
+            if (composing(e) || e.key !== "Enter") return;
+            if (busy || locked || !token.trim()) return;
+            e.preventDefault();
+            void save(token.trim());
+          }}
         />
       </label>
       <p className="clip-sub">{t(locked ? "clips.locked" : "clips.secret")}</p>
