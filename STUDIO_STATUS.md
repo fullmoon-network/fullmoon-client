@@ -623,3 +623,8 @@ E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 �
 
 - `normalizeProject`가 `sourceStart`/`sourceSpan`의 `NaN`/`±Infinity`(저장 JSON에서는 `null`)를 방치해 트림·분할·미리보기 탐색으로 오염이 전파되던 경계를 수정했다. 이제 `sourceStart`는 유한·비음수로, `sourceSpan`은 비유한/음수일 때 클립의 재생 가능 길이(`(duration - freeze) × speed`)로 복구되어 저장 프로젝트와 런타임 추가 경로 모두 안전하다.
 - 단위 검증: `node --experimental-strip-types --test scripts/studio-contract.test.ts` **55/55 pass**(신규 `E1: non-finite source ranges are normalized before they can poison edits` 포함), `tsc --noEmit` 통과. 로그: `/mnt/ssd120/evidence/fullmoon-studio/source-range-unit.log`, `source-range-tsc.log`.
+
+### 경계 수정: 비유한 속도·프리즈 요청 무시 (2026-12-29)
+
+- `changeClipSpeed`/`setClipFreeze`에 `NaN`/`±Infinity`가 들어오면 `clamp`가 `NaN`을 반환해 클립 길이가 `MIN_CLIP_SEC(0.1s)`로 붕괴하던 경계를 수정했다. 이제 비유한 요청은 원본 프로젝트를 그대로 반환하는 no-op이며, 유한 경계값(예: 4× 속도)은 기존처럼 정상 적용된다.
+- 단위 검증: `node --experimental-strip-types --test scripts/studio-contract.test.ts` **56/56 pass**(신규 `E3: non-finite speed and freeze inputs are no-ops instead of collapsing the clip` 포함), `tsc --noEmit` 통과. 로그: `/mnt/ssd120/evidence/fullmoon-studio/effect-nonfinite-unit.log`, `effect-nonfinite-tsc.log`.

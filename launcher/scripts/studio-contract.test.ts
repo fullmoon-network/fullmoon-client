@@ -832,6 +832,39 @@ test("E3: re-extending a trimmed in-point reveals hidden source instead of addin
   assert.ok(Math.abs(pinned.freeze) < 1e-6);
 });
 
+test("E3: non-finite speed and freeze inputs are no-ops instead of collapsing the clip", () => {
+  const asset = {
+    id: "asset-effect-boundary",
+    name: "effect-boundary.mp4",
+    kind: "video" as const,
+    path: "/effect-boundary.mp4",
+    durationSec: 10,
+    width: 1920,
+    height: 1080,
+    fps: 60,
+    hasAudio: true,
+    sizeBytes: 10,
+  };
+  let project = model.createBlankProject("effect-boundary");
+  project = model.addClip(
+    project,
+    project.tracks[0].id,
+    model.mediaClipFromAsset(asset, "video", 0, "effect-boundary"),
+  );
+  const original = model.locateClip(project, "effect-boundary")!.clip;
+  for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+    assert.equal(model.changeClipSpeed(project, "effect-boundary", bad), project);
+    assert.equal(model.setClipFreeze(project, "effect-boundary", bad), project);
+  }
+  const after = model.locateClip(project, "effect-boundary")!.clip;
+  assert.equal(after.speed, original.speed);
+  assert.equal(after.freeze, original.freeze);
+  assert.ok(Math.abs(after.duration - original.duration) < 1e-6);
+  // Finite requests still clamp/apply normally at the upper speed boundary.
+  const fastest = model.changeClipSpeed(project, "effect-boundary", model.MAX_SPEED);
+  assert.ok(Math.abs(model.locateClip(fastest, "effect-boundary")!.clip.duration - 2.5) < 1e-6);
+});
+
 test("E3: magnetic snap, ripple delete, auto crossfade and markers", () => {
   let project = model.createBlankProject("vegas");
   assert.equal(project.snap, true);

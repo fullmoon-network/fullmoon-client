@@ -931,6 +931,7 @@ export function changeClipSpeed(project: StudioProject, clipId: string, speed: n
   if (!found || found.track.locked) return project;
   const { clip } = found;
   if (clip.kind !== "media" && clip.kind !== "audio") return project;
+  if (!Number.isFinite(speed)) return project;
   const sourceTime = clip.sourceSpan / clamp(clip.speed, MIN_SPEED, MAX_SPEED);
   clip.speed = clamp(speed, MIN_SPEED, MAX_SPEED);
   clip.duration = Math.max(MIN_CLIP_SEC, sourceTime / clip.speed + clip.freeze);
@@ -944,6 +945,7 @@ export function setClipFreeze(project: StudioProject, clipId: string, freeze: nu
   if (!found || found.track.locked) return project;
   const { clip } = found;
   if (clip.kind !== "media" && clip.kind !== "audio") return project;
+  if (!Number.isFinite(freeze)) return project;
   clip.freeze = clamp(freeze, 0, 10);
   const base = clip.sourceSpan / clamp(clip.speed, MIN_SPEED, MAX_SPEED);
   clip.duration = Math.max(MIN_CLIP_SEC, base + clip.freeze);
