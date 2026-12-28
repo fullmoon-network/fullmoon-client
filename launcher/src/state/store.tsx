@@ -586,12 +586,21 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const equip = useCallback(
     async (slot: keyof Loadout, itemId: string | null) => {
       if (!activeUuid) return;
-      await core.cosmetics_equip(activeUuid, slot, itemId);
-      setLoadout(await core.cosmetics_equipped(activeUuid));
-      const item = cosmetics.find((c) => c.id === itemId);
-      if (item) toast("success", t("cosmetics.equippedToast", { name: item.name }));
+      const current = cosmetics.find((c) => c.id === loadout?.[slot]);
+      try {
+        await core.cosmetics_equip(activeUuid, slot, itemId);
+        setLoadout(await core.cosmetics_equipped(activeUuid));
+        const item = cosmetics.find((c) => c.id === itemId);
+        if (itemId === null) {
+          if (current) toast("info", t("cosmetics.unequippedToast", { name: current.name }));
+        } else if (item) {
+          toast("success", t("cosmetics.equippedToast", { name: item.name }));
+        }
+      } catch {
+        toast("error", t("cosmetics.saveError"));
+      }
     },
-    [activeUuid, cosmetics, toast, t],
+    [activeUuid, cosmetics, loadout, toast, t],
   );
 
   const activeAccount = useMemo(

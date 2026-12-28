@@ -403,6 +403,7 @@ const en: Dict = {
     rarity: { common: "Common", rare: "Rare", epic: "Epic", legendary: "Legendary" },
     equippedToast: "Equipped {name}",
     unequippedToast: "Unequipped {name}",
+    saveError: "Couldn’t save the cosmetic setting. Try again in a moment.",
     notYet: "Not in game yet",
     notYetTitle: "{slot} does not reach the game yet",
     notYetHint: "Only capes have in-game rendering. The rest are catalogue only.",

@@ -1225,3 +1225,9 @@
 - 수정: 계정 요약을 `type="button"` 네이티브 `<button>`으로 전환해 Enter/Space 활성화와 버튼 시맨틱을 확보했다. 내부 블록 `div`는 `<span>`으로 바꿔 버튼의 phrasing content 규칙을 지켰고, 기존 className·onClick은 유지했다.
 - 검증(오프라인): 실행 직전 `/proc/pressure/io` some avg10=9.29로 높아 부하 게이트에 따라 브라우저 실측·대형 빌드는 시작하지 않았다. 새 `launcher/scripts/sidebar-keyboard.test.ts`는 수정 전 **0 passed / 1 failed**, 수정 후 **1 passed / 0 failed**; 전체 `npm test` **85 passed / 0 failed**, `tsc --noEmit` exit 0. 대형 빌드·cargo 없음. 증거는 레포 밖 `/mnt/ssd120/evidence/fullmoon-clips/sidebar-keyboard-offline.json`.
 - 한계(정직): 이번 검증은 소스 계약 테스트·전체 단위 테스트·타입 검사이며, 실제 브라우저에서 Tab/Enter/Space로 계정 화면 전환을 관찰하거나 스크린리더 낭독을 확인하지 않았다. 네이티브 `<button>`의 키보드 동작은 브라우저 표준에 의존한다.
+
+## 후속 수정: 코스메틱 장착/해제 실패의 무처리 거부와 조기 성공 토스트 (2026-12-29 05:46 KST)
+- 대상/결함: `launcher/src/state/store.tsx`의 `equip`은 `core.cosmetics_equip`/`cosmetics_equipped` 거부를 catch하지 않아 미처리 거부만 남기고 오류 피드백이 없었다. `Cosmetics.tsx`의 카탈로그 해제는 저장 완료 전에 `unequippedToast`를 먼저 띄워 실패해도 해제된 것처럼 보였고, 슬롯의 X 해제 버튼은 성공·실패 피드백이 모두 없었다.
+- 수정: `equip`에 try/catch를 추가해 성공 시에만 장착/해제 토스트를 띄우고(해제 성공 문구는 현재 장착 아이템 이름 사용), 실패 시 `cosmetics.saveError`를 띄운다. 성공 토스트는 `cosmetics_equipped` 재조회 후로 옮겼고, 화면의 조기 해제 토스트를 제거했다. ko/en 키 추가.
+- 검증(오프라인): 실행 직전 `/proc/pressure/io` some avg10=7.48로 높아 부하 게이트에 따라 브라우저 실측·대형 빌드는 시작하지 않았다. 새 `launcher/scripts/cosmetics-contract.test.ts`는 수정 전 **0 passed / 1 failed**, 수정 후 **1 passed / 0 failed**; 전체 `npm test` **86 passed / 0 failed**, `tsc --noEmit` exit 0. 대형 빌드·cargo 없음. 증거는 레포 밖 `/mnt/ssd120/evidence/fullmoon-clips/cosmetics-equip-error-offline.json`.
+- 한계(정직): 실제 브라우저/headless에서 합성 거부로 UI 토스트를 관찰하지 않았고, 실제 Rust 코어 파일 쓰기 오류도 재현하지 않았다. 동시 클릭 경합과 코어 쓰기 성공 후 재조회만 실패하는 부분 성공 케이스는 저장 실패 문구로 묶어 표시한다.

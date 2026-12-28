@@ -33,7 +33,6 @@ export function CosmeticsScreen() {
     }
     const isEquipped = loadout?.[item.slot] === item.id;
     void equip(item.slot, isEquipped ? null : item.id);
-    if (isEquipped) toast("info", t("cosmetics.unequippedToast", { name: item.name }));
   };
 
   if (!activeAccount) {
