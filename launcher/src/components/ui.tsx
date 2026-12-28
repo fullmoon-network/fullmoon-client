@@ -3,6 +3,7 @@
 
 import {
   useEffect,
+  useId,
   useRef,
   type ButtonHTMLAttributes,
   type CSSProperties,
@@ -196,6 +197,9 @@ export function ProgressBar({ pct, indeterminate = false }: { pct: number; indet
 
 /* ── Modal ── */
 
+const FOCUSABLE =
+  'a[href],button:not([disabled]),input:not([disabled]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex="-1"])';
+
 export function Modal({
   open,
   onClose,
@@ -210,12 +214,65 @@ export function Modal({
   width?: number;
 }) {
   const ref = useRef<HTMLDivElement>(null);
+  const restore = useRef<HTMLElement | null>(null);
+  const close = useRef(onClose);
+  close.current = onClose;
+  const titleId = useId();
+  const { t } = useT();
   useEffect(() => {
     if (!open) return;
-    const onKey = (e: KeyboardEvent) => e.key === "Escape" && onClose();
+    restore.current =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const dialog = ref.current;
+    const focusable = () =>
+      dialog
+        ? Array.from(dialog.querySelectorAll<HTMLElement>(FOCUSABLE)).filter(
+            (el) => el.getClientRects().length > 0,
+          )
+        : [];
+    dialog?.focus();
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        close.current();
+        return;
+      }
+      if (e.key !== "Tab") return;
+      const items = focusable();
+      if (!items.length) {
+        e.preventDefault();
+        dialog?.focus();
+        return;
+      }
+      const first = items[0];
+      const last = items[items.length - 1];
+      const active = document.activeElement;
+      if (!dialog?.contains(active)) {
+        e.preventDefault();
+        first.focus();
+        return;
+      }
+      if (e.shiftKey && active === first) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && active === last) {
+        e.preventDefault();
+        first.focus();
+      }
+    };
     window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [open, onClose]);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      if (restore.current?.isConnected) restore.current.focus();
+    };
+  }, [open]);
+  // A dialog can swap its own content without remounting (the clip editor's
+  // edit -> share step). If the focused control inside was removed, pull focus
+  // back into the dialog instead of leaving it on <body>.
+  useEffect(() => {
+    if (!open) return;
+    const dialog = ref.current;
+    if (dialog && !dialog.contains(document.activeElement)) dialog.focus();
+  });
 
   if (!open) return null;
   return (
@@ -225,10 +282,18 @@ export function Modal({
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="modal" style={{ width }} ref={ref} role="dialog" aria-modal>
+      <div
+        className="modal"
+        style={{ width }}
+        ref={ref}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={titleId}
+        tabIndex={-1}
+      >
         <div className="modal-head">
-          <h2>{title}</h2>
-          <IconButton icon="x" label="close" onClick={onClose} />
+          <h2 id={titleId}>{title}</h2>
+          <IconButton icon="x" label={t("common.close")} onClick={onClose} />
         </div>
         <div className="modal-body">{children}</div>
       </div>
