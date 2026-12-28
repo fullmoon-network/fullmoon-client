@@ -66,6 +66,10 @@ pub async fn seed(instance_id: &str) -> Result<()> {
     store::write(&file, &defaults()).await
 }
 
+fn usable_element(state: &HudElementState) -> bool {
+    ANCHORS.contains(&state.anchor.as_str()) && state.scale.is_finite() && state.scale > 0.0
+}
+
 fn validate(cfg: &HudConfig) -> Result<()> {
     // both editors snap a drag to this step, and the mod's own HudGrid::sanitize would quietly
     // read a zero as four — writing one would make the two surfaces round differently
@@ -93,7 +97,13 @@ fn merge(mut base: HudConfig, bytes: &[u8]) -> HudConfig {
         return base;
     };
     for (id, state) in disk.elements {
-        base.elements.insert(id, state);
+        // Unknown ids belong to a newer client and are carried through as-is. A
+        // known catalogue element, however, must obey the same invariants that
+        // write() enforces; otherwise one bad file value reaches the editor and
+        // then makes every later save fail validation.
+        if !base.elements.contains_key(&id) || usable_element(&state) {
+            base.elements.insert(id, state);
+        }
     }
     if let Some(snap) = disk.grid_snap.filter(|s| *s > 0) {
         base.grid_snap = snap;
@@ -208,6 +218,33 @@ mod tests {
         }
         // a snap of zero would divide the editor's grid by nothing
         assert_eq!(merge(defaults(), br#"{"gridSnap":0}"#).grid_snap, 4);
+    }
+
+    #[test]
+    fn invalid_hud_overrides_do_not_survive_a_read() {
+        let base = defaults();
+        let expected = &base.elements["fps"];
+        let cases: [(&[u8], &str); 3] = [
+            (
+                br#"{"elements":{"fps":{"enabled":false,"anchor":"MIDDLE_ISH","offsetX":1,"offsetY":2,"scale":1.5}}}"#.as_slice(),
+                "unknown anchor",
+            ),
+            (
+                br#"{"elements":{"fps":{"enabled":false,"anchor":"BOTTOM_LEFT","offsetX":3,"offsetY":4,"scale":0.0}}}"#.as_slice(),
+                "zero scale",
+            ),
+            (
+                br#"{"elements":{"fps":{"enabled":false,"anchor":"BOTTOM_LEFT","offsetX":5,"offsetY":6,"scale":-1.0}}}"#.as_slice(),
+                "negative scale",
+            ),
+        ];
+        for (disk, why) in cases {
+            let cfg = merge(defaults(), disk);
+            let fps = &cfg.elements["fps"];
+            assert_eq!(fps.anchor, expected.anchor, "{why}");
+            assert_eq!(fps.scale, expected.scale, "{why}");
+            assert_eq!((fps.offset_x, fps.offset_y), (expected.offset_x, expected.offset_y), "{why}");
+        }
     }
 
     #[test]
