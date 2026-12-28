@@ -286,9 +286,28 @@ fn random_token() -> String {
     )
 }
 
+/// Escapes text that may come from the browser's redirect query before it is
+/// placed in the callback page.
+fn escape_html(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for c in raw.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 /// The page the browser lands on. It is the only HTML the launcher serves, and
 /// it exists so the user knows the tab is done.
 fn done_page(title: &str, body: &str) -> String {
+    let title = escape_html(title);
+    let body = escape_html(body);
     let html = format!(
         "<!doctype html><meta charset=utf-8><title>{title}</title>\
          <style>html{{background:#141210;color:#EDE6DF;font:16px/1.6 system-ui,sans-serif;\
@@ -834,6 +853,21 @@ mod tests {
         let q = query_of("GET /?code=abc%2Ddef&state=xyz HTTP/1.1");
         assert_eq!(q.get("code").unwrap(), "abc-def");
         assert_eq!(q.get("state").unwrap(), "xyz");
+    }
+
+    #[test]
+    fn done_page_escapes_reflected_query_text() {
+        let page = done_page("Sign-in failed", "<script>alert(1)</script>");
+        assert!(!page.contains("<script>"), "{page}");
+        assert!(page.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+
+        // the browser can put this text in the redirect query
+        let q = query_of("GET /?error=access_denied&error_description=%3Cb%3Ex%3C%2Fb%3E HTTP/1.1");
+        let msg = q.get("error_description").expect("error description");
+        assert!(msg.contains("<b>"), "fixture must decode to raw markup: {msg}");
+        let page = done_page("Sign-in failed", msg);
+        assert!(!page.contains("<b>x</b>"), "{page}");
+        assert!(page.contains("&lt;b&gt;x&lt;/b&gt;"));
     }
 
     #[test]
