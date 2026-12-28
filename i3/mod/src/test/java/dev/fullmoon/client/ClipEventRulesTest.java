@@ -695,6 +695,76 @@ final class ClipEventRulesTest {
     }
 
     @Test
+    void realMobTridentAndWitchPotionKillsAreNeverCreditedToThePlayer() {
+        // Real 26.1.2 combat channels. ThrownTrident.onHitEntity builds
+        // damageSources().trident(trident, owner), so a Drowned thrower is the causing entity
+        // and death.attack.trident[.item] names entity.minecraft.drowned in slot 1.
+        // ThrownSplashPotion / AreaEffectCloud instant damage builds
+        // damageSources().indirectMagic(potion, owner); a Witch thrower is the causing entity, so
+        // death.attack.indirectMagic and the kill-credit death.attack.magic.player variant both
+        // name entity.minecraft.witch in slot 1. Neither may ever become this player's kill.
+        Set<String> aliases = Set.of(ME, DISPLAY);
+        Component victim = name("PvpVictim");
+
+        // Drowned trident with the real entity description plus UUID insertion.
+        Component drowned = withInsertion(
+            withEntityHover(Component.translatable("entity.minecraft.drowned"),
+                EntityType.DROWNED, OTHER_ID),
+            OTHER_ID.toString());
+        assertNull(ClipEventRules.fromMessageWithAliases(
+            "death.attack.trident", new Object[] { victim, drowned }, ME, aliases, 20f, SELF_ID));
+        assertNull(ClipEventRules.fromMessageWithAliases(
+            "death.attack.trident.item", new Object[] { victim, drowned, name("Trident") },
+            ME, aliases, 4f, SELF_ID));
+        // Fixture mode "hover": ShowEntity hover removed, entity UUID insertion remains.
+        Component hoverlessDrowned = withInsertion(
+            Component.translatable("entity.minecraft.drowned"), OTHER_ID.toString());
+        assertNull(ClipEventRules.fromMessageWithAliases(
+            "death.attack.trident", new Object[] { victim, hoverlessDrowned },
+            ME, aliases, 20f, SELF_ID));
+        // A drowned renamed to this player's profile name is still a non-player entity.
+        Component renamedDrowned = withInsertion(Component.literal(ME), OTHER_ID.toString());
+        assertNull(ClipEventRules.fromMessageWithAliases(
+            "death.attack.trident", new Object[] { victim, renamedDrowned },
+            ME, aliases, 20f, SELF_ID));
+        // Fully flattened text has no player proof left: fail closed instead of guessing.
+        assertNull(ClipEventRules.fromMessageWithAliases(
+            "death.attack.trident", new Object[] { victim, Component.literal(ME) },
+            ME, aliases, 20f, SELF_ID));
+
+        // Positive control: a real player trident keeps both player markers.
+        Component playerTrident = withInsertion(
+            withEntityHover(Component.literal(ME), EntityType.PLAYER, SELF_ID), ME);
+        assertEquals("kill", ClipEventRules.fromMessageWithAliases(
+            "death.attack.trident", new Object[] { victim, playerTrident },
+            ME, aliases, 20f, SELF_ID));
+
+        // Witch splash potion: indirectMagic plus the poison/wither kill-credit variant.
+        Component witch = withInsertion(
+            withEntityHover(Component.translatable("entity.minecraft.witch"),
+                EntityType.WITCH, OTHER_ID),
+            OTHER_ID.toString());
+        assertNull(ClipEventRules.fromMessageWithAliases(
+            "death.attack.indirectMagic", new Object[] { victim, witch },
+            ME, aliases, 20f, SELF_ID));
+        assertNull(ClipEventRules.fromMessageWithAliases(
+            "death.attack.magic.player", new Object[] { victim, witch },
+            ME, aliases, 20f, SELF_ID));
+        Component hoverlessWitch = withInsertion(
+            Component.translatable("entity.minecraft.witch"), OTHER_ID.toString());
+        assertNull(ClipEventRules.fromMessageWithAliases(
+            "death.attack.indirectMagic", new Object[] { victim, hoverlessWitch },
+            ME, aliases, 4f, SELF_ID));
+
+        // Positive control: a real player splash potion keeps the profile-name insertion.
+        Component playerPotion = withInsertion(
+            withEntityHover(Component.literal(ME), EntityType.PLAYER, SELF_ID), ME);
+        assertEquals("clutch", ClipEventRules.fromMessageWithAliases(
+            "death.attack.indirectMagic", new Object[] { victim, playerPotion },
+            ME, aliases, 4f, SELF_ID));
+    }
+
+    @Test
     void teamFormattedVictimSelfKillAndOthersAreNotKills() {
         assertNull(ClipEventRules.fromMessage(
             "death.attack.player", new Object[] { team(ME), team("Player825") }, ME, DISPLAY, 20f));
