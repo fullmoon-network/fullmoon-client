@@ -1464,6 +1464,25 @@ export function audioGainAt(
   return clamp(gain, 0, 2);
 }
 
+export interface StudioAudioMeterLevel {
+  gain: number;
+  percent: number;
+  db: number | null;
+}
+
+/** Meter contract: a stopped transport shows the no-signal floor (0% / -inf)
+ *  even when the playhead sits over stacked clips. Only an active transport
+ *  reads the active-clip gain (fades, ducking and peak-driven normalize are
+ *  already included by audioGainAt) and reports the live percentage. */
+export function audioMeterLevel(gain: number, playing: boolean): StudioAudioMeterLevel {
+  const live = playing && Number.isFinite(gain) ? clamp(gain, 0, 2) : 0;
+  return {
+    gain: live,
+    percent: Math.round(live * 100),
+    db: live > 0 ? 20 * Math.log10(live) : null,
+  };
+}
+
 /** Audio-mix fingerprint used to cache the preview's AAC delivery-trim probe.
  *  Visual edits (captions, transitions, effects) keep the fingerprint stable
  *  so the preview does not re-run the FFmpeg probe for an unchanged mix. */

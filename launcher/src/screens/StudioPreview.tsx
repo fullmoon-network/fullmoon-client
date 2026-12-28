@@ -15,6 +15,7 @@ import { studioPeakCache } from "../studio/cache.ts";
 import {
   COLOR_PRESETS,
   audioGainAt,
+  audioMeterLevel,
   audioMixAt,
   formatStudioTime,
   peakFromBuckets,
@@ -700,21 +701,31 @@ function AudioMeter({
   assets,
   assetPeaks,
   clock,
+  playing,
 }: {
   project: StudioProject;
   assets: Record<string, StudioAsset>;
   assetPeaks: Record<string, number>;
   clock: PlayheadClock;
+  playing: boolean;
 }) {
   const { t } = useT();
   const playhead = usePlayhead(clock);
-  const gain = audioGainAt(project, playhead, assets, assetPeaks);
+  const meter = audioMeterLevel(playing ? audioGainAt(project, playhead, assets, assetPeaks) : 0, playing);
+  const dbText = meter.db === null ? "-inf" : `${meter.db.toFixed(1)} dB`;
+  const displayText = `${meter.percent}% / ${dbText}`;
   return (
     /* the meter only reads the mix; PreviewAudio applies gain through WebAudio */
-    <div className="studio-audio-strip" aria-hidden>
+    <div
+      className="studio-audio-strip"
+      aria-hidden
+      data-audio-meter={meter.percent}
+      data-audio-meter-db={dbText}
+      title={`${meter.percent}% · ${dbText}`}
+    >
       <span>{t("studio.audioTab")}</span>
-      <div className="studio-meter"><span style={{ width: `${Math.min(100, gain * 52)}%` }} /></div>
-      <span className="num">{Math.round(gain * 100)}%</span>
+      <div className="studio-meter"><span style={{ width: `${Math.min(100, meter.gain * 52)}%` }} /></div>
+      <span className="num">{displayText}</span>
     </div>
   );
 }
@@ -1041,11 +1052,11 @@ export function StudioPreview(props: StudioPreviewProps) {
           </button>
         </div>
       </div>
-      <AudioMeter project={project} assets={assets} assetPeaks={assetPeaks} clock={playheadClock} />
+      <AudioMeter project={project} assets={assets} assetPeaks={assetPeaks} clock={playheadClock} playing={playing} />
     </section>
   );
 }
 
 export function formatPreciseTime(sec: number): string {
-  return formatStudioTime(sec, "hundredths", true);
+  return formatStudioTime(sec, "hundredths");
 }

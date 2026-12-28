@@ -2150,10 +2150,12 @@ test("E1: studio time labels switch to H:MM:SS from one hour", () => {
   assert.equal(model.formatStudioTime(-5), "0:00");
   assert.equal(model.formatStudioTime(Number.NaN), "0:00");
   // Ruler ticks and the transport timecode share the helper instead of
-  // rendering "60:00" / "120:00" for hour-plus timelines.
-  assert.ok(preview.includes('formatStudioTime(sec, "hundredths", true)'));
+  // rendering "60:00" / "120:00" for hour-plus timelines. Position readouts
+  // use one unpadded M:SS.xx / H:MM:SS.xx form across ruler, transport and
+  // clip/marker metadata.
+  assert.ok(preview.includes('formatStudioTime(sec, "hundredths")'));
   assert.ok(timeline.includes("formatStudioTime(tick.at)"));
-  assert.ok(timeline.includes('formatStudioTime(playhead, "tenths")'));
+  assert.ok(timeline.includes('formatStudioTime(playhead, "hundredths")'));
   assert.ok(!timeline.includes("Math.floor(tick.at / 60)"));
 });
 
@@ -2183,6 +2185,65 @@ test("E1: hour-plus clip and marker readouts use H:MM:SS", () => {
   assert.equal(model.formatStudioTime(3600, "hundredths"), "1:00:00.00");
   assert.equal(model.formatStudioTime(3725.25, "hundredths"), "1:02:05.25");
   assert.equal(model.formatStudioTime(3599.25, "hundredths"), "59:59.25");
+});
+
+test("E1: ruler, transport and clip meta share one canonical position timecode", () => {
+  // Every timeline position uses the same M:SS.xx form below an hour and
+  // H:MM:SS.xx from one hour. Clip lengths stay explicit seconds because they
+  // are lengths, not positions.
+  assert.equal(model.formatStudioTime(0, "hundredths"), "0:00.00");
+  assert.equal(model.formatStudioTime(65.25, "hundredths"), "1:05.25");
+  assert.equal(model.formatStudioTime(3599.99, "hundredths"), "59:59.99");
+  assert.equal(model.formatStudioTime(3600, "hundredths"), "1:00:00.00");
+  assert.ok(preview.includes('return formatStudioTime(sec, "hundredths");'));
+  assert.ok(timeline.includes('formatStudioTime(playhead, "hundredths")'));
+  assert.ok(
+    timeline.includes(
+      'title={`${formatStudioTime(start, "hundredths")}–${formatStudioTime(start + duration, "hundredths")}`}',
+    ),
+  );
+  assert.ok(timeline.includes('{formatStudioTime(selectedClip.clip.start, "hundredths")}'));
+  assert.ok(preview.includes('studio-stage-corner-br num" aria-hidden>{formatStudioTime(playhead, "hundredths")}'));
+  assert.ok(!preview.includes('formatStudioTime(sec, "hundredths", true)'));
+  assert.ok(!timeline.includes('formatStudioTime(playhead, "tenths")'));
+  assert.ok(timeline.includes("<span>{duration.toFixed(2)}s</span>"));
+  assert.ok(timeline.includes("{selectedClip.clip.duration.toFixed(2)}s"));
+});
+
+test("E1: studio timecode formatting stays compatible with studio-evidence parseTimecode", () => {
+  const evidence = source("scripts/studio-evidence.mjs");
+  assert.ok(evidence.includes("const parseTimecode = (text) => {"));
+  assert.ok(evidence.includes('const m = /^(\\d+):(\\d+(?:\\.\\d+)?)$/.exec(text || "");'));
+  const parse = (text: string) => {
+    const m = /^(\d+):(\d+(?:\.\d+)?)$/.exec(text || "");
+    return m ? Number(m[1]) * 60 + Number(m[2]) : NaN;
+  };
+  for (const sec of [0, 2.77, 59.99, 65.25, 3599.99]) {
+    const text = model.formatStudioTime(sec, "hundredths");
+    assert.ok(Math.abs(parse(text) - sec) < 0.006, `transport timecode ${text} must stay parseable`);
+  }
+});
+
+test("E4: audio meter shows the no-signal floor when stopped and live gain while playing", () => {
+  assert.deepEqual(model.audioMeterLevel(2, false), { gain: 0, percent: 0, db: null });
+  assert.deepEqual(model.audioMeterLevel(0, true), { gain: 0, percent: 0, db: null });
+  const live = model.audioMeterLevel(1.28, true);
+  assert.equal(live.gain, 1.28);
+  assert.equal(live.percent, 128);
+  assert.ok(live.db !== null && Math.abs(live.db - 20 * Math.log10(1.28)) < 1e-9);
+  assert.equal(model.audioMeterLevel(4, true).percent, 200, "gain meter caps at 200%");
+  assert.deepEqual(model.audioMeterLevel(Number.NaN, true), { gain: 0, percent: 0, db: null });
+  // UI wiring: stopped transport cannot render static clip gain as a live peak.
+  assert.ok(preview.includes("audioMeterLevel(playing ? audioGainAt(project, playhead, assets, assetPeaks) : 0, playing)"));
+  assert.ok(preview.includes('const dbText = meter.db === null ? "-inf" :'));
+  assert.ok(preview.includes('const displayText = `${meter.percent}% / ${dbText}`;'));
+  assert.ok(preview.includes('<span className="num">{displayText}</span>'));
+  assert.ok(preview.includes("data-audio-meter={meter.percent}"));
+  assert.ok(preview.includes("data-audio-meter-db={dbText}"));
+  assert.ok(preview.includes('title={`${meter.percent}% · ${dbText}`}'));
+  assert.ok(preview.includes("width: `${Math.min(100, meter.gain * 52)}%`"));
+  assert.ok(preview.includes("playing={playing}"));
+  assert.ok(!preview.includes("const gain = audioGainAt(project, playhead, assets, assetPeaks);"));
 });
 
 test("E1: studio time rounding carries at the displayed precision", () => {

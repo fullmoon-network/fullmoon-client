@@ -230,7 +230,10 @@ const ClipCard = memo(function ClipCard({
           {clip.kind === "text" ? <Icon name="text" size={11} /> : clip.kind === "sticker" ? <Icon name="star" size={11} /> : clip.kind === "audio" ? <Icon name="music" size={11} /> : <Icon name="film" size={11} />}
           <span>{clip.name}</span>
         </span>
-        <span className="studio-clip-meta num">
+        <span
+          className="studio-clip-meta num"
+          title={`${formatStudioTime(start, "hundredths")}–${formatStudioTime(start + duration, "hundredths")}`}
+        >
           <span>{duration.toFixed(2)}s</span>
           {badgeBits.slice(0, 3).map((bit, i) => (
             <span key={`${bit}-${i}`} className="studio-clip-badge">{bit}</span>
@@ -902,7 +905,7 @@ function RulerTimecode({ clock }: { clock: PlayheadClock }) {
   const playhead = usePlayhead(clock);
   return (
     <span className="studio-ruler-time num">
-      {formatStudioTime(playhead, "tenths")}
+      {formatStudioTime(playhead, "hundredths")}
     </span>
   );
 }

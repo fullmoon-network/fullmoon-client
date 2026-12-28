@@ -628,3 +628,9 @@ E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 �
 
 - `changeClipSpeed`/`setClipFreeze`에 `NaN`/`±Infinity`가 들어오면 `clamp`가 `NaN`을 반환해 클립 길이가 `MIN_CLIP_SEC(0.1s)`로 붕괴하던 경계를 수정했다. 이제 비유한 요청은 원본 프로젝트를 그대로 반환하는 no-op이며, 유한 경계값(예: 4× 속도)은 기존처럼 정상 적용된다.
 - 단위 검증: `node --experimental-strip-types --test scripts/studio-contract.test.ts` **56/56 pass**(신규 `E3: non-finite speed and freeze inputs are no-ops instead of collapsing the clip` 포함), `tsc --noEmit` 통과. 로그: `/mnt/ssd120/evidence/fullmoon-studio/effect-nonfinite-unit.log`, `effect-nonfinite-tsc.log`.
+
+### E4 마감: 정지 오디오 미터 바닥값 + 룰러·트랜스포트·클립 타임코드 통일 (2026-12-29)
+
+- 정지(READY) 상태에서는 플레이헤드 아래 정적 클립 게인을 읽지 않고 `0% / -inf` 무신호 바닥값을 표시하며, 재생 중에만 활성 클립 게인·정규화 피크(`audioGainAt`)를 반영한다. 회귀 방지용 `audioMeterLevel` 계약을 추가했다.
+- 룰러·트랜스포트·클립/마커 메타의 위치 표기를 `M:SS.xx` / `H:MM:SS.xx` 언패드 백분초 형식으로 통일하고, `studio-evidence.mjs`의 `parseTimecode` 호환을 단위 테스트로 고정했다. 클립 길이는 위치가 아니므로 초 단위를 유지한다.
+- 단위 검증: `node --experimental-strip-types --test scripts/studio-contract.test.ts` **59/59 pass**, `npm test` **115/115 pass**, `tsc --noEmit` 통과, `npm run build` 통과(프론트엔드만). 로그: `/mnt/ssd120/evidence/fullmoon-studio/e4-meter-timecode-unit.log`, `e4-meter-timecode-npm-test.log`, `e4-meter-timecode-tsc.log`, `e4-meter-timecode-build.log`.
