@@ -157,6 +157,16 @@ export function StudioInspector(props: StudioInspectorProps) {
     onSetLowSpec,
   } = props;
   const { t } = useT();
+  const canvasW = project.aspect === "9:16" ? 1080 : 1920;
+  const canvasH = project.aspect === "9:16" ? 1920 : 1080;
+  const formatPosX = (v: number) => {
+    const px = Math.round((v * canvasW) / 2);
+    return `${px > 0 ? "+" : ""}${px} px`;
+  };
+  const formatPosY = (v: number) => {
+    const px = Math.round((v * canvasH) / 2);
+    return `${px > 0 ? "+" : ""}${px} px`;
+  };
   const [tab, setTab] = useState<InspectorTab>("transform");
   const [keyframeId, setKeyframeId] = useState<string | null>(null);
 
@@ -278,8 +288,8 @@ export function StudioInspector(props: StudioInspectorProps) {
         {tab === "transform" && (
           <>
             <Section title={t("studio.transform")} icon={<Icon name="move" size={14} />} action={<Button size="sm" variant="ghost" onClick={() => onResetTransform(clip.id)}>{t("studio.resetTransform")}</Button>}>
-              <RangeRow label={t("studio.positionX")} value={clip.posX} min={-1} max={1} format={(v) => `${Math.round(v * 100)}%`} onChange={(v) => update({ posX: v })} />
-              <RangeRow label={t("studio.positionY")} value={clip.posY} min={-1} max={1} format={(v) => `${Math.round(v * 100)}%`} onChange={(v) => update({ posY: v })} />
+              <RangeRow label={t("studio.positionX")} value={clip.posX} min={-1} max={1} step={0.005} format={formatPosX} onChange={(v) => update({ posX: v })} />
+              <RangeRow label={t("studio.positionY")} value={clip.posY} min={-1} max={1} step={0.005} format={formatPosY} onChange={(v) => update({ posY: v })} />
               <RangeRow label={t("studio.scale")} value={clip.scale} min={0.05} max={3} format={(v) => `${Math.round(v * 100)}%`} onChange={(v) => update({ scale: v })} />
               <RangeRow label={t("studio.rotation")} value={clip.rotation} min={-180} max={180} step={1} format={(v) => `${Math.round(v)}°`} onChange={(v) => update({ rotation: v })} />
               <RangeRow label={t("studio.opacity")} value={clip.opacity} min={0} max={1} format={(v) => `${Math.round(v * 100)}%`} onChange={(v) => update({ opacity: v })} />
@@ -343,8 +353,8 @@ export function StudioInspector(props: StudioInspectorProps) {
                           <option value="ease-in-out">{t("studio.easeInOut")}</option>
                         </select>
                       </label>
-                      <RangeRow label={t("studio.positionX")} value={keyframe.posX} min={-1} max={1} onChange={(v) => onUpdateKeyframe(clip.id, keyframe.id, { posX: v })} />
-                      <RangeRow label={t("studio.positionY")} value={keyframe.posY} min={-1} max={1} onChange={(v) => onUpdateKeyframe(clip.id, keyframe.id, { posY: v })} />
+                      <RangeRow label={t("studio.positionX")} value={keyframe.posX} min={-1} max={1} step={0.005} format={formatPosX} onChange={(v) => onUpdateKeyframe(clip.id, keyframe.id, { posX: v })} />
+                      <RangeRow label={t("studio.positionY")} value={keyframe.posY} min={-1} max={1} step={0.005} format={formatPosY} onChange={(v) => onUpdateKeyframe(clip.id, keyframe.id, { posY: v })} />
                       <RangeRow label={t("studio.scale")} value={keyframe.scale} min={0.05} max={3} format={(v) => `${Math.round(v * 100)}%`} onChange={(v) => onUpdateKeyframe(clip.id, keyframe.id, { scale: v })} />
                       <RangeRow label={t("studio.rotation")} value={keyframe.rotation} min={-180} max={180} step={1} format={(v) => `${Math.round(v)}°`} onChange={(v) => onUpdateKeyframe(clip.id, keyframe.id, { rotation: v })} />
                       <RangeRow label={t("studio.opacity")} value={keyframe.opacity} min={0} max={1} format={(v) => `${Math.round(v * 100)}%`} onChange={(v) => onUpdateKeyframe(clip.id, keyframe.id, { opacity: v })} />

@@ -82,6 +82,7 @@ import type {
   StudioTrackKind,
 } from "../studio/types.ts";
 import { StudioTimeline } from "./StudioTimeline";
+import { StudioTutorial } from "./StudioTutorial";
 import { StudioPreview, formatPreciseTime } from "./StudioPreview";
 import { StudioInspector } from "./StudioInspector";
 
@@ -588,6 +589,7 @@ export function ClipStudio({
   const [dropActive, setDropActive] = useState(false);
   const [importing, setImporting] = useState(false);
   const [projectsOpen, setProjectsOpen] = useState(false);
+  const [tutorialOpen, setTutorialOpen] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
   const [exportPresetId, setExportPresetId] = useState<StudioExportPresetId>("youtube-1080p60");
   const [recovery, setRecovery] = useState<StudioProject | null>(null);
@@ -1455,7 +1457,8 @@ export function ClipStudio({
             <Icon name="cpu" size={14} /><span>{t("studio.lowSpec")}</span>
           </button>
           <span className="studio-tool-sep" />
-          <Button size="sm" variant="ghost" icon="folder" onClick={() => setProjectsOpen(true)} data-studio-projects>{t("studio.projects")}</Button>
+          <button className={`studio-icon-btn studio-tutorial-btn ${tutorialOpen ? "is-active" : ""}`} title={t("studio.tutorial")} aria-label={t("studio.tutorial")} aria-pressed={tutorialOpen} onClick={() => setTutorialOpen((v) => !v)} data-studio-tutorial><Icon name="info" size={14} /></button>
+                    <Button size="sm" variant="ghost" icon="folder" onClick={() => setProjectsOpen(true)} data-studio-projects>{t("studio.projects")}</Button>
           <Button size="sm" variant="soft" icon="save" loading={saving} onClick={() => void saveProject()} data-studio-save>{t("studio.save")}</Button>
           <Button size="sm" variant="primary" icon="upload" onClick={() => setExportOpen(true)} data-studio-export>{t("studio.export")}</Button>
           <button className="studio-icon-btn studio-close-btn" title={t("studio.close")} aria-label={t("studio.close")} onClick={close}><Icon name="x" size={18} /></button>
@@ -1675,6 +1678,7 @@ export function ClipStudio({
         <strong>{t("studio.dropActive")}</strong>
         <span>{t("studio.dropHint")}</span>
       </div>
+      <StudioTutorial open={tutorialOpen} onClose={() => setTutorialOpen(false)} />
     </div>
   );
 }

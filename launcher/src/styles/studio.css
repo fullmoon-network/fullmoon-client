@@ -2516,3 +2516,114 @@
     border-bottom: 1px solid var(--line);
   }
 }
+
+/* ═══ INTERACTIVE DESKTOP TUTORIAL COACH ═══ */
+.studio-shell .studio-tutorial-btn.is-active {
+  background: var(--accent-soft) !important;
+  border-color: var(--accent-line) !important;
+  color: var(--accent) !important;
+}
+.studio-tutorial-spotlight {
+  position: fixed;
+  z-index: 90;
+  pointer-events: none;
+  border: 2px solid var(--accent-fill);
+  border-radius: 3px;
+  box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.25);
+  transition: top 160ms ease, left 160ms ease, width 160ms ease, height 160ms ease;
+}
+.studio-tutorial-card {
+  position: fixed;
+  right: 16px;
+  bottom: 30px;
+  z-index: 95;
+  width: 320px;
+  background: var(--studio-panel-bg);
+  border: 1px solid var(--accent-line);
+  border-radius: 4px;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.studio-tutorial-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.studio-tutorial-head strong {
+  flex: 1;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+}
+.studio-tutorial-badge {
+  padding: 1px 5px;
+  border-radius: 2px;
+  background: var(--accent-fill);
+  color: #FFFFFF;
+  font-size: 10px;
+  font-weight: 700;
+}
+.studio-tutorial-desc {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--text-2);
+}
+.studio-tutorial-action {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  border-radius: 2px;
+  border: 1px solid var(--line);
+  background: var(--studio-well);
+  font-size: 11px;
+  color: var(--text);
+}
+.studio-tutorial-action.is-done {
+  border-color: var(--success);
+  color: var(--success);
+}
+.studio-tutorial-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 4px;
+  border-top: 1px solid var(--line);
+}
+.studio-tutorial-dots {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.studio-tutorial-dots i {
+  width: 6px;
+  height: 6px;
+  border-radius: 1px;
+  background: var(--line-strong);
+}
+.studio-tutorial-dots i.is-active {
+  background: var(--accent-fill);
+  width: 14px;
+}
+.studio-tutorial-dots i.is-done {
+  background: var(--success);
+}
+.studio-tutorial-next {
+  height: 22px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 2px;
+  background: var(--accent-fill);
+  color: #FFFFFF;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.studio-tutorial-next:hover {
+  background: var(--accent-fill-hover);
+}
