@@ -11,6 +11,7 @@ import {
   Toggle,
 } from "../components/ui";
 import { core } from "../core/client";
+import { composing } from "../core/keys";
 import type { Clip, ClipSettings, ClipStatus } from "../core/bindings";
 import { useStore } from "../state/store";
 import { useT } from "../i18n";
@@ -432,6 +433,13 @@ export function ClipsScreen() {
                   placeholder={t("clips.hotkeyPlaceholder")}
                   spellCheck={false}
                   onChange={(e) => patchDraft({ hotkey: e.target.value })}
+                  onKeyDown={(e) => {
+                    // Hangul IME composition owns Enter until the syllable is committed.
+                    if (composing(e) || e.key !== "Enter") return;
+                    if (saving) return;
+                    e.preventDefault();
+                    void saveSettings();
+                  }}
                 />
               </label>
             </div>

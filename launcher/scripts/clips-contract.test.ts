@@ -309,3 +309,11 @@ test("the publish fields submit on a plain Enter and leave a composing Enter to 
   assert.match(social, /disabled=\{!ready\}/);
   assert.doesNotMatch(social, /onKeyDown=\{\(e\) => submit\(\)\}/);
 });
+
+test("the clips hotkey field saves on a plain Enter and leaves a composing Enter to the IME", () => {
+  assert.match(screen, /import \{ composing \} from "\.\.\/core\/keys"/);
+  assert.match(screen, /if \(composing\(e\) \|\| e\.key !== "Enter"\) return;/);
+  assert.match(screen, /if \(saving\) return;/);
+  assert.match(screen, /void saveSettings\(\);/);
+  assert.doesNotMatch(screen, /onKeyDown=\{\(e\) => void saveSettings\(\)\}/);
+});

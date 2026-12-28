@@ -1118,3 +1118,10 @@
 - 실측(headless Chromium, vite dev 5921, ko/dark·en/light, 클립 발행 폼 제목 입력): 수정 전 `modal-escape-ime-ux-before.json` — 조합 Escape에 `modalOpen:false·fieldValue:null`. 수정 후 `modal-escape-ime-ux-after.json` — 조합 Escape `modalOpen:true·fieldValue:"달빛 아래"` 유지, 일반 Escape `modalOpen:false`가 **2/2(ko/dark·en/light)** 일치. 기존 `modal-focus-ux.mjs` 회귀 재실행은 편집·공유 모달 × 2언어 **4/4** 통과(Tab 이탈 0, 닫힘 후 트리거 포커스 복원). 게이트 io_some10=4.95.
 - 단위 검증: `launcher/scripts/modal-keyboard.test.ts`에 1건 추가(composing import·가드 위치가 Escape/Tab 검사보다 앞섬 고정) — `npm test` **70 passed / 0 failed**, `tsc --noEmit` exit 0. 대형 빌드·cargo 없음. 증거는 레포 밖 `/mnt/ssd120/evidence/fullmoon-clips/modal-escape-ime-ux.mjs`, `modal-escape-ime-ux-before.json`, `modal-escape-ime-ux-after.json`, `modal-focus-ux-regression.json`.
 - 한계(정직): 실제 OS 한글 IME 엔진이 아니라 Chromium DOM `KeyboardEvent({isComposing:true})` 디스패치 실측이며 `keyCode === 229` 폴백은 단위 범위다. 공용 Modal 변경이라 계정·삭제 확인 등 다른 모달도 같이 보호되지만, 그 화면들의 브라우저 재실측은 하지 않았다(소스·단위 범위).
+
+## 후속 수정: M5/M6 클립 설정 단축키 입력 한글 IME Enter 경계 (2026-12-29 00:34~00:38 KST)
+- 대상/결함: `launcher/src/screens/Clips.tsx` 설정 패널의 단축키(hotkey) 입력은 `onKeyDown`이 없어, 값을 고치고 Enter를 눌러도 저장되지 않았다(버튼 클릭만 가능). 클립 관련 마지막 텍스트 입력창이었다.
+- 수정: `../core/keys`의 `composing(e)`로 `composing(e) || e.key !== "Enter"`면 IME에 남기고 `saving` 중이면 무시한 뒤 `e.preventDefault(); void saveSettings();`를 호출한다(저장 버튼의 `loading={saving}` 비활성과 동일 가드).
+- 실측(headless Chromium, vite dev 5921, ko/dark·en/light, 설정 패널 합성 값): 수정 전 `clips-hotkey-enter-ux-before.json` — 조합 Enter 0회, 일반 Enter도 `0회`. 수정 후 `clips-hotkey-enter-ux-after.json` — 조합 Enter `0→0`, 일반 Enter `1회`(patch `hotkey:"F9"`, enabled/automatic 유지)가 **2/2** 일치. 게이트 io_some10=15.12.
+- 단위 검증: `launcher/scripts/clips-contract.test.ts`에 1건 추가 — `npm test` **71 passed / 0 failed**, `tsc --noEmit` exit 0. 대형 빌드·cargo 없음. 증거는 레포 밖 `/mnt/ssd120/evidence/fullmoon-clips/clips-hotkey-enter-ux.mjs`, `clips-hotkey-enter-ux-before.json`, `clips-hotkey-enter-ux-after.json`.
+- 한계(정직): 실제 OS IME 엔진이 아닌 Chromium DOM `KeyboardEvent({isComposing:true})` 디스패치 실측이며 `keyCode === 229` 폴백은 단위 범위다. `clips_settings_set`의 실 Rust 저장·핫키 재등록은 실측하지 않았다(목은 값만 기록).
