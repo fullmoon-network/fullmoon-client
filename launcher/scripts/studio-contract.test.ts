@@ -1125,7 +1125,27 @@ test("E3: audio mix parity contract is shared by the preview and the Rust render
   );
   assert.ok(studioRs.includes("astats=metadata=0:reset=0"));
   assert.ok(!studioRs.includes("aformat=channel_layouts=mono,astats"), "normalize must not mono-downmix stereo");
-  assert.ok(mock.includes("peakAcrossChannels(channels)"), "browser peak must use per-channel max");
+  assert.ok(
+    mock.includes("stereoDownmixPeak(channels)"),
+    "browser peak must use the FFmpeg-matching stereo downmix peak",
+  );
+  assert.ok(studioRs.includes("fn has_ffmpeg_stereo_downmix("));
+  assert.ok(studioRs.includes("fn audio_peak_filter("));
+  assert.ok(studioRs.includes("matches!(channels, 4 | 6 | 8)"));
+  assert.ok(studioRs.includes("analyze_audio_peak(&ffmpeg, &source, probe.channels)"));
+  assert.ok(studioRs.includes("aformat=sample_fmts=fltp:channel_layouts=stereo,astats=metadata=0:reset=0"));
+  assert.ok(studioRs.includes("pub channels: u32,"));
+  assert.ok(studioRs.includes("let mut channels = 0u32;"));
+  assert.ok(studioRs.includes("channels: probe.channels,"));
+  assert.ok(studioRs.includes("pub channels: u32,"));
+  assert.ok(studioRs.includes(".v2.peaks"), "peaks cache must invalidate pre-downmix raw peaks");
+  assert.ok(preview.includes("stereoDownmixTaps(channels)"));
+  assert.ok(preview.includes("ctx.createChannelSplitter(channels)"));
+  assert.ok(preview.includes("ctx.createChannelMerger(2)"));
+  assert.ok(preview.includes("}, [channels]);"), "legacy assets must rebuild the graph when channels arrive");
+  assert.ok(preview.includes('channels={asset?.channels || assetChannels[clip.assetId ?? ""] || 0}'));
+  assert.ok(preview.includes("setAssetChannels"), "studio_peaks channels backfill is wired");
+  assert.ok(mock.includes("channels: decoded.numberOfChannels"));
   const studioProd = studioRs.slice(0, studioRs.indexOf("#[cfg(test)]"));
   assert.ok(studioProd.length > 1000, "studio.rs production section missing");
   for (const banned of ["sidechaincompress=", "dynaudnorm=", "alimiter="]) {
@@ -1984,4 +2004,53 @@ test("E3: emoji ZWJ, flags, skin tones and keycaps wrap as single clusters", () 
   );
   assert.ok(studioRs.includes("fn caption_cluster_end(chars: &[char], start: usize) -> usize"));
   assert.ok(studioRs.includes("fn caption_range_width_milli(chars: &[char]) -> i32"));
+});
+
+test("E3: quad/5.1/7.1 stereo downmix matches FFmpeg before the shared limiter", () => {
+  const half = Math.SQRT1_2;
+  const peakOf = (samples: number[]) => {
+    const channels = samples.map((v) => new Float32Array([v]));
+    return model.stereoDownmixPeak(channels);
+  };
+  // FFmpeg `aformat=channel_layouts=stereo` sums centre/back at -3 dB and drops LFE.
+  assert.ok(Math.abs(peakOf([0.5, 0.5, 0.5, 0.5]) - 0.5 * (1 + half)) < 1e-6, "quad: FL + √½·BL");
+  assert.ok(Math.abs(peakOf([0.5, 0.5, 0.5, 0.5, 0.5, 0.5]) - 0.5 * (1 + 2 * half)) < 1e-6, "5.1: FL + √½·(FC + BL)");
+  assert.ok(Math.abs(peakOf([0, 0, 0, 0.9, 0, 0]) - 0) < 1e-9, "5.1 LFE must be dropped");
+  assert.ok(
+    Math.abs(peakOf([0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]) - 0.5 * (1 + 3 * half)) < 1e-6,
+    "7.1: FL + √½·(FC + BL + SL)",
+  );
+  // Stereo stays per-channel (anti-phase must not cancel); unsupported counts fall back.
+  assert.ok(
+    Math.abs(
+      model.stereoDownmixPeak([new Float32Array([0.35, -0.35]), new Float32Array([-0.35, 0.35])]) - 0.35,
+    ) < 1e-6,
+    "stereo must keep the per-channel peak",
+  );
+  assert.equal(model.stereoDownmixTaps(2), null);
+  assert.equal(model.stereoDownmixTaps(3), null);
+  assert.equal(model.stereoDownmixTaps(5), null);
+  assert.equal(model.stereoDownmixTaps(4)?.length, 4);
+  assert.equal(model.stereoDownmixTaps(6)?.length, 5);
+  assert.equal(model.stereoDownmixTaps(8)?.length, 7);
+
+  // Normalize must target the post-downmix peak so 5.1/7.1 does not slam the limiter.
+  const downmixed = peakOf([0.5, 0.5, 0.5, 0.5, 0.5, 0.5]);
+  const gain = model.normalizeGainForPeak(downmixed);
+  assert.ok(Math.abs(downmixed * gain - model.STUDIO_NORMALIZE_TARGET_PEAK) < 1e-6);
+
+  // Rust and preview share the same supported layouts and peak filter.
+  assert.ok(studioRs.includes("fn has_ffmpeg_stereo_downmix(channels: u32) -> bool {\n    matches!(channels, 4 | 6 | 8)"));
+  assert.ok(studioRs.includes("fn audio_peak_filter(channels: u32) -> &'static str"));
+  assert.ok(studioRs.includes("analyze_audio_peak(&ffmpeg, &source, probe.channels)"));
+  assert.ok(studioRs.includes("pub channels: u32,"));
+  assert.ok(studioRs.includes("channels: probe.channels,"));
+  assert.ok(studioRs.includes("channels: probe.channels,\n        cached: false,"));
+  assert.ok(preview.includes("const taps = stereoDownmixTaps(channels);"));
+  assert.ok(preview.includes("setAssetChannels((prev) => ({ ...prev, ...nextChannels }))"));
+  assert.ok(preview.includes("source.connect(splitter);"));
+  assert.ok(preview.includes("merger.connect(node);"));
+  assert.ok(preview.includes("data-audio-downmix={stereoDownmixTaps(channels) ? channels : 0}"));
+  assert.ok(mediaTs.includes("async function browserMediaChannels("));
+  assert.ok(mediaTs.includes("channels = await browserMediaChannels(url)"));
 });

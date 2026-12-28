@@ -1247,6 +1247,73 @@ export function peakAcrossChannels(channels: readonly Float32Array[]): number {
   return peak;
 }
 
+/** One channel's contribution to the stereo mix: [input channel, left gain, right gain]. */
+export type StereoDownmixTap = readonly [channel: number, left: number, right: number];
+
+/** FFmpeg's default stereo downmix (`aformat=channel_layouts=stereo`) for the
+ *  layouts the preview mirrors: quad, 5.1 and 7.1. LFE is dropped in every
+ *  layout and the surround/centre channels sit at -3 dB (1/sqrt(2)).
+ *  WebAudio's own speaker downmix disagrees for quad (0.5 average) and 7.1
+ *  (not a speaker layout, so it falls back to discrete L/R only), and it runs
+ *  at the destination after the master limiter. The preview builds this matrix
+ *  explicitly before the limiter so both renderers limit the same stereo mix.
+ *  Rust mirror: `has_ffmpeg_stereo_downmix()` / `audio_peak_filter()`. */
+export function stereoDownmixTaps(channels: number): readonly StereoDownmixTap[] | null {
+  const half = Math.SQRT1_2;
+  if (channels === 4) {
+    return [
+      [0, 1, 0],
+      [1, 0, 1],
+      [2, half, 0],
+      [3, 0, half],
+    ];
+  }
+  if (channels === 6) {
+    return [
+      [0, 1, 0],
+      [1, 0, 1],
+      [2, half, half],
+      [4, half, 0],
+      [5, 0, half],
+    ];
+  }
+  if (channels === 8) {
+    return [
+      [0, 1, 0],
+      [1, 0, 1],
+      [2, half, half],
+      [4, half, 0],
+      [5, 0, half],
+      [6, half, 0],
+      [7, 0, half],
+    ];
+  }
+  return null;
+}
+
+/** Peak of the stereo mix after the FFmpeg-matching downmix. Normalize must
+ *  target the stereo signal the limiter actually sees: measuring raw 5.1/7.1
+ *  channels underestimates the summed mix by up to ~8 dB and drives the
+ *  limiter into its ceiling. Mirrors `analyze_audio_peak()` in studio.rs. */
+export function stereoDownmixPeak(channels: readonly Float32Array[]): number {
+  const taps = stereoDownmixTaps(channels.length);
+  if (!taps) return peakAcrossChannels(channels);
+  const frames = channels[0]?.length ?? 0;
+  let peak = 0;
+  for (let frame = 0; frame < frames; frame++) {
+    let left = 0;
+    let right = 0;
+    for (const [index, l, r] of taps) {
+      const sample = channels[index]?.[frame] ?? 0;
+      if (l) left += sample * l;
+      if (r) right += sample * r;
+    }
+    const level = Math.max(Math.abs(left), Math.abs(right));
+    if (Number.isFinite(level) && level > peak) peak = level;
+  }
+  return peak;
+}
+
 export function normalizeGainForPeak(peak: number): number {
   if (!Number.isFinite(peak) || peak <= 0.0001) return 1;
   return clamp(

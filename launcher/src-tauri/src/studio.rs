@@ -236,6 +236,11 @@ pub struct StudioAsset {
     pub fps: f64,
     #[serde(default = "default_true")]
     pub has_audio: bool,
+    /// Channels of the first audio stream (ffprobe `channels`). The preview
+    /// mirrors FFmpeg's stereo downmix for 4/6/8-channel media, so track the
+    /// real layout instead of guessing from the container.
+    #[serde(default)]
+    pub channels: u32,
     #[serde(default)]
     pub size_bytes: u64,
     #[serde(default)]
@@ -255,6 +260,7 @@ impl Default for StudioAsset {
             height: 0,
             fps: 0.0,
             has_audio: false,
+            channels: 0,
             size_bytes: 0,
             missing: false,
         }
@@ -574,6 +580,11 @@ pub struct StudioPeaks {
     /// for the deterministic normalize gain. Older cache files omit it.
     #[serde(default)]
     pub peak: Option<f64>,
+    /// Channels reported by the probe/cache that produced `peak`. Old project
+    /// JSON may lack `StudioAsset.channels`; the preview backfills it here so
+    /// the explicit FFmpeg stereo downmix is still built.
+    #[serde(default)]
+    pub channels: u32,
     pub cached: bool,
 }
 
@@ -995,6 +1006,7 @@ struct MediaProbe {
     height: u32,
     fps: f64,
     has_audio: bool,
+    channels: u32,
 }
 
 /// Video extensions include container formats that can legally hold audio-only
@@ -1054,6 +1066,7 @@ async fn probe_media(settings: &crate::model::ClipSettings, path: &Path, kind: S
     let mut fps = 0.0f64;
     let mut has_audio = false;
     let mut has_video = false;
+    let mut channels = 0u32;
     let mut stream_duration = 0.0f64;
     for stream in &streams {
         let codec_type = stream["codec_type"].as_str().unwrap_or("");
@@ -1070,6 +1083,9 @@ async fn probe_media(settings: &crate::model::ClipSettings, path: &Path, kind: S
         }
         if codec_type == "audio" {
             has_audio = true;
+            if channels == 0 {
+                channels = stream["channels"].as_u64().unwrap_or(0) as u32;
+            }
         }
         if let Some(d) = stream["duration"]
             .as_str()
@@ -1093,6 +1109,7 @@ async fn probe_media(settings: &crate::model::ClipSettings, path: &Path, kind: S
             duration = 5.0;
             fps = 0.0;
             has_audio = false;
+            channels = 0;
         }
         StudioAssetKind::Audio => {
             width = 0;
@@ -1115,6 +1132,7 @@ async fn probe_media(settings: &crate::model::ClipSettings, path: &Path, kind: S
         height,
         fps: if fps.is_finite() { fps } else { 0.0 },
         has_audio,
+        channels,
     })
 }
 
@@ -1193,6 +1211,7 @@ async fn import_media_in(root: &Path, raw_paths: &[String]) -> Result<Vec<Studio
             height: probe.height,
             fps: probe.fps,
             has_audio: probe.has_audio,
+            channels: probe.channels,
             size_bytes: size,
             missing: false,
         };
@@ -1472,10 +1491,13 @@ pub async fn studio_proxy(asset: StudioAsset, height: u32) -> Result<StudioProxy
     })
 }
 
-// ── audio peaks cache (JSON stored with .peaks suffix) ───────
+// ── audio peaks cache (JSON stored with .v2.peaks suffix) ───────
 
+/// v2 invalidates caches written before quad/5.1/7.1 normalize peaks were
+/// measured after the stereo downmix. v1 files stored the raw channel peak
+/// (e.g. 0.5 instead of 1.207) and would reintroduce the loudness mismatch.
 fn peaks_cache_path(root: &Path, asset_id: &str) -> PathBuf {
-    peaks_dir(root).join(format!("{}.peaks", sanitize_key(asset_id, "asset")))
+    peaks_dir(root).join(format!("{}.v2.peaks", sanitize_key(asset_id, "asset")))
 }
 
 fn compute_peaks(samples: &[u8], buckets: usize) -> Vec<f64> {
@@ -1511,10 +1533,27 @@ fn peak_from_buckets(buckets: &[f64]) -> f64 {
         .clamp(0.0, 1.0)
 }
 
-async fn analyze_audio_peak(ffmpeg: &Path, source: &Path) -> Result<f64> {
-    /* Keep channels separate: the preview and FFmpeg mixer process stereo
-     * channels independently, so anti-phase L/R must not cancel in normalize.
-     * astats reports Overall Peak level dB as the maximum across all channels. */
+/// Channel layouts where the exporter downmixes to stereo (`aformat=
+/// channel_layouts=stereo`) before the shared limiter and the preview mirrors
+/// the same matrix (`stereoDownmixTaps()` in model.ts): quad, 5.1 and 7.1.
+fn has_ffmpeg_stereo_downmix(channels: u32) -> bool {
+    matches!(channels, 4 | 6 | 8)
+}
+
+fn audio_peak_filter(channels: u32) -> &'static str {
+    if has_ffmpeg_stereo_downmix(channels) {
+        "aformat=sample_fmts=fltp:channel_layouts=stereo,astats=metadata=0:reset=0"
+    } else {
+        "astats=metadata=0:reset=0"
+    }
+}
+
+async fn analyze_audio_peak(ffmpeg: &Path, source: &Path, channels: u32) -> Result<f64> {
+    /* Keep stereo channels separate: the preview and FFmpeg mixer process
+     * anti-phase L/R independently, so they must not cancel in normalize.
+     * astats reports Overall Peak level dB as the maximum across all channels.
+     * Quad/5.1/7.1 are downmixed first because the exporter and the preview
+     * both limit the stereo mix, not the raw surround channels. */
     let args: Vec<OsString> = vec![
         "-hide_banner".into(),
         "-nostats".into(),
@@ -1523,7 +1562,7 @@ async fn analyze_audio_peak(ffmpeg: &Path, source: &Path) -> Result<f64> {
         source.as_os_str().into(),
         "-vn".into(),
         "-af".into(),
-        "astats=metadata=0:reset=0".into(),
+        audio_peak_filter(channels).into(),
         "-f".into(),
         "null".into(),
         "-".into(),
@@ -1575,6 +1614,7 @@ async fn peaks_for(root: &Path, asset: &StudioAsset) -> Result<StudioPeaks> {
             sample_rate: 8000,
             buckets: vec![],
             peak: Some(0.0),
+            channels: 0,
             cached: false,
         });
     }
@@ -1588,6 +1628,7 @@ async fn peaks_for(root: &Path, asset: &StudioAsset) -> Result<StudioPeaks> {
             sample_rate: 8000,
             buckets: vec![],
             peak: Some(0.0),
+            channels: probe.channels,
             cached: false,
         });
     }
@@ -1598,7 +1639,7 @@ async fn peaks_for(root: &Path, asset: &StudioAsset) -> Result<StudioPeaks> {
         uuid::Uuid::new_v4().simple()
     ));
     let ffmpeg = clips::tool_for(&settings, "ffmpeg");
-    let full_band_peak = analyze_audio_peak(&ffmpeg, &source).await?;
+    let full_band_peak = analyze_audio_peak(&ffmpeg, &source, probe.channels).await?;
     let args = vec![
         "-hide_banner".into(),
         "-loglevel".into(),
@@ -1637,6 +1678,7 @@ async fn peaks_for(root: &Path, asset: &StudioAsset) -> Result<StudioPeaks> {
         sample_rate: 8000,
         buckets,
         peak: Some(full_band_peak),
+        channels: probe.channels,
         cached: false,
     };
     let bytes = serde_json::to_vec(&result)?;
@@ -4961,6 +5003,7 @@ mod tests {
         let path = peaks_cache_path(Path::new("/tmp/root"), "../../escape/asset id");
         assert!(path.starts_with(peaks_dir(Path::new("/tmp/root"))));
         assert_eq!(path.extension().unwrap(), "peaks");
+        assert!(path.to_string_lossy().ends_with(".v2.peaks"));
         assert!(!path.to_string_lossy().contains(".."));
         let frame = frame_cache_path(Path::new("/tmp/root"), "../../x", 320, 1.234);
         assert!(frame.starts_with(frames_dir(Path::new("/tmp/root"))));
@@ -5160,6 +5203,27 @@ mod tests {
         assert_eq!(resolved, tokio::fs::canonicalize(&media).await.unwrap());
         let _ = tokio::fs::remove_dir_all(&root).await;
         let _ = tokio::fs::remove_dir_all(&outside).await;
+    }
+
+    #[test]
+    fn multichannel_peak_filter_matches_preview_contract() {
+        // Quad/5.1/7.1 are downmixed to stereo before the shared limiter, so
+        // the normalize peak is measured after FFmpeg's stereo downmix.
+        for channels in [4u32, 6, 8] {
+            assert!(has_ffmpeg_stereo_downmix(channels));
+            assert_eq!(
+                audio_peak_filter(channels),
+                "aformat=sample_fmts=fltp:channel_layouts=stereo,astats=metadata=0:reset=0"
+            );
+        }
+        for channels in [0u32, 1, 2, 3, 5, 7, 9, 16] {
+            assert!(!has_ffmpeg_stereo_downmix(channels));
+            assert_eq!(
+                audio_peak_filter(channels),
+                "astats=metadata=0:reset=0",
+                "layout {channels} must keep the raw per-channel peak"
+            );
+        }
     }
 
     #[test]
@@ -5888,6 +5952,45 @@ mod tests {
                     "2",
                     "-c:a",
                     "pcm_s16le",
+                ],
+            ),
+            (
+                "multich-quad-4s.wav",
+                vec![
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=frequency=1000:duration=4:sample_rate=48000",
+                    "-af",
+                    "volume=4,pan=quad|FL=c0|FR=c0|BL=c0|BR=c0",
+                    "-c:a",
+                    "pcm_s24le",
+                ],
+            ),
+            (
+                "multich-51-4s.wav",
+                vec![
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=frequency=1000:duration=4:sample_rate=48000",
+                    "-af",
+                    "volume=4,pan=5.1|FL=c0|FR=c0|FC=c0|LFE=c0|BL=c0|BR=c0",
+                    "-c:a",
+                    "pcm_s24le",
+                ],
+            ),
+            (
+                "multich-71-4s.wav",
+                vec![
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=frequency=1000:duration=4:sample_rate=48000",
+                    "-af",
+                    "volume=4,pan=7.1|FL=c0|FR=c0|FC=c0|LFE=c0|BL=c0|BR=c0|SL=c0|SR=c0",
+                    "-c:a",
+                    "pcm_s24le",
                 ],
             ),
         ];
@@ -7125,6 +7228,199 @@ mod tests {
                 "cases": log,
                 "previewDurationCeilingSec": AUDIO_PREVIEW_TRIM_MAX_DURATION,
                 "previewTimeoutSec": AUDIO_PREVIEW_TRIM_TIMEOUT.as_secs(),
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    #[ignore = "runs real multichannel FFmpeg downmix/limiter renders and writes evidence"]
+    async fn multichannel_downmix_limiter_evidence() {
+        let evidence = evidence_dir();
+        let fixtures = evidence.join("fixtures");
+        ensure_fixtures(&fixtures);
+        let outputs = evidence.join("outputs");
+        std::fs::create_dir_all(&outputs).unwrap();
+        let root = evidence.join("multichannel-root");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let assets = imported_assets(
+            &root,
+            &fixtures,
+            &["multich-quad-4s.wav", "multich-51-4s.wav", "multich-71-4s.wav"],
+        )
+        .await;
+        let half = std::f64::consts::FRAC_1_SQRT_2;
+        let cases = [
+            ("quad", "multich-quad-4s.wav", 4u32, 0.5 * (1.0 + half)),
+            ("51", "multich-51-4s.wav", 6u32, 0.5 * (1.0 + 2.0 * half)),
+            ("71", "multich-71-4s.wav", 8u32, 0.5 * (1.0 + 3.0 * half)),
+        ];
+        let project_for = |asset_id: &str, normalize: bool| {
+            let mut clip = audio_clip("clip", asset_id, 0.0, 4.0);
+            clip.volume = 1.0;
+            clip.normalize = normalize;
+            let mut project = base_project("multichannel", 640, 360, 30);
+            project.assets = assets.clone();
+            project.tracks = vec![StudioTrack {
+                id: "t-audio".into(),
+                kind: StudioTrackKind::Audio,
+                name: "Audio".into(),
+                clips: vec![clip],
+                ..StudioTrack::default()
+            }];
+            normalize_project(&mut project);
+            project
+        };
+        let mut log = Vec::new();
+        for (label, file_name, channels, expected_downmix_peak) in cases {
+            let asset = asset_by_name(&assets, file_name);
+            assert_eq!(asset.channels, channels, "{label}: probe channels drifted");
+            let peaks = peaks_for(&root, asset).await.unwrap();
+            let peak = peaks.peak.unwrap();
+            assert!(
+                (peak - expected_downmix_peak).abs() < 0.002,
+                "{label}: normalize peak {peak:.4} != FFmpeg stereo downmix {expected_downmix_peak:.4}"
+            );
+            let project = project_for(&asset.id, false);
+            let preview = preview_trim_core(&project, false, &root).await.unwrap();
+            assert!(preview.probed, "{label}: preview trim probe did not run");
+
+            let destination = outputs.join(format!("multichannel-{label}.mp4"));
+            let _ = std::fs::remove_file(&destination);
+            let req = StudioRenderRequest {
+                project: project.clone(),
+                preset: "local".into(),
+                codec: StudioCodec::H264,
+                width: 640,
+                height: 360,
+                fps: 30,
+                cap_mb: None,
+                bitrate_kbps: 1000,
+                destination: Some(destination.to_string_lossy().into_owned()),
+            };
+            let rendered = render_core(&req, &root, |_| {}).await.unwrap();
+            assert!(
+                (preview.audio_trim - rendered.audio_trim).abs() < 1e-12,
+                "{label}: preview trim {} != export trim {}",
+                preview.audio_trim,
+                rendered.audio_trim
+            );
+            let graph = std::fs::read_to_string(&rendered.filter_graph_path).unwrap();
+            std::fs::write(outputs.join(format!("multichannel-{label}.filter.txt")), &graph).unwrap();
+            let pre_aac_peak = ffmpeg_filter_audio_peak(
+                &fixtures.join(file_name),
+                Path::new(&rendered.filter_graph_path),
+            );
+            let expected_limited = if expected_downmix_peak <= AUDIO_LIMITER_KNEE {
+                expected_downmix_peak
+            } else {
+                AUDIO_MIX_CEILING
+            };
+            // The final graph folds the delivery AAC trim in after the limiter,
+            // so the measured pre-AAC peak is limiter_ceiling * audio_trim.
+            let expected_pre_aac = expected_limited * rendered.audio_trim;
+            assert!(
+                (pre_aac_peak - expected_pre_aac).abs() < 0.01,
+                "{label}: pre-AAC stereo peak {pre_aac_peak:.4} != expected {expected_pre_aac:.4} (limit {expected_limited:.4} x trim {:.6})",
+                rendered.audio_trim
+            );
+            assert!(
+                pre_aac_peak <= AUDIO_MIX_CEILING + 0.005,
+                "{label}: stereo downmix must pass through the shared limiter ceiling"
+            );
+            let decoded_peak_db = ffmpeg_decoded_peak_db(&destination);
+            let true_peak_db = ffmpeg_true_peak_db(&destination);
+            assert!(
+                decoded_peak_db < 0.0 && true_peak_db < 0.0,
+                "{label}: decoded {decoded_peak_db:.2} / true {true_peak_db:.2} dBFS must stay below 0 dBFS"
+            );
+            log.push(serde_json::json!({
+                "case": label,
+                "audioFile": file_name,
+                "channels": channels,
+                "rawChannelPeak": 0.5,
+                "expectedDownmixPeak": expected_downmix_peak,
+                "normalizePeak": peak,
+                "preAacPeak": pre_aac_peak,
+                "decodedPeakDb": decoded_peak_db,
+                "truePeakDb": true_peak_db,
+                "audioTrim": rendered.audio_trim,
+                "previewTrim": preview.audio_trim,
+                "trimsMatch": true,
+                "sizeBytes": rendered.size_bytes,
+                "output": destination.to_string_lossy(),
+            }));
+        }
+
+        // Normalize must target the stereo downmix: 5.1 at 0.5/channel has a
+        // 1.207 downmix peak, so gain is 0.88/1.207 = 0.729 instead of the
+        // 1.76 the raw per-channel peak used to allow (which slammed the
+        // limiter into its 0.89 ceiling).
+        let asset51 = asset_by_name(&assets, "multich-51-4s.wav");
+        let measured_peak = peaks_for(&root, asset51).await.unwrap().peak.unwrap();
+        assert!(
+            (measured_peak - 0.5 * (1.0 + 2.0 * half)).abs() < 0.002,
+            "5.1 measured peak {measured_peak:.6} drifted from the stereo downmix"
+        );
+        let normalized = project_for(&asset51.id, true);
+        let norm_gain = normalize_gain_for_peak(measured_peak);
+        assert!(
+            (norm_gain - 0.88 / measured_peak).abs() < 1e-9 && (norm_gain - 0.729).abs() < 0.002,
+            "5.1 normalize gain drifted: {norm_gain} (peak {measured_peak})"
+        );
+        let destination = outputs.join("multichannel-51-normalize.mp4");
+        let _ = std::fs::remove_file(&destination);
+        let req = StudioRenderRequest {
+            project: normalized.clone(),
+            preset: "local".into(),
+            codec: StudioCodec::H264,
+            width: 640,
+            height: 360,
+            fps: 30,
+            cap_mb: None,
+            bitrate_kbps: 1000,
+            destination: Some(destination.to_string_lossy().into_owned()),
+        };
+        let rendered = render_core(&req, &root, |_| {}).await.unwrap();
+        let graph = std::fs::read_to_string(&rendered.filter_graph_path).unwrap();
+        std::fs::write(outputs.join("multichannel-51-normalize.filter.txt"), &graph).unwrap();
+        assert!(
+            graph.contains(&format!("volume={norm_gain:.4}")),
+            "5.1 normalize gain {norm_gain:.4} missing from the graph"
+        );
+        let pre_aac_peak = ffmpeg_filter_audio_peak(
+            &fixtures.join("multich-51-4s.wav"),
+            Path::new(&rendered.filter_graph_path),
+        );
+        let expected_norm_peak = AUDIO_NORMALIZE_TARGET_PEAK * rendered.audio_trim;
+        assert!(
+            (pre_aac_peak - expected_norm_peak).abs() < 0.01,
+            "5.1 normalize pre-AAC peak {pre_aac_peak:.4} != target {} x trim {:.6}",
+            AUDIO_NORMALIZE_TARGET_PEAK,
+            rendered.audio_trim
+        );
+        let true_peak_db = ffmpeg_true_peak_db(&destination);
+        assert!(true_peak_db < 0.0, "5.1 normalize true peak {true_peak_db} dBFS");
+        log.push(serde_json::json!({
+            "case": "51-normalize",
+            "audioFile": "multich-51-4s.wav",
+            "channels": 6,
+            "normalizeGain": norm_gain,
+            "preAacPeak": pre_aac_peak,
+            "truePeakDb": true_peak_db,
+            "audioTrim": rendered.audio_trim,
+            "output": destination.to_string_lossy(),
+        }));
+        std::fs::write(
+            evidence.join("multichannel-downmix-evidence.json"),
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "at": "2026-12-28",
+                "supportedLayouts": [4, 6, 8],
+                "cases": log,
             }))
             .unwrap(),
         )

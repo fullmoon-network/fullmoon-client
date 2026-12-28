@@ -47,6 +47,8 @@ export interface StudioAsset {
   height: number;
   fps: number;
   hasAudio: boolean;
+  /** Channels of the first audio stream (ffprobe `channels`); 0/undefined when unknown. */
+  channels?: number;
   sizeBytes: number;
   missing?: boolean;
 }
@@ -183,6 +185,8 @@ export interface StudioPeaks {
   buckets: number[];
   /** Full-bandwidth mono peak shared by preview normalize and FFmpeg export. */
   peak?: number;
+  /** Audio stream channel count; backfills legacy assets saved before the field. */
+  channels?: number;
   cached: boolean;
 }
 

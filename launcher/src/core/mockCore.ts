@@ -54,7 +54,7 @@ import { isAnchor } from "./hud";
 import { levelOf } from "./logLevel";
 import { loadState, saveState } from "./persistence";
 import BRAND from "../brand";
-import { peakAcrossChannels } from "../studio/model";
+import { stereoDownmixPeak } from "../studio/model";
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 const latency = () => sleep(90 + Math.random() * 160);
@@ -71,7 +71,7 @@ const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v
 async function decodedAudioPeaks(
   url: string | undefined,
   bucketCount = 160,
-): Promise<{ peak: number; buckets: number[] } | null> {
+): Promise<{ peak: number; buckets: number[]; channels: number } | null> {
   if (!url || typeof window === "undefined" || typeof fetch !== "function") return null;
   const w = window as typeof window & {
     webkitOfflineAudioContext?: typeof OfflineAudioContext;
@@ -92,9 +92,10 @@ async function decodedAudioPeaks(
     const channels = Array.from({ length: decoded.numberOfChannels }, (_, index) =>
       decoded.getChannelData(index),
     );
-    const peak = peakAcrossChannels(channels);
+    const peak = stereoDownmixPeak(channels);
     /* Keep the 160-bucket waveform mono-compatible like Rust's -ac 1 peaks
-     * extraction, but normalize must use the per-channel peak above. */
+     * extraction, but normalize must use the stereo-downmix peak above so
+     * quad/5.1/7.1 assets match `analyze_audio_peak()` in studio.rs. */
     const buckets = new Array<number>(bucketCount).fill(0);
     const scale = channels.length ? 1 / channels.length : 0;
     for (let frame = 0; frame < decoded.length; frame++) {
@@ -107,6 +108,7 @@ async function decodedAudioPeaks(
     return {
       peak: Number.isFinite(peak) ? Math.max(0, peak) : 0,
       buckets: buckets.map((value) => Math.round(Math.min(1, value) * 1000) / 1000),
+      channels: decoded.numberOfChannels,
     };
   } catch {
     return null;
@@ -1307,6 +1309,7 @@ export class MockCore implements PinionCore {
         sampleRate: 8000,
         buckets: decoded.buckets,
         peak: decoded.peak,
+        channels: asset.channels && asset.channels > 0 ? asset.channels : decoded.channels,
         cached: true,
       };
     }
@@ -1317,7 +1320,15 @@ export class MockCore implements PinionCore {
       return Math.min(1, (a + b + 0.08) * Math.max(0.18, envelope));
     });
     const peak = Math.max(...buckets);
-    return { assetId: asset.id, durationSec: duration, sampleRate: 8000, buckets, peak, cached: true };
+    return {
+      assetId: asset.id,
+      durationSec: duration,
+      sampleRate: 8000,
+      buckets,
+      peak,
+      channels: asset.channels ?? 0,
+      cached: true,
+    };
   }
 
   async studio_frame(asset: StudioAsset, atSec: number, width: number): Promise<string | null> {

@@ -22,6 +22,7 @@ import {
   previewMediaRate,
   projectHasAudio,
   STUDIO_LIMITER_OVERSAMPLE,
+  stereoDownmixTaps,
   studioLimiterCurve,
   transformAt,
   transitionAlpha,
@@ -386,6 +387,8 @@ type PreviewAudioGraph = {
   ctx: AudioContext;
   source: MediaElementAudioSourceNode;
   gain: GainNode;
+  /** splitter input of the explicit multichannel downmix, when one is built */
+  downmixInput: AudioNode | null;
 };
 
 let previewAudioCtx: AudioContext | null = null;
@@ -417,6 +420,10 @@ let previewMixMaster: {
 } | null = null;
 let previewTrimValue = 1;
 const previewPeakCache = new Map<string, number>();
+/* Legacy projects saved before StudioAsset.channels existed omit the count.
+ * studio_peaks reports it from the same probe/cache that produced the peak so
+ * the preview still builds the explicit FFmpeg stereo downmix. */
+const previewChannelsCache = new Map<string, number>();
 const previewTrimCache = new Map<string, number>();
 let previewTrimInFlight = false;
 
@@ -458,6 +465,7 @@ function PreviewAudio({
   localTime,
   gain,
   trim,
+  channels,
   url,
   playing,
   playbackRate,
@@ -466,6 +474,8 @@ function PreviewAudio({
   localTime: number;
   gain: number;
   trim: number;
+  /** channels of the asset's first audio stream (0 = unknown/stereo) */
+  channels: number;
   url: string;
   playing: boolean;
   playbackRate: number;
@@ -544,9 +554,45 @@ function PreviewAudio({
       }
       const node = ctx.createGain();
       node.gain.value = Math.max(0, gainRef.current);
-      source.connect(node);
+      /* Quad/5.1/7.1 sources are downmixed with FFmpeg's stereo matrix before
+       * the clip gain and the shared limiter. WebAudio's own downmix differs
+       * for quad/7.1 and only runs at the destination, i.e. after the limiter,
+       * so surround sums could leave the 0.89 ceiling the exporter enforces. */
+      const taps = stereoDownmixTaps(channels);
+      let downmixInput: AudioNode | null = null;
+      if (taps) {
+        const splitter = ctx.createChannelSplitter(channels);
+        const merger = ctx.createChannelMerger(2);
+        for (const [channel, left, right] of taps) {
+          if (left > 0 && left === right) {
+            const tap = ctx.createGain();
+            tap.gain.value = left;
+            splitter.connect(tap, channel);
+            tap.connect(merger, 0, 0);
+            tap.connect(merger, 0, 1);
+            continue;
+          }
+          if (left > 0) {
+            const tap = ctx.createGain();
+            tap.gain.value = left;
+            splitter.connect(tap, channel);
+            tap.connect(merger, 0, 0);
+          }
+          if (right > 0) {
+            const tap = ctx.createGain();
+            tap.gain.value = right;
+            splitter.connect(tap, channel);
+            tap.connect(merger, 0, 1);
+          }
+        }
+        source.connect(splitter);
+        merger.connect(node);
+        downmixInput = splitter;
+      } else {
+        source.connect(node);
+      }
       node.connect(previewMixInput(ctx));
-      graph.current = { ctx, source, gain: node };
+      graph.current = { ctx, source, gain: node, downmixInput };
     } catch {
       /* fall back to HTMLAudioElement.volume */
       graph.current = null;
@@ -556,13 +602,16 @@ function PreviewAudio({
       graph.current = null;
       if (!g) return;
       try {
-        g.source.disconnect(g.gain);
+        g.source.disconnect();
+        g.downmixInput?.disconnect();
         g.gain.disconnect();
       } catch {
         /* graph already disconnected */
       }
     };
-  }, []);
+    /* Rebuild when a legacy asset's channel count arrives from studio_peaks;
+     * the element source node itself is reused from previewAudioSources. */
+  }, [channels]);
 
   /* Audio has no drawable layer, but it follows the same source-time seek,
    * forward rate and reverse-seek rules as video. Chromium rejects negative
@@ -579,6 +628,7 @@ function PreviewAudio({
       data-studio-audio={clip.id}
       data-audio-gain={gain.toFixed(3)}
       data-audio-trim={trim.toFixed(6)}
+      data-audio-downmix={stereoDownmixTaps(channels) ? channels : 0}
       onLoadedMetadata={(event) => syncAudio(event.currentTarget)}
       onSeeked={(event) => syncAudio(event.currentTarget)}
       style={{ display: "none" }}
@@ -674,6 +724,7 @@ function PreviewStage({
   assets,
   assetUrls,
   assetPeaks,
+  assetChannels,
   clock,
   playing,
   playbackRate,
@@ -686,6 +737,7 @@ function PreviewStage({
   assets: Record<string, StudioAsset>;
   assetUrls: Record<string, string>;
   assetPeaks: Record<string, number>;
+  assetChannels: Record<string, number>;
   clock: PlayheadClock;
   playing: boolean;
   playbackRate: number;
@@ -730,6 +782,7 @@ function PreviewStage({
               localTime={localTime}
               gain={gain}
               trim={trim}
+              channels={asset?.channels || assetChannels[clip.assetId ?? ""] || 0}
               url={url}
               playing={playing}
               playbackRate={playbackRate}
@@ -790,6 +843,7 @@ export function StudioPreview(props: StudioPreviewProps) {
   } = props;
   const { t } = useT();
   const [assetPeaks, setAssetPeaks] = useState<Record<string, number>>({});
+  const [assetChannels, setAssetChannels] = useState<Record<string, number>>({});
   const [previewTrim, setPreviewTrim] = useState(1);
   const audioSignature = useMemo(() => previewAudioSignature(project, capped), [project, capped]);
   const hasAudio = useMemo(() => projectHasAudio(project, assets), [project, assets]);
@@ -802,8 +856,14 @@ export function StudioPreview(props: StudioPreviewProps) {
     }
     const load = async () => {
       const next: Record<string, number> = {};
+      const nextChannels: Record<string, number> = {};
       let changed = false;
+      let channelsChanged = false;
       for (const asset of audioAssets) {
+        if ((asset.channels ?? 0) === 0 && previewChannelsCache.has(asset.id)) {
+          nextChannels[asset.id] = previewChannelsCache.get(asset.id) ?? 0;
+          channelsChanged = true;
+        }
         let peak = previewPeakCache.get(asset.id);
         if (peak === undefined) {
           try {
@@ -812,6 +872,13 @@ export function StudioPreview(props: StudioPreviewProps) {
             if (Number.isFinite(peak)) {
               previewPeakCache.set(asset.id, peak);
               if (result.buckets.length) studioPeakCache.set(asset.id, result.buckets);
+            }
+            if (result.channels && result.channels > 0) {
+              previewChannelsCache.set(asset.id, result.channels);
+              if ((asset.channels ?? 0) === 0) {
+                nextChannels[asset.id] = result.channels;
+                channelsChanged = true;
+              }
             }
           } catch {
             /* no peak cache yet: normalize stays at unity until it loads */
@@ -823,6 +890,7 @@ export function StudioPreview(props: StudioPreviewProps) {
         }
       }
       if (live && changed) setAssetPeaks((prev) => ({ ...prev, ...next }));
+      if (live && channelsChanged) setAssetChannels((prev) => ({ ...prev, ...nextChannels }));
     };
     void load();
     return () => {
@@ -918,6 +986,7 @@ export function StudioPreview(props: StudioPreviewProps) {
         assets={assets}
         assetUrls={assetUrls}
         assetPeaks={assetPeaks}
+        assetChannels={assetChannels}
         clock={playheadClock}
         playing={playing}
         playbackRate={shuttleRate || 1}

@@ -67,6 +67,27 @@ function mediaElementMetadata(url: string, kind: "video" | "audio"): Promise<{ d
   });
 }
 
+/** Browser/MockCore has no ffprobe, so decode the blob once to learn the real
+ *  channel count; the native path reads the same value from `probe_media`.
+ *  Tauri imports never call this. */
+async function browserMediaChannels(url: string): Promise<number> {
+  if (typeof window === "undefined" || typeof fetch !== "function") return 0;
+  const w = window as typeof window & { webkitOfflineAudioContext?: typeof OfflineAudioContext };
+  const Offline = window.OfflineAudioContext ?? w.webkitOfflineAudioContext;
+  if (!Offline) return 0;
+  try {
+    const response = await fetch(url);
+    if (!response.ok) return 0;
+    const bytes = await response.arrayBuffer();
+    if (!bytes.byteLength || bytes.byteLength > 256 * 1024 * 1024) return 0;
+    const ctx = new Offline(2, 1, 48000);
+    const decoded = await ctx.decodeAudioData(bytes.slice(0));
+    return Number.isFinite(decoded.numberOfChannels) ? decoded.numberOfChannels : 0;
+  } catch {
+    return 0;
+  }
+}
+
 function imageMetadata(url: string): Promise<{ width: number; height: number }> {
   return new Promise((resolve) => {
     const img = new Image();
@@ -97,6 +118,7 @@ export async function importBrowserFiles(files: File[]): Promise<StudioAsset[]> 
       let height = 0;
       let fps = 0;
       let hasAudio = kind !== "image";
+      let channels = 0;
       if (kind === "video") {
         const meta = await mediaElementMetadata(url, "video");
         durationSec = meta.duration;
@@ -104,10 +126,12 @@ export async function importBrowserFiles(files: File[]): Promise<StudioAsset[]> 
         height = meta.height;
         fps = 30;
         hasAudio = meta.hasAudio;
+        if (hasAudio) channels = await browserMediaChannels(url);
       } else if (kind === "audio") {
         const meta = await mediaElementMetadata(url, "audio");
         durationSec = meta.duration;
         hasAudio = meta.hasAudio;
+        if (hasAudio) channels = await browserMediaChannels(url);
       } else {
         const meta = await imageMetadata(url);
         width = meta.width;
@@ -124,6 +148,7 @@ export async function importBrowserFiles(files: File[]): Promise<StudioAsset[]> 
         height,
         fps,
         hasAudio,
+        channels,
         sizeBytes: file.size,
       } satisfies StudioAsset;
     }),
