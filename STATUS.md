@@ -395,3 +395,9 @@
 - 수정: `stride < row`이면 `InvalidData`("Wayland frame stride is smaller than one row")로 거부한다.
 - 검증: `cargo test --offline -j 2 --bin fullmoon -- --test-threads=1` **160 passed / 0 failed / 51 ignored**(9.72 s). 게이트 io some avg10=6.42·MemAvailable 8.4 GiB, `CARGO_TARGET_DIR=/mnt/ssd120/build/fullmoon-pubg/cargo-target`. 증거 `/mnt/ssd120/evidence/fullmoon-pubg/wayland-short-stride/`.
 - 한계(정직): 합성 `FrameInfo` 1건만 단위 검증했다. 실제 wlroots가 `stride < width*4`를 보내는 경우(스펙 위반), 스트림 재기동 시 동작, 실제 PUBG/Proton/BattlEye Wayland는 미검증이다.
+
+## 후속 수정: 빈 인스턴스 id가 `instances` 루트 디렉터리로 해석 (2026-12-29 KST)
+- 대상: `paths::sanitize("")`가 빈 문자열을 그대로 반환해 `instance_dir("")` == `<root>/instances`가 됐다. `commands::instance_delete`는 인덱스에서 id가 일치하는 항목을 지운 뒤 `remove_dir_all(paths::instance_dir(&id))`를 호출하므로, 빈 id 인스턴스가 있으면 모든 인스턴스 폴더를 지울 수 있었다(`clips::sanitize_id`는 빈 id를 "clip"으로 대체하는데 `paths::sanitize`만 비어 있었다). pre-fix 신규 테스트 `empty_instance_id_never_resolves_to_the_instances_root` **0 passed / 1 failed**: `empty id must not sanitize to nothing`.
+- 수정: 정제 결과가 비면 `"instance"`로 대체해 항상 `instances` 아래 자식 폴더가 되게 했다(`..` → `__`, `a/b` → `a_b`는 기존과 동일).
+- 검증: `cargo test --offline -j 2 --bin fullmoon -- --test-threads=1` **161 passed / 0 failed / 51 ignored**(9.52 s). 게이트 io some avg10=0.59·MemAvailable 9.0 GiB, `CARGO_TARGET_DIR=/mnt/ssd120/build/fullmoon-pubg/cargo-target`. 증거 `/mnt/ssd120/evidence/fullmoon-pubg/paths-empty-id/`.
+- 한계(정직): `paths::sanitize`/`instance_dir` 단위 경계만 검증했다. UI에서 빈 id 인스턴스가 실제 생성되는 경로, `instance_delete` Tauri 커맨드 통합 실행, 기존 인스턴스의 id 마이그레이션은 미검증이다.
