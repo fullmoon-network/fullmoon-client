@@ -634,6 +634,34 @@ test("E3: S split keeps both halves non-destructive and preserves source ranges"
   assert.equal(model.splitClipAt(project, "c1", 99).rightId, null);
 });
 
+test("E3: split exactly on a keyframe keeps the boundary keyframe on both halves", () => {
+  let project = model.createBlankProject();
+  const trackId = project.tracks[0].id;
+  const base = model.blankClip({ id: "kf1", start: 2, duration: 8 });
+  base.keyframes = [
+    model.makeKeyframe(0, { scale: 1 }),
+    { ...model.makeKeyframe(4, { scale: 2 }), id: "kf-boundary" },
+    model.makeKeyframe(8, { scale: 1.5 }),
+  ];
+  project = model.addClip(project, trackId, base);
+  // split at 6 => local 4, exactly on the middle keyframe
+  const { project: split, rightId } = model.splitClipAt(project, "kf1", 6);
+  assert.ok(rightId, "split did not produce a right half");
+  const left = model.locateClip(split, "kf1")!.clip;
+  const right = model.locateClip(split, rightId!)!.clip;
+  // boundary keyframe survives at the left's last frame and the right's time 0
+  assert.deepEqual(left.keyframes.map((k) => k.at), [0, 4]);
+  assert.deepEqual(right.keyframes.map((k) => k.at), [0, 4]);
+  assert.equal(left.keyframes[1].scale, 2);
+  assert.equal(right.keyframes[0].scale, 2);
+  assert.notEqual(right.keyframes[0].id, "kf-boundary", "right copy must use a fresh keyframe id");
+  // transform stays continuous across the cut instead of snapping to 0/default
+  assert.equal(model.transformAt(left, 4).scale, 2);
+  assert.equal(model.transformAt(right, 0).scale, 2);
+  // only the boundary is duplicated; no other keyframe is lost or cloned
+  assert.equal(left.keyframes.length + right.keyframes.length, base.keyframes.length + 1);
+});
+
 test("E3: magnetic snap, ripple delete, auto crossfade and markers", () => {
   let project = model.createBlankProject("vegas");
   assert.equal(project.snap, true);

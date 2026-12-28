@@ -593,3 +593,8 @@ E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 �
 - 자동 WCAG·스크린샷·계산 스타일 검증과 Claude API 검수만 수행했고, 오너의 수동 시각 검수는 미수행.
 - Linux/Chromium headless만 검증(WebKit/Firefox, Windows/macOS 미검증).
 - 인스펙터 하단 부분행은 씬 스크롤바로 처리했고 페이드 마스크는 적용하지 않았다. 인스펙터 수치 스크러버 입력 등 추가 폴리시는 후속 과제.
+
+### 경계 수정: 컷 위치 키프레임 보존 (2026-12-29)
+
+- `splitClipAt`이 컷 위치(`local`)와 정확히 같은 키프레임을 양쪽 필터(`< local`, `> local`)에서 모두 누락하던 경계 버그를 수정했다. 이제 컷 경계 키프레임은 왼쪽 마지막 프레임(`at = local`)과 오른쪽 첫 프레임(`at = 0`, 새 id)에 모두 보존되어 컷 전후 transform(스케일/위치/회전/opacity)이 연속된다. 그 외 키프레임은 기존처럼 한쪽에만 남는다.
+- 단위 검증: `node --experimental-strip-types --test scripts/studio-contract.test.ts` **50/50 pass**(신규 `E3: split exactly on a keyframe keeps the boundary keyframe on both halves` 포함), `tsc --noEmit` 통과. 로그: `/mnt/ssd120/evidence/fullmoon-studio/keyframe-split-unit.log`, `keyframe-split-tsc.log`.

@@ -829,6 +829,11 @@ export function splitClipAt(
     // inventing a second zero-length source range.
     return { project, rightId: null };
   }
+  const eps = 1e-9;
+  // Keyframes sitting exactly on the cut belong to both halves: the left keeps
+  // the value at its final frame and the right starts with a fresh copy at 0.
+  // Previously both filters were strict (< / >) and silently dropped them.
+  const boundaryKeys = clip.keyframes.filter((k) => Math.abs(k.at - local) <= eps);
   const right = JSON.parse(JSON.stringify(clip)) as StudioClip;
   right.id = uid("clip");
   right.start = at;
@@ -836,15 +841,19 @@ export function splitClipAt(
   right.crossfade = 0;
   right.fadeOut = Math.min(right.fadeOut, right.duration / 2);
   right.keyframes = clip.keyframes
-    .filter((k) => k.at > local)
+    .filter((k) => k.at > local + eps)
     .map((k) => ({ ...k, id: uid("kf"), at: clamp(k.at - local, 0, right.duration) }));
+  for (const k of boundaryKeys) right.keyframes.push({ ...k, id: uid("kf"), at: 0 });
+  right.keyframes.sort((a, b) => a.at - b.at);
 
   clip.duration = local;
   clip.crossfade = 0;
   clip.fadeOut = Math.min(clip.fadeOut, local / 2);
   clip.keyframes = clip.keyframes
-    .filter((k) => k.at < local)
+    .filter((k) => k.at < local - eps)
     .map((k) => ({ ...k, at: clamp(k.at, 0, local) }));
+  for (const k of boundaryKeys) clip.keyframes.push({ ...k, at: local });
+  clip.keyframes.sort((a, b) => a.at - b.at);
 
   if (clip.kind === "media" || clip.kind === "audio") {
     const movedSource = local * clamp(clip.speed, MIN_SPEED, MAX_SPEED);
