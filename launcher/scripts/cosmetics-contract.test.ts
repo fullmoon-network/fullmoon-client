@@ -50,3 +50,21 @@ test("cosmetic equip failures report an error and only toast success after the w
   assert.match(ko, /saveError:\s*"코스메틱 설정을 저장하지 못했어요/);
   assert.match(en, /saveError:\s*"Couldn’t save the cosmetic setting/);
 });
+
+test("a failed loadout read clears the previous account's cosmetics and reports it", () => {
+  const start = store.indexOf("/* loadout follows the active account */");
+  const end = store.indexOf("/* persist selection */", start);
+  assert.ok(start > 0 && end > start, "loadout effect is missing or not delimited");
+  const body = store.slice(start, end);
+  assert.match(body, /let live = true/);
+  assert.match(body, /setLoadout\(null\);\s*core\.cosmetics_equipped\(activeUuid\)/);
+  assert.match(body, /\.then\(\(next\) => \{\s*if \(live\) setLoadout\(next\);\s*\}\)/);
+  assert.match(
+    body,
+    /\.catch\(\(\) => \{\s*if \(!live\) return;\s*setLoadout\(null\);\s*toast\("error", t\("cosmetics\.loadError"\)\);\s*\}\)/,
+  );
+  assert.match(body, /return \(\) => \{\s*live = false;\s*\};/);
+  assert.match(body, /\[activeUuid, t, toast\]/);
+  assert.match(ko, /loadError:\s*"코스메틱 장착 상태를 불러오지 못했어요/);
+  assert.match(en, /loadError:\s*"Couldn’t load the equipped cosmetics/);
+});

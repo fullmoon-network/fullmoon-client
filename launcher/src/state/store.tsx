@@ -357,8 +357,21 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       setLoadout(null);
       return;
     }
-    core.cosmetics_equipped(activeUuid).then(setLoadout);
-  }, [activeUuid]);
+    let live = true;
+    setLoadout(null);
+    core.cosmetics_equipped(activeUuid)
+      .then((next) => {
+        if (live) setLoadout(next);
+      })
+      .catch(() => {
+        if (!live) return;
+        setLoadout(null);
+        toast("error", t("cosmetics.loadError"));
+      });
+    return () => {
+      live = false;
+    };
+  }, [activeUuid, t, toast]);
 
   /* persist selection */
   useEffect(() => {
