@@ -434,8 +434,10 @@ impl Vision {
         let mut min_x = roi.w;
         let mut max_x = 0usize;
         let mut rows = [0u16; CANON_H];
-        // The mask is kept in the window's upright canonical orientation so
-        // span/bands/edges keep their meaning for 90/180/270-degree outputs.
+        // `roi` is the canonical HUD anchor and every (xx, yy) below is a
+        // canonical window pixel that `ContentMap::point` maps into the
+        // captured frame, so mask/rows/span_x stay in the window's upright
+        // canonical axes for 90/180/270-degree and flipped outputs.
         let mut mask = [false; CANON_W * CANON_H];
         for yy in 0..roi.h {
             for xx in 0..roi.w {
@@ -2692,6 +2694,87 @@ mod tests {
             kinds.contains(&EventKind::Death),
             "right/top/bottom cropped death overlay was not classified as Death: {kinds:?}"
         );
+    }
+
+    #[test]
+    fn vision_detects_center_banners_in_rotated_window_content() {
+        // A 480x270 window in a 1280x720 buffer maps to a 120x68 canonical
+        // rect, so 90/270-degree outputs are 68x120. The banner stays upright
+        // inside the game window while the captured frame shows it rotated;
+        // `Vision::feature` iterates the canonical ROI and maps every sample
+        // through `ContentMap::point`, so mask/span_x/bands stay in canonical
+        // axes for all rotations and flips and Kill/Knock/Chicken must fire.
+        let cases = [
+            ContentMap {
+                x: 230,
+                y: 40,
+                w: 68,
+                h: 120,
+                rotation: 90,
+                flipped: false,
+            },
+            ContentMap {
+                x: 90,
+                y: 40,
+                w: 68,
+                h: 120,
+                rotation: 270,
+                flipped: false,
+            },
+            ContentMap {
+                x: 230,
+                y: 20,
+                w: 68,
+                h: 120,
+                rotation: 90,
+                flipped: true,
+            },
+            ContentMap {
+                x: 230,
+                y: 20,
+                w: 68,
+                h: 120,
+                rotation: 270,
+                flipped: true,
+            },
+            ContentMap {
+                x: 160,
+                y: 90,
+                w: 120,
+                h: 68,
+                rotation: 180,
+                flipped: false,
+            },
+            ContentMap {
+                x: 40,
+                y: 90,
+                w: 120,
+                h: 68,
+                rotation: 180,
+                flipped: true,
+            },
+        ];
+        let banners = [
+            ("YOU KILLED ENEMY", [240u8, 72, 62], 150usize, EventKind::Kill),
+            ("ENEMY KNOCKED OUT", [238, 242, 246], 160, EventKind::Knock),
+            (
+                "WINNER WINNER CHICKEN DINNER",
+                [255, 190, 55],
+                260,
+                EventKind::ChickenDinner,
+            ),
+        ];
+        for content in cases {
+            let warm = with_window_background(320, 180, content);
+            for (text, color, box_w, expected) in banners {
+                let event = with_window_banner(320, 180, content, text, color, box_w);
+                let kinds = analyze_with_content(content, &warm, &event);
+                assert!(
+                    kinds.contains(&expected),
+                    "rotated banner {text:?} was not detected as {expected:?} for {content:?}: {kinds:?}"
+                );
+            }
+        }
     }
 
     #[test]
