@@ -322,6 +322,7 @@ const en: Dict = {
     metadata: "Check the server, world, title and selection before posting again.",
     encode: "Check the original video and available disk space.",
     network: "Could not confirm the upload. Check the feed before retrying.",
+    unavailable: "Clips is temporarily unavailable. Try again shortly.",
     interrupted: "Upload interrupted. Check the feed before retrying.",
     busy: "Try again when the other upload finishes.",
     reconnect: "Reconnect & post",

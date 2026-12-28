@@ -319,6 +319,36 @@ test("the clips hotkey field saves on a plain Enter and leaves a composing Enter
   assert.doesNotMatch(screen, /onKeyDown=\{\(e\) => void saveSettings\(\)\}/);
 });
 
+test("an upload 503 is reported as temporarily unavailable instead of a lost network response", async () => {
+  const rust = source("src-tauri/src/social.rs");
+  assert.match(rust, /401 => return Err\(invalid\("token"\)\),/);
+  assert.match(rust, /413 => return Err\(invalid\("limit"\)\),/);
+  assert.match(rust, /400 \| 415 => return Err\(invalid\("metadata"\)\),/);
+  assert.match(rust, /503 => return Err\(invalid\("unavailable"\)\),/);
+  const uploads = source("src/core/uploads.ts");
+  assert.match(uploads, /"unavailable"/);
+  assert.ok(flatten(ko.clips, "clips")["clips.unavailable"]);
+  assert.ok(flatten(en.clips, "clips")["clips.unavailable"]);
+
+  const caps: number[] = [];
+  const queue = createQueue({
+    async publish(_, publication, report) {
+      caps.push(publication.edit.cap);
+      report(100);
+      if (caps.length === 1) throw "unavailable";
+      return "https://fullmoon.ink/clips/clp_0123456789abcdef";
+    },
+    async cancel() {},
+  });
+  queue.add(post);
+  await flush();
+  assert.equal(queue.snapshot()[0].error, "unavailable");
+  queue.retry(queue.snapshot()[0]);
+  await flush();
+  assert.equal(queue.snapshot()[0].state, "done");
+  assert.deepEqual(caps, [300, 300]);
+});
+
 test("a cancelled upload stays cancelled after a restart instead of becoming interrupted", () => {
   const saved = JSON.stringify([
     { id: "j-cancelled", state: "cancelled", percent: 0, publication: post },

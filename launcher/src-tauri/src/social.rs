@@ -285,6 +285,7 @@ async fn send(
         401 => return Err(invalid("token")),
         413 => return Err(invalid("limit")),
         400 | 415 => return Err(invalid("metadata")),
+        503 => return Err(invalid("unavailable")),
         _ => return Err(invalid("network")),
     }
     let body = response

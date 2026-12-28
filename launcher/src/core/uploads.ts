@@ -33,6 +33,7 @@ const errors = [
   "metadata",
   "encode",
   "network",
+  "unavailable",
   "interrupted",
   "busy",
 ];
