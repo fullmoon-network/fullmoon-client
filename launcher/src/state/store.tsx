@@ -394,11 +394,15 @@ export function StoreProvider({ children }: { children: ReactNode }) {
 
   const removeAccount = useCallback(
     async (uuid: string) => {
-      await core.auth_remove(uuid);
-      const list = await core.auth_list();
-      setAccounts(list);
-      setActiveUuid(getActiveAccountUuid());
-      toast("info", t("accounts.removed"));
+      try {
+        await core.auth_remove(uuid);
+        const list = await core.auth_list();
+        setAccounts(list);
+        setActiveUuid(getActiveAccountUuid());
+        toast("info", t("accounts.removed"));
+      } catch {
+        toast("error", t("accounts.removeError"));
+      }
     },
     [toast, t],
   );

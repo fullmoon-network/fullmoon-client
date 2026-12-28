@@ -6,6 +6,7 @@ const source = (path: string) =>
   readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
 
 const accounts = source("src/screens/Accounts.tsx");
+const store = source("src/state/store.tsx");
 const bindings = source("src/core/bindings.ts");
 const client = source("src/core/client.ts");
 const mock = source("src/core/mockCore.ts");
@@ -27,6 +28,18 @@ test("offline account creation follows the same core contract in browser and des
   assert.match(mock, /async auth_add_offline\(username: string\)/);
   assert.match(client, /return core\.auth_add_offline\(username\)/);
   assert.doesNotMatch(client, /if \(!\(core instanceof TauriCore\)\)/);
+});
+
+test("a failed account removal reports an error instead of dropping the rejection", () => {
+  const start = store.indexOf("const removeAccount = useCallback(");
+  assert.ok(start > 0, "removeAccount is missing");
+  const end = store.indexOf("const refreshAccount", start);
+  assert.ok(end > start, "removeAccount block is not delimited");
+  const body = store.slice(start, end);
+  assert.match(body, /try \{/);
+  assert.match(body, /toast\("error", t\("accounts\.removeError"\)\)/);
+  assert.match(ko, /removeError:\s*"계정을 제거하지 못했어요/);
+  assert.match(en, /removeError:\s*"Couldn’t remove the account/);
 });
 
 test("the browser verification drives the clean-profile local account journey", () => {

@@ -189,6 +189,7 @@ const en: Dict = {
     importSome: "Imported {n} account(s)",
     loggedIn: "Signed in as {name}",
     removed: "Account removed",
+    removeError: "Couldn’t remove the account. Try again in a moment.",
     heroKicker: "The game launches as this account",
     uuid: "UUID",
     clientCape: "Client cape",
