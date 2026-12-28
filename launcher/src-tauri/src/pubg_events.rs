@@ -338,6 +338,9 @@ impl Vision {
         content: Option<ContentMap>,
         previous_same: bool,
     ) -> Features {
+        if content.is_some_and(|content| map_roi(roi, content).is_none()) {
+            return Features::default();
+        }
         let count = (roi.w * roi.h) as f32;
         let mut fg = 0usize;
         let mut white = 0usize;
@@ -453,15 +456,10 @@ impl Vision {
             return Vec::new();
         }
         let (feed, center) = match self.content {
-            Some(content) => {
-                if map_roi(FEED_ROI, content).is_none() || map_roi(CENTER_ROI, content).is_none() {
-                    return Vec::new();
-                }
-                (
-                    self.feature(frame, FEED_ROI, Some(content), self.frames > 0),
-                    self.feature(frame, CENTER_ROI, Some(content), self.frames > 0),
-                )
-            }
+            Some(content) => (
+                self.feature(frame, FEED_ROI, Some(content), self.frames > 0),
+                self.feature(frame, CENTER_ROI, Some(content), self.frames > 0),
+            ),
             None => (
                 self.feature(frame, FEED_ROI, None, self.frames > 0),
                 self.feature(frame, CENTER_ROI, None, self.frames > 0),
@@ -1840,7 +1838,7 @@ mod tests {
         }
     }
 
-    fn with_window_killfeed(w: usize, h: usize, content: ContentMap, headshot: bool) -> Vec<u8> {
+    fn with_window_background(w: usize, h: usize, content: ContentMap) -> Vec<u8> {
         let mut f = neutral(w, h, 3);
         if let Some(roi) = map_roi(
             Rect {
@@ -1853,6 +1851,11 @@ mod tests {
         ) {
             fill(&mut f, w, roi.x, roi.y, roi.w, roi.h, [18, 24, 34]);
         }
+        f
+    }
+
+    fn with_window_killfeed(w: usize, h: usize, content: ContentMap, headshot: bool) -> Vec<u8> {
+        let mut f = with_window_background(w, h, content);
         fill_scaled(&mut f, w, content, 208, 4, 108, 42, [8, 12, 18]);
         let white = [245, 245, 245];
         text_scaled(&mut f, w, content, 216, 9, "ALPHA", white);
@@ -1862,6 +1865,31 @@ mod tests {
         }
         text_scaled(&mut f, w, content, 222, 23, "GAMMA", white);
         text_scaled(&mut f, w, content, 276, 23, "DELTA", white);
+        f
+    }
+
+    fn with_window_banner(
+        w: usize,
+        h: usize,
+        content: ContentMap,
+        value: &str,
+        color: [u8; 3],
+        box_w: usize,
+    ) -> Vec<u8> {
+        let mut f = with_window_background(w, h, content);
+        fill_scaled(
+            &mut f,
+            w,
+            content,
+            (CANON_W - box_w) / 2,
+            66,
+            box_w,
+            34,
+            [7, 10, 14],
+        );
+        let chars = value.chars().count();
+        let x = (CANON_W - chars * 6) / 2;
+        text_scaled(&mut f, w, content, x, 72, value, color);
         f
     }
 
@@ -2235,6 +2263,76 @@ mod tests {
         assert!(
             kinds.contains(&EventKind::Headshot) && kinds.contains(&EventKind::Kill),
             "offscreen window ROIs did not detect the headshot kill feed: {kinds:?}"
+        );
+    }
+
+    fn analyze_with_content(
+        content: ContentMap,
+        background: &[u8],
+        event: &[u8],
+    ) -> Vec<EventKind> {
+        fn frame_size(bytes: &[u8]) -> Frame<'_> {
+            Frame {
+                width: 320,
+                height: 180,
+                rgb: bytes,
+            }
+        }
+        let now = Instant::now();
+        let mut vision = Vision::with_content(Some(content));
+        for _ in 0..2 {
+            let _ = vision.analyze(&frame_size(background), now);
+        }
+        let mut kinds = Vec::new();
+        for _ in 0..3 {
+            for d in vision.analyze(&frame_size(event), now) {
+                if !kinds.contains(&d.kind) {
+                    kinds.push(d.kind);
+                }
+            }
+        }
+        kinds
+    }
+
+    #[test]
+    fn vision_analyzes_each_visible_roi_when_other_roi_is_offscreen() {
+        // A 480x270 window at logical (160,640) on a 1280x720 output leaves
+        // only its top strip visible. FEED_ROI still intersects the frame,
+        // while CENTER_ROI is entirely below it; the visible feed must not be
+        // discarded just because the other HUD anchor is off-screen.
+        let bottom = plain_content(40, 160, 120, 68);
+        assert_eq!(
+            map_roi(FEED_ROI, bottom),
+            Some(Rect { x: 120, y: 161, w: 39, h: 19 })
+        );
+        assert_eq!(map_roi(CENTER_ROI, bottom), None);
+        let bottom_bg = with_window_background(320, 180, bottom);
+        let bottom_event = with_window_killfeed(320, 180, bottom, true);
+        let feed_kinds = analyze_with_content(bottom, &bottom_bg, &bottom_event);
+        assert!(
+            feed_kinds.contains(&EventKind::Headshot)
+                && feed_kinds.contains(&EventKind::Kill),
+            "bottom-offscreen window did not detect the visible headshot feed: {feed_kinds:?}"
+        );
+
+        // The inverse crop (window shifted above the output) hides FEED_ROI
+        // while CENTER_ROI remains visible; the center banner must still work.
+        let top = plain_content(40, -20, 120, 68);
+        assert_eq!(map_roi(FEED_ROI, top), None);
+        assert!(map_roi(CENTER_ROI, top).is_some());
+        let top_bg = with_window_background(320, 180, top);
+        let top_event = with_window_banner(
+            320,
+            180,
+            top,
+            "YOU KILLED ENEMY",
+            [240, 72, 62],
+            150,
+        );
+        let banner_kinds = analyze_with_content(top, &top_bg, &top_event);
+        assert!(
+            banner_kinds.contains(&EventKind::Kill),
+            "top-offscreen window did not detect the visible center banner: {banner_kinds:?}"
         );
     }
 
