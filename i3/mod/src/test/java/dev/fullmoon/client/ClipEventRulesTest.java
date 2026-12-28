@@ -480,6 +480,61 @@ final class ClipEventRulesTest {
     }
 
     @Test
+    void uuidPathRequiresWholeDecoratedNameWhenServerDropsHover() {
+        // A server plugin can strip Entity.getDisplayName()'s ShowEntity hover while keeping
+        // a scoreboard-team-style prefix/suffix on the argument components. With the UUID
+        // context present, composite text is not decomposed into alias claims: the full
+        // rendered name must be one of the client-known aliases. Otherwise a server-chosen
+        // prefix equal to our name would make another player's death look like our own.
+        Component prefixVictim = Component.empty()
+            .append(Component.literal(ME))
+            .append(Component.literal("PvpVictim"));
+        Component selfKiller = Component.empty()
+            .append(Component.literal(ME))
+            .append(Component.literal(ME));
+        Set<String> prefixAliases = Set.of(ME, ME + ME);
+        assertEquals("kill", ClipEventRules.fromMessageWithAliases(
+            "death.attack.player", new Object[] { prefixVictim, selfKiller },
+            ME, prefixAliases, 20f, SELF_ID));
+
+        // Suffix collision: "<victim><our name>" must not match through its trailing leaf.
+        Component suffixVictim = Component.empty()
+            .append(Component.literal("PvpVictim"))
+            .append(Component.literal(ME));
+        assertEquals("kill", ClipEventRules.fromMessageWithAliases(
+            "death.attack.player", new Object[] { suffixVictim, selfKiller },
+            ME, prefixAliases, 20f, SELF_ID));
+
+        // Prefix+suffix collision: our name on both sides of another player's name.
+        Component wrappedVictim = Component.empty()
+            .append(Component.literal(ME))
+            .append(Component.literal("PvpVictim"))
+            .append(Component.literal(ME));
+        Component wrappedSelf = Component.empty()
+            .append(Component.literal(ME))
+            .append(Component.literal(ME))
+            .append(Component.literal(ME));
+        Set<String> wrappedAliases = Set.of(ME, ME + ME + ME);
+        assertEquals("kill", ClipEventRules.fromMessageWithAliases(
+            "death.attack.player", new Object[] { wrappedVictim, wrappedSelf },
+            ME, wrappedAliases, 20f, SELF_ID));
+
+        // A different player's decorated name is never our kill even when one leaf is us.
+        Component otherKiller = Component.empty()
+            .append(Component.literal("Player999"))
+            .append(Component.literal(ME));
+        assertNull(ClipEventRules.fromMessageWithAliases(
+            "death.attack.player", new Object[] { name("PvpVictim"), otherKiller },
+            ME, prefixAliases, 20f, SELF_ID));
+
+        // Positive control: a full team-rendered alias still matches without hover.
+        Set<String> teamAliases = Set.of(ME, DISPLAY);
+        assertEquals("kill", ClipEventRules.fromMessageWithAliases(
+            "death.attack.player", new Object[] { team("PvpVictim"), team(ME) },
+            ME, teamAliases, 20f, SELF_ID));
+    }
+
+    @Test
     void teamFormattedVictimSelfKillAndOthersAreNotKills() {
         assertNull(ClipEventRules.fromMessage(
             "death.attack.player", new Object[] { team(ME), team("Player825") }, ME, DISPLAY, 20f));

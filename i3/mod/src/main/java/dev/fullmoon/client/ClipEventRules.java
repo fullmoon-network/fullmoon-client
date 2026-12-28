@@ -52,7 +52,9 @@ public final class ClipEventRules {
      * player's entity UUID. In 26.1.2 every {@code Entity.getDisplayName()} component carries a
      * {@code ShowEntity} hover with the entity UUID. When that hover is present it is
      * authoritative: a server-chosen team prefix or suffix that happens to equal this player's
-     * name must neither hide our real kill nor make somebody else look like us.
+     * name must neither hide our real kill nor make somebody else look like us. If a server
+     * plugin strips the hover, a composite argument is still compared by its full rendered
+     * string, never by individual decoration leaves, so the same collision cannot return.
      */
     public static String fromMessageWithAliases(
         String key, Object[] args, String me, Set<String> aliases, float health, UUID selfId) {
@@ -220,7 +222,15 @@ public final class ClipEventRules {
     private static boolean names(Object arg, Set<String> aliases, UUID selfId) {
         if (arg instanceof Component component) {
             UUID hovered = hoveredPlayerId(component);
-            if (hovered != null && selfId != null && !hovered.equals(selfId)) return false;
+            if (selfId != null) {
+                if (hovered != null && !hovered.equals(selfId)) return false;
+                // Do not decompose a composite display name into leaf aliases when the
+                // caller supplied our entity UUID. A server-chosen prefix or suffix can
+                // equal our name while the rendered player is somebody else, and a plugin
+                // can strip the ShowEntity hover. Only the full rendered argument that is
+                // already known to belong to this player may identify us.
+                return aliases.contains(component.getString());
+            }
             return containsName(component, aliases);
         }
         return arg instanceof String text && aliases.contains(text);
