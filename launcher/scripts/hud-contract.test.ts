@@ -256,6 +256,23 @@ test("reset does not toast when the restored layout is already visible", () => {
   assert.doesNotMatch(editor, /toast\("success"/);
 });
 
+test("a failed HUD read leaves a retry state instead of an editable blank stage", () => {
+  assert.match(editor, /const \[loadFailed, setLoadFailed\] = useState\(false\)/);
+  assert.match(editor, /setLoadFailed\(true\)/);
+  assert.match(editor, /setAttempt\(\(n\) => n \+ 1\)/);
+  assert.match(editor, /if \(loadFailed\)\s*\{/);
+  assert.match(editor, /if \(!cfg\)\s*\{\s*return <Empty icon="refresh" title=\{t\("settings\.hudLoading"\)\} \/>;/);
+  assert.match(editor, /title=\{t\("settings\.hudReadFailed"\)\}/);
+  assert.match(editor, /t\("settings\.hudReload"\)/);
+  assert.match(editor, /\[attempt, instanceId, t, toast\]/);
+  assert.equal(ko.settings.hudReload, "다시 불러오기");
+  assert.equal(en.settings.hudReload, "Reload layout");
+  assert.ok(ko.settings.hudLoading.length > 0);
+  assert.ok(en.settings.hudLoading.length > 0);
+  assert.ok(ko.settings.hudReadHint.length > 0);
+  assert.ok(en.settings.hudReadHint.length > 0);
+});
+
 test("the HUD editor stacks before its stage becomes too small to read", () => {
   assert.match(
     screens,

@@ -1213,3 +1213,9 @@
 - 실측(headless Chromium, vite dev 5921, ko/dark·en/light, 합성 Fabric 인스턴스·mod 1개, `mod_toggle`/`mod_favorite` 거부): 수정 전 `mod-write-error-ux-before.json` — 토글 `false→true` 유지, 즐겨찾기 `false→true` 유지, 토스트 0, `pageErrors` 1→2. 수정 후 `mod-write-error-ux-after.json` — 두 동작 모두 `false`로 롤백, 오류 토스트 ko/en 표시, `pageErrors:0`이 **2/2** 일치. 게이트 io_some10=3.81.
 - 단위 검증: `launcher/scripts/shaders-contract.test.ts`에 두 핸들러의 try/catch·롤백·`mods.saveError`·양언어 키 계약 1건 추가 — `npm test` **83 passed / 0 failed**, `tsc --noEmit` exit 0. 대형 빌드·cargo 없음. 증거는 레포 밖 `/mnt/ssd120/evidence/fullmoon-clips/mod-write-error-ux.mjs`, `mod-write-error-ux-before.json`, `mod-write-error-ux-after.json`.
 - 한계(정직): 합성 거부로 실측했으며 실제 Rust `mod_toggle`/`mod_favorite`의 파일 잠김·권한 오류는 재현하지 않았다. 동시에 연속 클릭하는 경합과 성공 후 `mods_list` 재조회 정합성은 이번 범위 밖이다.
+
+## 후속 수정: M6 HUD 편집기 초기 로드 실패의 재시도 경로 부재 (2026-12-29 05:16 KST)
+- 대상/결함: `launcher/src/widgets/HudEditor.tsx`의 초기 `core.hud_get(instanceId)`가 거부되면 `.catch`가 오류 토스트만 띄우고 `cfg`를 `null`로 둔 채 끝났다. 화면에는 빈 HUD 무대와 "배치 초기화" 버튼만 남아, 레이아웃을 다시 불러올 경로가 없었다.
+- 수정: `loadFailed`·`attempt` 상태를 추가해 읽기 실패 시 편집 무대 대신 `Empty` 오류 화면(`settings.hudReadFailed`+`settings.hudReadHint`)과 `settings.hudReload` 버튼을 표시하고, 버튼이 `attempt`를 증가시켜 `core.hud_get`을 다시 실행하게 했다. `cfg`가 없는 초기 로드/재시도 중에는 `settings.hudLoading` 안내만 보여 편집·초기화가 끼어들지 않게 했다. ko/en 키 3개씩 추가.
+- 검증(오프라인): 실행 직전 `/proc/pressure/io` some avg10=12.90으로 높아 부하 게이트에 따라 브라우저 실측·cargo 빌드는 시작하지 않았다. 추가한 `hud-contract` 재시도 계약 테스트는 수정 전 **25 passed / 1 failed**, 수정 후 **26 passed / 0 failed**; 전체 `npm test` **84 passed / 0 failed**, `tsc --noEmit` exit 0. 대형 빌드·cargo 없음. 증거는 레포 밖 `/mnt/ssd120/evidence/fullmoon-clips/hud-load-retry-offline.json`.
+- 한계(정직): 이번 검증은 정적 소스 계약 테스트·전체 단위 테스트·타입 검사이며, 합성 거부를 사용한 브라우저 실측이나 실제 Tauri/Rust 파일 오류 재현은 하지 않았다. 실제 `hud_get` 실패 원인(권한·손상 등)과 재시도 성공 시 실제 파일 재읽기는 미확인이다.

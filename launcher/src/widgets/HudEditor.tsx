@@ -14,7 +14,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { core } from "../core/client";
 import type { HudConfig, HudElementState } from "../core/bindings";
 import { Icon } from "../components/Icon";
-import { Button, Segmented, Toggle } from "../components/ui";
+import { Button, Empty, Segmented, Toggle } from "../components/ui";
 import { useT } from "../i18n";
 import { useStore } from "../state/store";
 import {
@@ -133,6 +133,8 @@ export function HudEditor({ instanceId }: { instanceId: string }) {
   const { t } = useT();
   const { toast } = useStore();
   const [cfg, setCfg] = useState<HudConfig | null>(null);
+  const [loadFailed, setLoadFailed] = useState(false);
+  const [attempt, setAttempt] = useState(0);
   const [sel, setSel] = useState<string | null>(null);
   const [zoom, setZoom] = useState(1);
   const [sizes, setSizes] = useState<Record<string, { w: number; h: number }>>({});
@@ -154,17 +156,20 @@ export function HudEditor({ instanceId }: { instanceId: string }) {
     let active = true;
     setCfg(null);
     setSel(null);
+    setLoadFailed(false);
     void core.hud_get(instanceId)
       .then((next) => {
         if (active) setCfg(next);
       })
       .catch(() => {
-        if (active) toast("error", t("settings.hudReadFailed"));
+        if (!active) return;
+        setLoadFailed(true);
+        toast("error", t("settings.hudReadFailed"));
       });
     return () => {
       active = false;
     };
-  }, [instanceId, t, toast]);
+  }, [attempt, instanceId, t, toast]);
 
   useEffect(() => {
     const stage = stageRef.current;
@@ -196,6 +201,29 @@ export function HudEditor({ instanceId }: { instanceId: string }) {
     }
     if (changed) setSizes(next);
   });
+
+  if (loadFailed) {
+    return (
+      <Empty
+        icon="refresh"
+        title={t("settings.hudReadFailed")}
+        hint={t("settings.hudReadHint")}
+        action={
+          <Button
+            variant="primary"
+            icon="refresh"
+            onClick={() => setAttempt((n) => n + 1)}
+          >
+            {t("settings.hudReload")}
+          </Button>
+        }
+      />
+    );
+  }
+
+  if (!cfg) {
+    return <Empty icon="refresh" title={t("settings.hudLoading")} />;
+  }
 
   const write = (next: HudConfig) => {
     setCfg(next);
