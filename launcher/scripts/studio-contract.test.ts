@@ -2146,6 +2146,40 @@ test("E2: occlusion culling skips fully covered preview layers conservatively", 
   );
 });
 
+test("E2: occlusion culling keeps lower layers when asset dimensions or path are unknown", () => {
+  let project = model.createBlankProject("cull-guard");
+  project = model.addTrack(project, "video");
+  const videos = project.tracks.filter((track) => track.kind === "video");
+  const upperTrack = videos[0];
+  const lowerTrack = videos[1];
+  project = model.addClip(project, lowerTrack.id, model.blankClip({ id: "lower", start: 0, duration: 5 }));
+  project = model.addClip(project, upperTrack.id, model.blankClip({ id: "upper", start: 0, duration: 5, assetId: "unknown" }));
+  const base = {
+    id: "unknown",
+    name: "x.mp4",
+    kind: "video" as const,
+    path: "/mock/x.mp4",
+    durationSec: 10,
+    width: 1920,
+    height: 1080,
+    fps: 30,
+    hasAudio: false,
+    sizeBytes: 1,
+  };
+  const visible = (asset: typeof base) =>
+    model.visiblePreviewClipsAt(project, 1, { unknown: asset }, { unknown: "mock://x" }).map((item) => item.clip.id);
+
+  // NaN dimensions used to satisfy both the <= 0 and the aspect comparison and
+  // culled every lower track even though the frame size is unknown.
+  assert.deepEqual(visible({ ...base, width: Number.NaN, height: Number.NaN }), ["lower", "upper"]);
+  assert.deepEqual(visible({ ...base, width: Number.POSITIVE_INFINITY }), ["lower", "upper"]);
+  assert.deepEqual(visible({ ...base, height: 0 }), ["lower", "upper"]);
+  // A record without a path used to throw on `toLowerCase()` during preview.
+  assert.deepEqual(visible({ ...base, path: undefined as unknown as string }), ["lower", "upper"]);
+  // A known 16:9 MP4 still occludes the lower track.
+  assert.deepEqual(visible(base), ["upper"]);
+});
+
 test("E2: LRU cache bounds memory and reports hit/miss/eviction stats", () => {
   const lru = new cache.LruCache<string, number>(3);
   lru.set("a", 1);

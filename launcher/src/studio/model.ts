@@ -1274,8 +1274,15 @@ function coversPreviewStage(
   const asset = clip.assetId ? assets[clip.assetId] : undefined;
   const hasPreviewUrl = Boolean(asset?.url || (clip.assetId && previewUrls[clip.assetId]));
   if (hasPreviewUrl) {
-    if (clip.kind === "image" || !asset || asset.width <= 0 || asset.height <= 0) return false;
-    if (!asset.path.toLowerCase().endsWith(".mp4")) return false;
+    if (clip.kind === "image" || !asset) return false;
+    // Unknown dimensions cannot prove a full-frame cover: `NaN <= 0` is false
+    // and `Math.abs(NaN - aspect) > 0.01` is false, so a NaN asset was read as
+    // aspect-matched and culled every track below it.
+    if (!Number.isFinite(asset.width) || !Number.isFinite(asset.height)) return false;
+    if (asset.width <= 0 || asset.height <= 0) return false;
+    // Older/browser asset records can omit `path`; keep the layer instead of
+    // throwing while deciding whether the container can carry alpha.
+    if (typeof asset.path !== "string" || !asset.path.toLowerCase().endsWith(".mp4")) return false;
     if (clip.fit === "contain") {
       const stageAspect = project.aspect === "9:16" ? 9 / 16 : 16 / 9;
       if (Math.abs(asset.width / asset.height - stageAspect) > 0.01) return false;
