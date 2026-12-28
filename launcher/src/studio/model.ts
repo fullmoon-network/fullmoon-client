@@ -820,8 +820,12 @@ export function splitClipAt(
   const found = locateClip(next, clipId);
   if (!found || found.track.locked) return { project, rightId: null };
   const { clip } = found;
+  if (!Number.isFinite(at)) return { project, rightId: null };
   const local = at - clip.start;
-  if (local <= MIN_CLIP_SEC || local >= clip.duration - MIN_CLIP_SEC) {
+  const eps = 1e-9;
+  // MIN_CLIP_SEC is an inclusive floor everywhere else (normalizeProject,
+  // trimClip), so a split leaving exactly MIN_CLIP_SEC on either side is legal.
+  if (local < MIN_CLIP_SEC - eps || local > clip.duration - MIN_CLIP_SEC + eps) {
     return { project, rightId: null };
   }
   if ((clip.kind === "media" || clip.kind === "audio") && local >= baseDuration(clip) - 1e-4) {
@@ -829,7 +833,6 @@ export function splitClipAt(
     // inventing a second zero-length source range.
     return { project, rightId: null };
   }
-  const eps = 1e-9;
   // Keyframes sitting exactly on the cut belong to both halves: the left keeps
   // the value at its final frame and the right starts with a fresh copy at 0.
   // Previously both filters were strict (< / >) and silently dropped them.

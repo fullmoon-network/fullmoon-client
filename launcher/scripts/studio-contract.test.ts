@@ -662,6 +662,39 @@ test("E3: split exactly on a keyframe keeps the boundary keyframe on both halves
   assert.equal(left.keyframes.length + right.keyframes.length, base.keyframes.length + 1);
 });
 
+test("E3: split accepts halves exactly at MIN_CLIP_SEC and rejects non-finite cuts", () => {
+  let project = model.createBlankProject();
+  const trackId = project.tracks[0].id;
+  project = model.addClip(project, trackId, model.blankClip({ id: "tiny", start: 0, duration: 0.2 }));
+  // 0.2s clip split in half => both halves are exactly MIN_CLIP_SEC (0.1s)
+  const { project: half, rightId } = model.splitClipAt(project, "tiny", 0.1);
+  assert.ok(rightId, "exact minimum-duration halves must be allowed");
+  const left = model.locateClip(half, "tiny")!.clip;
+  const right = model.locateClip(half, rightId!)!.clip;
+  assert.ok(Math.abs(left.duration - model.MIN_CLIP_SEC) < 1e-9);
+  assert.ok(Math.abs(right.duration - model.MIN_CLIP_SEC) < 1e-9);
+  assert.ok(Math.abs(left.duration + right.duration - 0.2) < 1e-9);
+
+  // 5s clip: cuts exactly 0.1s from either edge are legal, 0.09s is not
+  const five = model.addClip(project, trackId, model.blankClip({ id: "five", start: 0, duration: 5 }));
+  assert.equal(model.splitClipAt(five, "five", 0.09).rightId, null);
+  const nearStart = model.splitClipAt(five, "five", model.MIN_CLIP_SEC);
+  assert.ok(nearStart.rightId);
+  assert.ok(Math.abs(model.locateClip(nearStart.project, "five")!.clip.duration - model.MIN_CLIP_SEC) < 1e-9);
+  const nearEnd = model.splitClipAt(five, "five", 5 - model.MIN_CLIP_SEC);
+  assert.ok(nearEnd.rightId);
+  assert.ok(Math.abs(model.locateClip(nearEnd.project, nearEnd.rightId!)!.clip.duration - model.MIN_CLIP_SEC) < 1e-9);
+  assert.equal(model.splitClipAt(five, "five", 5 - 0.09).rightId, null);
+
+  // non-finite cut times must be a no-op rather than corrupting the clip
+  for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+    const cut = model.splitClipAt(five, "five", bad);
+    assert.equal(cut.rightId, null);
+    assert.equal(model.locateClip(cut.project, "five")!.clip.duration, 5);
+    assert.equal(cut.project.tracks[0].clips.length, five.tracks[0].clips.length);
+  }
+});
+
 test("E3: re-extending a trimmed in-point reveals hidden source instead of adding tail freeze", () => {
   const asset = {
     id: "a-trim",
