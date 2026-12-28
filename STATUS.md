@@ -1171,3 +1171,10 @@
 - 계약 실측(읽기 전용): SNS HEAD `dac3b2ec`, 해시 `clips-api.md 0c5a1bc2…a308`, `clipsCore.ts ac6aac47…5b28`, `clips.ts baa5d068…06ac` — 기존 기록과 byte-identical(드리프트 없음). `clips.ts:109` 503 unavailable, `:337` 413, `:345-346` 415, `:625` 401, `:406/482` 400 확인. 실엔드포인트·프로덕션 호출 0회.
 - 검증: `launcher/scripts/clips-contract.test.ts`에 503 매핑·양언어 키·재시도 cap 유지 단위 1건 추가 — `npm test` **76 passed / 0 failed**, `tsc --noEmit` exit 0. 대형 빌드·cargo 미실행. 증거는 레포 밖 `/mnt/ssd120/evidence/fullmoon-clips/clips-upload-503-contract.txt`(693 B).
 - 한계(정직): 실제 HTTP 503 왕복과 Rust 컴파일·테스트는 대형 빌드 금지로 미실행했고, 정적 계약 대조 + 순수 TypeScript 큐 단위 검증만 수행했다. `503` 발생 시 서버가 DB/storage 미구성 상태라는 상세 원인은 UI에 노출하지 않고 일시 불가 안내만 한다.
+
+## 후속 수정: M6 role=switch 접근 가능한 이름 누락 (2026-12-29 03:16~03:32 KST)
+- 대상/결함: 공용 `Toggle`(`launcher/src/components/ui.tsx`)은 `<button role="switch" aria-checked>`만 출력하고 `aria-label`을 받지 않아, 클립 설정의 "클립 저장 기능"·"하이라이트 자동 저장"을 포함한 모든 스위치(클립 2·모드 1·설정 텔레메트리 1·HUD 요소 1)가 스크린리더에서 **이름 없는 스위치**로 노출됐다(시각적 텍스트는 형제 요소일 뿐 접근성 이름과 연결되지 않음).
+- 수정: `Toggle`이 필수 `label: string`을 받아 `aria-label={label}`·`type="button"`을 출력하도록 하고, 5개 호출부에 각 컨트롤 이름을 전달(Clips `clips.enabled`/`clips.automatic`, Mods `m.name`, Settings `settings.telemetry`, HudEditor `label(id)`). `label`을 필수 prop으로 만들어 누락 시 `tsc`가 막는다.
+- 실측(headless Chromium, vite dev 5921, ko/dark·en/light, 합성 설정 상태): 수정 전 `toggle-accessibility-ux-before.json` — 클립 설정 스위치 2개 중 `aria-label` 보유 **0/2**(양 언어). 수정 후 `toggle-accessibility-ux-after.json` — ko `클립 저장 기능`/`하이라이트 자동 저장`, en `Clip saving`/`Save highlights automatically`로 **2/2** 명명, `aria-checked` 유지. 게이트 io_some10=6.39.
+- 단위 검증: `launcher/scripts/switch-accessibility.test.ts` 신설(공용 Toggle의 role/state/name 계약 + 모든 `<Toggle` 호출부 `label=` 검사) — `npm test` **78 passed / 0 failed**, `tsc --noEmit` exit 0. 대형 빌드·cargo 없음. 증거는 레포 밖 `/mnt/ssd120/evidence/fullmoon-clips/toggle-accessibility-ux.mjs`, `toggle-accessibility-ux-before.json`, `toggle-accessibility-ux-after.json`.
+- 한계(정직): 실제 스크린리더(NVDA/VoiceOver) 발화는 미검증이며 Chromium DOM의 `aria-label`/`aria-checked` 측정과 정적 테스트만 수행했다. Mods·Settings·HUD 스위치는 소스 계약 테스트로만 확인했고 각 화면을 Chromium에서 모두 열어 보지는 않았다.

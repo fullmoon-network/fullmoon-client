@@ -434,6 +434,7 @@ export function ClipsScreen() {
               </div>
               <Toggle
                 checked={draft.enabled}
+                label={t("clips.enabled")}
                 onChange={(v) => patchDraft({ enabled: v })}
               />
             </div>
@@ -441,6 +442,7 @@ export function ClipsScreen() {
               <strong>{t("clips.automatic")}</strong>
               <Toggle
                 checked={draft.automatic}
+                label={t("clips.automatic")}
                 onChange={(automatic) => patchDraft({ automatic })}
               />
             </div>

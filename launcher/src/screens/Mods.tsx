@@ -296,7 +296,7 @@ export function ModsScreen() {
                       {!m.compatible && <Badge tone="err">{t("mods.incompatible")}</Badge>}
                       {m.compatible && !m.installed && <Badge tone="dim">{t("mods.notInstalled")}</Badge>}
                     </div>
-                    <Toggle checked={m.enabled} onChange={(v) => void toggle(m.id, v, m.name)} disabled={!m.compatible} />
+                    <Toggle checked={m.enabled} label={m.name} onChange={(v) => void toggle(m.id, v, m.name)} disabled={!m.compatible} />
                   </div>
                 </article>
               ))}

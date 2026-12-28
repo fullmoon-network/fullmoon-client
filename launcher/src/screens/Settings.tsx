@@ -274,6 +274,7 @@ export function SettingsScreen() {
                 {/* silent success — the switch itself shows the new state */}
                 <Toggle
                   checked={settings.telemetry}
+                  label={t("settings.telemetry")}
                   onChange={(v) => void patchSettings({ telemetry: v })}
                 />
               </div>

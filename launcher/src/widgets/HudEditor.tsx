@@ -428,7 +428,7 @@ export function HudEditor({ instanceId }: { instanceId: string }) {
                     {el.offsetX},{el.offsetY}
                   </span>
                 </button>
-                <Toggle checked={el.enabled} onChange={(v) => patch(id, { enabled: v }, true)} />
+                <Toggle checked={el.enabled} label={label(id)} onChange={(v) => patch(id, { enabled: v }, true)} />
               </li>
             );
           })}
