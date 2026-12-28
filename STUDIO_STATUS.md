@@ -710,3 +710,8 @@ E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 �
 
 - 타임라인 클립을 클릭만 해도(포인터 다운→업, 이동 0) `moveClip(clipId, clip.start)`이 호출되고, 트림 핸들을 제자리에서 놓아도 `trimClip`이 호출되어 항상 새 프로젝트 클론을 만들어 `updatedAt` 갱신·Undo 스텝 추가·dirty/자동저장을 유발하던 경계를 수정했다. 이제 `moveClip`은 같은 트랙·같은 시작 시각(클램프 후)이면 입력 프로젝트를 그대로 반환하고, `trimClip`은 요청 시각이 현재 해당 에지와 정확히 같으면 그대로 반환한다. `ClipStudio`의 `handleMoveClip`/`handleTrimClip`도 동일 객체 반환 시 `mutate`를 건너뛰어 dirty를 올리지 않는다. 실제 이동·트림·다른 트랙으로의 이동은 기존처럼 새 프로젝트를 반환한다.
 - 단위 검증: `node --experimental-strip-types --test scripts/studio-contract.test.ts` **74/74 pass**(신규 `E3: a click without dragging leaves no undo step or dirty mutation` 포함), `tsc --noEmit` 통과. 로그: `/mnt/ssd120/evidence/fullmoon-studio/noop-drag-unit.log`, `noop-drag-tsc.log`.
+
+### 경계 수정: 잠긴 트랙의 인스펙터 트랙 선택기 유지 (2026-12-29)
+
+- 현재 클립이 잠긴 트랙에 있을 때 인스펙터의 트랙 선택기가 잠긴 후보를 필터링해 `<select value={track.id}>`가 일치하는 `<option>` 없이 비어 보이던 경계를 수정했다. 순수 헬퍼 `trackMoveOptions`가 현재 트랙을 항상 유지하고, 다른 잠긴 트랙과 호환되지 않는 종류는 제외한다.
+- 선택기는 잠긴 트랙에서 `disabled`로 읽기 전용 표시되며, `moveClip`의 잠긴 소스 트랙 거부도 유지된다. 단위 검증: `studio-contract.test.ts` **75/75 pass**(신규 `E3: inspector track selector keeps a locked current track instead of going blank` 포함), `tsc --noEmit` 통과. 로그: `/mnt/ssd120/evidence/fullmoon-studio/locked-track-picker-unit.log`, `locked-track-picker-tsc.log`.

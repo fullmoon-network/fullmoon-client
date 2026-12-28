@@ -1181,6 +1181,33 @@ test("E3: a click without dragging leaves no undo step or dirty mutation", () =>
   assert.equal(clipStudio.split("if (next === current) return;").length - 1, 2);
 });
 
+test("E3: inspector track selector keeps a locked current track instead of going blank", () => {
+  let project = model.createBlankProject("locked-track-picker");
+  const video = project.tracks.find((track) => track.kind === "video")!;
+  const audio = project.tracks.find((track) => track.kind === "audio")!;
+  project = model.addClip(project, video.id, model.blankClip({ id: "locked-pick", start: 1, duration: 2 }));
+  project = model.addTrack(project, "overlay");
+  const overlay = project.tracks.find((track) => track.kind === "overlay")!;
+  project = model.addTrack(project, "overlay", "Locked overlay");
+  const lockedOverlay = project.tracks.find((track) => track.kind === "overlay" && track.id !== overlay.id)!;
+  project = model.updateTrack(project, video.id, { locked: true });
+  project = model.updateTrack(project, lockedOverlay.id, { locked: true });
+
+  const options = model.trackMoveOptions(project, "locked-pick");
+  const ids = options.map((track) => track.id);
+  // The <select value={track.id}> must always have a matching option, even
+  // when the clip lives on a locked track that cannot be a move target.
+  assert.ok(ids.includes(video.id), "the locked current track must remain in the picker");
+  assert.ok(ids.includes(overlay.id), "an unlocked compatible track is still offered");
+  assert.ok(!ids.includes(lockedOverlay.id), "another locked track is not a destination");
+  assert.ok(!ids.includes(audio.id), "incompatible track kinds are excluded");
+  // A locked source track remains read-only for every destination.
+  assert.equal(model.moveClip(project, "locked-pick", 3, overlay.id), project);
+  assert.equal(model.trackMoveOptions(project, "missing-clip").length, 0);
+  assert.ok(inspector.includes("trackMoveOptions(project, clip.id)"));
+  assert.ok(inspector.includes("disabled={track.locked}"));
+});
+
 test("E3: magnetic snap, ripple delete, auto crossfade and markers", () => {
   let project = model.createBlankProject("vegas");
   assert.equal(project.snap, true);

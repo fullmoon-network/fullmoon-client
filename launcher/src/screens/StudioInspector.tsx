@@ -12,6 +12,7 @@ import {
   clamp,
   formatStudioTime,
   projectDuration,
+  trackMoveOptions,
   transformAt,
 } from "../studio/model.ts";
 import type {
@@ -166,13 +167,7 @@ export function StudioInspector(props: StudioInspectorProps) {
 
   const totalDuration = useMemo(() => projectDuration(project), [project]);
   const keyframe = clip?.keyframes.find((k) => k.id === keyframeId) ?? null;
-  const trackOptions = project.tracks.filter((candidate) => {
-    if (!clip || candidate.locked) return false;
-    if (clip.kind === "audio") return candidate.kind === "audio";
-    if (clip.kind === "text") return candidate.kind === "text";
-    if (clip.kind === "sticker") return candidate.kind === "sticker";
-    return candidate.kind === "video" || candidate.kind === "overlay";
-  });
+  const trackOptions = clip ? trackMoveOptions(project, clip.id) : [];
 
   if (!clip || !track) {
     return (
@@ -549,7 +544,7 @@ export function StudioInspector(props: StudioInspectorProps) {
           <div className="studio-field-grid two">
             <label className="studio-mini-field">
               <span>{t("studio.track")}</span>
-              <select className="input" value={track.id} onChange={(e) => onMoveClip(clip.id, clip.start, e.target.value)}>
+              <select className="input" value={track.id} disabled={track.locked} onChange={(e) => onMoveClip(clip.id, clip.start, e.target.value)}>
                 {trackOptions.map((candidate) => (
                   <option key={candidate.id} value={candidate.id}>{candidate.name}</option>
                 ))}

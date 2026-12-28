@@ -741,6 +741,23 @@ export function locateClip(project: StudioProject, clipId: string) {
   return null;
 }
 
+/** Tracks the inspector may offer as destinations for a clip. The clip's
+ * current track is always kept even when locked, so its select value stays
+ * valid and can be rendered read-only instead of falling back to another row. */
+export function trackMoveOptions(project: StudioProject, clipId: string): StudioTrack[] {
+  const found = locateClip(project, clipId);
+  if (!found) return [];
+  const { clip, track } = found;
+  return project.tracks.filter((candidate) => {
+    if (candidate.id === track.id) return true;
+    if (candidate.locked) return false;
+    if (clip.kind === "audio") return candidate.kind === "audio";
+    if (clip.kind === "text") return candidate.kind === "text";
+    if (clip.kind === "sticker") return candidate.kind === "sticker";
+    return candidate.kind === "video" || candidate.kind === "overlay";
+  });
+}
+
 export function addClip(project: StudioProject, trackId: string, clip: StudioClip): StudioProject {
   const next = cloneProject(project);
   const track = next.tracks.find((t) => t.id === trackId);
