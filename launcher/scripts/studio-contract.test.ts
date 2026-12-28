@@ -1092,14 +1092,21 @@ test("E3: audio mix parity contract is shared by the preview and the Rust render
   assert.ok(studioRs.includes("for attempt in 0..AUDIO_AAC_TRIM_MAX_PROBES {"));
   assert.ok(studioRs.includes("fn parse_ebur128_true_peak_db("));
   assert.ok(studioRs.includes("async fn compute_aac_audio_trim("));
-  assert.ok(studioRs.includes("let audio_trim = compute_aac_audio_trim("));
-  assert.ok(studioRs.includes("const AUDIO_PREVIEW_TRIM_MAX_DURATION: f64 = 180.0;"));
+  assert.ok(studioRs.includes("let (audio_trim, _) = compute_aac_audio_trim("));
+  assert.ok(studioRs.includes("const AUDIO_PREVIEW_TRIM_MAX_DURATION: f64 = 360.0;"));
   assert.ok(studioRs.includes("const AUDIO_PREVIEW_TRIM_TIMEOUT: Duration = Duration::from_secs(20);"));
+  assert.ok(studioRs.includes("fn bounded_preview_trim("));
+  assert.ok(studioRs.includes("fn preview_probe_timeout("));
+  assert.ok(studioRs.includes("Some(deadline),"));
+  assert.ok(studioRs.includes("long-noise-190s.wav"));
   assert.ok(studioRs.includes("async fn resolve_project_media("));
   assert.ok(studioRs.includes("async fn preview_trim_core("));
   assert.ok(studioRs.includes("pub async fn studio_preview_trim("));
   assert.ok(studioRs.includes("resolve_project_media(root, &project, &settings).await?;"));
-  assert.ok(studioRs.includes("tokio::time::timeout(\n        AUDIO_PREVIEW_TRIM_TIMEOUT,"), "preview probe must be wall-clock bounded");
+  assert.ok(
+    studioRs.includes("tokio::time::timeout(\n        AUDIO_PREVIEW_TRIM_TIMEOUT + Duration::from_secs(2),"),
+    "preview probe must be wall-clock bounded",
+  );
   assert.ok(mock.includes("async studio_preview_trim("));
   assert.ok(tauri.includes('"studio_preview_trim"'));
   assert.ok(bindings.includes("studio_preview_trim(req: StudioPreviewTrimRequest)"));

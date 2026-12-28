@@ -1370,7 +1370,11 @@ fn parse_ebur128_true_peak_db(stderr: &[u8]) -> f64 {
         .unwrap_or(f64::NAN)
 }
 
-async fn ffmpeg_true_peak_db_async(ffmpeg: &Path, path: &Path) -> Result<f64> {
+async fn ffmpeg_true_peak_db_async(
+    ffmpeg: &Path,
+    path: &Path,
+    timeout: Duration,
+) -> Result<f64> {
     let args: Vec<OsString> = vec![
         "-hide_banner".into(),
         "-nostats".into(),
@@ -1383,7 +1387,7 @@ async fn ffmpeg_true_peak_db_async(ffmpeg: &Path, path: &Path) -> Result<f64> {
         "null".into(),
         "-".into(),
     ];
-    let output = run_capped(ffmpeg, args, None, Duration::from_secs(45 * 60)).await?;
+    let output = run_capped(ffmpeg, args, None, timeout).await?;
     if !output.status.success() {
         return Err(Error::Invalid(format!(
             "decoded AAC true-peak probe failed: {}",
@@ -2476,8 +2480,38 @@ const AUDIO_AAC_TRIM_MAX_PROBES: usize = 6;
 /// Preview probes re-run the same audio-only AAC round trip as export, so the
 /// preview's post-limiter gain matches the delivered master. Bound the
 /// timeline and wall time to keep editing responsive on long timelines.
-const AUDIO_PREVIEW_TRIM_MAX_DURATION: f64 = 180.0;
+/// 360s lets 120s+ projects reach at least one probe inside the 20s budget;
+/// the deadline-aware probe keeps the measured/targeted trim on expiry instead
+/// of discarding it and reverting to unity.
+const AUDIO_PREVIEW_TRIM_MAX_DURATION: f64 = 360.0;
 const AUDIO_PREVIEW_TRIM_TIMEOUT: Duration = Duration::from_secs(20);
+
+fn preview_deadline_hit(deadline: Option<std::time::Instant>) -> bool {
+    deadline.is_some_and(|at| std::time::Instant::now() >= at)
+}
+
+fn preview_probe_timeout(deadline: Option<std::time::Instant>) -> Duration {
+    match deadline {
+        Some(at) => at
+            .saturating_duration_since(std::time::Instant::now())
+            .min(Duration::from_secs(45 * 60)),
+        None => Duration::from_secs(45 * 60),
+    }
+}
+
+/// Pick the preview's delivery trim after a bounded probe. If the preview
+/// budget expired while the last measured probe still overshot the true-peak
+/// target, return the targeted next step (which already carries the 0.96
+/// safety factor) instead of discarding the measurement and falling back to
+/// unity. Export (no deadline) finishes the sweep and returns its measured best.
+fn bounded_preview_trim(best_trim: f64, best_peak: f64, pending: Option<f64>) -> f64 {
+    match pending {
+        Some(next) if best_peak > AUDIO_AAC_TRUE_PEAK_TARGET_DB && next.is_finite() => {
+            best_trim.min(next.clamp(AUDIO_AAC_TRIM_MIN, 1.0))
+        }
+        _ => best_trim,
+    }
+}
 
 fn normalize_gain_for_peak(peak: f64) -> f64 {
     if !peak.is_finite() || peak <= 0.0001 {
@@ -3405,15 +3439,24 @@ async fn compute_aac_audio_trim(
     fps: u32,
     total: f64,
     capped: bool,
-) -> Result<f64> {
+    deadline: Option<std::time::Instant>,
+) -> Result<(f64, bool)> {
     let script_path = job_dir.join("audio-true-peak-filter.txt");
     let probe_path = job_dir.join("audio-true-peak.m4a");
     let bitrate = delivery_audio_bitrate(capped);
     let mut trim = 1.0_f64;
     let mut best_trim = 1.0_f64;
     let mut best_peak = f64::INFINITY;
+    let mut pending_trim: Option<f64> = None;
     let mut has_audio = false;
+    let mut measured = false;
     for attempt in 0..AUDIO_AAC_TRIM_MAX_PROBES {
+        // Preview gets a bounded wall-clock window. Stop starting new probes
+        // once it is spent instead of cancelling the whole future and losing
+        // the trim already measured on a long timeline.
+        if preview_deadline_hit(deadline) {
+            break;
+        }
         let plan = build_render_plan_with_audio(
             project, resolved, job_dir, width, height, fps, total, true, trim,
         )?;
@@ -3460,9 +3503,28 @@ async fn compute_aac_audio_trim(
             "mp4".into(),
             probe_path.as_os_str().to_os_string(),
         ]);
-        let output =
-            run_capped(ffmpeg, args, Some(job_dir), Duration::from_secs(45 * 60)).await?;
+        let output = match run_capped(
+            ffmpeg,
+            args,
+            Some(job_dir),
+            preview_probe_timeout(deadline),
+        )
+        .await
+        {
+            Ok(output) => output,
+            Err(err) => {
+                if preview_deadline_hit(deadline) {
+                    break;
+                }
+                let _ = tokio::fs::remove_file(&script_path).await;
+                let _ = tokio::fs::remove_file(&probe_path).await;
+                return Err(err);
+            }
+        };
         if !output.status.success() {
+            if preview_deadline_hit(deadline) {
+                break;
+            }
             let _ = tokio::fs::remove_file(&script_path).await;
             let _ = tokio::fs::remove_file(&probe_path).await;
             return Err(Error::Invalid(format!(
@@ -3470,10 +3532,29 @@ async fn compute_aac_audio_trim(
                 stderr_tail(&output.stderr)
             )));
         }
-        let true_peak = ffmpeg_true_peak_db_async(ffmpeg, &probe_path).await?;
+        let true_peak = match ffmpeg_true_peak_db_async(
+            ffmpeg,
+            &probe_path,
+            preview_probe_timeout(deadline),
+        )
+        .await
+        {
+            Ok(peak) => peak,
+            Err(err) => {
+                if preview_deadline_hit(deadline) {
+                    break;
+                }
+                let _ = tokio::fs::remove_file(&script_path).await;
+                let _ = tokio::fs::remove_file(&probe_path).await;
+                return Err(err);
+            }
+        };
+        measured = true;
         if !true_peak.is_finite() {
             if true_peak.is_infinite() && true_peak.is_sign_negative() {
                 best_trim = trim;
+                best_peak = true_peak;
+                pending_trim = None;
                 break;
             }
             let _ = tokio::fs::remove_file(&script_path).await;
@@ -3492,13 +3573,21 @@ async fn compute_aac_audio_trim(
         // probe can never regress a passing baseline, and fall back to a
         // bounded halving sweep when the targeted steps bounce.
         let Some(next) = next_aac_trim(attempt, trim, true_peak) else {
+            pending_trim = None;
             break;
         };
+        pending_trim = Some(next);
         trim = next;
     }
     let _ = tokio::fs::remove_file(&script_path).await;
     let _ = tokio::fs::remove_file(&probe_path).await;
-    Ok(if has_audio { best_trim } else { 1.0 })
+    if !has_audio {
+        return Ok((1.0, measured));
+    }
+    Ok((
+        bounded_preview_trim(best_trim, best_peak, pending_trim),
+        measured,
+    ))
 }
 
 /// Pick the next AAC preflight trim after `true_peak_db` was measured at
@@ -4283,8 +4372,10 @@ async fn preview_trim_core(
             .collect::<String>()
     ));
     paths::ensure_dir(&job_dir).await?;
+    let deadline = std::time::Instant::now()
+        + AUDIO_PREVIEW_TRIM_TIMEOUT;
     let probe = tokio::time::timeout(
-        AUDIO_PREVIEW_TRIM_TIMEOUT,
+        AUDIO_PREVIEW_TRIM_TIMEOUT + Duration::from_secs(2),
         compute_aac_audio_trim(
             &ffmpeg,
             &project,
@@ -4295,15 +4386,18 @@ async fn preview_trim_core(
             project.fps,
             duration,
             capped,
+            Some(deadline),
         ),
     )
     .await;
     let _ = tokio::fs::remove_dir_all(&job_dir).await;
     match probe {
-        Ok(Ok(trim)) => Ok(make(trim.clamp(AUDIO_AAC_TRIM_MIN, 1.0), true, true)),
+        Ok(Ok((trim, measured))) if measured => {
+            Ok(make(trim.clamp(AUDIO_AAC_TRIM_MIN, 1.0), true, true))
+        }
         // Preview must never fail to play because the optional delivery probe
         // was too slow or ffmpeg hiccuped: keep unity until the next edit.
-        Ok(Err(_)) | Err(_) => Ok(make(1.0, true, false)),
+        Ok(_) | Err(_) => Ok(make(1.0, true, false)),
     }
 }
 
@@ -4386,7 +4480,7 @@ where
     let script_path = job_dir.join("filter_complex_script.txt");
     let cap_bytes = req.cap_mb.map(|mb| u64::from(mb) * 1_000_000);
     let capped = cap_bytes.is_some();
-    let audio_trim = compute_aac_audio_trim(
+    let (audio_trim, _) = compute_aac_audio_trim(
         &ffmpeg,
         &project,
         &resolved,
@@ -4396,6 +4490,7 @@ where
         req.fps,
         duration,
         capped,
+        None,
     )
     .await?;
     let plan = build_render_plan_with_audio(
@@ -5341,7 +5436,24 @@ mod tests {
         assert_eq!(res.audio_trim, 1.0);
         assert!(res.has_audio);
         assert!(!res.probed);
+        assert_eq!(AUDIO_PREVIEW_TRIM_MAX_DURATION, 360.0);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn bounded_preview_trim_keeps_measured_or_targeted_trim() {
+        // A passing probe keeps its measured trim; no pending estimate exists.
+        assert_eq!(bounded_preview_trim(0.84, -0.4, None), 0.84);
+        // Budget expired after an overshoot: use the targeted next step, not unity.
+        let targeted = bounded_preview_trim(1.0, 0.8, Some(0.85));
+        assert!((targeted - 0.85).abs() < 1e-9, "targeted trim {targeted}");
+        // A later measured trim below the pending estimate wins.
+        let measured = bounded_preview_trim(0.8, 0.2, Some(0.85));
+        assert!((measured - 0.8).abs() < 1e-9, "measured trim {measured}");
+        // The contract floor still applies.
+        assert_eq!(bounded_preview_trim(1.0, 5.0, Some(0.01)), AUDIO_AAC_TRIM_MIN);
+        // An exhausted sweep with no pending step returns the measured best.
+        assert_eq!(bounded_preview_trim(0.72, 1.5, None), 0.72);
     }
 
     #[test]
@@ -5948,6 +6060,19 @@ mod tests {
                     "lavfi",
                     "-i",
                     "anoisesrc=color=white:amplitude=0.25:seed=424242:sample_rate=48000:duration=4",
+                    "-ac",
+                    "2",
+                    "-c:a",
+                    "pcm_s16le",
+                ],
+            ),
+            (
+                "long-noise-190s.wav",
+                vec![
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "anoisesrc=color=white:amplitude=0.25:seed=424242:sample_rate=48000:duration=190",
                     "-ac",
                     "2",
                     "-c:a",
@@ -8417,4 +8542,125 @@ mod tests {
             format!("{}\n{}\n{}", "가".repeat(35), "가".repeat(35), "가".repeat(10))
         );
     }
+    #[tokio::test]
+    #[ignore = "runs a real 190s preview-trim + render and writes long-timeline evidence"]
+    async fn long_timeline_preview_trim_evidence() {
+        let evidence = evidence_dir();
+        let fixtures = evidence.join("fixtures");
+        ensure_fixtures(&fixtures);
+        let outputs = evidence.join("outputs");
+        std::fs::create_dir_all(&outputs).unwrap();
+        let root = evidence.join("long-timeline-root");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let assets = imported_assets(&root, &fixtures, &["long-noise-190s.wav"]).await;
+        let asset_id = asset_by_name(&assets, "long-noise-190s.wav").id.clone();
+        let mut clip = audio_clip("clip", &asset_id, 0.0, 190.0);
+        clip.volume = 1.0;
+        clip.normalize = true;
+        let mut project = base_project("long-timeline", 320, 320, 15);
+        project.assets = assets.clone();
+        project.tracks = vec![StudioTrack {
+            id: "t-audio".into(),
+            kind: StudioTrackKind::Audio,
+            name: "Audio".into(),
+            clips: vec![clip],
+            ..StudioTrack::default()
+        }];
+        normalize_project(&mut project);
+        assert_eq!(project_duration(&project), 190.0);
+
+        // The old 180s ceiling returned unity instantly here. The deadline-aware
+        // probe must now produce the same delivery trim as the real export.
+        let started = Instant::now();
+        let preview = preview_trim_core(&project, false, &root).await.unwrap();
+        let preview_ms = started.elapsed().as_millis() as u64;
+        assert!(preview.has_audio, "long timeline must report audio");
+        assert!(preview.probed, "360s ceiling must let a 190s timeline probe");
+        assert!(
+            preview.audio_trim < 1.0,
+            "normalized white noise needs a delivery trim"
+        );
+        assert!(
+            preview_ms < 30_000,
+            "preview trim must stay inside the bounded window: {preview_ms}ms"
+        );
+
+        let destination = outputs.join("long-timeline-190s.mp4");
+        let _ = std::fs::remove_file(&destination);
+        let req = StudioRenderRequest {
+            project: project.clone(),
+            preset: "local".into(),
+            codec: StudioCodec::H264,
+            width: 320,
+            height: 320,
+            fps: 15,
+            cap_mb: None,
+            bitrate_kbps: 500,
+            destination: Some(destination.to_string_lossy().into_owned()),
+        };
+        let started = Instant::now();
+        let rendered = render_core(&req, &root, |_| {}).await.unwrap();
+        let render_ms = started.elapsed().as_millis() as u64;
+        assert!(rendered.audio_trim < 1.0, "export trim must be active");
+        assert!(
+            (preview.audio_trim - rendered.audio_trim).abs() < 1e-12,
+            "preview trim {} != export trim {}",
+            preview.audio_trim,
+            rendered.audio_trim
+        );
+        let true_peak = ffmpeg_true_peak_db_async(
+            Path::new("ffmpeg"),
+            &destination,
+            Duration::from_secs(300),
+        )
+        .await
+        .unwrap();
+        assert!(
+            true_peak < 0.0,
+            "rendered AAC true peak {true_peak} dBFS must stay below 0 dBFS"
+        );
+        let settings = clips::load_settings().await;
+        let probe = probe_media(&settings, &destination, StudioAssetKind::Video)
+            .await
+            .unwrap();
+        assert!(
+            (probe.duration_sec - 190.0).abs() < 0.25,
+            "output duration drifted: {}",
+            probe.duration_sec
+        );
+        assert_eq!(
+            (probe.width, probe.height),
+            (320, 320),
+            "output dimensions drifted"
+        );
+        assert!(rendered.size_bytes > 0);
+        let log = serde_json::json!({
+            "at": "2026-12-28",
+            "durationSec": 190.0,
+            "project": {"width": 320, "height": 320, "fps": 15},
+            "previewDurationCeilingSec": AUDIO_PREVIEW_TRIM_MAX_DURATION,
+            "previewTimeoutSec": AUDIO_PREVIEW_TRIM_TIMEOUT.as_secs(),
+            "previewTrim": preview.audio_trim,
+            "previewProbed": preview.probed,
+            "previewMs": preview_ms,
+            "exportTrim": rendered.audio_trim,
+            "trimsMatch": true,
+            "truePeakDb": true_peak,
+            "outputDurationSec": probe.duration_sec,
+            "outputWidth": probe.width,
+            "outputHeight": probe.height,
+            "renderMs": render_ms,
+            "sizeBytes": rendered.size_bytes,
+            "output": destination.to_string_lossy(),
+        });
+        std::fs::write(
+            evidence.join("long-timeline-preview-trim.json"),
+            serde_json::to_vec_pretty(&log).unwrap(),
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
 }
