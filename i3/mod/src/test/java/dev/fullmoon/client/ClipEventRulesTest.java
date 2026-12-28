@@ -64,6 +64,38 @@ final class ClipEventRulesTest {
     }
 
     @Test
+    void spearDeathMessageUsesOnlyThePlayerKillerSlot() {
+        // 26.1.2 gives every spear item DataComponents.DAMAGE_TYPE=DamageTypes.SPEAR.
+        // ItemStack.getDamageSource() builds DamageSource(SPEAR, attacker), so a real player
+        // stab kill is death.attack.spear [victim, killer] (or .item [victim, killer, item]).
+        assertEquals("kill", ClipEventRules.fromMessage("death.attack.spear", PVP, ME, 20f));
+        assertEquals("kill", ClipEventRules.fromMessage(
+            "death.attack.spear.item", PVP_ITEM, ME, 20f));
+        assertEquals("clutch", ClipEventRules.fromMessage("death.attack.spear", PVP, ME, 4f));
+        assertNull(ClipEventRules.fromMessage("death.attack.spear", OTHER_KILL, ME, 20f));
+        assertNull(ClipEventRules.fromMessage("death.attack.spear", I_DIED, ME, 20f));
+        // A renamed spear's slot 2 is the weapon name, never a killer alias.
+        Object[] mine = { team("PvpVictim"), team(ME), name("[Excalibur]") };
+        assertEquals("kill", ClipEventRules.fromMessage(
+            "death.attack.spear.item", mine, ME, DISPLAY, 20f));
+        Object[] theirs = { team("PvpVictim"), team("Player999"), name(ME) };
+        assertNull(ClipEventRules.fromMessage(
+            "death.attack.spear.item", theirs, ME, DISPLAY, 20f));
+        // A mob using a spear is not the player even when its custom name is literally this
+        // player's profile name: the component carries a non-player entity hover.
+        Component namedZombie = withEntityHover(Component.literal(ME), EntityType.ZOMBIE);
+        assertNull(ClipEventRules.fromMessage(
+            "death.attack.spear", new Object[] { name("PvpVictim"), namedZombie }, ME, 20f));
+        assertNull(ClipEventRules.fromMessage(
+            "death.attack.spear.item",
+            new Object[] { name("PvpVictim"), namedZombie, name(ME) }, ME, 20f));
+        // An un-named mob carries the vanilla entity.minecraft.* description component.
+        Component zombie = Component.translatable("entity.minecraft.zombie");
+        assertNull(ClipEventRules.fromMessage(
+            "death.attack.spear", new Object[] { name("PvpVictim"), zombie }, "Zombie", 20f));
+    }
+
+    @Test
     void namedBowDeathMessageUsesOnlyTheKillerSlot() {
         // death.attack.arrow.item passes [victim, shooter, bow]. A custom item name that happens
         // to contain the killer's profile name must not turn somebody else's kill into mine.
