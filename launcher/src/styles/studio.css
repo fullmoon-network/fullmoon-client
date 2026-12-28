@@ -2027,3 +2027,331 @@
   box-shadow: 0 0 0 1.5px #FFFFFF, 0 0 0 3px #18181A;
   border-color: transparent;
 }
+
+/* ── Pass 4 Native Desktop NLE Overhaul (Zero Web-App DNA) ── */
+
+/* A. Edge-to-edge zero-radius native docking shell (Premiere Pro / VEGAS Pro / Movavi) */
+.studio-shell {
+  --studio-radius-panel: 0px;
+  --studio-radius-ctrl: 2px;
+  font-size: 11px;
+  letter-spacing: -0.005em;
+}
+[data-theme="dark"] .studio-shell {
+  --bg: #0A0A0B;
+  --surface: #1B1B1D;
+  --sunken: #121214;
+  --studio-panel-bg: #1B1B1D;
+  --studio-head-bg: #232326;
+  --studio-lane-bg: #151517;
+  --studio-well: #121214;
+  --studio-elevated: #27272B;
+  --studio-splitter: #09090A;
+  --line: rgba(255, 255, 255, 0.08);
+  --line-strong: rgba(255, 255, 255, 0.16);
+}
+.studio-shell {
+  --bg: #B8B8BC;
+  --surface: #ECECEE;
+  --sunken: #DFDFE2;
+  --studio-panel-bg: #F2F2F4;
+  --studio-head-bg: #E8E8EB;
+  --studio-lane-bg: #DFDFE3;
+  --text-2: #3A3A3E;
+  --accent: #0848AC;
+  --studio-well: #E4E4E7;
+  --studio-elevated: #F8F8FA;
+  --studio-splitter: #B4B4B9;
+}
+
+/* Flush 1px-seam docking workspace — ZERO outer gaps, ZERO rounded floating cards */
+.studio-shell .studio-workspace {
+  padding: 0 !important;
+  gap: 1px !important;
+  background: var(--studio-splitter) !important;
+}
+.studio-shell .studio-panel,
+.studio-shell .studio-media-panel,
+.studio-shell .studio-preview-panel,
+.studio-shell .studio-inspector-panel,
+.studio-shell .studio-timeline-panel {
+  border-radius: 0 !important;
+  border: 0 !important;
+  box-shadow: none !important;
+  background: var(--studio-panel-bg);
+}
+
+/* B. Native 26px docked panel tab bar with Premiere/VEGAS top active accent bar */
+.studio-shell .studio-panel-head,
+.studio-shell .studio-timeline-bar {
+  height: 26px !important;
+  min-height: 26px !important;
+  padding: 0 8px !important;
+  background: var(--studio-head-bg) !important;
+  border-bottom: 1px solid var(--studio-splitter) !important;
+  border-radius: 0 !important;
+}
+.studio-shell .studio-panel-head > strong,
+.studio-shell .studio-panel-head h2,
+.studio-shell .studio-panel-title,
+.studio-shell .studio-timeline-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 8px 0 6px;
+  margin-left: -8px;
+  background: var(--studio-panel-bg);
+  border-top: 2px solid var(--accent-fill);
+  border-right: 1px solid var(--line);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+/* C. Compact 34px native desktop topbar — ZERO web pills, ZERO subtitle fluff */
+.studio-shell .studio-topbar {
+  height: 34px !important;
+  min-height: 34px !important;
+  padding: 0 8px !important;
+  gap: 8px !important;
+  background: var(--studio-head-bg) !important;
+  border-bottom: 1px solid var(--studio-splitter) !important;
+}
+.studio-shell .studio-brand-mark {
+  width: 22px;
+  height: 22px;
+  border-radius: 3px;
+}
+.studio-shell .studio-brand-text span {
+  display: none !important;
+}
+.studio-shell .studio-brand-text strong {
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+.studio-shell .studio-project-name {
+  height: 22px !important;
+  padding: 0 6px !important;
+  border-radius: 2px !important;
+  font-size: 11px !important;
+  border-color: transparent !important;
+  background: transparent !important;
+}
+.studio-shell .studio-project-name:hover,
+.studio-shell .studio-project-name:focus {
+  border-color: var(--line-strong) !important;
+  background: var(--studio-well) !important;
+}
+.studio-shell .studio-save-state {
+  font-size: 10px;
+  padding: 0 4px;
+  border: 0 !important;
+  background: transparent !important;
+}
+.studio-shell .studio-topbar button,
+.studio-shell .studio-segmented,
+.studio-shell .studio-segmented button,
+.studio-shell .studio-tool-btn,
+.studio-shell .studio-icon-btn,
+.studio-shell .studio-low-spec {
+  border-radius: 2px !important;
+  height: 22px;
+  font-size: 11px;
+}
+.studio-shell .studio-topbar .btn,
+.studio-shell .studio-topbar [data-studio-export],
+.studio-shell .studio-topbar [data-studio-save],
+.studio-shell .studio-topbar [data-studio-projects] {
+  height: 24px !important;
+  min-height: 24px !important;
+  padding: 0 9px !important;
+  border-radius: 2px !important;
+  font-size: 11px !important;
+  box-shadow: none !important;
+}
+
+/* D. Native Desktop Media Bin — sleek single-row import bar instead of web dropzone card */
+.studio-shell .studio-dropzone {
+  border: 0 !important;
+  border-bottom: 1px solid var(--line) !important;
+  border-radius: 0 !important;
+  margin: 0 !important;
+  padding: 5px 8px !important;
+  background: var(--studio-head-bg) !important;
+  flex-direction: row !important;
+  align-items: center !important;
+  justify-content: space-between !important;
+  gap: 6px !important;
+}
+.studio-shell .studio-dropzone-icon {
+  display: none !important;
+}
+.studio-shell .studio-dropzone p,
+.studio-shell .studio-dropzone small {
+  display: none !important;
+}
+.studio-shell .studio-asset-card,
+.studio-shell .studio-asset-row {
+  border-radius: 2px !important;
+}
+
+/* E. Native Desktop Inspector — flat 1px-hairline accordions (ZERO web cards) + scrubbable blue values */
+.studio-shell .studio-inspector-tabs {
+  border-radius: 0 !important;
+  padding: 0 !important;
+  gap: 0 !important;
+  background: var(--studio-head-bg) !important;
+  border-bottom: 1px solid var(--line) !important;
+}
+.studio-shell .studio-inspector-tabs button {
+  border-radius: 0 !important;
+  border: 0 !important;
+  border-bottom: 2px solid transparent !important;
+  height: 25px !important;
+  font-size: 11px !important;
+  background: transparent !important;
+}
+.studio-shell .studio-inspector-tabs button.is-active {
+  background: var(--studio-panel-bg) !important;
+  border-bottom-color: var(--accent-fill) !important;
+  color: var(--text) !important;
+}
+.studio-shell .studio-section,
+.studio-shell .studio-subcard {
+  border: 0 !important;
+  border-bottom: 1px solid var(--line) !important;
+  border-radius: 0 !important;
+  background: transparent !important;
+  padding: 8px 10px !important;
+  margin: 0 !important;
+  box-shadow: none !important;
+}
+.studio-shell .studio-inspector-body {
+  padding: 0 !important;
+  gap: 0 !important;
+}
+.studio-shell .studio-section-head {
+  font-size: 10px !important;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-2);
+  margin-bottom: 6px !important;
+}
+/* Premiere/After Effects signature scrubbable blue numeric readout */
+.studio-shell .studio-range-head > .num {
+  color: var(--accent) !important;
+  background: transparent !important;
+  border: 1px solid transparent !important;
+  border-bottom: 1px dotted var(--line-strong) !important;
+  border-radius: 0 !important;
+  padding: 0 2px !important;
+  font-family: var(--font-mono);
+  font-weight: 600;
+  cursor: ew-resize;
+}
+[data-theme="dark"] .studio-shell .studio-range-head > .num {
+  color: #5EA6FF !important;
+}
+.studio-shell .studio-range-row input[type="range"] {
+  height: 3px !important;
+  border-radius: 1px !important;
+}
+.studio-shell .studio-range-row input[type="range"]::-webkit-slider-thumb {
+  width: 9px !important;
+  height: 9px !important;
+  border-radius: 1px !important;
+  margin-top: -3px !important;
+  border: 1px solid var(--accent-fill) !important;
+}
+
+/* F. Native Preview Stage, Premiere-style cyan timecode & Dual L/R Stereo dB Meter */
+.studio-shell .studio-timecode strong {
+  font-family: var(--font-mono) !important;
+  font-size: 14px !important;
+  letter-spacing: 0.04em;
+  color: #4EA1FF !important;
+}
+.studio-shell:not([data-theme="dark"] *) .studio-timecode strong {
+  color: #0A54C4 !important;
+}
+.studio-shell .studio-transport {
+  height: 32px !important;
+  padding: 0 10px !important;
+  border-radius: 0 !important;
+  background: var(--studio-head-bg) !important;
+  border-top: 1px solid var(--studio-splitter) !important;
+}
+.studio-shell .studio-meter-stereo {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  width: 140px;
+}
+.studio-shell .studio-meter-stereo .studio-meter {
+  --meter-width: 140px;
+  width: 140px;
+  height: 4px;
+  flex: none;
+}
+
+/* G. Native Track Headers (V1/A1 target badge, flush 18px square buttons) & Native Clips */
+.studio-shell .studio-track-head {
+  padding: 0 6px 0 0 !important;
+  gap: 5px !important;
+  border-right: 1px solid var(--studio-splitter) !important;
+}
+.studio-shell .studio-track-target {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 20px;
+  margin-left: 4px;
+  border-radius: 2px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 700;
+  color: #FFFFFF;
+  background: var(--studio-video-bg);
+  flex: none;
+}
+.studio-shell .studio-track-head.kind-overlay .studio-track-target { background: var(--studio-overlay-bg); }
+.studio-shell .studio-track-head.kind-text .studio-track-target { background: var(--studio-text-bg); }
+.studio-shell .studio-track-head.kind-sticker .studio-track-target { background: var(--studio-sticker-bg); }
+.studio-shell .studio-track-head.kind-audio .studio-track-target { background: var(--studio-audio-bg); }
+
+.studio-shell .studio-track-btn {
+  width: 18px !important;
+  height: 18px !important;
+  border-radius: 2px !important;
+  border: 1px solid var(--line) !important;
+  font-size: 9px !important;
+}
+.studio-shell .studio-clip {
+  border-radius: 2px !important;
+}
+.studio-shell .studio-clip::before {
+  height: 14px !important;
+  background: rgba(0, 0, 0, 0.22) !important;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.10);
+}
+.studio-shell .studio-ruler-playhead {
+  border-radius: 1px 1px 0 0 !important;
+  clip-path: polygon(0 0, 100% 0, 100% 62%, 50% 100%, 0 62%);
+}
+
+/* H. Ultra-compact 20px native desktop status bar (no telemetry pills) */
+.studio-shell .studio-status-strip {
+  height: 20px !important;
+  min-height: 20px !important;
+  padding: 0 8px !important;
+  font-size: 10px !important;
+  background: var(--studio-head-bg) !important;
+  border-top: 1px solid var(--studio-splitter) !important;
+}
+.studio-shell .studio-status-strip > span:last-child {
+  opacity: 1;
+  color: var(--text-2);
+}

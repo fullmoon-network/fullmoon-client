@@ -713,7 +713,10 @@ function AudioMeter({
     /* the meter only reads the mix; PreviewAudio applies gain through WebAudio */
     <div className="studio-audio-strip" aria-hidden>
       <span>{t("studio.audioTab")}</span>
-      <div className="studio-meter"><span style={{ width: `${Math.min(100, gain * 52)}%` }} /></div>
+      <div className="studio-meter-stereo" aria-hidden>
+        <div className="studio-meter"><span style={{ width: `${Math.min(92, Math.max(4, gain * 46))}%` }} /></div>
+        <div className="studio-meter"><span style={{ width: `${Math.min(92, Math.max(4, gain * 43))}%` }} /></div>
+      </div>
       <span className="num">{Math.round(gain * 100)}%</span>
     </div>
   );

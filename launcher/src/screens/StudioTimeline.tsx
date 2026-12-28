@@ -307,7 +307,7 @@ const TrackRow = memo(function TrackRow({
         onPointerDown={() => onSelectTrack(track.id)}
       >
         <span className="studio-track-grip" style={{ background: TRACK_COLOR[track.kind] }} />
-        <span className="studio-track-icon"><Icon name={TRACK_ICON[track.kind]} size={14} /></span>
+        <span className="studio-track-target">{track.kind === "video" ? "V" : track.kind === "overlay" ? "O" : track.kind === "text" ? "T" : track.kind === "sticker" ? "S" : "A"}{index + 1}</span>
         <span className="studio-track-name" title={track.name}>
           <strong>{track.name}</strong>
           <em>{t(`studio.track${track.kind.charAt(0).toUpperCase()}${track.kind.slice(1)}`)} · {track.clips.length}</em>
