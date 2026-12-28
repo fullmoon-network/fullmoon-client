@@ -5,11 +5,13 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 
-import { composing, paletteKey } from "../src/core/paletteKeys.ts";
+import { composing } from "../src/core/keys.ts";
+import { paletteKey } from "../src/core/paletteKeys.ts";
 
 const source = (path: string) =>
   readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
 const palette = source("src/components/CommandPalette.tsx");
+const accounts = source("src/screens/Accounts.tsx");
 
 const press = (key: string, extra: Record<string, unknown> = {}) => ({
   key,
@@ -54,4 +56,10 @@ test("the ⌘K palette routes its keys through the IME-safe helper", () => {
   assert.match(palette, /else pick\(shown\[act\.index\]\)/);
   assert.doesNotMatch(palette, /e\.key === "Enter" && shown\[cursor\]/);
   assert.doesNotMatch(palette, /Math\.min\(c \+ 1, shown\.length - 1\)/);
+});
+
+test("the offline account name leaves a composing Enter to the IME", () => {
+  assert.match(accounts, /if \(composing\(e\) \|\| e\.key !== "Enter"\) return;/);
+  assert.match(accounts, /void addOffline\(\);/);
+  assert.doesNotMatch(accounts, /e\.key === "Enter" && void addOffline\(\)/);
 });

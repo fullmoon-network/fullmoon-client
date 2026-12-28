@@ -1090,3 +1090,10 @@
 - 수정: `launcher/src/core/paletteKeys.ts` 신설 — `composing(e)`(`nativeEvent.isComposing`·`isComposing`·`keyCode === 229`)와 `paletteKey(e, count, cursor)`가 Escape/ArrowUp/ArrowDown/Enter를 `close`/`move`/`pick`으로 번역하며, 조합 중이면 `null`(키를 IME에 넘김)을 돌려주고 빈/축소 목록에서 cursor를 0..`count-1`로 클램프한다. `CommandPalette.tsx`는 이 헬퍼만 사용한다.
 - 검증(경량 단위만): `launcher/scripts/palette-keys.test.ts` 3건 추가(`npm test` 목록 등록) — 조합 중 4키 전부 `null`·비조합 Enter는 `pick`, 빈/축소 목록 클램프·오버커서 Enter, 팔레트가 헬퍼를 경유하고 옛 `shown[cursor]`·`length - 1` 식이 사라졌는지 고정. `npm test` **66 passed / 0 failed**, `tsc --noEmit` exit 0. 브라우저·cargo·대형 빌드 없음.
 - 한계(정직): 실제 OS 한글 입력기 이벤트를 브라우저에서 재현한 실측이 아니라, DOM `KeyboardEvent.isComposing`/`keyCode 229` 계약을 흉내 낸 단위 검증이다. `Accounts.tsx` 오프라인 이름 입력의 Enter 핸들러에도 같은 패턴이 남아 있으나 이번 1건 범위(⌘K 내비게이션) 밖이라 손대지 않았다.
+
+## 후속 수정: M6 오프라인 계정 이름 Enter 한글 IME 경계 (2026-12-28 23:31~23:47 KST)
+- 대상/결함: `Accounts.tsx`의 오프라인 이름 입력 `onKeyDown`이 `e.key === "Enter" && void addOffline()`로 조합 상태를 확인하지 않아, 한글 IME 조합 확정용 Enter에도 계정 추가가 실행됐다(`2120487`에서 범위 밖으로 기록한 동일 패턴).
+- 수정: 공용 `launcher/src/core/keys.ts`(`KeyLike`·`composing(e)` = `nativeEvent.isComposing`·`isComposing`·`keyCode === 229`) 신설, `paletteKeys.ts`가 이를 재사용하고, `Accounts.tsx`는 `if (composing(e) || e.key !== "Enter") return;`로 조합 중 Enter를 IME에 남긴다.
+- 실측(headless Chromium, vite dev 5921, ko/dark·en/light): 수정 전 `accounts-ime-ux-before.json` — `isComposing:true` Enter에서 `auth_add_offline` **1회 호출·모달 닫힘**. 수정 후 `accounts-ime-ux-after.json` — 조합 중 Enter **0회·모달 유지**, 조합 아닌 Enter **1회·모달 닫힘**. 게이트 io_some10=67·cpu_some10=134.
+- 단위 검증: `launcher/scripts/palette-keys.test.ts`에 Accounts 가드 고정 1건 추가 — `npm test` **67 passed / 0 failed**, `tsc --noEmit` exit 0. 대형 빌드·cargo 없음. 증거는 레포 밖 `/mnt/ssd120/evidence/fullmoon-clips/accounts-ime-ux.mjs`, `accounts-ime-ux-before.json`, `accounts-ime-ux-after.json`.
+- 한계(정직): 실제 Chromium DOM에 `KeyboardEvent({isComposing:true})`를 디스패치한 측정(브라우저가 `isComposing`을 채워 React `nativeEvent.isComposing` 경로까지 실측)이며 실제 OS IME 엔진 입력은 아니다. `keyCode === 229` 폴백은 단위 테스트 범위다.

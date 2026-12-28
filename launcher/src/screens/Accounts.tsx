@@ -12,6 +12,7 @@ import {
 import type { Account, AuthStatus, DeviceCodePrompt } from "../core/bindings";
 import { useStore } from "../state/store";
 import { useT } from "../i18n";
+import { composing } from "../core/keys";
 
 /* ── device-code flow ── */
 
@@ -209,7 +210,11 @@ function AddAccountModal({ open, onClose }: { open: boolean; onClose: () => void
               onChange={(e) => setOfflineName(e.target.value)}
               placeholder={t("accounts.offlinePlaceholder")}
               maxLength={16}
-              onKeyDown={(e) => e.key === "Enter" && void addOffline()}
+              onKeyDown={(e) => {
+                // Hangul IME composition owns Enter until the syllable is committed.
+                if (composing(e) || e.key !== "Enter") return;
+                void addOffline();
+              }}
             />
             <Button
               variant="outline"
