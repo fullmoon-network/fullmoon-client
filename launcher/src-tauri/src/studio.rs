@@ -2314,13 +2314,14 @@ struct RenderGraph<'a> {
 /// the timeline. Normalize is a real peak leveler: `target / peak` clamped to
 /// +/-12 dB, using the same `StudioPeaks.peak` value the preview receives.
 /// The master soft-knee limiter is a pointwise `aeval` curve identical to the
-/// preview WaveShaperNode, so stacked clips land on the same 0.95 ceiling.
+/// preview WaveShaperNode, so stacked clips land on the same ceiling. The 0.88
+/// target / 0.89 ceiling leave ~1 dBFS codec headroom for lossy AAC delivery.
 const AUDIO_DUCKING_GAIN: f64 = 0.28;
-const AUDIO_NORMALIZE_TARGET_PEAK: f64 = 0.90;
+const AUDIO_NORMALIZE_TARGET_PEAK: f64 = 0.88;
 const AUDIO_NORMALIZE_MIN_GAIN: f64 = 0.25;
 const AUDIO_NORMALIZE_MAX_GAIN: f64 = 4.0;
-const AUDIO_MIX_CEILING: f64 = 0.95;
-const AUDIO_LIMITER_KNEE: f64 = 0.92;
+const AUDIO_MIX_CEILING: f64 = 0.89;
+const AUDIO_LIMITER_KNEE: f64 = 0.88;
 
 fn normalize_gain_for_peak(peak: f64) -> f64 {
     if !peak.is_finite() || peak <= 0.0001 {
@@ -2329,8 +2330,8 @@ fn normalize_gain_for_peak(peak: f64) -> f64 {
     (AUDIO_NORMALIZE_TARGET_PEAK / peak).clamp(AUDIO_NORMALIZE_MIN_GAIN, AUDIO_NORMALIZE_MAX_GAIN)
 }
 
-/// Pointwise limiter expression for one channel. Below 0.92 it is transparent;
-/// between 0.92 and 1.0 a quadratic knee rises to 0.95, then `sgn()` preserves
+/// Pointwise limiter expression for one channel. Below 0.88 it is transparent;
+/// between 0.88 and 1.0 a quadratic knee rises to 0.89, then `sgn()` preserves
 /// the polarity of clipped inputs. `studioLimiterCurve()` in model.ts mirrors
 /// this exact formula for WebAudio's WaveShaperNode.
 fn audio_limiter_expr(channel: usize) -> String {
@@ -4695,9 +4696,10 @@ mod tests {
     fn normalize_gain_and_limiter_contract_match_preview() {
         assert_eq!(normalize_gain_for_peak(0.0), 1.0);
         assert_eq!(normalize_gain_for_peak(0.0001), 1.0);
-        assert!((normalize_gain_for_peak(0.25) - 3.6).abs() < 1e-12);
-        assert!((normalize_gain_for_peak(0.9) - 1.0).abs() < 1e-12);
-        assert!((normalize_gain_for_peak(1.0) - 0.9).abs() < 1e-12);
+        assert!((normalize_gain_for_peak(0.25) - 3.52).abs() < 1e-12);
+        assert!((normalize_gain_for_peak(0.88) - 1.0).abs() < 1e-12);
+        assert!((normalize_gain_for_peak(0.9) - (0.88 / 0.9)).abs() < 1e-12);
+        assert!((normalize_gain_for_peak(1.0) - 0.88).abs() < 1e-12);
         assert_eq!(normalize_gain_for_peak(0.01), 4.0);
         assert_eq!(normalize_gain_for_peak(10.0), 0.25);
         assert_eq!(normalize_gain_for_peak(f64::NAN), 1.0);
@@ -4709,10 +4711,10 @@ mod tests {
         assert!(exprs.contains("|if("));
         assert!(exprs.contains("min(1,abs(val(1)))"));
         assert!(exprs.contains("sgn(val(0))"));
-        assert!(exprs.contains("0.92"));
-        assert!(exprs.contains("0.03"));
-        assert_eq!(AUDIO_MIX_CEILING, 0.95);
-        assert_eq!(AUDIO_NORMALIZE_TARGET_PEAK, 0.90);
+        assert!(exprs.contains("0.88"));
+        assert!(exprs.contains("0.01"));
+        assert_eq!(AUDIO_MIX_CEILING, 0.89);
+        assert_eq!(AUDIO_NORMALIZE_TARGET_PEAK, 0.88);
     }
 
     #[test]
@@ -4771,8 +4773,8 @@ mod tests {
         );
         assert!(script.contains("volume=0.5000"), "bed base gain stays 0.5:\n{script}");
         assert!(
-            script.contains("volume=3.6000"),
-            "normalize peaks at 0.25 should apply +11.13 dB (3.6x):\n{script}"
+            script.contains("volume=3.5200"),
+            "normalize peaks at 0.25 should apply +10.93 dB (3.52x):\n{script}"
         );
         assert!(script.contains("aeval=exprs='"), "shared soft-knee limiter missing:\n{script}");
         assert!(
@@ -4932,10 +4934,10 @@ mod tests {
             "drawtext=",
             "expansion=none",
             // Deterministic audio contract: voice (0.5..3.5) ducks every
-            // ducking clip, normalize uses the shared 0.5-peak -> 1.8x gain,
+            // ducking clip, normalize uses the shared 0.5-peak -> 1.76x gain,
             // and the master soft-knee aeval limiter replaces alimiter.
             "volume=0.2800:enable='gte(t,0.5000)*lt(t,3.5000)'",
-            "volume=1.8000",
+            "volume=1.7600",
             "aeval=exprs='",
             "atempo=1.2500",
             "afade=t=out",
@@ -5375,6 +5377,63 @@ mod tests {
                 .unwrap_or(f64::NAN)
         };
         (parse("mean_volume:"), parse("max_volume:"))
+    }
+
+    /// Exact decoded float sample peak. `volumedetect` clamps at 0 dBFS and
+    /// hides lossy-codec overshoot, so decode to f32le and inspect every sample.
+    fn ffmpeg_decoded_peak_db(path: &Path) -> f64 {
+        let output = std::process::Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-i"])
+            .arg(path)
+            .args(["-vn", "-f", "f32le", "-acodec", "pcm_f32le", "-"])
+            .output()
+            .expect("ffmpeg float decode failed to start");
+        assert!(
+            output.status.success(),
+            "ffmpeg float decode failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let mut peak = 0.0_f64;
+        for chunk in output.stdout.chunks_exact(4) {
+            let value = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as f64;
+            let level = value.abs();
+            if level.is_finite() && level > peak {
+                peak = level;
+            }
+        }
+        if peak > 0.0 {
+            20.0 * peak.log10()
+        } else {
+            -120.0
+        }
+    }
+
+    /// EBU R128 4x-oversampled true peak from the decoded final AAC stream.
+    fn ffmpeg_true_peak_db(path: &Path) -> f64 {
+        let output = std::process::Command::new("ffmpeg")
+            .args(["-hide_banner", "-nostats", "-i"])
+            .arg(path)
+            .args(["-vn", "-af", "ebur128=peak=true", "-f", "null", "-"])
+            .output()
+            .expect("ffmpeg ebur128 true-peak probe failed to start");
+        assert!(
+            output.status.success(),
+            "ffmpeg ebur128 true-peak probe failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let text = String::from_utf8_lossy(&output.stderr);
+        let tail = text.rsplit("True peak:").next().unwrap_or("");
+        tail.lines()
+            .find_map(|line| {
+                let idx = line.find("Peak:")?;
+                line[idx + "Peak:".len()..]
+                    .trim()
+                    .trim_end_matches("dBFS")
+                    .trim()
+                    .parse::<f64>()
+                    .ok()
+            })
+            .unwrap_or(f64::NAN)
     }
 
     fn ffmpeg_segment_mean_db(path: &Path, start: f64, duration: f64) -> f64 {
@@ -5925,6 +5984,8 @@ mod tests {
             let graph = std::fs::read_to_string(&result.filter_graph_path).unwrap();
             std::fs::write(outputs.join(format!("{name}.filter.txt")), &graph).unwrap();
             let (mean, max) = ffmpeg_mean_max_db(&destination);
+            let decoded_peak_db = ffmpeg_decoded_peak_db(&destination);
+            let true_peak_db = ffmpeg_true_peak_db(&destination);
             let probe = ffprobe_info(&destination);
             let audio_duration = probe["streams"]
                 .as_array()
@@ -5956,12 +6017,27 @@ mod tests {
                 "audioDurationSec": audio_duration,
                 "meanDb": mean,
                 "maxDb": max,
+                "decodedPeakDb": decoded_peak_db,
+                "truePeakDb": true_peak_db,
                 "windowDb": window_db,
                 "steadyPeakDb": steady_peak_db,
                 "postVoiceTailDb": tail_db,
             }));
         }
 
+        for case in &cases {
+            let name = case["case"].as_str().unwrap_or("unknown");
+            let decoded_peak = case["decodedPeakDb"].as_f64().unwrap_or(f64::NAN);
+            let true_peak = case["truePeakDb"].as_f64().unwrap_or(f64::NAN);
+            assert!(
+                decoded_peak < 0.0,
+                "{name}: decoded sample peak {decoded_peak:.2} dBFS must stay below 0 dBFS"
+            );
+            assert!(
+                true_peak < 0.0,
+                "{name}: decoded true peak {true_peak:.2} dBFS must stay below 0 dBFS"
+            );
+        }
         let limiter_input_peak = sine_peak * sine_limiter_gain;
         assert!(
             limiter_input_peak > AUDIO_MIX_CEILING,
@@ -6003,6 +6079,8 @@ mod tests {
         let expected_sine_db = 20.0 * sine_gain.log10();
         let ceiling_db = 20.0 * AUDIO_MIX_CEILING.log10();
         let sine_limiter_decoded_max = cases[6]["maxDb"].as_f64().unwrap();
+        let sine_limiter_decoded_peak = cases[6]["decodedPeakDb"].as_f64().unwrap();
+        let sine_limiter_true_peak = cases[6]["truePeakDb"].as_f64().unwrap();
         let sine_limiter_steady_peak = cases[6]["steadyPeakDb"].as_f64().unwrap();
         let summary = serde_json::json!({
             "at": now_iso(),
@@ -6018,6 +6096,8 @@ mod tests {
             "sineNormalizePreAacPeak": sine_normalize_pre_aac,
             "sineLimiterPreAacPeak": sine_limiter_pre_aac,
             "sineLimiterDecodedMaxDb": sine_limiter_decoded_max,
+            "sineLimiterDecodedPeakDb": sine_limiter_decoded_peak,
+            "sineLimiterTruePeakDb": sine_limiter_true_peak,
             "sineLimiterSteadyPeakDb": sine_limiter_steady_peak,
             "antiphasePeak": antiphase_peak,
             "antiphaseNormalizeGain": antiphase_gain,

@@ -1014,21 +1014,23 @@ test("E3: preview ducking ignores muted and audio-less clips like the Rust mixer
 
 test("E3: audio mix parity contract is shared by the preview and the Rust renderer", () => {
   // One deterministic contract: ducking 0.28, peak-driven normalize target
-  // 0.90 (0.25..4x = +/-12 dB), and a shared 0.95 soft-knee limiter.
+  // 0.88 (0.25..4x = +/-12 dB), and a shared 0.89 soft-knee limiter with
+  // 0.88 knee. The ~1 dBFS headroom keeps decoded AAC peaks below 0 dBFS.
   // FFmpeg's content-dependent dynaudnorm/sidechaincompress/alimiter are gone.
   assert.equal(model.STUDIO_DUCKING_GAIN, 0.28);
-  assert.equal(model.STUDIO_NORMALIZE_TARGET_PEAK, 0.9);
+  assert.equal(model.STUDIO_NORMALIZE_TARGET_PEAK, 0.88);
   assert.equal(model.STUDIO_NORMALIZE_MIN_GAIN, 0.25);
   assert.equal(model.STUDIO_NORMALIZE_MAX_GAIN, 4);
-  assert.equal(model.STUDIO_MIX_CEILING, 0.95);
-  assert.equal(model.STUDIO_LIMITER_KNEE, 0.92);
+  assert.equal(model.STUDIO_MIX_CEILING, 0.89);
+  assert.equal(model.STUDIO_LIMITER_KNEE, 0.88);
   assert.equal("STUDIO_NORMALIZE_GAIN" in model, false, "the old fixed 1.12x normalize must be gone");
 
   assert.equal(model.normalizeGainForPeak(0), 1);
   assert.equal(model.normalizeGainForPeak(0.0001), 1);
-  assert.ok(Math.abs(model.normalizeGainForPeak(0.25) - 3.6) < 1e-9);
-  assert.ok(Math.abs(model.normalizeGainForPeak(0.9) - 1) < 1e-9);
-  assert.ok(Math.abs(model.normalizeGainForPeak(1) - 0.9) < 1e-9);
+  assert.ok(Math.abs(model.normalizeGainForPeak(0.25) - 3.52) < 1e-9);
+  assert.ok(Math.abs(model.normalizeGainForPeak(0.88) - 1) < 1e-9);
+  assert.ok(Math.abs(model.normalizeGainForPeak(0.9) - (0.88 / 0.9)) < 1e-9);
+  assert.ok(Math.abs(model.normalizeGainForPeak(1) - 0.88) < 1e-9);
   assert.equal(model.normalizeGainForPeak(0.01), 4);
   assert.equal(model.normalizeGainForPeak(10), 0.25);
   assert.equal(model.peakFromBuckets([0.2, 0.75, Number.NaN]), 0.75);
@@ -1048,24 +1050,24 @@ test("E3: audio mix parity contract is shared by the preview and the Rust render
   );
 
   assert.equal(model.studioLimiterSample(0.5), 0.5);
-  assert.equal(model.studioLimiterSample(-0.92), -0.92);
-  assert.ok(Math.abs(model.studioLimiterSample(0.96) - 0.9425) < 1e-9);
-  assert.equal(model.studioLimiterSample(1), 0.95);
-  assert.equal(model.studioLimiterSample(-1), -0.95);
-  assert.equal(model.studioLimiterSample(2), 0.95);
-  assert.equal(model.studioLimiterSample(-2), -0.95);
+  assert.equal(model.studioLimiterSample(-0.88), -0.88);
+  assert.ok(Math.abs(model.studioLimiterSample(0.96) - (0.88 + 0.01 * ((2 * (0.96 - 0.88) / 0.12) - ((0.96 - 0.88) / 0.12) ** 2))) < 1e-9);
+  assert.equal(model.studioLimiterSample(1), 0.89);
+  assert.equal(model.studioLimiterSample(-1), -0.89);
+  assert.equal(model.studioLimiterSample(2), 0.89);
+  assert.equal(model.studioLimiterSample(-2), -0.89);
   const curve = model.studioLimiterCurve();
   assert.equal(curve.length, model.STUDIO_LIMITER_SAMPLES);
-  assert.ok(Math.abs(curve[0] + 0.95) < 1e-6);
-  assert.ok(Math.abs(curve[curve.length - 1] - 0.95) < 1e-6);
+  assert.ok(Math.abs(curve[0] + 0.89) < 1e-6);
+  assert.ok(Math.abs(curve[curve.length - 1] - 0.89) < 1e-6);
   assert.equal(curve[(curve.length - 1) / 2], 0);
 
   assert.ok(studioRs.includes("const AUDIO_DUCKING_GAIN: f64 = 0.28;"), "Rust ducking gain must stay 0.28");
-  assert.ok(studioRs.includes("const AUDIO_NORMALIZE_TARGET_PEAK: f64 = 0.90;"));
+  assert.ok(studioRs.includes("const AUDIO_NORMALIZE_TARGET_PEAK: f64 = 0.88;"));
   assert.ok(studioRs.includes("const AUDIO_NORMALIZE_MIN_GAIN: f64 = 0.25;"));
   assert.ok(studioRs.includes("const AUDIO_NORMALIZE_MAX_GAIN: f64 = 4.0;"));
-  assert.ok(studioRs.includes("const AUDIO_MIX_CEILING: f64 = 0.95;"));
-  assert.ok(studioRs.includes("const AUDIO_LIMITER_KNEE: f64 = 0.92;"));
+  assert.ok(studioRs.includes("const AUDIO_MIX_CEILING: f64 = 0.89;"));
+  assert.ok(studioRs.includes("const AUDIO_LIMITER_KNEE: f64 = 0.88;"));
   assert.ok(studioRs.includes("fn normalize_gain_for_peak("));
   assert.ok(studioRs.includes("gain *= normalize_gain_for_peak(asset.peak);"));
   assert.ok(studioRs.includes("fn audio_limiter_expr("));
@@ -1107,23 +1109,23 @@ test("E3: audio mix parity contract is shared by the preview and the Rust render
   const ducked = Object.fromEntries(
     model.audioMixAt(project, 2.5, {}, peaks).map((item) => [item.clip.id, item.gain]),
   );
-  assert.ok(Math.abs(ducked.bed - 0.5 * 0.28 * 3.6) < 1e-9, "bed gain should be volume*ducking*peak-normalize");
-  assert.ok(Math.abs(ducked.voice - 1.8) < 1e-9, "voice gain should be volume*peak-normalize");
+  assert.ok(Math.abs(ducked.bed - 0.5 * 0.28 * 3.52) < 1e-9, "bed gain should be volume*ducking*peak-normalize");
+  assert.ok(Math.abs(ducked.voice - 1.76) < 1e-9, "voice gain should be volume*peak-normalize");
   const beforeVoice = model.audioMixAt(project, 1, {}, peaks);
   assert.equal(beforeVoice.length, 1, "voice is inactive before 2s");
-  assert.ok(Math.abs(beforeVoice[0].gain - 0.5 * 3.6) < 1e-9, "no ducking without an active voice");
+  assert.ok(Math.abs(beforeVoice[0].gain - 0.5 * 3.52) < 1e-9, "no ducking without an active voice");
   // A quiet-but-audible voice (volume 0.001) still ducks, matching the Rust
   // timeline windows; only clips at/below the 0.0001 floor stop counting.
   const quiet = model.updateClip(project, "voice", { volume: 0.001 });
   const quietMix = Object.fromEntries(
     model.audioMixAt(quiet, 2.5, {}, peaks).map((item) => [item.clip.id, item.gain]),
   );
-  assert.ok(Math.abs(quietMix.bed - 0.5 * 0.28 * 3.6) < 1e-9, "quiet voice must duck the same as a loud one");
+  assert.ok(Math.abs(quietMix.bed - 0.5 * 0.28 * 3.52) < 1e-9, "quiet voice must duck the same as a loud one");
   const silent = model.updateClip(project, "voice", { volume: 0.0001 });
   const silentMix = Object.fromEntries(
     model.audioMixAt(silent, 2.5, {}, peaks).map((item) => [item.clip.id, item.gain]),
   );
-  assert.ok(Math.abs(silentMix.bed - 0.5 * 3.6) < 1e-9, "clips at/below 0.0001 are dropped like Rust build_audio_node");
+  assert.ok(Math.abs(silentMix.bed - 0.5 * 3.52) < 1e-9, "clips at/below 0.0001 are dropped like Rust build_audio_node");
 });
 
 test("E3: paused frame stepping seeks the preview video immediately", () => {

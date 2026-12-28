@@ -1212,13 +1212,14 @@ export function audioClipsAt(project: StudioProject, time: number): ActiveVisual
  *  `STUDIO_NORMALIZE_TARGET_PEAK`, bounded to ±12 dB, using the shared
  *  `studio_peaks` cache. The master soft-knee limiter is applied identically
  *  to the WebAudio preview and the FFmpeg render, so stacked clips cannot
- *  diverge above the previewed ceiling. */
+ *  diverge above the previewed ceiling. The 0.88 target / 0.89 ceiling leave
+ *  ~1 dBFS codec headroom for lossy AAC delivery. */
 export const STUDIO_DUCKING_GAIN = 0.28;
-export const STUDIO_NORMALIZE_TARGET_PEAK = 0.90;
+export const STUDIO_NORMALIZE_TARGET_PEAK = 0.88;
 export const STUDIO_NORMALIZE_MIN_GAIN = 0.25;
 export const STUDIO_NORMALIZE_MAX_GAIN = 4;
-export const STUDIO_MIX_CEILING = 0.95;
-export const STUDIO_LIMITER_KNEE = 0.92;
+export const STUDIO_MIX_CEILING = 0.89;
+export const STUDIO_LIMITER_KNEE = 0.88;
 export const STUDIO_LIMITER_SAMPLES = 8001;
 
 export function peakFromBuckets(buckets: readonly number[]): number {
@@ -1255,7 +1256,7 @@ export function normalizeGainForPeak(peak: number): number {
 /** Shared soft-knee limiter transfer function. Inputs outside [-1, 1] are
  *  clamped by WaveShaperNode before evaluation, matching the Rust `aeval`
  *  formula which clamps `abs(x)` to 1 first. Below the knee it is transparent;
- *  above it the curve rises smoothly to the 0.95 ceiling.
+ *  above it the curve rises smoothly to `STUDIO_MIX_CEILING`.
  *  Rust mirror: `audio_limiter_filter()` in studio.rs. */
 export function studioLimiterSample(input: number): number {
   if (!Number.isFinite(input)) return 0;

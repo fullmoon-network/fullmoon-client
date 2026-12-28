@@ -680,7 +680,7 @@ const ko = {
     fadeIn: "페이드 인",
     fadeOut: "페이드 아웃",
     normalize: "오디오 노멀라이즈",
-    normalizeHint: "프리뷰와 내보내기 모두에서 피크를 0.90으로 맞추고 ±12dB 범위·0.95 리미터를 공유해요",
+    normalizeHint: "프리뷰와 내보내기 모두에서 피크를 0.88로 맞추고 ±12dB 범위·0.89 리미터를 공유해요",
     ducking: "자동 더킹",
     duckingHint: "음성이 재생되는 동안 배경 음악을 0.28배(약 -11dB)로 낮춰요",
     content: "내용",

@@ -682,7 +682,7 @@ const en: Dict = {
     fadeIn: "Fade in",
     fadeOut: "Fade out",
     normalize: "Audio normalize",
-    normalizeHint: "Level the clip peak to 0.90 within ±12 dB and share the 0.95 limiter in preview and export",
+    normalizeHint: "Level the clip peak to 0.88 within ±12 dB and share the 0.89 limiter in preview and export",
     ducking: "Auto ducking",
     duckingHint: "Drop background music to 0.28x (-11 dB) while voice plays",
     content: "Content",
