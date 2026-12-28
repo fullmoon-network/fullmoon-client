@@ -865,6 +865,26 @@ test("E3: non-finite speed and freeze inputs are no-ops instead of collapsing th
   assert.ok(Math.abs(model.locateClip(fastest, "effect-boundary")!.clip.duration - 2.5) < 1e-6);
 });
 
+test("E3: non-finite clip moves are no-ops instead of teleporting to zero", () => {
+  let project = model.createBlankProject("move-boundary");
+  const trackId = project.tracks[0].id;
+  project = model.addClip(project, trackId, model.blankClip({ id: "move-target", start: 4, duration: 2 }));
+  const overlayId = model.addTrack(project, "overlay").tracks.find((track) => track.kind === "overlay")!.id;
+
+  // A broken drag coordinate must not reset the position or switch tracks.
+  for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+    assert.equal(model.moveClip(project, "move-target", bad), project);
+    assert.equal(model.moveClip(project, "move-target", bad, overlayId), project);
+    const stored = model.locateClip(project, "move-target")!;
+    assert.equal(stored.clip.start, 4);
+    assert.equal(stored.track.id, trackId);
+  }
+
+  // Finite moves still work, and finite negative origins clamp at timeline zero.
+  assert.equal(model.locateClip(model.moveClip(project, "move-target", 7), "move-target")!.clip.start, 7);
+  assert.equal(model.locateClip(model.moveClip(project, "move-target", -3), "move-target")!.clip.start, 0);
+});
+
 test("E3: magnetic snap, ripple delete, auto crossfade and markers", () => {
   let project = model.createBlankProject("vegas");
   assert.equal(project.snap, true);

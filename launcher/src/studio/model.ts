@@ -767,6 +767,7 @@ export function moveClip(
   const next = cloneProject(project);
   const found = locateClip(next, clipId);
   if (!found || found.track.locked) return project;
+  if (!Number.isFinite(start)) return project;
   const targetTrack = toTrackId
     ? next.tracks.find((t) => t.id === toTrackId)
     : found.track;
