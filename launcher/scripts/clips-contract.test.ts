@@ -17,6 +17,7 @@ const bindings = source("src/core/bindings.ts");
 const mock = source("src/core/mockCore.ts");
 const screen = source("src/screens/Clips.tsx");
 const social = source("src/screens/ClipSocial.tsx");
+const editor = source("src/screens/ClipEditor.tsx");
 const sidebar = source("src/components/Sidebar.tsx");
 const palette = source("src/components/CommandPalette.tsx");
 const app = source("src/App.tsx");
@@ -364,4 +365,12 @@ test("a failed clip settings read retries from the setup toggle instead of openi
   assert.match(body, /\.then\(\(cfg\) => \{/);
   assert.match(body, /setSettings\(cfg\);/);
   assert.match(body, /catch\(\(\) => toast\("error", t\("clips\.settingsError"\)\)\)/);
+});
+
+test("the clip editor's external-open fallback reports a failure instead of dropping it", () => {
+  assert.match(
+    editor,
+    /core\s*\.clips_open\(clip\.id\)\s*\.catch\(\(\) => toast\("error", t\("clips\.openError"\)\)\)/,
+  );
+  assert.doesNotMatch(editor, /onClick=\{\(\) => void core\.clips_open\(clip\.id\)\}/);
 });

@@ -82,7 +82,13 @@ export function ClipEditor({
           />
         )}
         {failed ? (
-          <Button onClick={() => void core.clips_open(clip.id)}>
+          <Button
+            onClick={() =>
+              void core
+                .clips_open(clip.id)
+                .catch(() => toast("error", t("clips.openError")))
+            }
+          >
             {t("clips.external")}
           </Button>
         ) : (
