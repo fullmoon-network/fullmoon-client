@@ -955,7 +955,7 @@ export function addMarker(project: StudioProject, time: number, label: string, k
   const next = cloneProject(project);
   next.markers.push({
     id: uid("marker"),
-    time: Math.max(0, time),
+    time: Math.max(0, Number.isFinite(time) ? time : 0),
     label: label.trim() || "Marker",
     kind,
   });
@@ -1013,9 +1013,14 @@ export function snapTime(
 export function projectDuration(project: StudioProject): number {
   let end = 0;
   for (const track of project.tracks) {
-    for (const clip of track.clips) end = Math.max(end, clip.start + clip.duration);
+    for (const clip of track.clips) {
+      const clipEnd = clip.start + clip.duration;
+      if (Number.isFinite(clipEnd)) end = Math.max(end, clipEnd);
+    }
   }
-  for (const marker of project.markers) end = Math.max(end, marker.time);
+  for (const marker of project.markers) {
+    if (Number.isFinite(marker.time)) end = Math.max(end, marker.time);
+  }
   return end;
 }
 
@@ -1056,6 +1061,17 @@ export function normalizeProject(project: StudioProject): StudioProject {
         : 0;
     }
   }
+  // Marker times are timeline boundaries too: sanitize non-finite/negative
+  // values (e.g. imported source events without an offset) so they cannot
+  // poison projectDuration/timelineLength with NaN or mount at NaN coordinates.
+  next.markers = next.markers
+    .filter((marker) => marker && typeof marker === "object")
+    .map((marker) => ({
+      ...marker,
+      time: Math.max(0, Number.isFinite(marker.time) ? marker.time : 0),
+      label: (typeof marker.label === "string" ? marker.label.trim() : "") || "Marker",
+    }))
+    .sort((a, b) => a.time - b.time);
   return next;
 }
 

@@ -695,6 +695,38 @@ test("E3: split accepts halves exactly at MIN_CLIP_SEC and rejects non-finite cu
   }
 });
 
+test("E1: marker times are sanitized at the non-finite/negative boundary", () => {
+  let project = model.createBlankProject("markers");
+  project = model.addClip(project, project.tracks[0].id, model.blankClip({ id: "m1", start: 0, duration: 4 }));
+  project = model.addMarker(project, 5, "later");
+  project = model.addMarker(project, -3, "negative");
+  project = model.addMarker(project, Number.NaN, "nan");
+  project = model.addMarker(project, Number.POSITIVE_INFINITY, "inf");
+  assert.deepEqual(project.markers.map((m) => m.time), [0, 0, 0, 5]);
+  assert.ok(project.markers.every((m) => Number.isFinite(m.time) && m.time >= 0));
+  assert.equal(model.projectDuration(project), 5);
+  assert.ok(Number.isFinite(model.timelineLength(project)));
+
+  // imported events without an offset must not poison the timeline with NaN
+  const imported = model.createProjectFromClip({
+    id: "clip-ev",
+    path: "/media/ev.mp4",
+    durationSec: 12,
+    events: [{ kind: "kill", offsetS: undefined as unknown as number }, { kind: "goal", offsetS: 3 }],
+  });
+  assert.ok(imported.markers.every((m) => Number.isFinite(m.time) && m.time >= 0));
+  assert.equal(model.projectDuration(imported), 12);
+  assert.ok(Number.isFinite(model.timelineLength(imported)));
+
+  // normalizeProject sanitizes corrupted saved markers and stays idempotent
+  const raw = JSON.parse(JSON.stringify(project));
+  raw.markers.push({ id: "bad", time: null, label: "", kind: "marker" });
+  const clean = model.normalizeProject(raw);
+  assert.ok(clean.markers.every((m) => Number.isFinite(m.time) && m.time >= 0 && m.label.trim().length > 0));
+  const again = model.normalizeProject(JSON.parse(JSON.stringify(clean)));
+  assert.equal(JSON.stringify(again), JSON.stringify(clean));
+});
+
 test("E3: re-extending a trimmed in-point reveals hidden source instead of adding tail freeze", () => {
   const asset = {
     id: "a-trim",

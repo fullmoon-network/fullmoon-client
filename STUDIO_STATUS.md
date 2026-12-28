@@ -608,3 +608,8 @@ E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 �
 
 - `splitClipAt`이 좌/우 결과가 정확히 `MIN_CLIP_SEC(0.1s)`가 되는 컷(예: 0.2s 클립 정중앙, 5s 클립의 ±0.1s 지점)을 `<=`/`>=` 비교로 거부하던 경계를 수정했다. `MIN_CLIP_SEC`는 `normalizeProject`·`trimClip`에서 포함 하한이므로 스플릿도 허용한다(0.09s처럼 미만이면 거부). 함께 `at`이 NaN/±Infinity면 클립을 0.1s로 붕괴시키던 문제를 no-op으로 가드했다.
 - 단위 검증: `node --experimental-strip-types --test scripts/studio-contract.test.ts` **52/52 pass**(신규 `E3: split accepts halves exactly at MIN_CLIP_SEC...` 포함), `tsc --noEmit` 통과. 로그: `/mnt/ssd120/evidence/fullmoon-studio/split-min-boundary-unit.log`, `split-min-boundary-tsc.log`.
+
+### 경계 수정: 마커 시간 경계 정규화 (2026-12-29)
+
+- `addMarker(NaN/Infinity)`와 `createProjectFromClip` 소스 이벤트의 누락/비유한 `offsetS`, 저장 프로젝트의 손상된 마커가 그대로 들어와 `projectDuration`/`timelineLength`를 NaN으로 오염시키고 마커를 NaN 좌표에 마운트하던 경계를 수정했다. 이제 `addMarker`·`normalizeProject`가 마커 시간을 유한·비음수(0 이상)로 정규화하고 빈 라벨을 `"Marker"`로 보정하며 시간순 정렬한다. `projectDuration`도 비유한 클립/마커 값을 무시한다.
+- 단위 검증: `node --experimental-strip-types --test scripts/studio-contract.test.ts` **53/53 pass**(신규 `E1: marker times are sanitized...` 포함), `tsc --noEmit` 통과. 로그: `/mnt/ssd120/evidence/fullmoon-studio/marker-boundary-unit.log`, `marker-boundary-tsc.log`.
