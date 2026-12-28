@@ -495,12 +495,19 @@ pub async fn servers_save(list: Vec<ServerEntry>) -> Result<()> {
     store::write(&paths::servers_file(), &list).await
 }
 
+const MAX_PING_TARGETS: usize = 64;
+
 /// Ask the servers themselves. The card's motd, player count and latency are
 /// only worth showing if they came from the server, and a server that is down
 /// has to be able to say so. Queried together — one slow host must not hold up
 /// the rest of the list.
 #[tauri::command]
 pub async fn servers_ping(addresses: Vec<String>) -> Result<HashMap<String, ping::ServerStatus>> {
+    if addresses.len() > MAX_PING_TARGETS {
+        return Err(Error::Invalid(format!(
+            "too many servers to ping at once (max {MAX_PING_TARGETS})"
+        )));
+    }
     let probes = addresses
         .into_iter()
         .map(|a| async move { (a.clone(), ping::status(&a).await) });
@@ -894,4 +901,15 @@ fn now_iso() -> String {
     time::OffsetDateTime::now_utc()
         .format(&time::format_description::well_known::Rfc3339)
         .unwrap_or_else(|_| "1970-01-01T00:00:00Z".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn servers_ping_rejects_an_oversized_batch() {
+        let addresses = vec!["127.0.0.1:0".to_string(); MAX_PING_TARGETS + 1];
+        assert!(servers_ping(addresses).await.is_err());
+    }
 }
