@@ -1,4 +1,4 @@
-import { memo, useEffect, useMemo, useRef, type CSSProperties, type ReactNode } from "react";
+import { memo, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { usePlayhead, type PlayheadClock } from "../studio/playhead.ts";
 import {
   isPreviewTimelineJump,
@@ -9,13 +9,17 @@ import {
 import { CHROMA_SQUARE_TABLE, chromaKeyMatrix, chromaKeyRamp, type ChromaKeyRamp } from "../studio/chroma.ts";
 import { webAudioRouteKeepsMediaClock } from "../studio/mediaProbe.ts";
 import { Icon } from "../components/Icon";
+import { core } from "../core/client";
 import { useT } from "../i18n";
+import { studioPeakCache } from "../studio/cache.ts";
 import {
   COLOR_PRESETS,
   audioGainAt,
   audioMixAt,
   formatStudioTime,
+  peakFromBuckets,
   previewMediaRate,
+  studioLimiterCurve,
   transformAt,
   transitionAlpha,
   visiblePreviewClipsAt,
@@ -394,6 +398,32 @@ function previewAudioContext(): AudioContext | null {
   return previewAudioCtx;
 }
 
+/* All clip GainNodes sum into this shared master input, then pass through one
+ * WaveShaper carrying the exact same soft-knee curve as Rust's FFmpeg `aeval`
+ * limiter. WaveShaper clamps inputs outside [-1, 1] to the curve endpoints, so
+ * even large stacked gains land on the 0.95 ceiling like the exported mix. */
+let previewMixMaster: { ctx: AudioContext; input: GainNode; limiter: WaveShaperNode } | null = null;
+const previewPeakCache = new Map<string, number>();
+
+function previewMixInput(ctx: AudioContext): AudioNode {
+  if (previewMixMaster && previewMixMaster.ctx === ctx && previewMixMaster.ctx.state !== "closed") {
+    return previewMixMaster.input;
+  }
+  const input = ctx.createGain();
+  input.gain.value = 1;
+  if (typeof ctx.createWaveShaper !== "function") {
+    input.connect(ctx.destination);
+    return input;
+  }
+  const limiter = ctx.createWaveShaper();
+  limiter.curve = studioLimiterCurve();
+  limiter.oversample = "none";
+  input.connect(limiter);
+  limiter.connect(ctx.destination);
+  previewMixMaster = { ctx, input, limiter };
+  return input;
+}
+
 function PreviewAudio({
   clip,
   localTime,
@@ -482,7 +512,7 @@ function PreviewAudio({
       const node = ctx.createGain();
       node.gain.value = Math.max(0, gainRef.current);
       source.connect(node);
-      node.connect(ctx.destination);
+      node.connect(previewMixInput(ctx));
       graph.current = { ctx, source, gain: node };
     } catch {
       /* fall back to HTMLAudioElement.volume */
@@ -506,7 +536,7 @@ function PreviewAudio({
    * playbackRate values, so reverse shuttle pauses and tracks the clock. */
   useEffect(() => {
     if (audio.current) syncAudio(audio.current);
-  }, [mediaRate, reverse, shouldPlay, target, url, volume]);
+  }, [gain, mediaRate, reverse, shouldPlay, target, url, volume]);
 
   return (
     <audio
@@ -579,10 +609,20 @@ function TransportTimecode({
   );
 }
 
-function AudioMeter({ project, assets, clock }: { project: StudioProject; assets: Record<string, StudioAsset>; clock: PlayheadClock }) {
+function AudioMeter({
+  project,
+  assets,
+  assetPeaks,
+  clock,
+}: {
+  project: StudioProject;
+  assets: Record<string, StudioAsset>;
+  assetPeaks: Record<string, number>;
+  clock: PlayheadClock;
+}) {
   const { t } = useT();
   const playhead = usePlayhead(clock);
-  const gain = audioGainAt(project, playhead, assets);
+  const gain = audioGainAt(project, playhead, assets, assetPeaks);
   return (
     /* the meter only reads the mix; PreviewAudio applies gain through WebAudio */
     <div className="studio-audio-strip" aria-hidden>
@@ -597,6 +637,7 @@ function PreviewStage({
   project,
   assets,
   assetUrls,
+  assetPeaks,
   clock,
   playing,
   playbackRate,
@@ -607,6 +648,7 @@ function PreviewStage({
   project: StudioProject;
   assets: Record<string, StudioAsset>;
   assetUrls: Record<string, string>;
+  assetPeaks: Record<string, number>;
   clock: PlayheadClock;
   playing: boolean;
   playbackRate: number;
@@ -620,7 +662,10 @@ function PreviewStage({
     () => visiblePreviewClipsAt(project, playhead, assets, assetUrls),
     [project, playhead, assets, assetUrls],
   );
-  const audio = useMemo(() => audioMixAt(project, playhead, assets), [project, playhead, assets]);
+  const audio = useMemo(
+    () => audioMixAt(project, playhead, assets, assetPeaks),
+    [project, playhead, assets, assetPeaks],
+  );
   const stageStyle = {
     "--stage-aspect": shorts ? "9 / 16" : "16 / 9",
     "--stage-ratio": shorts ? "0.5625" : "1.7777778",
@@ -704,6 +749,43 @@ export function StudioPreview(props: StudioPreviewProps) {
     onAddSticker,
   } = props;
   const { t } = useT();
+  const [assetPeaks, setAssetPeaks] = useState<Record<string, number>>({});
+  useEffect(() => {
+    let live = true;
+    const audioAssets = project.assets.filter((asset) => asset.hasAudio);
+    if (!audioAssets.length) {
+      setAssetPeaks({});
+      return;
+    }
+    const load = async () => {
+      const next: Record<string, number> = {};
+      let changed = false;
+      for (const asset of audioAssets) {
+        let peak = previewPeakCache.get(asset.id);
+        if (peak === undefined) {
+          try {
+            const result = await core.studio_peaks(asset);
+            peak = result.peak ?? peakFromBuckets(result.buckets);
+            if (Number.isFinite(peak)) {
+              previewPeakCache.set(asset.id, peak);
+              if (result.buckets.length) studioPeakCache.set(asset.id, result.buckets);
+            }
+          } catch {
+            /* no peak cache yet: normalize stays at unity until it loads */
+          }
+        }
+        if (peak !== undefined && Number.isFinite(peak)) {
+          next[asset.id] = peak;
+          changed = true;
+        }
+      }
+      if (live && changed) setAssetPeaks((prev) => ({ ...prev, ...next }));
+    };
+    void load();
+    return () => {
+      live = false;
+    };
+  }, [project.assets]);
   const total = useMemo(() => {
     let end = 0;
     for (const track of project.tracks) for (const clip of track.clips) end = Math.max(end, clip.start + clip.duration);
@@ -733,6 +815,7 @@ export function StudioPreview(props: StudioPreviewProps) {
         project={project}
         assets={assets}
         assetUrls={assetUrls}
+        assetPeaks={assetPeaks}
         clock={playheadClock}
         playing={playing}
         playbackRate={shuttleRate || 1}
@@ -786,7 +869,7 @@ export function StudioPreview(props: StudioPreviewProps) {
           </button>
         </div>
       </div>
-      <AudioMeter project={project} assets={assets} clock={playheadClock} />
+      <AudioMeter project={project} assets={assets} assetPeaks={assetPeaks} clock={playheadClock} />
     </section>
   );
 }

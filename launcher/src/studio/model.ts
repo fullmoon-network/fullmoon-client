@@ -1206,29 +1206,94 @@ export function audioClipsAt(project: StudioProject, time: number): ActiveVisual
 }
 
 /** Deterministic audio-mix contract shared with Rust `studio.rs`
- *  (`AUDIO_DUCKING_GAIN` / `AUDIO_NORMALIZE_GAIN`). The export applies the
- *  same fixed multipliers, so what the preview plays is what FFmpeg renders:
- *  ducking drops to 0.28 while any audible non-ducking clip is active, and
- *  normalize is a fixed 1.12x headroom boost. */
+ *  (`AUDIO_DUCKING_GAIN` / `AUDIO_NORMALIZE_*` / `AUDIO_MIX_CEILING`).
+ *  Ducking drops to 0.28 while any audible non-ducking clip is active.
+ *  Normalize is a real peak leveler: the clip is raised or lowered toward
+ *  `STUDIO_NORMALIZE_TARGET_PEAK`, bounded to ±12 dB, using the shared
+ *  `studio_peaks` cache. The master soft-knee limiter is applied identically
+ *  to the WebAudio preview and the FFmpeg render, so stacked clips cannot
+ *  diverge above the previewed ceiling. */
 export const STUDIO_DUCKING_GAIN = 0.28;
-export const STUDIO_NORMALIZE_GAIN = 1.12;
+export const STUDIO_NORMALIZE_TARGET_PEAK = 0.90;
+export const STUDIO_NORMALIZE_MIN_GAIN = 0.25;
+export const STUDIO_NORMALIZE_MAX_GAIN = 4;
+export const STUDIO_MIX_CEILING = 0.95;
+export const STUDIO_LIMITER_KNEE = 0.92;
+export const STUDIO_LIMITER_SAMPLES = 8001;
 
-export function clipAudioGain(clip: StudioClip, localTime: number, hasVoice: boolean): number {
+export function peakFromBuckets(buckets: readonly number[]): number {
+  let peak = 0;
+  for (const value of buckets) {
+    if (Number.isFinite(value) && value > peak) peak = value;
+  }
+  return Math.min(1, Math.max(0, peak));
+}
+
+export function normalizeGainForPeak(peak: number): number {
+  if (!Number.isFinite(peak) || peak <= 0.0001) return 1;
+  return clamp(
+    STUDIO_NORMALIZE_TARGET_PEAK / peak,
+    STUDIO_NORMALIZE_MIN_GAIN,
+    STUDIO_NORMALIZE_MAX_GAIN,
+  );
+}
+
+/** Shared soft-knee limiter transfer function. Inputs outside [-1, 1] are
+ *  clamped by WaveShaperNode before evaluation, matching the Rust `aeval`
+ *  formula which clamps `abs(x)` to 1 first. Below the knee it is transparent;
+ *  above it the curve rises smoothly to the 0.95 ceiling.
+ *  Rust mirror: `audio_limiter_filter()` in studio.rs. */
+export function studioLimiterSample(input: number): number {
+  if (!Number.isFinite(input)) return 0;
+  const a = Math.min(1, Math.abs(input));
+  if (a <= STUDIO_LIMITER_KNEE) return input;
+  const t = clamp(
+    (a - STUDIO_LIMITER_KNEE) / (1 - STUDIO_LIMITER_KNEE),
+    0,
+    1,
+  );
+  const shaped =
+    STUDIO_LIMITER_KNEE +
+    (STUDIO_MIX_CEILING - STUDIO_LIMITER_KNEE) * t * (2 - t);
+  return input < 0 ? -shaped : shaped;
+}
+
+export function studioLimiterCurve(samples = STUDIO_LIMITER_SAMPLES): Float32Array<ArrayBuffer> {
+  const count = Math.max(3, Math.floor(samples));
+  const curve = new Float32Array(count);
+  for (let i = 0; i < count; i++) {
+    const input = -1 + (2 * i) / (count - 1);
+    curve[i] = studioLimiterSample(input);
+  }
+  return curve;
+}
+
+export function clipAudioGain(
+  clip: StudioClip,
+  localTime: number,
+  hasVoice: boolean,
+  assetPeak = 0,
+): number {
   let g = clip.volume;
-  if (clip.fadeIn > 0) g *= clamp(localTime / clip.fadeIn, 0, 1);
-  if (clip.fadeOut > 0) g *= clamp((clip.duration - localTime) / clip.fadeOut, 0, 1);
+  const fadeIn = Math.min(clip.duration, clip.fadeIn);
+  const fadeOut = Math.min(clip.duration, clip.fadeOut);
+  if (fadeIn > 0) g *= clamp(localTime / fadeIn, 0, 1);
+  if (fadeOut > 0) g *= clamp((clip.duration - localTime) / fadeOut, 0, 1);
   if (clip.ducking && hasVoice) g *= STUDIO_DUCKING_GAIN;
-  return g * (clip.normalize ? STUDIO_NORMALIZE_GAIN : 1);
+  return g * (clip.normalize ? normalizeGainForPeak(assetPeak) : 1);
 }
 
 /** Active audible clips with the per-clip gain used by the preview elements.
  * Rust's build_audio_node skips silent assets and clips at or below -80 dB
- * before sidechain ducking, so a muted voice or an audio-less media clip must
- * not duck the bed in the browser preview either. */
+ * before ducking, so a muted voice or an audio-less media clip must not duck
+ * the bed in the browser preview either. `assetPeaks` is the shared peak
+ * cache (`studio_peaks` buckets max), making normalize deterministic across
+ * both renderers. */
 export function audioMixAt(
   project: StudioProject,
   time: number,
   assets: Record<string, StudioAsset> = {},
+  assetPeaks: Record<string, number> = {},
 ): Array<ActiveVisual & { gain: number }> {
   const active = audioClipsAt(project, time).filter(({ clip }) => {
     if (clip.volume <= 0.0001) return false;
@@ -1238,18 +1303,25 @@ export function audioMixAt(
   const hasVoice = active.some(({ clip }) => !clip.ducking);
   return active.map((item) => ({
     ...item,
-    gain: clipAudioGain(item.clip, item.localTime, hasVoice),
+    gain: clipAudioGain(
+      item.clip,
+      item.localTime,
+      hasVoice,
+      item.clip.assetId ? assetPeaks[item.clip.assetId] ?? 0 : 0,
+    ),
   }));
 }
 
-/** Preview mix gain (sum of the per-clip gains the Rust mixer applies). */
+/** Preview mix gain (sum of the per-clip gains the Rust mixer applies before
+ *  the shared master limiter). */
 export function audioGainAt(
   project: StudioProject,
   time: number,
   assets: Record<string, StudioAsset> = {},
+  assetPeaks: Record<string, number> = {},
 ): number {
   let gain = 0;
-  for (const { gain: clipGain } of audioMixAt(project, time, assets)) gain += clipGain;
+  for (const { gain: clipGain } of audioMixAt(project, time, assets, assetPeaks)) gain += clipGain;
   return clamp(gain, 0, 2);
 }
 

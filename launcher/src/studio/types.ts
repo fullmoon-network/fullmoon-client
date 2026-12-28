@@ -181,6 +181,8 @@ export interface StudioPeaks {
   durationSec: number;
   sampleRate: number;
   buckets: number[];
+  /** Full-bandwidth mono peak shared by preview normalize and FFmpeg export. */
+  peak?: number;
   cached: boolean;
 }
 

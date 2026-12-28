@@ -62,6 +62,52 @@ const uid = () =>
   });
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
 
+/** Decode a browser blob URL with WebAudio so the MockCore path gets the same
+ *  full-bandwidth peak and 160-bucket waveform the Rust `studio_peaks`
+ *  command computes. Returns null for video/unsupported containers. */
+async function decodedAudioPeaks(
+  url: string | undefined,
+  bucketCount = 160,
+): Promise<{ peak: number; buckets: number[] } | null> {
+  if (!url || typeof window === "undefined" || typeof fetch !== "function") return null;
+  const w = window as typeof window & {
+    webkitOfflineAudioContext?: typeof OfflineAudioContext;
+    webkitAudioContext?: typeof AudioContext;
+  };
+  const Offline = w.OfflineAudioContext ?? w.webkitOfflineAudioContext;
+  const Audio = w.AudioContext ?? w.webkitAudioContext;
+  if (!Offline && !Audio) return null;
+  const ctx: OfflineAudioContext | AudioContext = Offline
+    ? new Offline(1, 1, 48000)
+    : new Audio();
+  try {
+    const response = await fetch(url);
+    if (!response.ok) return null;
+    const bytes = await response.arrayBuffer();
+    const decoded = await ctx.decodeAudioData(bytes.slice(0));
+    if (!decoded.length) return null;
+    const left = decoded.getChannelData(0);
+    const right = decoded.numberOfChannels > 1 ? decoded.getChannelData(1) : null;
+    const buckets = new Array<number>(bucketCount).fill(0);
+    let peak = 0;
+    for (let frame = 0; frame < decoded.length; frame++) {
+      const sample = right ? (left[frame] + right[frame]) * 0.5 : left[frame];
+      const level = Math.abs(sample);
+      if (level > peak) peak = level;
+      const bucket = Math.min(bucketCount - 1, Math.floor((frame * bucketCount) / decoded.length));
+      if (level > buckets[bucket]) buckets[bucket] = level;
+    }
+    return {
+      peak: Number.isFinite(peak) ? Math.max(0, peak) : 0,
+      buckets: buckets.map((value) => Math.round(Math.min(1, value) * 1000) / 1000),
+    };
+  } catch {
+    return null;
+  } finally {
+    if (!Offline) void (ctx as AudioContext).close().catch(() => {});
+  }
+}
+
 /* ── seed data ─────────────────────────────────────────────── */
 
 const SEED_ACCOUNTS: Account[] = [
@@ -1246,13 +1292,25 @@ export class MockCore implements PinionCore {
   async studio_peaks(asset: StudioAsset): Promise<StudioPeaks> {
     await sleep(12);
     const duration = Math.max(1, asset.durationSec || 12);
-    const buckets = Array.from({ length: 120 }, (_, i) => {
+    const decoded = await decodedAudioPeaks(asset.url);
+    if (decoded) {
+      return {
+        assetId: asset.id,
+        durationSec: duration,
+        sampleRate: 8000,
+        buckets: decoded.buckets,
+        peak: decoded.peak,
+        cached: true,
+      };
+    }
+    const buckets = Array.from({ length: 160 }, (_, i) => {
       const a = Math.abs(Math.sin(i * 0.37 + asset.name.length)) * 0.62;
       const b = Math.abs(Math.sin(i * 0.11 + 1.7)) * 0.28;
-      const envelope = Math.sin((i / 119) * Math.PI * 0.9 + 0.12);
+      const envelope = Math.sin((i / 159) * Math.PI * 0.9 + 0.12);
       return Math.min(1, (a + b + 0.08) * Math.max(0.18, envelope));
     });
-    return { assetId: asset.id, durationSec: duration, sampleRate: 8000, buckets, cached: true };
+    const peak = Math.max(...buckets);
+    return { assetId: asset.id, durationSec: duration, sampleRate: 8000, buckets, peak, cached: true };
   }
 
   async studio_frame(asset: StudioAsset, atSec: number, width: number): Promise<string | null> {

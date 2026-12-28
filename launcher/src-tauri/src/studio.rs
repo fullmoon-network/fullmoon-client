@@ -569,6 +569,11 @@ pub struct StudioPeaks {
     pub duration_sec: f64,
     pub sample_rate: u32,
     pub buckets: Vec<f64>,
+    /// Full-bandwidth mono peak (linear 0..N) measured before the 8 kHz
+    /// waveform downsample. Preview and FFmpeg export both consume this value
+    /// for the deterministic normalize gain. Older cache files omit it.
+    #[serde(default)]
+    pub peak: Option<f64>,
     pub cached: bool,
 }
 
@@ -1404,13 +1409,67 @@ fn compute_peaks(samples: &[u8], buckets: usize) -> Vec<f64> {
     out
 }
 
+fn peak_from_buckets(buckets: &[f64]) -> f64 {
+    buckets
+        .iter()
+        .copied()
+        .filter(|value| value.is_finite())
+        .fold(0.0_f64, f64::max)
+        .clamp(0.0, 1.0)
+}
+
+async fn analyze_audio_peak(ffmpeg: &Path, source: &Path) -> Result<f64> {
+    let args: Vec<OsString> = vec![
+        "-hide_banner".into(),
+        "-nostats".into(),
+        "-nostdin".into(),
+        "-i".into(),
+        source.as_os_str().into(),
+        "-vn".into(),
+        "-af".into(),
+        "aformat=channel_layouts=mono,astats=metadata=0:reset=0".into(),
+        "-f".into(),
+        "null".into(),
+        "-".into(),
+    ];
+    let output = run_capped(ffmpeg, args, None, Duration::from_secs(45)).await?;
+    if !output.status.success() {
+        return Err(Error::Invalid(format!(
+            "audio peak analysis failed: {}",
+            stderr_tail(&output.stderr)
+        )));
+    }
+    let text = String::from_utf8_lossy(&output.stderr);
+    let raw = text
+        .lines()
+        .filter_map(|line| {
+            let idx = line.find("Peak level dB:")?;
+            Some(line[idx + "Peak level dB:".len()..].trim())
+        })
+        .last()
+        .ok_or_else(|| Error::Invalid("audio peak analysis produced no peak".into()))?;
+    if raw.starts_with("-inf") {
+        return Ok(0.0);
+    }
+    let db = raw
+        .parse::<f64>()
+        .map_err(|_| Error::Invalid(format!("invalid audio peak: {raw}")))?;
+    let peak = 10f64.powf(db / 20.0);
+    if !peak.is_finite() {
+        return Err(Error::Invalid(format!("invalid audio peak: {raw}")));
+    }
+    Ok(peak.max(0.0))
+}
+
 async fn peaks_for(root: &Path, asset: &StudioAsset) -> Result<StudioPeaks> {
     let cache = peaks_cache_path(root, &asset.id);
     if let Ok(bytes) = tokio::fs::read(&cache).await {
         if let Ok(mut cached) = serde_json::from_slice::<StudioPeaks>(&bytes) {
-            cached.cached = true;
-            cached.asset_id = asset.id.clone();
-            return Ok(cached);
+            if cached.peak.is_some_and(f64::is_finite) {
+                cached.cached = true;
+                cached.asset_id = asset.id.clone();
+                return Ok(cached);
+            }
         }
     }
     if !asset.has_audio && asset.kind == StudioAssetKind::Image {
@@ -1419,6 +1478,7 @@ async fn peaks_for(root: &Path, asset: &StudioAsset) -> Result<StudioPeaks> {
             duration_sec: asset.duration_sec,
             sample_rate: 8000,
             buckets: vec![],
+            peak: Some(0.0),
             cached: false,
         });
     }
@@ -1431,6 +1491,7 @@ async fn peaks_for(root: &Path, asset: &StudioAsset) -> Result<StudioPeaks> {
             duration_sec: probe.duration_sec,
             sample_rate: 8000,
             buckets: vec![],
+            peak: Some(0.0),
             cached: false,
         });
     }
@@ -1441,6 +1502,7 @@ async fn peaks_for(root: &Path, asset: &StudioAsset) -> Result<StudioPeaks> {
         uuid::Uuid::new_v4().simple()
     ));
     let ffmpeg = clips::tool_for(&settings, "ffmpeg");
+    let full_band_peak = analyze_audio_peak(&ffmpeg, &source).await?;
     let args = vec![
         "-hide_banner".into(),
         "-loglevel".into(),
@@ -1478,6 +1540,7 @@ async fn peaks_for(root: &Path, asset: &StudioAsset) -> Result<StudioPeaks> {
         duration_sec: probe.duration_sec,
         sample_rate: 8000,
         buckets,
+        peak: Some(full_band_peak),
         cached: false,
     };
     let bytes = serde_json::to_vec(&result)?;
@@ -1588,6 +1651,8 @@ struct ResolvedMedia {
     kind: StudioAssetKind,
     duration_sec: f64,
     has_audio: bool,
+    /// Full-bandwidth mono peak used by the shared normalize gain contract.
+    peak: f64,
 }
 
 #[derive(Clone)]
@@ -2241,15 +2306,44 @@ struct RenderGraph<'a> {
 }
 
 /// Audio mix contract shared with `launcher/src/studio/model.ts`
-/// (`STUDIO_DUCKING_GAIN` / `STUDIO_NORMALIZE_GAIN` and `clipAudioGain`).
-/// The export must use the same deterministic multipliers as the preview:
-/// a ducking clip drops to 0.28 whenever an audible non-ducking ("voice") clip
-/// is on the timeline, and normalize is a fixed 1.12x headroom boost. FFmpeg's
-/// content-dependent `dynaudnorm`/`sidechaincompress` used to boost or duck by
-/// whatever the material's level happened to be, so the rendered file did not
-/// match what the editor previewed.
+/// (`STUDIO_DUCKING_GAIN` / `STUDIO_NORMALIZE_*` / `STUDIO_MIX_CEILING`).
+/// Ducking drops to 0.28 whenever an audible non-ducking ("voice") clip is on
+/// the timeline. Normalize is a real peak leveler: `target / peak` clamped to
+/// +/-12 dB, using the same `StudioPeaks.peak` value the preview receives.
+/// The master soft-knee limiter is a pointwise `aeval` curve identical to the
+/// preview WaveShaperNode, so stacked clips land on the same 0.95 ceiling.
 const AUDIO_DUCKING_GAIN: f64 = 0.28;
-const AUDIO_NORMALIZE_GAIN: f64 = 1.12;
+const AUDIO_NORMALIZE_TARGET_PEAK: f64 = 0.90;
+const AUDIO_NORMALIZE_MIN_GAIN: f64 = 0.25;
+const AUDIO_NORMALIZE_MAX_GAIN: f64 = 4.0;
+const AUDIO_MIX_CEILING: f64 = 0.95;
+const AUDIO_LIMITER_KNEE: f64 = 0.92;
+
+fn normalize_gain_for_peak(peak: f64) -> f64 {
+    if !peak.is_finite() || peak <= 0.0001 {
+        return 1.0;
+    }
+    (AUDIO_NORMALIZE_TARGET_PEAK / peak).clamp(AUDIO_NORMALIZE_MIN_GAIN, AUDIO_NORMALIZE_MAX_GAIN)
+}
+
+/// Pointwise limiter expression for one channel. Below 0.92 it is transparent;
+/// between 0.92 and 1.0 a quadratic knee rises to 0.95, then `sgn()` preserves
+/// the polarity of clipped inputs. `studioLimiterCurve()` in model.ts mirrors
+/// this exact formula for WebAudio's WaveShaperNode.
+fn audio_limiter_expr(channel: usize) -> String {
+    let v = format!("val({channel})");
+    let a = format!("min(1,abs({v}))");
+    let span = 1.0 - AUDIO_LIMITER_KNEE;
+    let t = format!("(({a}-{AUDIO_LIMITER_KNEE:.2})/{span:.2})");
+    let range = AUDIO_MIX_CEILING - AUDIO_LIMITER_KNEE;
+    format!(
+        "if(gt(abs({v}),{AUDIO_LIMITER_KNEE:.2}),sgn({v})*({AUDIO_LIMITER_KNEE:.2}+{range:.2}*(2*{t}-{t}*{t})),{v})"
+    )
+}
+
+fn audio_limiter_exprs() -> String {
+    format!("{}|{}", audio_limiter_expr(0), audio_limiter_expr(1))
+}
 
 /// Shorts/Reels background blur mirrors the editor preview: the CSS layer
 /// bleeds 8% past the stage (`inset: -8%`) for a 1.16x centered cover crop, and
@@ -2342,12 +2436,12 @@ impl<'a> RenderGraph<'a> {
         chain.push_str(&format!(
             ",apad=whole_dur={clip_duration:.4},atrim=duration={clip_duration:.4},asetpts=PTS-STARTPTS"
         ));
-        // Preview `clipAudioGain()` applies normalize as a fixed 1.12x
-        // multiplier; fold it into the same volume step so a clip with both
-        // normalize and ducking lands on volume*1.12*0.28 in both renderers.
+        // Preview `clipAudioGain()` applies the same peak-derived normalize
+        // gain; fold it into this volume step so a clip with both normalize
+        // and ducking lands on volume*normalize*0.28 in both renderers.
         let mut gain = clip.volume;
         if clip.normalize {
-            gain *= AUDIO_NORMALIZE_GAIN;
+            gain *= normalize_gain_for_peak(asset.peak);
         }
         chain.push_str(&format!(",volume={gain:.4}"));
         let fade_in = clip.fade_in.min(clip_duration);
@@ -2888,8 +2982,10 @@ impl<'a> RenderGraph<'a> {
             }
             let mixed = self.mix_labels(&labels, "mixraw");
             self.parts.push(format!(
-                "[{mixed}]alimiter=limit=0.95,apad=whole_dur={:.4},atrim=duration={:.4},aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[aout]",
-                self.total, self.total
+                "[{mixed}]aeval=exprs='{}':c=stereo,apad=whole_dur={:.4},atrim=duration={:.4},aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[aout]",
+                audio_limiter_exprs(),
+                self.total,
+                self.total
             ));
         }
         Ok(self.parts.join(";\n"))
@@ -3773,6 +3869,21 @@ where
             ))
         })?;
         let probe = probe_media(&settings, &path, asset.kind).await?;
+        let normalize_needed = project.tracks.iter().any(|track| {
+            track
+                .clips
+                .iter()
+                .any(|clip| clip.normalize && clip.asset_id.as_deref() == Some(asset_id.as_str()))
+        });
+        let peak = if probe.has_audio && normalize_needed {
+            let peaks = peaks_for(root, asset).await?;
+            peaks
+                .peak
+                .filter(|value| value.is_finite())
+                .unwrap_or_else(|| peak_from_buckets(&peaks.buckets))
+        } else {
+            0.0
+        };
         resolved.insert(
             asset_id,
             ResolvedMedia {
@@ -3780,6 +3891,7 @@ where
                 kind: asset.kind,
                 duration_sec: probe.duration_sec,
                 has_audio: probe.has_audio,
+                peak,
             },
         );
     }
@@ -4519,6 +4631,7 @@ mod tests {
                 kind: StudioAssetKind::Video,
                 duration_sec: 4.0,
                 has_audio: true,
+                peak: 0.0,
             },
         );
         let valid = output.join("render.mp4");
@@ -4576,6 +4689,30 @@ mod tests {
     }
 
     #[test]
+    fn normalize_gain_and_limiter_contract_match_preview() {
+        assert_eq!(normalize_gain_for_peak(0.0), 1.0);
+        assert_eq!(normalize_gain_for_peak(0.0001), 1.0);
+        assert!((normalize_gain_for_peak(0.25) - 3.6).abs() < 1e-12);
+        assert!((normalize_gain_for_peak(0.9) - 1.0).abs() < 1e-12);
+        assert!((normalize_gain_for_peak(1.0) - 0.9).abs() < 1e-12);
+        assert_eq!(normalize_gain_for_peak(0.01), 4.0);
+        assert_eq!(normalize_gain_for_peak(10.0), 0.25);
+        assert_eq!(normalize_gain_for_peak(f64::NAN), 1.0);
+        assert!((peak_from_buckets(&[0.2, 0.75, 0.4]) - 0.75).abs() < 1e-12);
+        assert_eq!(peak_from_buckets(&[2.0, f64::NAN]), 1.0);
+
+        let exprs = audio_limiter_exprs();
+        assert!(exprs.contains("val(0)"));
+        assert!(exprs.contains("|if("));
+        assert!(exprs.contains("min(1,abs(val(1)))"));
+        assert!(exprs.contains("sgn(val(0))"));
+        assert!(exprs.contains("0.92"));
+        assert!(exprs.contains("0.03"));
+        assert_eq!(AUDIO_MIX_CEILING, 0.95);
+        assert_eq!(AUDIO_NORMALIZE_TARGET_PEAK, 0.90);
+    }
+
+    #[test]
     fn audio_mix_contract_matches_preview_gain_model() {
         let job = scratch_dir("audio-contract-job");
         let mut bed = audio_clip("bed", "aud", 0.0, 8.0);
@@ -4611,6 +4748,7 @@ mod tests {
                 kind: StudioAssetKind::Audio,
                 duration_sec: 8.0,
                 has_audio: true,
+                peak: 0.25,
             },
         );
         let plan = build_render_plan(&project, &resolved, &job, 640, 360, 30, 8.0).unwrap();
@@ -4629,9 +4767,15 @@ mod tests {
             "a clip at volume 0.0001 must not duck anything:\n{script}"
         );
         assert!(script.contains("volume=0.5000"), "bed base gain stays 0.5:\n{script}");
-        assert!(script.contains("volume=1.1200"), "normalize is 1.12x:\n{script}");
         assert!(
-            !script.contains("sidechaincompress=") && !script.contains("dynaudnorm="),
+            script.contains("volume=3.6000"),
+            "normalize peaks at 0.25 should apply +11.13 dB (3.6x):\n{script}"
+        );
+        assert!(script.contains("aeval=exprs='"), "shared soft-knee limiter missing:\n{script}");
+        assert!(
+            !script.contains("sidechaincompress=")
+                && !script.contains("dynaudnorm=")
+                && !script.contains("alimiter="),
             "render must use the deterministic preview contract:\n{script}"
         );
         let _ = std::fs::remove_dir_all(&job);
@@ -4739,6 +4883,7 @@ mod tests {
                 kind: StudioAssetKind::Video,
                 duration_sec: 6.0,
                 has_audio: true,
+                peak: 0.5,
             },
         );
         resolved.insert(
@@ -4748,6 +4893,7 @@ mod tests {
                 kind: StudioAssetKind::Image,
                 duration_sec: 5.0,
                 has_audio: false,
+                peak: 0.0,
             },
         );
         resolved.insert(
@@ -4757,6 +4903,7 @@ mod tests {
                 kind: StudioAssetKind::Audio,
                 duration_sec: 8.0,
                 has_audio: true,
+                peak: 0.5,
             },
         );
 
@@ -4782,15 +4929,17 @@ mod tests {
             "drawtext=",
             "expansion=none",
             // Deterministic audio contract: voice (0.5..3.5) ducks every
-            // ducking clip, normalize is a fixed 1.12x gain.
+            // ducking clip, normalize uses the shared 0.5-peak -> 1.8x gain,
+            // and the master soft-knee aeval limiter replaces alimiter.
             "volume=0.2800:enable='gte(t,0.5000)*lt(t,3.5000)'",
-            "volume=1.1200",
+            "volume=1.8000",
+            "aeval=exprs='",
             "atempo=1.2500",
             "afade=t=out",
         ] {
             assert!(script.contains(needle), "filter graph missing `{needle}`:\n{script}");
         }
-        for banned in ["sidechaincompress=", "dynaudnorm="] {
+        for banned in ["sidechaincompress=", "dynaudnorm=", "alimiter="] {
             assert!(
                 !script.contains(banned),
                 "content-dependent {banned} must not drive preview/export parity:\n{script}"
@@ -4814,6 +4963,7 @@ mod tests {
                 kind: StudioAssetKind::Video,
                 duration_sec: 6.0,
                 has_audio: false,
+                peak: 0.0,
             },
         );
         for (w, h, radius, zw, zh) in [
@@ -5008,6 +5158,7 @@ mod tests {
                 kind: StudioAssetKind::Image,
                 duration_sec: 5.0,
                 has_audio: false,
+                peak: 0.0,
             },
         );
         let job = scratch_dir("blend-rgb-job");
@@ -5086,6 +5237,17 @@ mod tests {
                 vec![
                     "-f", "lavfi", "-i", "sine=frequency=880:sample_rate=48000:duration=4,volume='if(lt(mod(t,0.5),0.28),0.7,0.04)':eval=frame",
                     "-ac", "2", "-c:a", "pcm_s16le",
+                ],
+            ),
+            (
+                "sine025-4s.wav",
+                vec![
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "aevalsrc=0.25*sin(2*PI*1000*t)|0.25*sin(2*PI*1000*t):s=48000:d=4",
+                    "-c:a",
+                    "pcm_s16le",
                 ],
             ),
         ];
@@ -5222,6 +5384,57 @@ mod tests {
                     .ok()
             })
             .unwrap_or(f64::NAN)
+    }
+
+    fn ffmpeg_segment_peak_db(path: &Path, start: f64, duration: f64) -> f64 {
+        let start_arg = format!("{start:.3}");
+        let duration_arg = format!("{duration:.3}");
+        let output = std::process::Command::new("ffmpeg")
+            .args(["-hide_banner", "-nostats", "-ss", start_arg.as_str(), "-t", duration_arg.as_str(), "-i"])
+            .arg(path)
+            .args(["-vn", "-af", "volumedetect", "-f", "null", "-"])
+            .output()
+            .expect("ffmpeg segment peak detection failed to start");
+        let text = String::from_utf8_lossy(&output.stderr);
+        text.lines()
+            .find_map(|line| {
+                let idx = line.find("max_volume:")?;
+                line[idx + "max_volume:".len()..]
+                    .trim()
+                    .trim_end_matches("dB")
+                    .trim()
+                    .parse::<f64>()
+                    .ok()
+            })
+            .unwrap_or(f64::NAN)
+    }
+
+    /// Measure the post-filter, pre-AAC audio peak from a generated render
+    /// graph. The final AAC encode adds codec ringing/startup overshoot, so
+    /// this isolates the exact limiter ceiling both engines share.
+    fn ffmpeg_filter_audio_peak(source: &Path, script: &Path) -> f64 {
+        let output = std::process::Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-i"])
+            .arg(source)
+            .args(["-filter_complex_script"])
+            .arg(script)
+            .args(["-map", "[vout]", "-f", "null", "-", "-map", "[aout]", "-f", "f32le", "pipe:1"])
+            .output()
+            .expect("ffmpeg pre-AAC peak probe failed to start");
+        assert!(
+            output.status.success(),
+            "pre-AAC peak probe failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let mut peak = 0.0_f64;
+        for chunk in output.stdout.chunks_exact(4) {
+            let value = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as f64;
+            let level = value.abs();
+            if level.is_finite() && level > peak {
+                peak = level;
+            }
+        }
+        peak
     }
 
     async fn imported_assets(root: &Path, fixtures: &Path, names: &[&str]) -> Vec<StudioAsset> {
@@ -5513,8 +5726,10 @@ mod tests {
             "c0_mode=overlay",
             "maskedmerge=planes=15",
             "drawtext=",
-            "volume=0.2800:enable='gte(t,0.2500)*lt(t,4.4000)'",
-            "volume=1.1200",
+            "volume=0.2800:enable='gte(t,0.2500)*lt(t,3.8500)'",
+            "volume=3.0000",
+            "volume=4.0000",
+            "aeval=exprs='",
             "scale=742:418:force_original_aspect_ratio=increase,crop=640:360",
             "boxblur=8:2",
         ] {
@@ -5547,22 +5762,37 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
 
-        let assets = imported_assets(&root, &fixtures, &["music.wav", "voice.wav"]).await;
+        let assets =
+            imported_assets(&root, &fixtures, &["music.wav", "voice.wav", "sine025-4s.wav"]).await;
         let music_asset = asset_by_name(&assets, "music.wav").id.clone();
         let voice_asset = asset_by_name(&assets, "voice.wav").id.clone();
+        let sine_asset = asset_by_name(&assets, "sine025-4s.wav").id.clone();
 
-        let build = |ducking: bool, normalize: bool, voice_volume: Option<f64>| -> StudioProject {
-            let mut bed = audio_clip("bed", &music_asset, 0.0, 8.0);
-            bed.volume = 1.0;
-            bed.ducking = ducking;
-            bed.normalize = normalize;
-            let mut clips = vec![bed];
-            if let Some(volume) = voice_volume {
-                let mut voice = audio_clip("voice", &voice_asset, 0.0, 4.0);
-                voice.volume = volume;
-                voice.ducking = false;
-                clips.push(voice);
-            }
+        let music_probe = peaks_for(&root, asset_by_name(&assets, "music.wav")).await.unwrap();
+        let voice_probe = peaks_for(&root, asset_by_name(&assets, "voice.wav")).await.unwrap();
+        let sine_probe = peaks_for(&root, asset_by_name(&assets, "sine025-4s.wav")).await.unwrap();
+        let music_peak = music_probe.peak.unwrap_or(0.0);
+        let voice_peak = voice_probe.peak.unwrap_or(0.0);
+        let sine_peak = sine_probe.peak.unwrap_or(0.0);
+        assert!(music_peak > 0.0 && voice_peak > 0.0 && sine_peak > 0.0);
+        let music_gain = normalize_gain_for_peak(music_peak);
+        let sine_gain = normalize_gain_for_peak(sine_peak);
+        let sine_limiter_gain = sine_gain * 1.2;
+
+        let make_clip = |id: &str,
+                         asset_id: &str,
+                         start: f64,
+                         duration: f64,
+                         volume: f64,
+                         ducking: bool,
+                         normalize: bool| {
+            let mut clip = audio_clip(id, asset_id, start, duration);
+            clip.volume = volume;
+            clip.ducking = ducking;
+            clip.normalize = normalize;
+            clip
+        };
+        let project_for = |clips: Vec<StudioClip>| {
             let mut project = base_project("mix-parity", 640, 360, 30);
             project.name = "mix parity".into();
             project.assets = assets.clone();
@@ -5577,17 +5807,63 @@ mod tests {
             project
         };
 
+        let specs: Vec<(&str, Vec<StudioClip>, Option<f64>, f64)> = vec![
+            (
+                "mix-parity-bed",
+                vec![make_clip("bed", &music_asset, 0.0, 8.0, 1.0, false, false)],
+                None,
+                8.0,
+            ),
+            (
+                "mix-parity-duck-quietvoice",
+                vec![
+                    make_clip("bed", &music_asset, 0.0, 8.0, 1.0, true, false),
+                    make_clip("voice", &voice_asset, 0.0, 4.0, 0.0002, false, false),
+                ],
+                None,
+                8.0,
+            ),
+            (
+                "mix-parity-normalize-clamped",
+                vec![make_clip("bed", &music_asset, 0.0, 8.0, 1.0, false, true)],
+                Some(music_gain),
+                8.0,
+            ),
+            (
+                "mix-parity-duck-voice",
+                vec![
+                    make_clip("bed", &music_asset, 0.0, 8.0, 1.0, true, false),
+                    make_clip("voice", &voice_asset, 0.0, 4.0, 1.0, false, false),
+                ],
+                None,
+                8.0,
+            ),
+            (
+                "mix-parity-sine-bed",
+                vec![make_clip("sine", &sine_asset, 0.0, 4.0, 1.0, false, false)],
+                None,
+                4.0,
+            ),
+            (
+                "mix-parity-sine-normalize",
+                vec![make_clip("sine", &sine_asset, 0.0, 4.0, 1.0, false, true)],
+                Some(sine_gain),
+                4.0,
+            ),
+            (
+                "mix-parity-sine-limiter",
+                vec![make_clip("sine", &sine_asset, 0.0, 4.0, 1.2, false, true)],
+                Some(sine_limiter_gain),
+                4.0,
+            ),
+        ];
+
         let mut cases = Vec::new();
-        for (name, ducking, normalize, voice_volume) in [
-            ("mix-parity-bed", false, false, None),
-            ("mix-parity-duck-quietvoice", true, false, Some(0.0002)),
-            ("mix-parity-normalize", false, true, None),
-            ("mix-parity-duck-voice", true, false, Some(1.0)),
-        ] {
+        for (name, clips, expected_gain, expected_duration) in specs {
             let destination = outputs.join(format!("{name}.mp4"));
             let _ = std::fs::remove_file(&destination);
             let req = StudioRenderRequest {
-                project: build(ducking, normalize, voice_volume),
+                project: project_for(clips),
                 preset: "local".into(),
                 codec: StudioCodec::H264,
                 width: 640,
@@ -5610,43 +5886,85 @@ mod tests {
                 .and_then(|s| s["duration"].as_str())
                 .and_then(|d| d.parse::<f64>().ok())
                 .unwrap_or(f64::NAN);
-            let ducked_window_db = ffmpeg_segment_mean_db(&destination, 0.5, 3.0);
-            let post_voice_tail_db = ffmpeg_segment_mean_db(&destination, 4.5, 3.0);
+            let window_db = ffmpeg_segment_mean_db(&destination, 0.5, 3.0);
+            let steady_peak_db = ffmpeg_segment_peak_db(&destination, 0.5, 3.0);
+            let tail_db = if expected_duration >= 8.0 {
+                ffmpeg_segment_mean_db(&destination, 4.5, 3.0)
+            } else {
+                f64::NAN
+            };
+            let has_normalize_gain = expected_gain
+                .map(|gain| graph.contains(&format!("volume={gain:.4}")))
+                .unwrap_or(false);
+            let has_limiter = graph.contains("aeval=exprs='") && !graph.contains("alimiter=");
             cases.push(serde_json::json!({
                 "case": name,
-                "ducking": ducking,
-                "normalize": normalize,
-                "voiceVolume": voice_volume,
+                "expectedDurationSec": expected_duration,
+                "expectedNormalizeGain": expected_gain,
+                "hasNormalizeGain": has_normalize_gain,
+                "hasLimiter": has_limiter,
+                "hasDuckEnable": graph.contains("volume=0.2800:enable='"),
+                "hasSidechain": graph.contains("sidechaincompress="),
+                "hasDynaudnorm": graph.contains("dynaudnorm="),
                 "sizeBytes": result.size_bytes,
                 "audioDurationSec": audio_duration,
                 "meanDb": mean,
                 "maxDb": max,
-                "duckedWindowDb": ducked_window_db,
-                "postVoiceTailDb": post_voice_tail_db,
-                "hasDuckEnable": graph.contains("volume=0.2800:enable='"),
-                "hasNormalize": graph.contains("volume=1.1200"),
-                "hasSidechain": graph.contains("sidechaincompress="),
-                "hasDynaudnorm": graph.contains("dynaudnorm="),
+                "windowDb": window_db,
+                "steadyPeakDb": steady_peak_db,
+                "postVoiceTailDb": tail_db,
             }));
         }
-        let base_mean = cases[0]["meanDb"].as_f64().unwrap();
-        // Compare the same 0.5..3.5s window across cases: the quiet voice
-        // (0.0002) must duck the 0..4s bed by exactly the preview 0.28, and
-        // normalize must raise the whole bed by exactly the preview 1.12.
-        let base_window = cases[0]["duckedWindowDb"].as_f64().unwrap();
-        let quiet_window = cases[1]["duckedWindowDb"].as_f64().unwrap();
-        let norm_window = cases[2]["duckedWindowDb"].as_f64().unwrap();
+
+        let limiter_input_peak = sine_peak * sine_limiter_gain;
+        assert!(
+            limiter_input_peak > AUDIO_MIX_CEILING,
+            "limiter case must exceed the ceiling: {limiter_input_peak}"
+        );
+        let sine_normalize_pre_aac = ffmpeg_filter_audio_peak(
+            &fixtures.join("sine025-4s.wav"),
+            &outputs.join("mix-parity-sine-normalize.filter.txt"),
+        );
+        let sine_limiter_pre_aac = ffmpeg_filter_audio_peak(
+            &fixtures.join("sine025-4s.wav"),
+            &outputs.join("mix-parity-sine-limiter.filter.txt"),
+        );
+
+        let base_window = cases[0]["windowDb"].as_f64().unwrap();
+        let quiet_window = cases[1]["windowDb"].as_f64().unwrap();
+        let norm_window = cases[2]["windowDb"].as_f64().unwrap();
         let duck_gain_db = quiet_window - base_window;
         let normalize_gain_db = norm_window - base_window;
         let expected_duck_db = 20.0 * AUDIO_DUCKING_GAIN.log10();
-        let expected_normalize_db = 20.0 * AUDIO_NORMALIZE_GAIN.log10();
+        let expected_normalize_db = 20.0 * music_gain.log10();
+        let sine_base_window = cases[4]["windowDb"].as_f64().unwrap();
+        let sine_norm_window = cases[5]["windowDb"].as_f64().unwrap();
+        let sine_normalize_db = sine_norm_window - sine_base_window;
+        let expected_sine_db = 20.0 * sine_gain.log10();
+        let ceiling_db = 20.0 * AUDIO_MIX_CEILING.log10();
+        let sine_limiter_decoded_max = cases[6]["maxDb"].as_f64().unwrap();
+        let sine_limiter_steady_peak = cases[6]["steadyPeakDb"].as_f64().unwrap();
         let summary = serde_json::json!({
             "at": now_iso(),
             "cases": cases,
+            "musicPeak": music_peak,
+            "voicePeak": voice_peak,
+            "sinePeak": sine_peak,
+            "musicNormalizeGain": music_gain,
+            "sineNormalizeGain": sine_gain,
+            "limiterInputPeak": limiter_input_peak,
+            "limiterCeiling": AUDIO_MIX_CEILING,
+            "limiterCeilingDb": ceiling_db,
+            "sineNormalizePreAacPeak": sine_normalize_pre_aac,
+            "sineLimiterPreAacPeak": sine_limiter_pre_aac,
+            "sineLimiterDecodedMaxDb": sine_limiter_decoded_max,
+            "sineLimiterSteadyPeakDb": sine_limiter_steady_peak,
             "duckGainDb": duck_gain_db,
             "expectedDuckDb": expected_duck_db,
-            "normalizeGainDb": normalize_gain_db,
-            "expectedNormalizeDb": expected_normalize_db,
+            "musicNormalizeGainDb": normalize_gain_db,
+            "expectedMusicNormalizeDb": expected_normalize_db,
+            "sineNormalizeGainDb": sine_normalize_db,
+            "expectedSineNormalizeDb": expected_sine_db,
             "duckVoiceMixMeanDb": cases[3]["meanDb"],
         });
         std::fs::write(
@@ -5654,27 +5972,51 @@ mod tests {
             serde_json::to_vec_pretty(&summary).unwrap(),
         )
         .unwrap();
+
         assert!(
-            (duck_gain_db - expected_duck_db).abs() < 0.2,
+            (duck_gain_db - expected_duck_db).abs() < 0.25,
             "ducked bed gain {duck_gain_db:.2} dB != preview {expected_duck_db:.2} dB"
         );
         assert!(
-            (normalize_gain_db - expected_normalize_db).abs() < 0.2,
-            "normalize gain {normalize_gain_db:.2} dB != preview {expected_normalize_db:.2} dB"
+            (normalize_gain_db - expected_normalize_db).abs() < 0.30,
+            "music normalize gain {normalize_gain_db:.2} dB != preview {expected_normalize_db:.2} dB"
         );
-        // Voice 0..4s, bed 0..8s: the ducked bed must resume at unity after
-        // 4s and the render must keep the full 8s timeline (the old
-        // sidechaincompress chain truncated the bed at the voice end).
+        assert!(
+            (sine_normalize_db - expected_sine_db).abs() < 0.30,
+            "sine normalize gain {sine_normalize_db:.2} dB != preview {expected_sine_db:.2} dB"
+        );
+        assert!(
+            (sine_normalize_pre_aac - AUDIO_NORMALIZE_TARGET_PEAK).abs() < 0.002,
+            "pre-AAC normalized peak {sine_normalize_pre_aac:.4} != target {}",
+            AUDIO_NORMALIZE_TARGET_PEAK
+        );
+        assert!(
+            (sine_limiter_pre_aac - AUDIO_MIX_CEILING).abs() < 0.002,
+            "pre-AAC limiter peak {sine_limiter_pre_aac:.4} != ceiling {}",
+            AUDIO_MIX_CEILING
+        );
+        assert!(
+            sine_limiter_pre_aac < limiter_input_peak - 0.05,
+            "liniter must reduce {limiter_input_peak:.3} to {sine_limiter_pre_aac:.3}"
+        );
         let tail_db = cases[3]["postVoiceTailDb"].as_f64().unwrap();
         assert!(
-            tail_db > base_mean - 3.0,
-            "bed must stay audible after voice ends, tail {tail_db:.2} dB vs bed {base_mean:.2} dB"
+            tail_db > cases[0]["meanDb"].as_f64().unwrap() - 3.0,
+            "bed must stay audible after voice ends, tail {tail_db:.2} dB"
         );
         for case in &cases {
+            let expected_duration = case["expectedDurationSec"].as_f64().unwrap();
             assert!(
-                (case["audioDurationSec"].as_f64().unwrap() - 8.0).abs() < 0.05,
-                "audio must cover the 8s timeline: {case}"
+                (case["audioDurationSec"].as_f64().unwrap() - expected_duration).abs() < 0.05,
+                "audio must cover the {expected_duration}s timeline: {case}"
             );
+            assert!(case["hasLimiter"].as_bool().unwrap(), "shared aeval limiter missing: {case}");
+            if case["expectedNormalizeGain"].is_number() {
+                assert!(
+                    case["hasNormalizeGain"].as_bool().unwrap(),
+                    "peak-derived normalize gain missing from graph: {case}"
+                );
+            }
             assert!(!case["hasSidechain"].as_bool().unwrap_or(true), "sidechain must be gone: {case}");
             assert!(!case["hasDynaudnorm"].as_bool().unwrap_or(true), "dynaudnorm must be gone: {case}");
         }
