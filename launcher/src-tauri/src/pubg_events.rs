@@ -32,6 +32,8 @@ const FRAME_H: usize = 360;
 const FRAME_BYTES: usize = FRAME_W * FRAME_H * 3;
 const CANON_W: usize = 320;
 const CANON_H: usize = 180;
+/// Frames re-learned after a mid-session ROI re-anchor before emitting again.
+const RESEAT_WARMUP_FRAMES: u8 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -124,6 +126,9 @@ pub struct Vision {
     /// Placement of the game window inside the captured frame. `None` means
     /// the frame is the window itself (X11) or the mapping is unknown.
     content: Option<ContentMap>,
+    /// Frames left to re-learn the background model after the ROI mapping was
+    /// re-anchored mid-session. Detections are held while this is non-zero.
+    reseat_warmup: u8,
 }
 
 impl Default for Vision {
@@ -287,6 +292,7 @@ impl Vision {
             center_state: None,
             center_quiet: 0,
             content,
+            reseat_warmup: 0,
         }
     }
 
@@ -296,6 +302,17 @@ impl Vision {
         }
         self.content = content;
         true
+    }
+
+    /// Re-anchor the HUD ROI mapping after the game window moved, resized or
+    /// went fullscreen mid-session. The same scene at a new scale has
+    /// different pixel-level foreground/edge ratios, so the quiet background
+    /// model is re-learned for the new geometry over a short warm-up instead
+    /// of reporting an in-flight feed as a fresh event.
+    fn reseat_content(&mut self, content: Option<ContentMap>) {
+        if self.set_content(content) {
+            self.reseat_warmup = RESEAT_WARMUP_FRAMES;
+        }
     }
 
     fn sample_canonical(&mut self, frame: &Frame) -> Option<()> {
@@ -468,18 +485,41 @@ impl Vision {
         if self.sample_canonical(frame).is_none() {
             return Vec::new();
         }
+        let reseating = self.reseat_warmup > 0;
+        let previous_same = self.frames > 0 && !reseating;
         let (feed, center) = match self.content {
             Some(content) => (
-                self.feature(frame, FEED_ROI, Some(content), self.frames > 0),
-                self.feature(frame, CENTER_ROI, Some(content), self.frames > 0),
+                self.feature(frame, FEED_ROI, Some(content), previous_same),
+                self.feature(frame, CENTER_ROI, Some(content), previous_same),
             ),
             None => (
-                self.feature(frame, FEED_ROI, None, self.frames > 0),
-                self.feature(frame, CENTER_ROI, None, self.frames > 0),
+                self.feature(frame, FEED_ROI, None, previous_same),
+                self.feature(frame, CENTER_ROI, None, previous_same),
             ),
         };
         let cur_luma = self.luma.iter().map(|&v| v as u64).sum::<u64>() as f32
             / (CANON_W * CANON_H) as f32;
+        if reseating {
+            // The ROI mapping just moved: the rendered frame can still trail
+            // the new rect for a frame, and the HUD ratios differ from the old
+            // geometry. Snapshot the quiet model from the new mapping and hold
+            // detections until it settles, so an in-flight feed is not
+            // reported a second time while a fresh row still trips `changed`.
+            self.baseline = Baseline {
+                feed_fg: feed.fg,
+                feed_edge: feed.edge,
+                center_fg: center.fg,
+                center_edge: center.edge,
+                center_gold: center.gold,
+                center_red: center.red,
+                center_white: center.white,
+                global_luma: cur_luma,
+            };
+            self.reseat_warmup -= 1;
+            std::mem::swap(&mut self.previous, &mut self.luma);
+            self.frames += 1;
+            return Vec::new();
+        }
         let global_delta = cur_luma - self.baseline.global_luma;
         let mut detections = Vec::new();
         let baseline_ready = self.frames >= 2;
@@ -1067,12 +1107,7 @@ async fn analyse_stream(
             break;
         }
         if let Some(shared) = &content {
-            let current = *shared.lock().unwrap();
-            if vision.set_content(current) {
-                // Re-seed the moving baseline for the new window region instead
-                // of treating the ROI shift itself as a HUD change.
-                vision = Vision::with_content(current);
-            }
+            vision.reseat_content(*shared.lock().unwrap());
         }
         let now = Instant::now();
         let frame_ref = Frame {
@@ -2413,6 +2448,64 @@ mod tests {
         assert!(
             kinds.contains(&EventKind::Kill),
             "partially visible right-edge banner was not detected: {kinds:?}"
+        );
+    }
+
+    #[test]
+    fn vision_reseat_keeps_in_flight_state_and_detects_new_events() {
+        let full = plain_content(0, 0, 320, 180);
+        let moved = plain_content(40, 45, 240, 135);
+        let neutral_full = with_window_background(320, 180, full);
+        let event_full = with_window_killfeed(320, 180, full, true);
+        let neutral_moved = with_window_background(320, 180, moved);
+        let event_moved = with_window_killfeed(320, 180, moved, true);
+        fn frame(bytes: &[u8]) -> Frame<'_> {
+            Frame {
+                width: 320,
+                height: 180,
+                rgb: bytes,
+            }
+        }
+        let mut clock = Instant::now();
+        let mut step = |vision: &mut Vision, bytes: &[u8]| -> Vec<EventKind> {
+            clock += Duration::from_millis(700);
+            vision
+                .analyze(&frame(bytes), clock)
+                .into_iter()
+                .map(|d| d.kind)
+                .collect()
+        };
+        let mut vision = Vision::with_content(Some(full));
+        for _ in 0..2 {
+            assert!(step(&mut vision, &neutral_full).is_empty());
+        }
+        let first = step(&mut vision, &event_full);
+        assert!(
+            first.contains(&EventKind::Headshot) && first.contains(&EventKind::Kill),
+            "precondition: kill feed was not detected before the geometry change: {first:?}"
+        );
+        // The window moves while the feed is still on screen: re-anchoring the
+        // ROI must not emit the same feed again.
+        vision.reseat_content(Some(moved));
+        let mut repeated = Vec::new();
+        for _ in 0..5 {
+            repeated.extend(step(&mut vision, &event_moved));
+        }
+        assert!(
+            repeated.is_empty(),
+            "in-flight feed was re-emitted after the ROI re-seat: {repeated:?}"
+        );
+        // The feed clears; a fresh feed after the move must still be detected.
+        for _ in 0..4 {
+            let _ = step(&mut vision, &neutral_moved);
+        }
+        let mut fresh = Vec::new();
+        for _ in 0..3 {
+            fresh.extend(step(&mut vision, &event_moved));
+        }
+        assert!(
+            fresh.contains(&EventKind::Headshot) && fresh.contains(&EventKind::Kill),
+            "fresh feed after the ROI re-seat was missed: {fresh:?}"
         );
     }
 
@@ -3999,4 +4092,235 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
+    async fn wayland_content_for_pid(pid: u32, output: &str) -> Option<ContentMap> {
+        let output = output.to_owned();
+        tokio::task::spawn_blocking(move || {
+            crate::wayland_capture::sway_content_fraction_for_pid(pid, &output).and_then(
+                |(fraction, rotation, flipped)| canonical_content_rect(fraction, rotation, flipped),
+            )
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs sway headless outputs and a native Wayland HUD window moved or resized mid-session"]
+    async fn real_wayland_mid_session_roi_reseed_keeps_event_detection() {
+        assert!(std::env::var_os("WAYLAND_DISPLAY").is_some());
+        assert!(
+            std::env::var_os("DISPLAY").is_none(),
+            "this measurement targets native Wayland output capture"
+        );
+        let helper = std::env::var("CAPTURE_ROI_BIN").expect("CAPTURE_ROI_BIN");
+        let ready_file = std::path::PathBuf::from(
+            std::env::var("CAPTURE_ROI_READY_FILE").expect("CAPTURE_ROI_READY_FILE"),
+        );
+        let go_file = std::path::PathBuf::from(
+            std::env::var("CAPTURE_ROI_GO_FILE").expect("CAPTURE_ROI_GO_FILE"),
+        );
+        let output = std::env::var("CAPTURE_OUTPUT").unwrap_or_else(|_| "HEADLESS-2".to_string());
+        let action =
+            std::env::var("CAPTURE_ROI_ACTION").unwrap_or_else(|_| "fullscreen".to_string());
+        let _ = std::fs::remove_file(&ready_file);
+        let _ = std::fs::remove_file(&go_file);
+        let mut client = tokio::process::Command::new(&helper)
+            .args([
+                ready_file.to_str().expect("ready file"),
+                go_file.to_str().expect("go file"),
+                "480",
+                "270",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("Wayland ROI window helper");
+        let pid = client.id().unwrap_or(0);
+        let mut ready = false;
+        for _ in 0..80 {
+            if let Ok(text) = tokio::fs::read_to_string(&ready_file).await {
+                if text.trim().parse::<u32>().ok() == Some(pid) {
+                    ready = true;
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(ready, "Wayland ROI window helper did not become ready");
+        let output_for_view = output.clone();
+        let mut placed = false;
+        for _ in 0..80 {
+            let view =
+                tokio::task::spawn_blocking(move || crate::wayland_capture::sway_view_for_pid(pid))
+                    .await
+                    .unwrap_or(crate::wayland_capture::SwayView::Unavailable);
+            if let crate::wayland_capture::SwayView::Found {
+                output: view_output,
+                native: true,
+                ..
+            } = view
+            {
+                if view_output == output_for_view {
+                    placed = true;
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(placed, "Wayland ROI window did not land on {output}");
+        tokio::time::sleep(Duration::from_millis(400)).await;
+
+        let Some(before) = wayland_content_for_pid(pid, &output).await else {
+            panic!("initial Wayland ROI content map missing");
+        };
+
+        reset_session();
+        crate::recorder::set_test_session(true, Some(GameKind::Pubg), 2);
+        let started = Instant::now();
+        let (target, first) = select_linux_target(pid, GameKind::Pubg)
+            .await
+            .expect("Wayland output event target");
+        assert!(
+            matches!(target, CaptureTarget::Wayland { .. }),
+            "expected Wayland target, got {}",
+            target.label()
+        );
+        let ffmpeg = clips::tool_for(&clips::load_settings().await, "ffmpeg");
+        let restarts_before = WAYLAND_READER_RESTARTS.load(std::sync::atomic::Ordering::Relaxed);
+        let task =
+            tokio::spawn(async move { run_wayland_target(&ffmpeg, &target, pid, first).await });
+
+        // Baseline warm-up on the neutral window, then show the kill feed so
+        // it is still on screen when the window geometry changes.
+        tokio::time::sleep(Duration::from_millis(1600)).await;
+        tokio::fs::write(&go_file, b"go\n").await.unwrap();
+        let mut first_detected: Option<&'static str> = None;
+        for _ in 0..40 {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            if let Some(kind) = TRACK
+                .lock()
+                .unwrap()
+                .events
+                .iter()
+                .map(|event| event.kind.as_str())
+                .find(|kind| matches!(*kind, "kill" | "headshot" | "knock"))
+            {
+                first_detected = Some(kind);
+                break;
+            }
+        }
+        let first_ms = started.elapsed().as_millis();
+        assert!(
+            first_detected.is_some(),
+            "in-flight feed was not detected before the geometry change"
+        );
+
+        // Let the per-event cooldown expire while the feed stays on screen,
+        // then clear the tracker so only emissions caused by the ROI re-seat
+        // are counted.
+        tokio::time::sleep(Duration::from_millis(1700)).await;
+        reset_session();
+        let command = match action.as_str() {
+            "move" => format!("[pid={pid}] move position 640 180"),
+            "resize" => format!("[pid={pid}] resize set 640 360"),
+            _ => format!("[pid={pid}] fullscreen enable"),
+        };
+        let status = tokio::process::Command::new("swaymsg")
+            .args([command.as_str()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await
+            .expect("swaymsg mid-session geometry change");
+        assert!(
+            status.success(),
+            "swaymsg mid-session geometry change failed: {command}"
+        );
+        let change_at = Instant::now();
+        let mut after = before;
+        for _ in 0..60 {
+            if let Some(content) = wayland_content_for_pid(pid, &output).await {
+                if content != before {
+                    after = content;
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let reseed_ms = change_at.elapsed().as_millis();
+        assert_ne!(
+            after, before,
+            "sway did not report a new window rect after {action}"
+        );
+        // Let the running capture loop consume the new ROI mapping and
+        // analyse several frames while the feed is still on screen.
+        tokio::time::sleep(Duration::from_millis(2600)).await;
+        let duplicates: Vec<&'static str> = TRACK
+            .lock()
+            .unwrap()
+            .events
+            .iter()
+            .map(|event| event.kind.as_str())
+            .filter(|kind| matches!(*kind, "kill" | "headshot" | "knock"))
+            .collect();
+        let restarts =
+            WAYLAND_READER_RESTARTS.load(std::sync::atomic::Ordering::Relaxed) - restarts_before;
+        assert!(
+            duplicates.is_empty(),
+            "mid-session ROI re-seed re-emitted an in-flight event: {duplicates:?}"
+        );
+        assert_eq!(
+            restarts, 0,
+            "mid-session ROI re-seed reopened the Wayland capture reader"
+        );
+
+        // The new mapping must still detect a fresh event after the change.
+        let _ = std::fs::remove_file(&go_file);
+        tokio::time::sleep(Duration::from_millis(1300)).await;
+        reset_session();
+        tokio::fs::write(&go_file, b"go\n").await.unwrap();
+        let mut next_detected: Option<&'static str> = None;
+        for _ in 0..40 {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            if let Some(kind) = TRACK
+                .lock()
+                .unwrap()
+                .events
+                .iter()
+                .map(|event| event.kind.as_str())
+                .find(|kind| matches!(*kind, "kill" | "headshot" | "knock"))
+            {
+                next_detected = Some(kind);
+                break;
+            }
+        }
+        let elapsed_ms = started.elapsed().as_millis();
+        crate::recorder::set_test_session(false, None, 0);
+        let stopped = tokio::time::timeout(Duration::from_secs(5), task).await;
+        let _ = client.kill().await;
+        let _ = client.wait().await;
+        let _ = std::fs::remove_file(&go_file);
+        match stopped {
+            Ok(Ok(Ok(()))) => {}
+            Ok(Ok(Err(e))) => panic!("Wayland ROI event detector failed: {e}"),
+            other => panic!("Wayland ROI event detector did not stop cleanly: {other:?}"),
+        }
+        let expected = match std::env::var("CAPTURE_ROI_HELPER_MODE").as_deref() {
+            Ok("banner") => "kill",
+            _ => "headshot",
+        };
+        assert_eq!(
+            next_detected,
+            Some(expected),
+            "Wayland ROI re-seat did not detect a fresh event with the new mapping"
+        );
+        println!(
+            "wayland_mid_session_roi_reseed action={action} before={before:?} after={after:?} reseed_ms={reseed_ms} first_detected={first_detected:?} first_ms={first_ms} duplicates={duplicates:?} next_detected={next_detected:?} restarts={restarts} elapsed_ms={elapsed_ms}"
+        );
+    }
 }
