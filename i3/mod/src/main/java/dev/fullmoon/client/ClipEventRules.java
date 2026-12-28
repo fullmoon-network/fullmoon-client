@@ -2,6 +2,7 @@ package dev.fullmoon.client;
 
 import java.util.LinkedHashSet;
 import java.util.Set;
+import java.util.UUID;
 
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.chat.HoverEvent;
@@ -43,6 +44,18 @@ public final class ClipEventRules {
      */
     public static String fromMessageWithAliases(
         String key, Object[] args, String me, Set<String> aliases, float health) {
+        return fromMessageWithAliases(key, args, me, aliases, health, null);
+    }
+
+    /**
+     * Same as {@link #fromMessageWithAliases(String, Object[], String, Set, float)} plus this
+     * player's entity UUID. In 26.1.2 every {@code Entity.getDisplayName()} component carries a
+     * {@code ShowEntity} hover with the entity UUID. When that hover is present it is
+     * authoritative: a server-chosen team prefix or suffix that happens to equal this player's
+     * name must neither hide our real kill nor make somebody else look like us.
+     */
+    public static String fromMessageWithAliases(
+        String key, Object[] args, String me, Set<String> aliases, float health, UUID selfId) {
         if (key == null || args == null || me == null) return null;
         Set<String> names = new LinkedHashSet<>();
         addAlias(names, me);
@@ -50,7 +63,7 @@ public final class ClipEventRules {
             for (String alias : aliases) addAlias(names, alias);
         }
         if (key.startsWith("chat.type.advancement.")) {
-            return matches(args, 0, names) ? "advancement" : null;
+            return matches(args, 0, names, selfId) ? "advancement" : null;
         }
         if (key.startsWith("death.attack.") || isFellByKill(key)) {
             if (isEnvironmentDeath(key)) return null;
@@ -61,9 +74,9 @@ public final class ClipEventRules {
             // with a literal player name while keeping its non-player entity hover. Reject
             // both shapes structurally so a client literally named "Arrow" or a cloud
             // named after this player cannot claim an ownerless trap kill.
-            if (matches(args, 0, names)) return null;
+            if (matches(args, 0, names, selfId)) return null;
             if (isNonPlayerEntity(args)) return null;
-            if (!matches(args, 1, names)) return null;
+            if (!matches(args, 1, names, selfId)) return null;
             return health <= 4 ? "clutch" : "kill";
         }
         return null;
@@ -143,8 +156,12 @@ public final class ClipEventRules {
     }
 
     static boolean matches(Object[] args, int slot, Set<String> aliases) {
+        return matches(args, slot, aliases, null);
+    }
+
+    static boolean matches(Object[] args, int slot, Set<String> aliases, UUID selfId) {
         if (args == null || args.length <= slot || aliases == null || aliases.isEmpty()) return false;
-        return names(args[slot], aliases);
+        return names(args[slot], aliases, selfId);
     }
 
     /**
@@ -200,9 +217,37 @@ public final class ClipEventRules {
         return !"entity.minecraft.player".equals(descriptionId);
     }
 
-    private static boolean names(Object arg, Set<String> aliases) {
-        if (arg instanceof String text) return aliases.contains(text);
-        return arg instanceof Component component && containsName(component, aliases);
+    private static boolean names(Object arg, Set<String> aliases, UUID selfId) {
+        if (arg instanceof Component component) {
+            UUID hovered = hoveredPlayerId(component);
+            if (hovered != null && selfId != null && !hovered.equals(selfId)) return false;
+            return containsName(component, aliases);
+        }
+        return arg instanceof String text && aliases.contains(text);
+    }
+
+    /** The player UUID attached by 26.1.2 Entity.getDisplayName(), when present. */
+    private static UUID hoveredPlayerId(Component component) {
+        if (component.getStyle().getHoverEvent() instanceof HoverEvent.ShowEntity show
+            && show.entity() != null
+            && show.entity().type != null
+            && "entity.minecraft.player".equals(show.entity().type.getDescriptionId())
+            && show.entity().uuid != null) {
+            return show.entity().uuid;
+        }
+        if (component.getContents() instanceof TranslatableContents translated) {
+            for (Object arg : translated.getArgs()) {
+                if (arg instanceof Component nested) {
+                    UUID found = hoveredPlayerId(nested);
+                    if (found != null) return found;
+                }
+            }
+        }
+        for (Component sibling : component.getSiblings()) {
+            UUID found = hoveredPlayerId(sibling);
+            if (found != null) return found;
+        }
+        return null;
     }
 
     private static boolean containsName(Component component, Set<String> aliases) {

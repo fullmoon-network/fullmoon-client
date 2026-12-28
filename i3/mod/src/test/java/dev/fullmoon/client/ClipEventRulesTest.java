@@ -29,6 +29,8 @@ final class ClipEventRulesTest {
 
     private static final String ME = "Player767";
     private static final String DISPLAY = "[RED] Player767 [PRO]";
+    private static final UUID SELF_ID = UUID.fromString("00000000-0000-0000-0000-000000000767");
+    private static final UUID OTHER_ID = UUID.fromString("00000000-0000-0000-0000-000000000825");
     private static final Object[] PVP = { name("Player825"), name(ME) };
     private static final Object[] PVP_ITEM = { name("Player825"), name(ME), name("Iron Sword") };
     private static final Object[] OTHER_KILL = { name("Player825"), name("Player999") };
@@ -48,9 +50,13 @@ final class ClipEventRulesTest {
 
     /** What Entity.getDisplayName() attaches after team formatting and hover metadata. */
     private static Component withEntityHover(Component component, EntityType<?> type) {
+        return withEntityHover(component, type,
+            UUID.fromString("00000000-0000-0000-0000-000000000001"));
+    }
+
+    private static Component withEntityHover(Component component, EntityType<?> type, UUID id) {
         return component.copy().withStyle(style -> style.withHoverEvent(new HoverEvent.ShowEntity(
-            new HoverEvent.EntityTooltipInfo(
-                type, UUID.fromString("00000000-0000-0000-0000-000000000001"), component))));
+            new HoverEvent.EntityTooltipInfo(type, id, component))));
     }
 
     @Test
@@ -432,6 +438,45 @@ final class ClipEventRulesTest {
         // The client display name alone matches a decorated argument with no profile-name leaf.
         Object[] decorated = { name("Player825"), name(DISPLAY) };
         assertEquals("kill", ClipEventRules.fromMessage("death.attack.player", decorated, ME, DISPLAY, 20f));
+    }
+
+    @Test
+    void playerUuidHoverBeatsTeamDecorationText() {
+        // 26.1.2 Entity.getDisplayName() attaches ShowEntity(player UUID). A team prefix is
+        // server-chosen text, so a prefix equal to our profile name must not become our identity
+        // when the hover names a different entity.
+        Set<String> aliases = Set.of(ME, ME + ME);
+        Component prefix = Component.empty().append(Component.literal(ME));
+        Component victim = withEntityHover(
+            prefix.copy().append(Component.literal("PvpVictim")), EntityType.PLAYER, OTHER_ID);
+        Component self = withEntityHover(
+            prefix.copy().append(Component.literal(ME)), EntityType.PLAYER, SELF_ID);
+        Component other = withEntityHover(
+            prefix.copy().append(Component.literal("Player999")), EntityType.PLAYER, OTHER_ID);
+
+        // The victim's prefix equals our name, but the victim hover is another player.
+        assertEquals("kill", ClipEventRules.fromMessageWithAliases(
+            "death.attack.player", new Object[] { victim, self }, ME, aliases, 20f, SELF_ID));
+        // Another player's prefix equals our name: their hover is not our UUID, so no kill.
+        assertNull(ClipEventRules.fromMessageWithAliases(
+            "death.attack.player", new Object[] { name("PvpVictim"), other },
+            ME, aliases, 20f, SELF_ID));
+        // The victim really is us (self UUID), so the decorated killer is still not a kill.
+        Component selfVictim = withEntityHover(
+            prefix.copy().append(Component.literal("PvpVictim")), EntityType.PLAYER, SELF_ID);
+        assertNull(ClipEventRules.fromMessageWithAliases(
+            "death.attack.player", new Object[] { selfVictim, other },
+            ME, aliases, 20f, SELF_ID));
+        // A server-chosen nickname with our hover is still unknown to the client: fail closed.
+        Component nicknameSelf = withEntityHover(
+            Component.literal("NightOwl"), EntityType.PLAYER, SELF_ID);
+        assertNull(ClipEventRules.fromMessageWithAliases(
+            "death.attack.player", new Object[] { name("PvpVictim"), nicknameSelf },
+            ME, aliases, 20f, SELF_ID));
+        // Without a UUID argument the legacy alias fallback is unchanged.
+        assertEquals("kill", ClipEventRules.fromMessageWithAliases(
+            "death.attack.player", new Object[] { name("PvpVictim"), self },
+            ME, aliases, 20f));
     }
 
     @Test
