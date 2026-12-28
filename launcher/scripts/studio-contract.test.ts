@@ -1071,6 +1071,16 @@ test("E3: audio mix parity contract is shared by the preview and the Rust render
   assert.ok(studioRs.includes("const AUDIO_MIX_CEILING: f64 = 0.89;"));
   assert.ok(studioRs.includes("const AUDIO_LIMITER_KNEE: f64 = 0.88;"));
   assert.ok(studioRs.includes("const AUDIO_LIMITER_OVERSAMPLE_RATE: u32 = 192_000;"));
+  assert.ok(studioRs.includes("const AUDIO_AAC_TRUE_PEAK_TARGET_DB: f64 = -0.25;"));
+  assert.ok(studioRs.includes("const AUDIO_AAC_TRIM_SAFETY: f64 = 0.96;"));
+  assert.ok(studioRs.includes("const AUDIO_AAC_TRIM_MIN: f64 = 0.25;"));
+  assert.ok(studioRs.includes("const AUDIO_AAC_TRIM_ATTEMPTS: usize = 4;"));
+  assert.ok(studioRs.includes("fn parse_ebur128_true_peak_db("));
+  assert.ok(studioRs.includes("async fn compute_aac_audio_trim("));
+  assert.ok(studioRs.includes("let audio_trim = compute_aac_audio_trim("));
+  assert.ok(studioRs.includes('"ebur128=peak=true".into()'));
+  assert.ok(studioRs.includes("fn build_render_plan_with_audio("));
+  assert.ok(mock.includes("audioTrim: 1,"));
   assert.ok(studioRs.includes("fn normalize_gain_for_peak("));
   assert.ok(studioRs.includes("gain *= normalize_gain_for_peak(asset.peak);"));
   assert.ok(studioRs.includes("fn audio_limiter_expr("));
@@ -1663,6 +1673,8 @@ test("Rust render: every universal effect has a real FFmpeg filter path", () => 
     "AUDIO_DUCKING_GAIN",
     "AUDIO_NORMALIZE_TARGET_PEAK",
     "AUDIO_MIX_CEILING",
+    "AUDIO_AAC_TRUE_PEAK_TARGET_DB",
+    "compute_aac_audio_trim(",
     "audio_limiter_expr",
     "AUDIO_LIMITER_OVERSAMPLE_RATE",
     "aresample={AUDIO_LIMITER_OVERSAMPLE_RATE},aeval=exprs=",

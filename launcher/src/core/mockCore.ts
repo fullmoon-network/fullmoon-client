@@ -1367,6 +1367,7 @@ export class MockCore implements PinionCore {
       gpu: false,
       passes: req.capMb ? 2 : 1,
       filterGraphPath: "",
+      audioTrim: 1,
       simulated: true,
     };
   }

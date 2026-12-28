@@ -237,6 +237,7 @@ export interface StudioRenderResult {
   gpu: boolean;
   passes: number;
   filterGraphPath: string;
+  audioTrim: number;
   simulated?: boolean;
 }
 

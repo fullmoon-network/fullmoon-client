@@ -613,6 +613,7 @@ pub struct StudioRenderResult {
     pub gpu: bool,
     pub passes: u8,
     pub filter_graph_path: String,
+    pub audio_trim: f64,
 }
 
 // ── paths / small helpers ────────────────────────────────────
@@ -1285,6 +1286,51 @@ fn stderr_tail(bytes: &[u8]) -> String {
     } else {
         trimmed.chars().rev().take(400).collect::<String>().chars().rev().collect()
     }
+}
+
+fn parse_ebur128_true_peak_db(stderr: &[u8]) -> f64 {
+    let text = String::from_utf8_lossy(stderr);
+    let tail = text.rsplit("True peak:").next().unwrap_or("");
+    tail.lines()
+        .find_map(|line| {
+            let idx = line.find("Peak:")?;
+            line[idx + "Peak:".len()..]
+                .trim()
+                .trim_end_matches("dBFS")
+                .trim()
+                .parse::<f64>()
+                .ok()
+        })
+        .unwrap_or(f64::NAN)
+}
+
+async fn ffmpeg_true_peak_db_async(ffmpeg: &Path, path: &Path) -> Result<f64> {
+    let args: Vec<OsString> = vec![
+        "-hide_banner".into(),
+        "-nostats".into(),
+        "-i".into(),
+        path.as_os_str().to_os_string(),
+        "-vn".into(),
+        "-af".into(),
+        "ebur128=peak=true".into(),
+        "-f".into(),
+        "null".into(),
+        "-".into(),
+    ];
+    let output = run_capped(ffmpeg, args, None, Duration::from_secs(45 * 60)).await?;
+    if !output.status.success() {
+        return Err(Error::Invalid(format!(
+            "decoded AAC true-peak probe failed: {}",
+            stderr_tail(&output.stderr)
+        )));
+    }
+    let peak = parse_ebur128_true_peak_db(&output.stderr);
+    if peak.is_nan() {
+        return Err(Error::Invalid(
+            "could not read decoded AAC true peak".into(),
+        ));
+    }
+    Ok(peak)
 }
 
 // ── proxy cache (480p / 720p) ────────────────────────────────
@@ -2299,6 +2345,8 @@ struct RenderGraph<'a> {
     height: u32,
     fps: u32,
     total: f64,
+    audio_only: bool,
+    audio_trim: f64,
     // diagnostics the unit tests assert against
     used_chroma: bool,
     used_overlay: bool,
@@ -2325,6 +2373,13 @@ const AUDIO_NORMALIZE_MAX_GAIN: f64 = 4.0;
 const AUDIO_MIX_CEILING: f64 = 0.89;
 const AUDIO_LIMITER_KNEE: f64 = 0.88;
 const AUDIO_LIMITER_OVERSAMPLE_RATE: u32 = 192_000;
+/// Native AAC-LC can reconstruct dense full-band noise above the shared
+/// limiter ceiling. The export checks an audio-only AAC probe and applies a
+/// post-limiter trim only when the decoded true peak would cross this target.
+const AUDIO_AAC_TRUE_PEAK_TARGET_DB: f64 = -0.25;
+const AUDIO_AAC_TRIM_SAFETY: f64 = 0.96;
+const AUDIO_AAC_TRIM_MIN: f64 = 0.25;
+const AUDIO_AAC_TRIM_ATTEMPTS: usize = 4;
 
 fn normalize_gain_for_peak(peak: f64) -> f64 {
     if !peak.is_finite() || peak <= 0.0001 {
@@ -2359,7 +2414,15 @@ const BG_BLUR_ZOOM: f64 = 1.16;
 const BG_BLUR_RADIUS_AT_1080: f64 = 24.0;
 
 impl<'a> RenderGraph<'a> {
-    fn new(job_dir: &'a Path, width: u32, height: u32, fps: u32, total: f64) -> Self {
+    fn new(
+        job_dir: &'a Path,
+        width: u32,
+        height: u32,
+        fps: u32,
+        total: f64,
+        audio_only: bool,
+        audio_trim: f64,
+    ) -> Self {
         let mut graph = Self {
             parts: Vec::new(),
             inputs: Vec::new(),
@@ -2372,6 +2435,8 @@ impl<'a> RenderGraph<'a> {
             height,
             fps,
             total,
+            audio_only,
+            audio_trim,
             used_chroma: false,
             used_overlay: false,
             used_drawtext: false,
@@ -2379,10 +2444,12 @@ impl<'a> RenderGraph<'a> {
             used_blend: false,
             used_audio: false,
         };
-        graph.parts.push(format!(
-            "color=c=0x070B1A:s={}x{}:r={}:d={:.3},format=gbrap[canvas0]",
-            width, height, fps, total
-        ));
+        if !audio_only {
+            graph.parts.push(format!(
+                "color=c=0x070B1A:s={}x{}:r={}:d={:.3},format=gbrap[canvas0]",
+                width, height, fps, total
+            ));
+        }
         graph
     }
 
@@ -2944,10 +3011,12 @@ impl<'a> RenderGraph<'a> {
     }
 
     fn finalize(mut self) -> Result<String> {
-        self.parts.push(format!(
-            "[{}]format=yuv420p,setsar=1[vout]",
-            self.canvas
-        ));
+        if !self.audio_only {
+            self.parts.push(format!(
+                "[{}]format=yuv420p,setsar=1[vout]",
+                self.canvas
+            ));
+        }
         let entries = std::mem::take(&mut self.audio);
         if entries.is_empty() {
             self.parts.push(format!(
@@ -2988,8 +3057,13 @@ impl<'a> RenderGraph<'a> {
                 labels.push(ducked);
             }
             let mixed = self.mix_labels(&labels, "mixraw");
+            let trim = if (self.audio_trim - 1.0).abs() > 1e-6 {
+                format!(",volume={:.6}", self.audio_trim)
+            } else {
+                String::new()
+            };
             self.parts.push(format!(
-                "[{mixed}]aresample={AUDIO_LIMITER_OVERSAMPLE_RATE},aeval=exprs='{}':c=stereo,aresample=48000,apad=whole_dur={:.4},atrim=duration={:.4},aformat=sample_fmts=fltp:channel_layouts=stereo[aout]",
+                "[{mixed}]aresample={AUDIO_LIMITER_OVERSAMPLE_RATE},aeval=exprs='{}':c=stereo,aresample=48000{trim},apad=whole_dur={:.4},atrim=duration={:.4},aformat=sample_fmts=fltp:channel_layouts=stereo[aout]",
                 audio_limiter_exprs(),
                 self.total,
                 self.total
@@ -3080,7 +3154,21 @@ fn build_render_plan(
     fps: u32,
     total: f64,
 ) -> Result<RenderPlan> {
-    let mut graph = RenderGraph::new(job_dir, width, height, fps, total);
+    build_render_plan_with_audio(project, resolved, job_dir, width, height, fps, total, false, 1.0)
+}
+
+fn build_render_plan_with_audio(
+    project: &StudioProject,
+    resolved: &HashMap<String, ResolvedMedia>,
+    job_dir: &Path,
+    width: u32,
+    height: u32,
+    fps: u32,
+    total: f64,
+    audio_only: bool,
+    audio_trim: f64,
+) -> Result<RenderPlan> {
+    let mut graph = RenderGraph::new(job_dir, width, height, fps, total, audio_only, audio_trim);
     let solo_any = project.tracks.iter().any(|track| track.solo);
     let active = |track: &StudioTrack| !track.muted && (!solo_any || track.solo);
 
@@ -3092,7 +3180,9 @@ fn build_render_plan(
         for clip in &track.clips {
             match clip.kind {
                 StudioClipKind::Text | StudioClipKind::Sticker => {
-                    graph.build_text_layer(clip, &track.clips)?;
+                    if !audio_only {
+                        graph.build_text_layer(clip, &track.clips)?;
+                    }
                 }
                 StudioClipKind::Audio => {
                     let Some(asset_id) = clip.asset_id.as_deref() else {
@@ -3128,6 +3218,21 @@ fn build_render_plan(
                     };
                     let is_image = asset.kind == StudioAssetKind::Image
                         || clip.kind == StudioClipKind::Image;
+                    let has_clip_audio = clip.kind == StudioClipKind::Media && asset.has_audio;
+                    if audio_only {
+                        if !has_clip_audio || clip.volume <= 0.0001 {
+                            continue;
+                        }
+                        let (source_start, _) = effective_source_range(clip, asset);
+                        let input_index = graph.add_input(RenderInput {
+                            path: asset.path.clone(),
+                            image: false,
+                            start_sec: Some(source_start),
+                            image_duration: clip.duration + 0.5,
+                        });
+                        graph.build_audio_node(input_index, clip, asset);
+                        continue;
+                    }
                     let (source_start, _) = effective_source_range(clip, asset);
                     let input_index = graph.add_input(RenderInput {
                         path: asset.path.clone(),
@@ -3138,7 +3243,7 @@ fn build_render_plan(
                     if asset.kind != StudioAssetKind::Audio {
                         graph.build_media_layer(input_index, clip, asset, &track.clips)?;
                     }
-                    if clip.kind == StudioClipKind::Media && asset.has_audio {
+                    if has_clip_audio {
                         graph.build_audio_node(input_index, clip, asset);
                     }
                 }
@@ -3190,6 +3295,120 @@ fn build_render_plan(
         script,
         flags,
     })
+}
+
+async fn compute_aac_audio_trim(
+    ffmpeg: &Path,
+    project: &StudioProject,
+    resolved: &HashMap<String, ResolvedMedia>,
+    job_dir: &Path,
+    width: u32,
+    height: u32,
+    fps: u32,
+    total: f64,
+    capped: bool,
+) -> Result<f64> {
+    let script_path = job_dir.join("audio-true-peak-filter.txt");
+    let probe_path = job_dir.join("audio-true-peak.m4a");
+    let bitrate = delivery_audio_bitrate(capped);
+    let mut trim = 1.0_f64;
+    let mut best_trim = 1.0_f64;
+    let mut best_peak = f64::INFINITY;
+    let mut has_audio = false;
+    for attempt in 0..AUDIO_AAC_TRIM_ATTEMPTS {
+        let plan = build_render_plan_with_audio(
+            project, resolved, job_dir, width, height, fps, total, true, trim,
+        )?;
+        if !plan.flags.audio {
+            break;
+        }
+        has_audio = true;
+        tokio::fs::write(&script_path, plan.script.as_bytes()).await?;
+        let mut args: Vec<OsString> = vec![
+            "-hide_banner".into(),
+            "-loglevel".into(),
+            "error".into(),
+            "-nostdin".into(),
+            "-y".into(),
+            "-threads".into(),
+            "2".into(),
+            "-filter_threads".into(),
+            "1".into(),
+        ];
+        args.extend(input_args(&plan.inputs, fps));
+        args.extend([
+            "-filter_complex_script".into(),
+            script_path.as_os_str().to_os_string(),
+            "-map".into(),
+            "[aout]".into(),
+            "-c:a".into(),
+            "aac".into(),
+            "-aac_pns".into(),
+            "0".into(),
+            "-aac_tns".into(),
+            "0".into(),
+            "-b:a".into(),
+            bitrate.into(),
+            "-ar".into(),
+            "48000".into(),
+            "-ac".into(),
+            "2".into(),
+            "-t".into(),
+            format!("{total:.4}").into(),
+            "-movflags".into(),
+            "+faststart".into(),
+            "-f".into(),
+            "mp4".into(),
+            probe_path.as_os_str().to_os_string(),
+        ]);
+        let output =
+            run_capped(ffmpeg, args, Some(job_dir), Duration::from_secs(45 * 60)).await?;
+        if !output.status.success() {
+            let _ = tokio::fs::remove_file(&script_path).await;
+            let _ = tokio::fs::remove_file(&probe_path).await;
+            return Err(Error::Invalid(format!(
+                "AAC true-peak probe failed: {}",
+                stderr_tail(&output.stderr)
+            )));
+        }
+        let true_peak = ffmpeg_true_peak_db_async(ffmpeg, &probe_path).await?;
+        if !true_peak.is_finite() {
+            if true_peak.is_infinite() && true_peak.is_sign_negative() {
+                best_trim = trim;
+                break;
+            }
+            let _ = tokio::fs::remove_file(&script_path).await;
+            let _ = tokio::fs::remove_file(&probe_path).await;
+            return Err(Error::Invalid(format!(
+                "decoded AAC true peak was not finite: {true_peak}"
+            )));
+        }
+        if true_peak < best_peak {
+            best_peak = true_peak;
+            best_trim = trim;
+        }
+        if true_peak <= AUDIO_AAC_TRUE_PEAK_TARGET_DB {
+            break;
+        }
+        if attempt + 1 == AUDIO_AAC_TRIM_ATTEMPTS {
+            break;
+        }
+        // Native AAC-LC's reconstruction is slightly non-monotonic with input
+        // level on pathological high-frequency/noise material. Keep a small
+        // safety step, and remember the best already-measured trim so a later
+        // probe can never regress a passing baseline.
+        let scale = 10_f64.powf((AUDIO_AAC_TRUE_PEAK_TARGET_DB - true_peak) / 20.0)
+            * AUDIO_AAC_TRIM_SAFETY;
+        let max_trim = (trim - 0.005).max(AUDIO_AAC_TRIM_MIN);
+        let next = (trim * scale).clamp(AUDIO_AAC_TRIM_MIN, max_trim);
+        if next >= trim - 1e-4 {
+            break;
+        }
+        trim = next;
+    }
+    let _ = tokio::fs::remove_file(&script_path).await;
+    let _ = tokio::fs::remove_file(&probe_path).await;
+    Ok(if has_audio { best_trim } else { 1.0 })
 }
 
 fn input_args(inputs: &[RenderInput], fps: u32) -> Vec<OsString> {
@@ -3360,6 +3579,10 @@ async fn probe_gpu_encoder(ffmpeg: &Path, encoder: &str) -> bool {
 
 /// Audio bitrate reserved for capped exports (matches `ffmpeg_pass_args`).
 const CAPPED_AUDIO_KBPS: f64 = 128.0;
+
+fn delivery_audio_bitrate(capped: bool) -> &'static str {
+    if capped { "128k" } else { "160k" }
+}
 
 /// Video bitrate budget (kbps) for a byte cap after the 6% container margin and
 /// the audio track. `None` means the cap cannot even afford the 80 kbps floor
@@ -3588,7 +3811,7 @@ fn ffmpeg_pass_args(
         "-aac_tns".into(),
         "0".into(),
         "-b:a".into(),
-        if capped { "128k" } else { "160k" }.into(),
+        delivery_audio_bitrate(capped).into(),
         "-ar".into(),
         "48000".into(),
         "-ac".into(),
@@ -3932,7 +4155,10 @@ where
     let job_dir = renders_dir(root).join(&job_id);
     paths::ensure_dir(&job_dir).await?;
     let script_path = job_dir.join("filter_complex_script.txt");
-    let plan = build_render_plan(
+    let cap_bytes = req.cap_mb.map(|mb| u64::from(mb) * 1_000_000);
+    let capped = cap_bytes.is_some();
+    let audio_trim = compute_aac_audio_trim(
+        &ffmpeg,
         &project,
         &resolved,
         &job_dir,
@@ -3940,11 +4166,22 @@ where
         req.height,
         req.fps,
         duration,
+        capped,
+    )
+    .await?;
+    let plan = build_render_plan_with_audio(
+        &project,
+        &resolved,
+        &job_dir,
+        req.width,
+        req.height,
+        req.fps,
+        duration,
+        false,
+        audio_trim,
     )?;
     tokio::fs::write(&script_path, plan.script.as_bytes()).await?;
 
-    let cap_bytes = req.cap_mb.map(|mb| u64::from(mb) * 1_000_000);
-    let capped = cap_bytes.is_some();
     let mut rate = if let Some(limit) = cap_bytes {
         let budget = cap_video_budget_kbps(limit, duration).unwrap_or(80.0);
         budget
@@ -4212,6 +4449,7 @@ where
         gpu: chosen_gpu,
         passes: chosen_passes,
         filter_graph_path: script_path.to_string_lossy().into_owned(),
+        audio_trim,
     })
 }
 
@@ -4728,6 +4966,15 @@ mod tests {
         assert_eq!(AUDIO_MIX_CEILING, 0.89);
         assert_eq!(AUDIO_NORMALIZE_TARGET_PEAK, 0.88);
         assert_eq!(AUDIO_LIMITER_OVERSAMPLE_RATE, 192_000);
+        assert_eq!(AUDIO_AAC_TRUE_PEAK_TARGET_DB, -0.25);
+        assert_eq!(AUDIO_AAC_TRIM_SAFETY, 0.96);
+        assert_eq!(AUDIO_AAC_TRIM_MIN, 0.25);
+        assert_eq!(AUDIO_AAC_TRIM_ATTEMPTS, 4);
+        assert_eq!(delivery_audio_bitrate(false), "160k");
+        assert_eq!(delivery_audio_bitrate(true), "128k");
+        let parsed = parse_ebur128_true_peak_db(b"True peak:\n  Peak:       +1.1 dBFS\n");
+        assert!((parsed - 1.1).abs() < 1e-9);
+        assert!(parse_ebur128_true_peak_db(b"no peak summary").is_nan());
     }
 
     #[test]
@@ -4803,6 +5050,24 @@ mod tests {
                 && !script.contains("alimiter="),
             "render must use the deterministic preview contract:\n{script}"
         );
+        let trimmed = build_render_plan_with_audio(
+            &project, &resolved, &job, 640, 360, 30, 8.0, false, 0.84,
+        )
+        .unwrap();
+        assert!(
+            trimmed.script.contains("aresample=48000,volume=0.840000,apad="),
+            "final graph must apply the AAC true-peak trim after the limiter:\n{}",
+            trimmed.script
+        );
+        let audio_only = build_render_plan_with_audio(
+            &project, &resolved, &job, 640, 360, 30, 8.0, true, 0.84,
+        )
+        .unwrap();
+        assert!(audio_only.flags.audio);
+        assert!(!audio_only.script.contains("[vout]"));
+        assert!(!audio_only.script.contains("color=c=0x070B1A"));
+        assert!(audio_only.script.contains("[aout]"));
+        assert!(audio_only.script.contains("volume=0.840000"));
         let _ = std::fs::remove_dir_all(&job);
     }
 
@@ -4974,6 +5239,18 @@ mod tests {
         assert!(plan.flags.blur && plan.flags.blend && plan.flags.audio);
         assert!(script.contains("[vout]") && script.contains("[aout]"));
         assert!(!script.contains("label used more than once"));
+        let audio_only = build_render_plan_with_audio(
+            &project, &resolved, &job, 1280, 720, 30, 4.0, true, 0.84,
+        )
+        .unwrap();
+        assert!(audio_only.flags.audio);
+        assert!(!audio_only.flags.chroma && !audio_only.flags.blend && !audio_only.flags.drawtext);
+        assert!(!audio_only.script.contains("[vout]"));
+        assert!(!audio_only.script.contains("chromakey="));
+        assert!(!audio_only.script.contains("zoompan="));
+        assert!(!audio_only.script.contains("drawtext="));
+        assert!(!audio_only.script.contains("color=c=0x070B1A"));
+        assert!(audio_only.script.contains("volume=0.840000"));
         let _ = std::fs::remove_dir_all(&job);
     }
 
@@ -6147,12 +6424,16 @@ mod tests {
             )) && graph.contains("aeval=exprs='")
                 && graph.contains(":c=stereo,aresample=48000")
                 && !graph.contains("alimiter=");
+            let has_audio_trim = result.audio_trim >= 1.0 - 1e-6
+                || graph.contains(&format!("volume={:.6}", result.audio_trim));
             cases.push(serde_json::json!({
                 "case": name,
                 "expectedDurationSec": expected_duration,
                 "expectedNormalizeGain": expected_gain,
                 "hasNormalizeGain": has_normalize_gain,
                 "hasLimiter": has_limiter,
+                "audioTrim": result.audio_trim,
+                "hasAudioTrim": has_audio_trim,
                 "limiterOversampleRate": AUDIO_LIMITER_OVERSAMPLE_RATE,
                 "hasDuckEnable": graph.contains("volume=0.2800:enable='"),
                 "hasSidechain": graph.contains("sidechaincompress="),
@@ -6173,31 +6454,30 @@ mod tests {
             let name = case["case"].as_str().unwrap_or("unknown");
             let decoded_peak = case["decodedPeakDb"].as_f64().unwrap_or(f64::NAN);
             let true_peak = case["truePeakDb"].as_f64().unwrap_or(f64::NAN);
+            let audio_trim = case["audioTrim"].as_f64().unwrap_or(f64::NAN);
+            let has_audio_trim = case["hasAudioTrim"].as_bool().unwrap_or(false);
             assert!(decoded_peak.is_finite() && true_peak.is_finite(), "{name}: missing peak metrics");
-            // The eight baseline music/voice/1 kHz/anti-phase cases must stay
-            // below 0 dBFS after AAC. The 16 kHz tone and white-noise cases
-            // exercise the 4x limiter plus PNS/TNS-disabled AAC delivery; the
-            // native AAC-LC encoder can still reconstruct dense full-band
-            // noise above 0 dBFS, so the measured residual is bounded and
-            // recorded instead of being hidden behind a weakened limiter.
-            if index < 8 {
+            assert!(
+                audio_trim.is_finite() && (AUDIO_AAC_TRIM_MIN..=1.0).contains(&audio_trim),
+                "{name}: audio trim {audio_trim} outside [{AUDIO_AAC_TRIM_MIN}, 1.0]"
+            );
+            assert!(has_audio_trim, "{name}: final filter graph is missing the computed audio trim");
+            // All ten cases must survive the native AAC-LC round trip below
+            // 0 dBFS. The 16 kHz tone and white-noise fixtures exercise the
+            // 4x limiter plus the audio-only AAC true-peak preflight trim,
+            // which compensates for codec reconstruction overshoot.
+            assert!(
+                decoded_peak < 0.0,
+                "{name}: decoded sample peak {decoded_peak:.2} dBFS must stay below 0 dBFS"
+            );
+            assert!(
+                true_peak < 0.0,
+                "{name}: decoded true peak {true_peak:.2} dBFS must stay below 0 dBFS"
+            );
+            if index >= 8 {
                 assert!(
-                    decoded_peak < 0.0,
-                    "{name}: decoded sample peak {decoded_peak:.2} dBFS must stay below 0 dBFS"
-                );
-                assert!(
-                    true_peak < 0.0,
-                    "{name}: decoded true peak {true_peak:.2} dBFS must stay below 0 dBFS"
-                );
-            } else if index == 8 {
-                assert!(
-                    decoded_peak < 1.0 && true_peak < 0.8,
-                    "{name}: 16 kHz decoded peak regressed (sample {decoded_peak:.2}, true {true_peak:.2} dBFS)"
-                );
-            } else {
-                assert!(
-                    decoded_peak < 1.25 && true_peak < 1.5,
-                    "{name}: white-noise decoded peak regressed (sample {decoded_peak:.2}, true {true_peak:.2} dBFS)"
+                    audio_trim < 1.0,
+                    "{name}: pathological AAC fixture must apply a true-peak preflight trim"
                 );
             }
         }
