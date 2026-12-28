@@ -674,3 +674,8 @@ E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 �
 
 - `virtualTrackWindow`가 비유한 `scrollTop`(또는 `viewportHeight`/`rowHeight`/`total`/`overscan`)을 받으면 `start`/`end`/`rendered`가 NaN으로 오염되어 `project.tracks.slice(NaN, NaN)`이 트랙을 하나도 마운트하지 않고 "NaN/64" 표기를 내던 경계를 수정했다. 이제 스크롤/뷰포트/행 높이는 유한값으로 정제하고(비유한 스크롤은 0으로 폴백), 음수·비유한 overscan은 0으로 클램프해 화면 밖 행이 창에서 밀려나지 않게 하며, `visibleTrackRange`도 같은 보호를 물려받는다.
 - 단위 검증: `node --experimental-strip-types --test scripts/studio-contract.test.ts` **67/67 pass**(신규 `E2b: timeline virtual window survives non-finite layout reads` 포함), `tsc --noEmit` 통과. 로그: `/mnt/ssd120/evidence/fullmoon-studio/vtrack-window-unit.log`, `vtrack-window-tsc.log`.
+
+### 경계 수정: 자기장 스냅의 비유한 후보·임계값·플레이헤드 방어 (2026-12-29)
+
+- `snapTime`이 비유한 `candidate`(NaN/±Infinity)를 받으면 `Math.max(0, NaN)`이 NaN을 그대로 반환해 클립 시작 시각으로 NaN이 유출되던 경계를 수정했다. 이제 비유한 후보는 타임라인 원점(0)에 스냅 없음으로 귀결되고, 비유한 `thresholdSec`(pps가 0으로 읽힐 때 `8 / pps`가 Infinity가 되는 경우 포함)은 스냅을 꺼서 타임라인 전체의 임의 에지로 끌려가지 않는다. `snapCandidates`도 비유한 플레이헤드·클립 에지·마커 시각을 후보에서 제외한다.
+- 단위 검증: `node --experimental-strip-types --test scripts/studio-contract.test.ts` **68/68 pass**(신규 `E3: magnetic snap rejects non-finite candidates, thresholds and playheads` 포함), `tsc --noEmit` 통과. 로그: `/mnt/ssd120/evidence/fullmoon-studio/snap-guard-unit.log`, `snap-guard-tsc.log`.

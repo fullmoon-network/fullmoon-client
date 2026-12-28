@@ -996,16 +996,21 @@ export function snapCandidates(
 ): Array<{ time: number; kind: "edge" | "playhead" | "marker" | "zero" }> {
   const out: Array<{ time: number; kind: "edge" | "playhead" | "marker" | "zero" }> = [
     { time: 0, kind: "zero" },
-    { time: Math.max(0, playhead), kind: "playhead" },
   ];
+  // A NaN playhead or an un-normalized NaN edge would become a snap target that
+  // no finite distance can match, and Infinity would win every comparison.
+  if (Number.isFinite(playhead)) out.push({ time: Math.max(0, playhead), kind: "playhead" });
   for (const track of project.tracks) {
     for (const clip of track.clips) {
       if (clip.id === excludeClipId) continue;
-      out.push({ time: clip.start, kind: "edge" });
-      out.push({ time: clip.start + clip.duration, kind: "edge" });
+      if (Number.isFinite(clip.start)) out.push({ time: clip.start, kind: "edge" });
+      const clipEnd = clip.start + clip.duration;
+      if (Number.isFinite(clipEnd)) out.push({ time: clipEnd, kind: "edge" });
     }
   }
-  for (const marker of project.markers) out.push({ time: marker.time, kind: "marker" });
+  for (const marker of project.markers) {
+    if (Number.isFinite(marker.time)) out.push({ time: marker.time, kind: "marker" });
+  }
   return out;
 }
 
@@ -1016,8 +1021,16 @@ export function snapTime(
   playhead = 0,
   excludeClipId?: string,
 ): { time: number; snapped: boolean; guide: number | null } {
+  // Pointer/zoom arithmetic can hand back NaN or Infinity; propagating it made
+  // the returned time NaN, which then leaked into clip starts. A non-finite
+  // candidate lands at the timeline origin unsnapped, and a non-finite
+  // threshold (e.g. 8 / pps when pps reads 0) disables snapping instead of
+  // matching every edge on the timeline.
+  if (!Number.isFinite(candidate)) return { time: 0, snapped: false, guide: null };
   const clamped = Math.max(0, candidate);
-  if (!project.snap || thresholdSec <= 0) return { time: clamped, snapped: false, guide: null };
+  if (!project.snap || !Number.isFinite(thresholdSec) || thresholdSec <= 0) {
+    return { time: clamped, snapped: false, guide: null };
+  }
   let best = { time: clamped, snapped: false, guide: null as number | null, dist: thresholdSec + 1 };
   for (const target of snapCandidates(project, playhead, excludeClipId)) {
     const dist = Math.abs(target.time - candidate);

@@ -1147,6 +1147,44 @@ test("E3: magnetic snap, ripple delete, auto crossfade and markers", () => {
   assert.ok(model.transitionAlpha(withTransition, siblings, withTransition.duration - 0.01) < 0.1);
 });
 
+test("E3: magnetic snap rejects non-finite candidates, thresholds and playheads", () => {
+  let project = model.createBlankProject("snap-guard");
+  const trackId = project.tracks[0].id;
+  project = model.addClip(project, trackId, model.blankClip({ id: "a", start: 0, duration: 4 }));
+  project = model.addClip(project, trackId, model.blankClip({ id: "b", start: 6, duration: 3 }));
+  project = model.addMarker(project, 8, "kill", "kill");
+
+  // Pointer/zoom math can hand back NaN or ±Infinity; the snapped time must stay finite.
+  for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+    assert.deepEqual(model.snapTime(project, bad, 0.1, bad), { time: 0, snapped: false, guide: null });
+  }
+  // 8 / pps reads Infinity when pps reads 0 — that must disable snap, not match every edge.
+  assert.deepEqual(model.snapTime(project, 5.5, Number.POSITIVE_INFINITY), { time: 5.5, snapped: false, guide: null });
+  assert.deepEqual(model.snapTime(project, 5.5, Number.NaN), { time: 5.5, snapped: false, guide: null });
+  // A non-finite playhead never becomes a snap target; a finite one still does.
+  const nanHead = model.snapCandidates(project, Number.NaN);
+  assert.ok(nanHead.every((c) => Number.isFinite(c.time)));
+  assert.ok(!nanHead.some((c) => c.kind === "playhead"));
+  assert.ok(model.snapCandidates(project, 3).some((c) => c.kind === "playhead" && c.time === 3));
+  // Un-normalized NaN clip edges and marker times stay out of the candidate list.
+  const dirty = {
+    ...project,
+    tracks: [
+      {
+        ...project.tracks[0],
+        clips: [{ ...project.tracks[0].clips[0], start: Number.NaN, duration: Number.NaN }],
+      },
+    ],
+    markers: [{ ...project.markers[0], time: Number.NaN }],
+  };
+  assert.deepEqual(model.snapCandidates(dirty, Number.NaN), [{ time: 0, kind: "zero" }]);
+  // Finite magnetic snapping is unchanged.
+  assert.deepEqual(
+    { ...model.snapTime(project, 5.97, 0.1), dist: undefined },
+    { time: 6, snapped: true, guide: 6, dist: undefined },
+  );
+});
+
 test("E3: preview alpha honors explicit fades and matches render max semantics", () => {
   const clip = model.blankClip({ id: "fade", start: 0, duration: 4, fadeIn: 1, fadeOut: 2 });
   const siblings = [clip];
