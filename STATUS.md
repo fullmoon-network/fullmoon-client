@@ -1125,3 +1125,14 @@
 - 실측(headless Chromium, vite dev 5921, ko/dark·en/light, 설정 패널 합성 값): 수정 전 `clips-hotkey-enter-ux-before.json` — 조합 Enter 0회, 일반 Enter도 `0회`. 수정 후 `clips-hotkey-enter-ux-after.json` — 조합 Enter `0→0`, 일반 Enter `1회`(patch `hotkey:"F9"`, enabled/automatic 유지)가 **2/2** 일치. 게이트 io_some10=15.12.
 - 단위 검증: `launcher/scripts/clips-contract.test.ts`에 1건 추가 — `npm test` **71 passed / 0 failed**, `tsc --noEmit` exit 0. 대형 빌드·cargo 없음. 증거는 레포 밖 `/mnt/ssd120/evidence/fullmoon-clips/clips-hotkey-enter-ux.mjs`, `clips-hotkey-enter-ux-before.json`, `clips-hotkey-enter-ux-after.json`.
 - 한계(정직): 실제 OS IME 엔진이 아닌 Chromium DOM `KeyboardEvent({isComposing:true})` 디스패치 실측이며 `keyCode === 229` 폴백은 단위 범위다. `clips_settings_set`의 실 Rust 저장·핫키 재등록은 실측하지 않았다(목은 값만 기록).
+
+## 후속 재확인: SNS `clips-api.md` 최신 계약 ↔ 클라이언트 업로드·목록·삭제 (2026-12-29 00:39~00:42 KST, 읽기 전용)
+- 대상/방법: 이 레포 HEAD `88e6a4b`(feat/clips-complete)와 SNS HEAD `dac3b2ec`(`/mnt/ssd120/lane-fullmoon-clips-sns`, 2026-12-26 13:59:24 +0900)를 읽기 전용으로 재대조했다. 실엔드포인트·프로덕션 호출 0회, 빌드 0회.
+- 계약 원문 해시(변동 없음): `web/docs/clips-api.md` `0c5a1bc211f3fbeeba1e8ea273488fb84310a4295f180b2ffab1d59188a2a308`, `web/server/clipsCore.ts` `ac6aac47f1888bf33992d178c23bdc6bca89f736406b99137baa245dcf705b28`, `web/server/clips.ts` `baa5d06841666d6b1911256bdaa45d003408f1efa4a8c1376f414e07b41306ac` — 12-28 22:07 KST 기록(`74ae843`)과 byte-identical이라 드리프트 없음.
+- 업로드(클라이언트가 유일하게 호출): 런처의 HTTP 호출은 `launcher/src-tauri/src/social.rs:21` `POST https://fullmoon.ink/api/clips` 하나뿐(`grep -rn "api/clips"` 결과). 문서 `201 { clip }`·`meta`→`file`→`thumbnail` 순서·`meta` JSON·경계값·오류 매핑(400/415→metadata, 401→token, 413→limit)은 `74ae843` 대조와 동일하며, 응답에서 클라이언트는 `clip.id`(`clp_`+16 hex)만 읽어 `https://fullmoon.ink/clips/{id}`를 만든다. SNS `newClipId()`=`clp_`+8바이트 hex(20자), 공유 라우트 정규식 `/^\/clips\/(clp_[A-Za-z0-9_-]+)\/?$/`와 일치.
+- 목록: 문서 `GET /api/clips?sort&game&q&cursor&limit`(기본 24, 1..48 클램프)는 사이트·봇(`coin-bridge-bot`)용이고 세션 선택(`liked`/`mine`)을 읽는다. 런처의 `clips_list`는 HTTP가 아니라 로컬 `clips.rs` 인덱스(`index.json`) 조회다 — 교차 호출 없음(불일치 아님).
+- 삭제·수정: 문서 `DELETE /api/clips/:id`(204, 업로더 또는 admin 세션)와 `PATCH /api/clips/:id`(제목 1..80·제어문자 금지)는 `requireSession` 기반 사이트 라우트이며 `web/server/clips.ts` `deleteClip`/`patchClip` 구현과 일치한다. 런처의 `clips_delete`는 로컬 `delete_from(clips_dir, id)`(파일+인덱스)로 SNS를 호출하지 않는다 — 런처가 SNS 삭제·제목 수정 계약을 위반할 경로가 없다.
+- 응답 `Clip`의 `url`/`thumbnailUrl`: 문서는 사이트 상대/절대 경로를 주지만 런처는 이 필드를 읽지 않으므로(오직 `clip.id`) 불일치 없음.
+- 가벼운 실행 검증: 런처 `npm test` **71 passed / 0 failed**(`clips-contract.test.ts` 포함), SNS `node --test --experimental-strip-types web/test/clips-api.test.mjs` **48 passed / 0 failed**(0.37초). cargo 미실행.
+- 결함 여부: **계약 불일치 0건 — 제품 코드 수정 없음.**
+- 한계(정직): 정적 대조 + 순수 함수 테스트만 했고 SNS 실엔드포인트 HTTP 업로드·토큰 발급·프로덕션 확인은 하지 않았다. SNS 저장소는 로컬 HEAD 기준이며 원격 fetch는 하지 않았다.
