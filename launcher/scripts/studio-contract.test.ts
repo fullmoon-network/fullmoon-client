@@ -739,6 +739,44 @@ test("E3: non-finite keyframe times are rejected instead of persisting NaN", () 
   }
 });
 
+test("E3: non-finite keyframe updates are no-ops instead of persisting NaN", () => {
+  let project = model.createBlankProject("kf-update-nan");
+  const trackId = project.tracks[0].id;
+  const clip = model.blankClip({ id: "kf-update-clip", start: 2, duration: 4 });
+  const keyframe = model.makeKeyframe(1, { scale: 1.5 });
+  clip.keyframes = [keyframe];
+  project = model.addClip(project, trackId, clip);
+
+  for (const patch of [
+    { at: Number.NaN },
+    { scale: Number.NaN },
+    { opacity: Number.NaN },
+    { posX: Number.NaN },
+    { rotation: Number.NaN },
+  ]) {
+    assert.equal(
+      model.updateKeyframe(project, "kf-update-clip", keyframe.id, patch),
+      project,
+      "invalid keyframe updates must leave the project untouched",
+    );
+    const stored = model.locateClip(project, "kf-update-clip")!.clip.keyframes[0];
+    assert.ok(Number.isFinite(stored.at));
+    assert.ok(Number.isFinite(stored.scale));
+    assert.ok(Number.isFinite(stored.opacity));
+    assert.ok(Number.isFinite(stored.posX));
+    assert.ok(Number.isFinite(stored.rotation));
+  }
+
+  // Finite updates still clamp at the keyframe bounds.
+  const clamped = model.locateClip(
+    model.updateKeyframe(project, "kf-update-clip", keyframe.id, { scale: 99, opacity: -1, at: 99 }),
+    "kf-update-clip",
+  )!.clip.keyframes[0];
+  assert.equal(clamped.at, 4);
+  assert.equal(clamped.scale, 4);
+  assert.equal(clamped.opacity, 0);
+});
+
 test("E3: split accepts halves exactly at MIN_CLIP_SEC and rejects non-finite cuts", () => {
   let project = model.createBlankProject();
   const trackId = project.tracks[0].id;

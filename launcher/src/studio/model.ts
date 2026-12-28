@@ -1595,6 +1595,10 @@ export function updateKeyframe(
   if (!found || found.track.locked) return project;
   const kf = found.clip.keyframes.find((k) => k.id === keyframeId);
   if (!kf) return project;
+  for (const field of ["at", "posX", "posY", "scale", "rotation", "opacity"] as const) {
+    const value = patch[field];
+    if (value !== undefined && !Number.isFinite(value)) return project;
+  }
   Object.assign(kf, patch);
   kf.at = clamp(kf.at, 0, found.clip.duration);
   kf.scale = clamp(kf.scale, 0.05, 4);

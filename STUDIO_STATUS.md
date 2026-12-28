@@ -654,3 +654,8 @@ E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 �
 
 - 미디어/오디오 클립의 아웃포인트를 꼬리 `freeze` 구간 안으로 줄이면 `sourceSpan`을 먼저 깎고 `freeze`를 유지해, 실제로는 소스 프레임이 사라지고 마지막 프레임이 고정되던 경계를 수정했다. 이제 아웃포인트 트림은 `freeze`를 먼저 줄이고, 소스 구간 안으로 들어가면 `freeze`를 0으로 만든 뒤 `sourceSpan`을 줄인다. 아웃포인트를 다시 늘리면 원래 `freeze`가 복원된다.
 - 단위 검증: `node --experimental-strip-types --test scripts/studio-contract.test.ts` **63/63 pass**(신규 `E3: trimming the out-point inside a tail freeze shortens freeze before source` 포함), `tsc --noEmit` 통과. 로그: `/mnt/ssd120/evidence/fullmoon-studio/trim-out-freeze-unit.log`, `trim-out-freeze-tsc.log`.
+
+### 경계 수정: 비유한 키프레임 업데이트 거부 (2026-12-29)
+
+- `updateKeyframe`에 `NaN` 등 비유한 수치가 들어오면 `clamp(NaN)`이 그대로 NaN을 반환하고 `normalizeProject`가 키프레임을 정제하지 않아 `transformAt`이 NaN transform을 만들던 경계를 수정했다. 이제 `at`/`posX`/`posY`/`scale`/`rotation`/`opacity`의 비유한 패치는 원본 프로젝트를 반환하는 no-op이며, 유한 값은 기존 범위 클램프를 유지한다.
+- 단위 검증: `node --experimental-strip-types --test scripts/studio-contract.test.ts` **64/64 pass**(신규 `E3: non-finite keyframe updates are no-ops instead of persisting NaN` 포함), `tsc --noEmit` 통과. 로그: `/mnt/ssd120/evidence/fullmoon-studio/kf-update-nonfinite-unit.log`, `kf-update-nonfinite-tsc.log`.
