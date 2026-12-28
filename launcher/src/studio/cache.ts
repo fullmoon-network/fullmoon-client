@@ -173,14 +173,24 @@ export function virtualTrackWindow(
   total: number,
   overscan = 2,
 ): StudioVirtualRows {
-  if (total <= 0 || viewportHeight <= 0 || rowHeight <= 0) {
-    return { start: 0, end: 0, rendered: 0, total };
+  // Layout reads can briefly be NaN/Infinity (zero-size element, detached
+  // scroll container). A non-finite window used to poison `start`/`end` with
+  // NaN, so `tracks.slice(NaN, NaN)` mounted no rows at all.
+  const rows = Number.isFinite(total) ? Math.max(0, Math.floor(total)) : 0;
+  const height = Number.isFinite(viewportHeight) ? viewportHeight : 0;
+  const rowH = Number.isFinite(rowHeight) && rowHeight > 0 ? rowHeight : 0;
+  if (rows <= 0 || height <= 0 || rowH <= 0) {
+    return { start: 0, end: 0, rendered: 0, total: rows };
   }
-  const first = Math.floor(Math.max(0, scrollTop) / rowHeight);
-  const visible = Math.ceil(viewportHeight / rowHeight);
-  const start = clamp(first - overscan, 0, Math.max(0, total - 1));
-  const end = clamp(first + visible + overscan, 0, total);
-  return { start, end, rendered: Math.max(0, end - start), total };
+  const top = Number.isFinite(scrollTop) ? Math.max(0, scrollTop) : 0;
+  // A negative overscan would slide the window past the first visible row and
+  // drop rows that are actually on screen.
+  const pad = Number.isFinite(overscan) ? Math.max(0, overscan) : 0;
+  const first = Math.floor(top / rowH);
+  const visible = Math.ceil(height / rowH);
+  const start = clamp(first - pad, 0, Math.max(0, rows - 1));
+  const end = clamp(first + visible + pad, 0, rows);
+  return { start, end, rendered: Math.max(0, end - start), total: rows };
 }
 
 /** Horizontal clip culling keeps a 200-clip single lane from mounting every

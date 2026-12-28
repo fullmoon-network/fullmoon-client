@@ -669,3 +669,8 @@ E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 �
 
 - `previewVideoSyncDecision`의 `useAudioClock` 판정이 `audioSeeking`을 확인하지 않아, 시킹 중 오디오의 stale/requested 시간이 전달되면 이를 비디오 동기 클록으로 채택해 `syncTarget`을 잘못 이끌던 경계를 수정했다. 이제 `audioSeeking`이 true이면 해당 `audioTime`을 무시하고 `input.target`을 사용한다.
 - 단위 검증: `node --experimental-strip-types --test scripts/studio-contract.test.ts` **66/66 pass**(신규 `E3: a seeking audio element is never used as the video sync clock` 포함), `tsc --noEmit` 통과. 로그: `/mnt/ssd120/evidence/fullmoon-studio/preview-seeking-audio-unit.log`, `preview-seeking-audio-tsc.log`.
+
+### 경계 수정: 타임라인 가상화 윈도우의 비유한 레이아웃 입력 방어 (2026-12-29)
+
+- `virtualTrackWindow`가 비유한 `scrollTop`(또는 `viewportHeight`/`rowHeight`/`total`/`overscan`)을 받으면 `start`/`end`/`rendered`가 NaN으로 오염되어 `project.tracks.slice(NaN, NaN)`이 트랙을 하나도 마운트하지 않고 "NaN/64" 표기를 내던 경계를 수정했다. 이제 스크롤/뷰포트/행 높이는 유한값으로 정제하고(비유한 스크롤은 0으로 폴백), 음수·비유한 overscan은 0으로 클램프해 화면 밖 행이 창에서 밀려나지 않게 하며, `visibleTrackRange`도 같은 보호를 물려받는다.
+- 단위 검증: `node --experimental-strip-types --test scripts/studio-contract.test.ts` **67/67 pass**(신규 `E2b: timeline virtual window survives non-finite layout reads` 포함), `tsc --noEmit` 통과. 로그: `/mnt/ssd120/evidence/fullmoon-studio/vtrack-window-unit.log`, `vtrack-window-tsc.log`.

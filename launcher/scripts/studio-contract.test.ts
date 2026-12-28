@@ -2151,6 +2151,40 @@ test("E2: proxy cost ladder, timeline virtualization and frame meter", () => {
   assert.ok(summary.meanMs > 0 && summary.p95Ms >= summary.p50Ms);
 });
 
+test("E2b: timeline virtual window survives non-finite layout reads", () => {
+  // Layout reads can briefly be NaN/Infinity (detached scroller, zero-size
+  // element). A non-finite window used to poison start/end with NaN, so
+  // `tracks.slice(NaN, NaN)` mounted no rows at all.
+  for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+    const guard = cache.virtualTrackWindow(bad, 480, 36, 64, 2);
+    assert.ok(Number.isFinite(guard.start) && Number.isFinite(guard.end), `window must stay finite for ${bad}`);
+    assert.equal(guard.total, 64);
+    assert.equal(guard.rendered, guard.end - guard.start);
+    assert.ok(guard.start >= 0 && guard.end <= 64 && guard.rendered > 0 && guard.rendered <= 20);
+  }
+  assert.deepEqual(cache.virtualTrackWindow(0, Number.NaN, 36, 64, 2), { start: 0, end: 0, rendered: 0, total: 64 });
+  assert.deepEqual(cache.virtualTrackWindow(0, Number.POSITIVE_INFINITY, 36, 64, 2), { start: 0, end: 0, rendered: 0, total: 64 });
+  assert.deepEqual(cache.virtualTrackWindow(0, 480, 36, Number.NaN, 2), { start: 0, end: 0, rendered: 0, total: 0 });
+  // Negative/NaN overscan must not slide the window past rows that are on screen.
+  const negativeOverscan = cache.virtualTrackWindow(36 * 10, 480, 36, 64, -5);
+  assert.equal(negativeOverscan.start, 10);
+  assert.equal(negativeOverscan.end, 24);
+  assert.equal(negativeOverscan.rendered, 14);
+  assert.equal(cache.virtualTrackWindow(36 * 10, 480, 36, 64, Number.NaN).start, 10);
+  // visibleTrackRange (the screen helper) inherits the same guard.
+  assert.deepEqual(
+    cache.visibleTrackRange(new Array(64), {
+      scrollTop: Number.NaN,
+      scrollLeft: 0,
+      width: 800,
+      height: 480,
+      pixelsPerSecond: 80,
+      rowHeight: 36,
+    }),
+    { start: 0, end: 16, rendered: 16, total: 64 },
+  );
+});
+
 /* ───────────────────────── E4: export presets ───────────────────────── */
 
 test("E4: universal export presets — YouTube 1080p/4K60, Shorts 9:16, Discord 8/25MB, Clip SNS", () => {
