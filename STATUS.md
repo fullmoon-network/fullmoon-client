@@ -419,3 +419,9 @@
 - 수정: 연 파일 핸들에 Unix에서 쓰기 전에 `set_permissions(0o600)`을 명시 적용해 기존 tmp의 넓은 권한을 좁힌 뒤 내용을 기록·rename한다. 새 파일 생성 시 `mode(0o600)`은 그대로 유지한다.
 - 검증: `cargo test --offline -j 2 --manifest-path launcher/src-tauri/Cargo.toml --bin fullmoon -- --test-threads=1` **164 passed / 0 failed / 51 ignored**(9.47 s). 게이트 io some avg10=4.90·MemAvailable 9.0 GiB, `CARGO_TARGET_DIR=/mnt/ssd120/build/fullmoon-pubg/cargo-target`. 증거 `/mnt/ssd120/evidence/fullmoon-pubg/obs-tmp-perms/`.
 - 한계(정직): 합성 `0644` tmp 1건만 단위 검증했다. 실제 크래시 재기동, Windows ACL, symlink/디렉터리 경쟁, 실제 OBS 실행은 미검증이다.
+
+## 후속 수정: asset index의 짧거나 비정상 해시가 설치 중 패닉·경로 이탈 유발 (2026-12-29 KST)
+- 대상: `install::asset_items`가 검증 없이 `&o.hash[..2]`를 슬라이스해, 2바이트 미만이거나 UTF-8 경계가 아닌 해시에서 패닉이 났고, hex가 아닌 `../` 포함 해시는 `assets/objects` 밖 경로를 만들 수 있었다. pre-fix 신규 테스트 `asset_index_rejects_a_hash_that_is_not_40_lower_hex` **0 passed / 1 failed**: `end byte index 2 is out of bounds for string of length 1`.
+- 수정: `asset_items_from_index`로 순수 조립부를 분리하고, 각 객체 해시가 정확히 40자의 소문자 ASCII hex인지 슬라이스 전에 검증해 아니면 `Error::Invalid`로 거부한다.
+- 검증: `cargo test --offline -j 2 --manifest-path launcher/src-tauri/Cargo.toml --bin fullmoon -- --test-threads=1` **165 passed / 0 failed / 51 ignored**(9.83 s). 게이트 io some avg10=11.40·MemAvailable 8.4 GiB, `CARGO_TARGET_DIR=/mnt/ssd120/build/fullmoon-pubg/cargo-target`. 증거 `/mnt/ssd120/evidence/fullmoon-pubg/asset-hash/`.
+- 한계(정직): 합성 `AssetIndex`의 비정상 해시 4건과 정상 해시 1건만 단위 검증했다. 실제 Mojang/Fabric asset index 다운로드·설치 전체, UI 설치 경로는 미검증이다.

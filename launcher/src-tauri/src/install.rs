@@ -128,17 +128,34 @@ async fn asset_items(client: &reqwest::Client, v: &VersionJson) -> Result<Vec<It
     let bytes = tokio::fs::read(&index_file).await?;
     let index: AssetIndex = serde_json::from_slice(&bytes)?;
     let objects = paths::assets_dir().join("objects");
+    asset_items_from_index(&index, &objects)
+}
 
-    Ok(index
-        .objects
-        .values()
-        .map(|o| Item {
-            url: format!("{RESOURCES}/{}/{}", &o.hash[..2], o.hash),
-            path: objects.join(&o.hash[..2]).join(&o.hash),
+fn valid_asset_hash(hash: &str) -> bool {
+    hash.len() == 40
+        && hash
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn asset_items_from_index(index: &AssetIndex, objects: &Path) -> Result<Vec<Item>> {
+    let mut items = Vec::with_capacity(index.objects.len());
+    for o in index.objects.values() {
+        if !valid_asset_hash(&o.hash) {
+            return Err(Error::Invalid(format!(
+                "asset index contains an invalid hash: {:?}",
+                o.hash
+            )));
+        }
+        let prefix = &o.hash[..2];
+        items.push(Item {
+            url: format!("{RESOURCES}/{prefix}/{}", o.hash),
+            path: objects.join(prefix).join(&o.hash),
             sha1: Some(o.hash.clone()),
             size: o.size,
-        })
-        .collect())
+        });
+    }
+    Ok(items)
 }
 
 /// Native jars hold the DLLs the game dlopen()s; they have to exist as loose
@@ -315,4 +332,45 @@ async fn pump(
     let fetched = out?;
     emit(app, instance_id, stage, 1.0);
     Ok(fetched)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn asset_index_rejects_a_hash_that_is_not_40_lower_hex() {
+        for hash in [
+            "a".to_string(),
+            "../escape".to_string(),
+            "A".repeat(40),
+            "g".repeat(40),
+        ] {
+            let index = AssetIndex {
+                objects: BTreeMap::from([(
+                    "bad".into(),
+                    AssetObject { hash: hash.clone(), size: 1 },
+                )]),
+            };
+            assert!(
+                asset_items_from_index(&index, Path::new("assets/objects")).is_err(),
+                "hash {hash:?} must be rejected"
+            );
+        }
+
+        let good = "0123456789abcdef0123456789abcdef01234567";
+        let index = AssetIndex {
+            objects: BTreeMap::from([(
+                "ok".into(),
+                AssetObject { hash: good.into(), size: 7 },
+            )]),
+        };
+        let items = asset_items_from_index(&index, Path::new("assets/objects")).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].path, Path::new("assets/objects/01").join(good));
+        assert_eq!(items[0].url, format!("{RESOURCES}/01/{good}"));
+        assert_eq!(items[0].sha1.as_deref(), Some(good));
+        assert_eq!(items[0].size, 7);
+    }
 }
