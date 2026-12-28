@@ -64,6 +64,7 @@ const en: Dict = {
     console: "Open console",
     hide: "Hide",
     kill: "Force quit",
+    killError: "Couldn’t stop the game: {reason}",
   },
   palette: {
     placeholder: "Search screens, servers, actions…",

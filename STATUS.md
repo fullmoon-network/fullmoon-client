@@ -1267,3 +1267,9 @@
 - 수정: `loadFailed`·`attempt` 상태를 추가해 조회 거부 시 오류 토스트와 함께 실패 상태를 기록하고, 실패 시 `mods.shaderRetry` outline 새로고침 버튼으로 `attempt`를 증가시켜 상태를 다시 조회하게 했다. ko/en 사전에 키를 추가하고 `shaders-contract.test.ts`에 재시도 계약을 추가했다.
 - 검증(오프라인): 실행 전 `/proc/pressure/io` some avg10=6.82였으며 오프라인 소스/단위 검증으로 마감했다. 신규 계약은 수정 전 **3 passed / 1 failed**(예상), 수정 후 **4 passed / 0 failed**; 전체 `npm test` **92 passed / 0 failed**, `tsc --noEmit` exit 0. 대형 빌드·cargo 없음. 증거는 레포 밖 `/mnt/ssd120/evidence/fullmoon-clips/shader-status-retry-offline.json`.
 - 한계(정직): 실제 브라우저/headless에서 합성 거부 UI를 관찰하지 않았고 실제 Rust/Tauri `shaders_status` 오류도 재현하지 않았다. 재시도는 상태 조회만 다시 실행하며 오류 원인별 안내는 구분하지 않는다.
+
+## 후속 수정: 게임 강제 종료 실패의 무처리 거부 (2026-12-29 07:31 KST)
+- 대상/결함: `launcher/src/state/store.tsx`의 `killGame`이 `core.game_kill`의 거부를 처리하지 않았다. LaunchOverlay의 "강제 종료" 버튼은 `void killGame()`으로 호출하므로 종료 실패 시 미처리 거부만 남고 사용자 피드백이 없었다.
+- 수정: `game.sessionId`가 없으면 조기 반환하고, `game_kill`과 성공 토스트를 `try/catch`로 묶어 실패 시 `errText(e)`를 포함한 `launchov.killError` 오류 토스트를 띄운다. ko/en 키 추가 및 `launch-overlay-contract.test.ts` 신규 계약을 `npm test`에 등록했다.
+- 검증(오프라인): 착수 시 `/proc/pressure/io` some avg10=17.06으로 높아 브라우저 실측·대형 빌드는 시작하지 않았다. 신규 계약은 수정 전 **0 passed / 1 failed**(예상), 수정 후 **1 passed / 0 failed**; 전체 `npm test` **93 passed / 0 failed**, `tsc --noEmit` exit 0. 대형 빌드·cargo 없음. 증거는 레포 밖 `/mnt/ssd120/evidence/fullmoon-clips/game-kill-error-offline.json`.
+- 한계(정직): 실제 브라우저/headless에서 합성 거부 UI를 관찰하지 않았고 실제 Rust/Tauri `game_kill` 오류도 재현하지 않았다. 종료 요청 중 버튼 잠금·로딩 표시는 추가하지 않았다.

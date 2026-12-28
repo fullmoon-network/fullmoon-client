@@ -62,6 +62,7 @@ const ko = {
     console: "콘솔 열기",
     hide: "숨기기",
     kill: "강제 종료",
+    killError: "게임을 종료하지 못했어요: {reason}",
   },
   palette: {
     placeholder: "화면·서버·실행 검색…",

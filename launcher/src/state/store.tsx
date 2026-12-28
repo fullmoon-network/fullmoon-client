@@ -595,9 +595,12 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   );
 
   const killGame = useCallback(async () => {
-    if (game.sessionId) {
+    if (!game.sessionId) return;
+    try {
       await core.game_kill(game.sessionId);
       toast("info", t("console.killed"));
+    } catch (e) {
+      toast("error", t("launchov.killError", { reason: errText(e) }));
     }
   }, [game.sessionId, toast, t]);
 
