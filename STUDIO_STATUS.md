@@ -705,3 +705,8 @@ E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 �
 
 - 인스펙터 숫자 입력이 `updateClip({ duration })`로 클립 길이만 바꿔, 미디어/오디오 클립의 `sourceSpan`·`freeze`가 길이와 어긋나던 경계를 수정했다(예: 8초 소스 + 2초 프리즈 클립을 3초로 줄이면 `sourceSpan=8`·`freeze=2`가 그대로 남아 3초 클립이 8초 소스 범위를 들고 있었고, `setClipFreeze(clip, 0)`이 길이를 다시 8초로 튀게 했다). 아웃포인트 트림과 같은 규칙을 `syncClipSpanToDuration`으로 공유해 `updateClip`의 `duration` 패치(객체/함수 형태 모두)가 소스 내부로 줄일 때는 `sourceSpan`을 깎고 프리즈를 0으로, 소스 끝을 넘길 때는 초과분을 프리즈 홀드로 계산한다. `duration`이 없는 패치와 텍스트·스티커 클립은 그대로다.
 - 단위 검증: `node --experimental-strip-types --test scripts/studio-contract.test.ts` **73/73 pass**(신규 `E3: inspector duration edits keep source span and freeze consistent` 포함), `tsc --noEmit` 통과. 로그: `/mnt/ssd120/evidence/fullmoon-studio/duration-sync-unit.log`, `duration-sync-tsc.log`.
+
+### 경계 수정: 이동 없는 클릭·트림이 no-op 되돌리기 단계와 dirty를 만들지 않도록 (2026-12-29)
+
+- 타임라인 클립을 클릭만 해도(포인터 다운→업, 이동 0) `moveClip(clipId, clip.start)`이 호출되고, 트림 핸들을 제자리에서 놓아도 `trimClip`이 호출되어 항상 새 프로젝트 클론을 만들어 `updatedAt` 갱신·Undo 스텝 추가·dirty/자동저장을 유발하던 경계를 수정했다. 이제 `moveClip`은 같은 트랙·같은 시작 시각(클램프 후)이면 입력 프로젝트를 그대로 반환하고, `trimClip`은 요청 시각이 현재 해당 에지와 정확히 같으면 그대로 반환한다. `ClipStudio`의 `handleMoveClip`/`handleTrimClip`도 동일 객체 반환 시 `mutate`를 건너뛰어 dirty를 올리지 않는다. 실제 이동·트림·다른 트랙으로의 이동은 기존처럼 새 프로젝트를 반환한다.
+- 단위 검증: `node --experimental-strip-types --test scripts/studio-contract.test.ts` **74/74 pass**(신규 `E3: a click without dragging leaves no undo step or dirty mutation` 포함), `tsc --noEmit` 통과. 로그: `/mnt/ssd120/evidence/fullmoon-studio/noop-drag-unit.log`, `noop-drag-tsc.log`.

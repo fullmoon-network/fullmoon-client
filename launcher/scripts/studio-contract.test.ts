@@ -1148,6 +1148,39 @@ test("E3: inspector duration edits keep source span and freeze consistent", () =
   assert.equal(cleared.duration, 3);
 });
 
+test("E3: a click without dragging leaves no undo step or dirty mutation", () => {
+  let project = model.createBlankProject("noop-drag");
+  const trackId = project.tracks[0].id;
+  project = model.addClip(project, trackId, model.blankClip({ id: "c1", start: 2, duration: 3 }));
+  const before = project;
+
+  // Pointer-down/up on a clip calls moveClip with the unchanged start and track.
+  assert.equal(model.moveClip(project, "c1", 2), before, "a zero-distance move must return the same project");
+  assert.equal(model.moveClip(project, "c1", 2, trackId), before);
+  // Dragging a trim handle back to where it started is also a no-op.
+  assert.equal(model.trimClip(project, "c1", "start", 2), before);
+  assert.equal(model.trimClip(project, "c1", "end", 5), before);
+
+  // Real edits still return a fresh project with a new updatedAt.
+  const moved = model.moveClip(project, "c1", 2.5);
+  assert.notEqual(moved, before);
+  assert.equal(model.locateClip(moved, "c1")!.clip.start, 2.5);
+  const trimmed = model.trimClip(project, "c1", "end", 4);
+  assert.notEqual(trimmed, before);
+  assert.equal(model.locateClip(trimmed, "c1")!.clip.duration, 2);
+  // Moving a clip onto another track at the same time is still a real edit.
+  project = model.addClip(project, project.tracks[1]?.id ?? model.addTrack(project, "overlay").tracks[0].id, model.blankClip({ id: "c2", start: 2, duration: 1 }));
+  const otherTrack = project.tracks.find((tr) => tr.id !== trackId)!.id;
+  const movedTrack = model.moveClip(project, "c1", 2, otherTrack);
+  assert.notEqual(movedTrack, project);
+  assert.equal(model.locateClip(movedTrack, "c1")!.track.id, otherTrack);
+
+  // The screen handlers skip mutate() (and dirty/autosave) on an identity return.
+  assert.ok(clipStudio.includes("const next = moveClip(current, clipId, start, toTrackId);"));
+  assert.ok(clipStudio.includes("const next = trimClip(current, clipId, edge, time);"));
+  assert.equal(clipStudio.split("if (next === current) return;").length - 1, 2);
+});
+
 test("E3: magnetic snap, ripple delete, auto crossfade and markers", () => {
   let project = model.createBlankProject("vegas");
   assert.equal(project.snap, true);

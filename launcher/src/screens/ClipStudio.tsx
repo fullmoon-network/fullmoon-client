@@ -1089,6 +1089,9 @@ export function ClipStudio({
         return;
       }
       const next = moveClip(current, clipId, start, toTrackId);
+      // A click without dragging returns the same project: leave the undo
+      // stack and the dirty/autosave flag untouched.
+      if (next === current) return;
       mutate(next);
       if (toTrackId) {
         const moved = locateClip(next, clipId);
@@ -1100,7 +1103,10 @@ export function ClipStudio({
 
   const handleTrimClip = useCallback(
     (clipId: string, edge: "start" | "end", time: number) => {
-      mutate(trimClip(projectRef.current, clipId, edge, time));
+      const current = projectRef.current;
+      const next = trimClip(current, clipId, edge, time);
+      if (next === current) return;
+      mutate(next);
     },
     [mutate],
   );

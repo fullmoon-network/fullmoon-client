@@ -789,6 +789,10 @@ export function moveClip(
     ? next.tracks.find((t) => t.id === toTrackId)
     : found.track;
   if (!targetTrack || targetTrack.locked) return project;
+  // A plain click on a clip (pointer-down/up without movement) calls moveClip
+  // with the unchanged start and track. Returning the original project keeps
+  // that from pushing a no-op undo step, bumping updatedAt and autosaving.
+  if (targetTrack === found.track && Math.max(0, start) === found.clip.start) return project;
   const [clip] = found.track.clips.splice(found.clipIndex, 1);
   clip.start = Math.max(0, start);
   targetTrack.clips.push(clip);
@@ -917,6 +921,8 @@ export function trimClip(
   const { clip } = found;
   if (!Number.isFinite(time)) return project;
   const end = clip.start + clip.duration;
+  // Releasing a trim handle exactly where it started is not an edit either.
+  if (time === (edge === "start" ? clip.start : end)) return project;
   if (edge === "start") {
     let start = clamp(time, 0, end - MIN_CLIP_SEC);
     const prevStart = clip.start;
