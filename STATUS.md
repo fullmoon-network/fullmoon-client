@@ -1249,3 +1249,9 @@
 - 수정: 두 동작 모두 `servers_save` 성공 후에만 `serversRef`/`servers`를 갱신하고, 실패 시 `home.serverSaveError` 토스트를 띄운다. `addServer`는 boolean 성공 여부를 반환하고 `Home.tsx`는 성공 시에만 입력 초안을 비우며 `adding` 상태로 저장 중 중복 제출을 막는다. ko/en 키 추가.
 - 검증(오프라인): 실행 직전 `/proc/pressure/io` some avg10=3.40이었으나 이번 watch는 오프라인 수정·검증으로 마감했다. 새 `launcher/scripts/home-servers-contract.test.ts`는 수정 전 **0 passed / 1 failed**, 수정 후 **1 passed / 0 failed**; 전체 `npm test` **89 passed / 0 failed**, `tsc --noEmit` exit 0. 대형 빌드·cargo 없음. 증거는 레포 밖 `/mnt/ssd120/evidence/fullmoon-clips/home-server-save-error-offline.json`.
 - 한계(정직): 실제 브라우저/headless에서 합성 거부로 UI를 관찰하지 않았고 실제 Rust `servers_save` 오류도 재현하지 않았다. add와 remove가 거의 동시에 발생하는 경합은 직렬화하지 않았으며, `refreshServers` 핑 실패는 기존처럼 조용히 무시한다.
+
+## 후속 수정: 창 제어 버튼의 하드코딩된 영어 접근성 이름 (2026-12-29 06:46 KST)
+- 대상/결함: `launcher/src/components/TitleBar.tsx`의 최소화·최대화·닫기 아이콘 버튼이 `aria-label="minimize"|"maximize"|"close"`로 고정돼, 한국어 UI에서도 스크린리더가 영어 이름을 읽었다. 최대화 상태에서도 이름이 항상 `maximize`였다.
+- 수정: `titlebar.minimize`, 상태별 `titlebar.restore`/`titlebar.maximize`, 기존 `common.close`로 `aria-label`을 현지화했다. ko/en에 최소화·최대화·복원 문구를 추가했다.
+- 검증(오프라인): 실행 직전 `/proc/pressure/io` some avg10=4.02였으며 오프라인 수정·검증으로 마감했다. 새 `launcher/scripts/titlebar-accessibility.test.ts`는 수정 전 **0 passed / 1 failed**, 수정 후 **1 passed / 0 failed**; 전체 `npm test` **90 passed / 0 failed**, `tsc --noEmit` exit 0. 대형 빌드·cargo 없음. 증거는 레포 밖 `/mnt/ssd120/evidence/fullmoon-clips/titlebar-accessibility-offline.json`.
+- 한계(정직): 실제 브라우저/스크린리더에서 낭독을 확인하지 않았고, Tauri 네이티브 창 제어 동작 자체는 변경·검증하지 않았다.

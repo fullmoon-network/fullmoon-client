@@ -33,6 +33,9 @@ const ko = {
   },
   titlebar: {
     desktopOnly: "데스크톱(Tauri) 빌드에서 동작합니다",
+    minimize: "최소화",
+    maximize: "최대화",
+    restore: "이전 크기로 복원",
   },
   topbar: {
     sub: {

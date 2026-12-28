@@ -115,13 +115,13 @@ export function TitleBar() {
       </div>
 
       <div className="titlebar-controls">
-        <button className="winbtn" aria-label="minimize" onClick={minimize}>
+        <button className="winbtn" aria-label={t("titlebar.minimize")} onClick={minimize}>
           <Icon name="minus" size={15} strokeWidth={1.5} />
         </button>
-        <button className="winbtn" aria-label="maximize" onClick={toggleMax}>
+        <button className="winbtn" aria-label={t(maximized ? "titlebar.restore" : "titlebar.maximize")} onClick={toggleMax}>
           <Icon name={maximized ? "restore" : "maximize"} size={14} strokeWidth={1.5} />
         </button>
-        <button className="winbtn winbtn-close" aria-label="close" onClick={close}>
+        <button className="winbtn winbtn-close" aria-label={t("common.close")} onClick={close}>
           <Icon name="x" size={15} strokeWidth={1.5} />
         </button>
       </div>

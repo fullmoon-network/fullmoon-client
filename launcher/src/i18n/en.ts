@@ -35,6 +35,9 @@ const en: Dict = {
   },
   titlebar: {
     desktopOnly: "Works in the desktop (Tauri) build",
+    minimize: "Minimize",
+    maximize: "Maximize",
+    restore: "Restore",
   },
   topbar: {
     sub: {
