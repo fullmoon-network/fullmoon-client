@@ -181,7 +181,9 @@ async fn load_index_from(dir: &Path) -> Vec<Clip> {
     let mut kept = Vec::with_capacity(saved.len());
     let mut changed = false;
     for mut clip in saved {
-        if !tokio::fs::try_exists(&clip.path).await.unwrap_or(false) {
+        // A tampered index must not surface (or keep) a file outside the clip
+        // folder even when that file exists; `contained` resolves symlinks too.
+        if !contained(dir, Path::new(&clip.path)).await {
             changed = true;
             continue;
         }
@@ -991,6 +993,35 @@ mod tests {
         assert!(!sanitize_id("..\\..\\windows").contains('\\'));
         assert_eq!(sanitize_id(""), "clip");
         assert_eq!(sanitize_id("clip-abc_123"), "clip-abc_123");
+    }
+
+    #[tokio::test]
+    async fn an_index_pointing_outside_the_clip_folder_is_dropped() {
+        let dir = scratch("index-escape");
+        let clips_dir = dir.join("clips");
+        std::fs::create_dir_all(&clips_dir).expect("clips dir");
+        let inside = clips_dir.join("kept.mkv");
+        let outside = dir.join("escape.mkv");
+        std::fs::write(&inside, b"x").expect("inside file");
+        std::fs::write(&outside, b"x").expect("outside file");
+
+        let entries = vec![
+            clip("escape", "2026-02-01T00:00:00Z", outside.clone()),
+            clip("kept", "2026-01-01T00:00:00Z", inside.clone()),
+        ];
+        write_index_to(&clips_dir, &entries).await.expect("write index");
+
+        let listed = load_index_from(&clips_dir).await;
+        assert_eq!(
+            listed.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
+            ["kept"]
+        );
+        // the escape row is pruned from disk, not just hidden from the caller
+        let raw = read_raw_index(&clips_dir).await;
+        assert_eq!(raw.len(), 1);
+        assert_eq!(raw[0].id, "kept");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
