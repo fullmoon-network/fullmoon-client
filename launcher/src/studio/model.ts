@@ -760,6 +760,17 @@ export function updateClip(
   if (!found || found.track.locked) return project;
   const delta = typeof patch === "function" ? patch(found.clip) : patch;
   Object.assign(found.clip, delta);
+  // The inspector edits `duration` directly. Apply the same source-span/freeze
+  // reconciliation as an out-point trim so shortening a clip cannot leave a
+  // longer source span behind (and clearing freeze cannot jump its duration
+  // back out to that stale span).
+  if (delta && typeof delta === "object" && Object.prototype.hasOwnProperty.call(delta, "duration")) {
+    found.clip.duration = Math.max(
+      MIN_CLIP_SEC,
+      Number.isFinite(found.clip.duration) ? found.clip.duration : MIN_CLIP_SEC,
+    );
+    syncClipSpanToDuration(found.clip);
+  }
   next.updatedAt = nowIso();
   return normalizeProject(next);
 }
@@ -809,6 +820,22 @@ export function rippleDeleteClip(project: StudioProject, clipId: string): Studio
   }
   next.updatedAt = nowIso();
   return normalizeProject(next);
+}
+
+/** Keep a media/audio clip's source span and freeze hold consistent with its
+ *  timeline length: shortening through the source consumes the tail, while
+ *  anything past the source becomes a freeze hold. Shared by out-point trims
+ *  and inspector duration edits. */
+function syncClipSpanToDuration(clip: StudioClip): void {
+  if (clip.kind !== "media" && clip.kind !== "audio") return;
+  const speed = clamp(clip.speed, MIN_SPEED, MAX_SPEED);
+  const base = clip.sourceSpan / speed;
+  if (clip.duration >= base) {
+    clip.freeze = clip.duration - base;
+  } else {
+    clip.sourceSpan = clip.duration * speed;
+    clip.freeze = 0;
+  }
 }
 
 function baseDuration(clip: StudioClip): number {
@@ -925,19 +952,10 @@ export function trimClip(
   } else {
     const nextEnd = clamp(time, clip.start + MIN_CLIP_SEC, clip.start + clip.duration + 3600);
     clip.duration = nextEnd - clip.start;
-    if (clip.kind === "media" || clip.kind === "audio") {
-      const speed = clamp(clip.speed, MIN_SPEED, MAX_SPEED);
-      const base = clip.sourceSpan / speed;
-      if (clip.duration >= base) {
-        // Trimming the out-point inside the tail freeze shortens the hold;
-        // it must not discard source frames before the freeze.
-        clip.freeze = clip.duration - base;
-      } else {
-        // Shortening through the source removes the tail freeze entirely.
-        clip.sourceSpan = clip.duration * speed;
-        clip.freeze = 0;
-      }
-    }
+    // Trimming the out-point inside the tail freeze shortens the hold without
+    // discarding source frames; shortening through the source removes the
+    // tail freeze entirely.
+    syncClipSpanToDuration(clip);
   }
   next.updatedAt = nowIso();
   return normalizeProject(next);

@@ -700,3 +700,8 @@ E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 �
 
 - 플레이헤드가 가시 레인까지 스크럽되므로(직전 수정) 마지막 클립 이후에 놓인 상태에서 J/K/L의 전방 재생(`L`)을 시작하면, rAF 틱의 `next >= total → next = total` 규칙이 플레이헤드를 콘텐츠 끝으로 되감아 버리던 회귀 경계를 수정했다. 순수 헬퍼 `advancePlayhead(playhead, dt, rate, contentEnd)`로 전송 스텝을 분리해, 콘텐츠 내부에서는 기존처럼 정확히 끝에서 멈추고, 콘텐츠 끝을 넘어선 위치에서는 그 자리에서 정지하며(되감기 없음), 역방향은 0에서 멈춘다. 프레임 갭은 0.1초로 제한하고 비유한 입력은 0으로 폴백한다.
 - 단위 검증: `node --experimental-strip-types --test scripts/studio-contract.test.ts` **72/72 pass**(신규 `E3: transport stops in place when playback starts past the content end` 포함), `tsc --noEmit` 통과. 로그: `/mnt/ssd120/evidence/fullmoon-studio/transport-step-unit.log`, `transport-step-tsc.log`.
+
+### 경계 수정: 인스펙터 길이(duration) 편집의 소스 범위·프리즈 동기화 (2026-12-29)
+
+- 인스펙터 숫자 입력이 `updateClip({ duration })`로 클립 길이만 바꿔, 미디어/오디오 클립의 `sourceSpan`·`freeze`가 길이와 어긋나던 경계를 수정했다(예: 8초 소스 + 2초 프리즈 클립을 3초로 줄이면 `sourceSpan=8`·`freeze=2`가 그대로 남아 3초 클립이 8초 소스 범위를 들고 있었고, `setClipFreeze(clip, 0)`이 길이를 다시 8초로 튀게 했다). 아웃포인트 트림과 같은 규칙을 `syncClipSpanToDuration`으로 공유해 `updateClip`의 `duration` 패치(객체/함수 형태 모두)가 소스 내부로 줄일 때는 `sourceSpan`을 깎고 프리즈를 0으로, 소스 끝을 넘길 때는 초과분을 프리즈 홀드로 계산한다. `duration`이 없는 패치와 텍스트·스티커 클립은 그대로다.
+- 단위 검증: `node --experimental-strip-types --test scripts/studio-contract.test.ts` **73/73 pass**(신규 `E3: inspector duration edits keep source span and freeze consistent` 포함), `tsc --noEmit` 통과. 로그: `/mnt/ssd120/evidence/fullmoon-studio/duration-sync-unit.log`, `duration-sync-tsc.log`.

@@ -1099,6 +1099,55 @@ test("E3: trimming the in-point into a tail freeze preserves the real source end
   assert.ok(Math.abs(clip.freeze - 1) < 1e-6);
 });
 
+test("E3: inspector duration edits keep source span and freeze consistent", () => {
+  const asset = {
+    id: "dur-asset",
+    name: "a.mp4",
+    kind: "video" as const,
+    path: "/a.mp4",
+    durationSec: 8,
+    width: 1920,
+    height: 1080,
+    fps: 30,
+    hasAudio: false,
+    sizeBytes: 1,
+  };
+  let project = model.createBlankProject("dur-guard");
+  project.assets = [asset];
+  project = model.addClip(project, project.tracks[0].id, model.mediaClipFromAsset(asset, "video", 0, "m"));
+  project = model.setClipFreeze(project, "m", 2);
+  let clip = model.locateClip(project, "m")!.clip;
+  assert.deepEqual([clip.duration, clip.sourceSpan, clip.freeze], [10, 8, 2]);
+
+  // Shortening through the source (inspector duration box) must drop the source
+  // span and freeze like an out-point trim, not leave an 8 s span on a 3 s clip.
+  project = model.updateClip(project, "m", { duration: 3 });
+  clip = model.locateClip(project, "m")!.clip;
+  assert.deepEqual([clip.duration, clip.sourceSpan, clip.freeze], [3, 3, 0]);
+  // Extending past the source turns the extra length into a freeze hold.
+  project = model.updateClip(project, "m", { duration: 6 });
+  clip = model.locateClip(project, "m")!.clip;
+  assert.deepEqual([clip.duration, clip.sourceSpan, clip.freeze], [6, 3, 3]);
+  // Shortening inside the freeze keeps every source frame and only trims the hold.
+  project = model.updateClip(project, "m", { duration: 4 });
+  clip = model.locateClip(project, "m")!.clip;
+  assert.deepEqual([clip.duration, clip.sourceSpan, clip.freeze], [4, 3, 1]);
+  // Function-style patches go through the same reconciliation.
+  const patched = model.updateClip(project, "m", () => ({ duration: 5 }));
+  clip = model.locateClip(patched, "m")!.clip;
+  assert.deepEqual([clip.duration, clip.sourceSpan, clip.freeze], [5, 3, 2]);
+  // Patches without `duration` never disturb the span/freeze pair.
+  const volumeOnly = model.updateClip(project, "m", { volume: 0.5 });
+  clip = model.locateClip(volumeOnly, "m")!.clip;
+  assert.deepEqual([clip.duration, clip.sourceSpan, clip.freeze], [4, 3, 1]);
+  // Dragging the out-point to the same 4 s gives the identical clip range.
+  const trimmed = model.locateClip(model.trimClip(project, "m", "end", 4), "m")!.clip;
+  assert.deepEqual([trimmed.duration, trimmed.sourceSpan, trimmed.freeze], [4, 3, 1]);
+  // Clearing freeze on the shortened clip no longer jumps its duration back out.
+  const cleared = model.locateClip(model.setClipFreeze(project, "m", 0), "m")!.clip;
+  assert.equal(cleared.duration, 3);
+});
+
 test("E3: magnetic snap, ripple delete, auto crossfade and markers", () => {
   let project = model.createBlankProject("vegas");
   assert.equal(project.snap, true);
