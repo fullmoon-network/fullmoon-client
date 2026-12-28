@@ -19,6 +19,7 @@ import {
   formatStudioTime,
   peakFromBuckets,
   previewMediaRate,
+  STUDIO_LIMITER_OVERSAMPLE,
   studioLimiterCurve,
   transformAt,
   transitionAlpha,
@@ -400,8 +401,10 @@ function previewAudioContext(): AudioContext | null {
 
 /* All clip GainNodes sum into this shared master input, then pass through one
  * WaveShaper carrying the exact same soft-knee curve as Rust's FFmpeg `aeval`
- * limiter. WaveShaper clamps inputs outside [-1, 1] to the curve endpoints, so
- * even large stacked gains land on the shared ceiling like the exported mix. */
+ * limiter. The shaper runs 4x oversampled, matching FFmpeg's 192k aeval stage,
+ * so inter-sample peaks from high-frequency or dense material are limited too.
+ * WaveShaper clamps inputs outside [-1, 1] to the curve endpoints, so even
+ * large stacked gains land on the shared ceiling like the exported mix. */
 let previewMixMaster: { ctx: AudioContext; input: GainNode; limiter: WaveShaperNode } | null = null;
 const previewPeakCache = new Map<string, number>();
 
@@ -417,7 +420,7 @@ function previewMixInput(ctx: AudioContext): AudioNode {
   }
   const limiter = ctx.createWaveShaper();
   limiter.curve = studioLimiterCurve();
-  limiter.oversample = "none";
+  limiter.oversample = STUDIO_LIMITER_OVERSAMPLE;
   input.connect(limiter);
   limiter.connect(ctx.destination);
   previewMixMaster = { ctx, input, limiter };

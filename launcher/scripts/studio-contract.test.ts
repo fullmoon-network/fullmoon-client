@@ -1023,6 +1023,8 @@ test("E3: audio mix parity contract is shared by the preview and the Rust render
   assert.equal(model.STUDIO_NORMALIZE_MAX_GAIN, 4);
   assert.equal(model.STUDIO_MIX_CEILING, 0.89);
   assert.equal(model.STUDIO_LIMITER_KNEE, 0.88);
+  assert.equal(model.STUDIO_LIMITER_OVERSAMPLE, "4x");
+  assert.equal(model.STUDIO_LIMITER_OVERSAMPLE_RATE, 192000);
   assert.equal("STUDIO_NORMALIZE_GAIN" in model, false, "the old fixed 1.12x normalize must be gone");
 
   assert.equal(model.normalizeGainForPeak(0), 1);
@@ -1068,10 +1070,24 @@ test("E3: audio mix parity contract is shared by the preview and the Rust render
   assert.ok(studioRs.includes("const AUDIO_NORMALIZE_MAX_GAIN: f64 = 4.0;"));
   assert.ok(studioRs.includes("const AUDIO_MIX_CEILING: f64 = 0.89;"));
   assert.ok(studioRs.includes("const AUDIO_LIMITER_KNEE: f64 = 0.88;"));
+  assert.ok(studioRs.includes("const AUDIO_LIMITER_OVERSAMPLE_RATE: u32 = 192_000;"));
   assert.ok(studioRs.includes("fn normalize_gain_for_peak("));
   assert.ok(studioRs.includes("gain *= normalize_gain_for_peak(asset.peak);"));
   assert.ok(studioRs.includes("fn audio_limiter_expr("));
-  assert.ok(studioRs.includes("aeval=exprs='{}':c=stereo"));
+  assert.ok(
+    studioRs.includes(
+      "aresample={AUDIO_LIMITER_OVERSAMPLE_RATE},aeval=exprs='{}':c=stereo,aresample=48000",
+    ),
+    "Rust limiter must run the shared curve at 4x before downsampling",
+  );
+  assert.ok(
+    preview.includes("limiter.oversample = STUDIO_LIMITER_OVERSAMPLE;"),
+    "preview WaveShaper must use the shared 4x oversample setting",
+  );
+  assert.ok(
+    studioRs.includes('"-aac_pns".into(),') && studioRs.includes('"-aac_tns".into(),'),
+    "delivery AAC must disable PNS/TNS overshoot on dense noise and high-frequency tones",
+  );
   assert.ok(studioRs.includes("astats=metadata=0:reset=0"));
   assert.ok(!studioRs.includes("aformat=channel_layouts=mono,astats"), "normalize must not mono-downmix stereo");
   assert.ok(mock.includes("peakAcrossChannels(channels)"), "browser peak must use per-channel max");
@@ -1648,6 +1664,8 @@ test("Rust render: every universal effect has a real FFmpeg filter path", () => 
     "AUDIO_NORMALIZE_TARGET_PEAK",
     "AUDIO_MIX_CEILING",
     "audio_limiter_expr",
+    "AUDIO_LIMITER_OVERSAMPLE_RATE",
+    "aresample={AUDIO_LIMITER_OVERSAMPLE_RATE},aeval=exprs=",
     "aeval=exprs=",
     "volume={AUDIO_DUCKING_GAIN:.4}:enable='",
     "volume={gain:.4}",

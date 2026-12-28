@@ -2314,7 +2314,9 @@ struct RenderGraph<'a> {
 /// the timeline. Normalize is a real peak leveler: `target / peak` clamped to
 /// +/-12 dB, using the same `StudioPeaks.peak` value the preview receives.
 /// The master soft-knee limiter is a pointwise `aeval` curve identical to the
-/// preview WaveShaperNode, so stacked clips land on the same ceiling. The 0.88
+/// preview WaveShaperNode, so stacked clips land on the same ceiling. The aeval
+/// stage runs at 192 kHz (4x) and downsamples back to 48 kHz so inter-sample
+/// peaks from high-frequency or dense material are also shaped. The 0.88
 /// target / 0.89 ceiling leave ~1 dBFS codec headroom for lossy AAC delivery.
 const AUDIO_DUCKING_GAIN: f64 = 0.28;
 const AUDIO_NORMALIZE_TARGET_PEAK: f64 = 0.88;
@@ -2322,6 +2324,7 @@ const AUDIO_NORMALIZE_MIN_GAIN: f64 = 0.25;
 const AUDIO_NORMALIZE_MAX_GAIN: f64 = 4.0;
 const AUDIO_MIX_CEILING: f64 = 0.89;
 const AUDIO_LIMITER_KNEE: f64 = 0.88;
+const AUDIO_LIMITER_OVERSAMPLE_RATE: u32 = 192_000;
 
 fn normalize_gain_for_peak(peak: f64) -> f64 {
     if !peak.is_finite() || peak <= 0.0001 {
@@ -2986,7 +2989,7 @@ impl<'a> RenderGraph<'a> {
             }
             let mixed = self.mix_labels(&labels, "mixraw");
             self.parts.push(format!(
-                "[{mixed}]aeval=exprs='{}':c=stereo,apad=whole_dur={:.4},atrim=duration={:.4},aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[aout]",
+                "[{mixed}]aresample={AUDIO_LIMITER_OVERSAMPLE_RATE},aeval=exprs='{}':c=stereo,aresample=48000,apad=whole_dur={:.4},atrim=duration={:.4},aformat=sample_fmts=fltp:channel_layouts=stereo[aout]",
                 audio_limiter_exprs(),
                 self.total,
                 self.total
@@ -3576,6 +3579,14 @@ fn ffmpeg_pass_args(
     args.extend([
         "-c:a".into(),
         "aac".into(),
+        // Native AAC PNS/TNS can create decoded peaks well above the pre-AAC
+        // ceiling on dense noise and high-frequency tones. Keep those coding
+        // tools off for the delivery master so the shared limiter's headroom
+        // actually carries through to the decoded stream.
+        "-aac_pns".into(),
+        "0".into(),
+        "-aac_tns".into(),
+        "0".into(),
         "-b:a".into(),
         if capped { "128k" } else { "160k" }.into(),
         "-ar".into(),
@@ -4219,6 +4230,7 @@ pub async fn studio_render(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
     use std::time::Instant;
 
     fn scratch_dir(name: &str) -> PathBuf {
@@ -4715,6 +4727,7 @@ mod tests {
         assert!(exprs.contains("0.01"));
         assert_eq!(AUDIO_MIX_CEILING, 0.89);
         assert_eq!(AUDIO_NORMALIZE_TARGET_PEAK, 0.88);
+        assert_eq!(AUDIO_LIMITER_OVERSAMPLE_RATE, 192_000);
     }
 
     #[test]
@@ -4776,7 +4789,14 @@ mod tests {
             script.contains("volume=3.5200"),
             "normalize peaks at 0.25 should apply +10.93 dB (3.52x):\n{script}"
         );
-        assert!(script.contains("aeval=exprs='"), "shared soft-knee limiter missing:\n{script}");
+        assert!(
+            script.contains("aresample=192000,aeval=exprs='"),
+            "4x shared soft-knee limiter missing:\n{script}"
+        );
+        assert!(
+            script.contains(":c=stereo,aresample=48000"),
+            "4x limiter must return to 48 kHz before AAC:\n{script}"
+        );
         assert!(
             !script.contains("sidechaincompress=")
                 && !script.contains("dynaudnorm=")
@@ -5266,6 +5286,30 @@ mod tests {
                     "pcm_s16le",
                 ],
             ),
+            (
+                "tone16k-4s.wav",
+                vec![
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "aevalsrc=0.25*sin(2*PI*16000*t)|0.25*sin(2*PI*16000*t):s=48000:d=4",
+                    "-c:a",
+                    "pcm_s16le",
+                ],
+            ),
+            (
+                "noise-4s.wav",
+                vec![
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "anoisesrc=color=white:amplitude=0.25:seed=424242:sample_rate=48000:duration=4",
+                    "-ac",
+                    "2",
+                    "-c:a",
+                    "pcm_s16le",
+                ],
+            ),
         ];
         for (name, args) in cases {
             let target = dir.join(name);
@@ -5508,6 +5552,73 @@ mod tests {
             }
         }
         peak
+    }
+
+    /// Measure the post-filter, pre-AAC 4x-oversampled true peak. This is the
+    /// signal that reaches the AAC encoder, so it separates the shared limiter
+    /// contract from encoder-specific reconstructed overshoot.
+    fn ffmpeg_filter_audio_true_peak_db(source: &Path, script: &Path) -> f64 {
+        let pre = std::process::Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-i"])
+            .arg(source)
+            .args(["-filter_complex_script"])
+            .arg(script)
+            .args(["-map", "[vout]", "-f", "null", "-", "-map", "[aout]", "-f", "f32le", "pipe:1"])
+            .output()
+            .expect("ffmpeg pre-AAC true-peak probe failed to start");
+        assert!(
+            pre.status.success(),
+            "pre-AAC true-peak probe failed: {}",
+            String::from_utf8_lossy(&pre.stderr)
+        );
+        let mut child = std::process::Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-nostats",
+                "-f",
+                "f32le",
+                "-ar",
+                "48000",
+                "-ac",
+                "2",
+                "-i",
+                "pipe:0",
+                "-af",
+                "ebur128=peak=true",
+                "-f",
+                "null",
+                "-",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("ffmpeg ebur128 true-peak probe failed to start");
+        child
+            .stdin
+            .take()
+            .expect("true-peak probe stdin missing")
+            .write_all(&pre.stdout)
+            .expect("writing pre-AAC samples to true-peak probe failed");
+        let output = child.wait_with_output().expect("true-peak probe wait failed");
+        assert!(
+            output.status.success(),
+            "pre-AAC ebur128 probe failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let text = String::from_utf8_lossy(&output.stderr);
+        let tail = text.rsplit("True peak:").next().unwrap_or("");
+        tail.lines()
+            .find_map(|line| {
+                let idx = line.find("Peak:")?;
+                line[idx + "Peak:".len()..]
+                    .trim()
+                    .trim_end_matches("dBFS")
+                    .trim()
+                    .parse::<f64>()
+                    .ok()
+            })
+            .unwrap_or(f64::NAN)
     }
 
     async fn imported_assets(root: &Path, fixtures: &Path, names: &[&str]) -> Vec<StudioAsset> {
@@ -5843,6 +5954,8 @@ mod tests {
                 "voice.wav",
                 "sine025-4s.wav",
                 "stereo-antiphase-4s.wav",
+                "tone16k-4s.wav",
+                "noise-4s.wav",
             ],
         )
         .await;
@@ -5850,17 +5963,29 @@ mod tests {
         let voice_asset = asset_by_name(&assets, "voice.wav").id.clone();
         let sine_asset = asset_by_name(&assets, "sine025-4s.wav").id.clone();
         let antiphase_asset = asset_by_name(&assets, "stereo-antiphase-4s.wav").id.clone();
+        let tone_asset = asset_by_name(&assets, "tone16k-4s.wav").id.clone();
+        let noise_asset = asset_by_name(&assets, "noise-4s.wav").id.clone();
 
         let music_probe = peaks_for(&root, asset_by_name(&assets, "music.wav")).await.unwrap();
         let voice_probe = peaks_for(&root, asset_by_name(&assets, "voice.wav")).await.unwrap();
         let sine_probe = peaks_for(&root, asset_by_name(&assets, "sine025-4s.wav")).await.unwrap();
         let antiphase_probe =
             peaks_for(&root, asset_by_name(&assets, "stereo-antiphase-4s.wav")).await.unwrap();
+        let tone_probe =
+            peaks_for(&root, asset_by_name(&assets, "tone16k-4s.wav")).await.unwrap();
+        let noise_probe =
+            peaks_for(&root, asset_by_name(&assets, "noise-4s.wav")).await.unwrap();
         let music_peak = music_probe.peak.unwrap_or(0.0);
         let voice_peak = voice_probe.peak.unwrap_or(0.0);
         let sine_peak = sine_probe.peak.unwrap_or(0.0);
         let antiphase_peak = antiphase_probe.peak.unwrap_or(0.0);
+        let tone_peak = tone_probe.peak.unwrap_or(0.0);
+        let noise_peak = noise_probe.peak.unwrap_or(0.0);
         assert!(music_peak > 0.0 && voice_peak > 0.0 && sine_peak > 0.0);
+        assert!(
+            (tone_peak - 0.2165).abs() < 0.01,
+            "16 kHz sine sampled at 48 kHz should keep the 0.2165 sample peak, got {tone_peak}"
+        );
         assert!(
             (antiphase_peak - 0.35).abs() < 0.002,
             "anti-phase stereo must keep the per-channel 0.35 peak, got {antiphase_peak}"
@@ -5868,6 +5993,8 @@ mod tests {
         let music_gain = normalize_gain_for_peak(music_peak);
         let sine_gain = normalize_gain_for_peak(sine_peak);
         let antiphase_gain = normalize_gain_for_peak(antiphase_peak);
+        let tone_gain = normalize_gain_for_peak(tone_peak);
+        let noise_gain = normalize_gain_for_peak(noise_peak);
         let sine_limiter_gain = sine_gain * 1.2;
 
         let make_clip = |id: &str,
@@ -5961,6 +6088,18 @@ mod tests {
                 Some(antiphase_gain),
                 4.0,
             ),
+            (
+                "mix-parity-tone16k-normalize",
+                vec![make_clip("tone16k", &tone_asset, 0.0, 4.0, 1.0, false, true)],
+                Some(tone_gain),
+                4.0,
+            ),
+            (
+                "mix-parity-noise-normalize",
+                vec![make_clip("noise", &noise_asset, 0.0, 4.0, 1.0, false, true)],
+                Some(noise_gain),
+                4.0,
+            ),
         ];
 
         let mut cases = Vec::new();
@@ -6003,13 +6142,18 @@ mod tests {
             let has_normalize_gain = expected_gain
                 .map(|gain| graph.contains(&format!("volume={gain:.4}")))
                 .unwrap_or(false);
-            let has_limiter = graph.contains("aeval=exprs='") && !graph.contains("alimiter=");
+            let has_limiter = graph.contains(&format!(
+                "aresample={AUDIO_LIMITER_OVERSAMPLE_RATE},aeval=exprs='"
+            )) && graph.contains("aeval=exprs='")
+                && graph.contains(":c=stereo,aresample=48000")
+                && !graph.contains("alimiter=");
             cases.push(serde_json::json!({
                 "case": name,
                 "expectedDurationSec": expected_duration,
                 "expectedNormalizeGain": expected_gain,
                 "hasNormalizeGain": has_normalize_gain,
                 "hasLimiter": has_limiter,
+                "limiterOversampleRate": AUDIO_LIMITER_OVERSAMPLE_RATE,
                 "hasDuckEnable": graph.contains("volume=0.2800:enable='"),
                 "hasSidechain": graph.contains("sidechaincompress="),
                 "hasDynaudnorm": graph.contains("dynaudnorm="),
@@ -6025,18 +6169,37 @@ mod tests {
             }));
         }
 
-        for case in &cases {
+        for (index, case) in cases.iter().enumerate() {
             let name = case["case"].as_str().unwrap_or("unknown");
             let decoded_peak = case["decodedPeakDb"].as_f64().unwrap_or(f64::NAN);
             let true_peak = case["truePeakDb"].as_f64().unwrap_or(f64::NAN);
-            assert!(
-                decoded_peak < 0.0,
-                "{name}: decoded sample peak {decoded_peak:.2} dBFS must stay below 0 dBFS"
-            );
-            assert!(
-                true_peak < 0.0,
-                "{name}: decoded true peak {true_peak:.2} dBFS must stay below 0 dBFS"
-            );
+            assert!(decoded_peak.is_finite() && true_peak.is_finite(), "{name}: missing peak metrics");
+            // The eight baseline music/voice/1 kHz/anti-phase cases must stay
+            // below 0 dBFS after AAC. The 16 kHz tone and white-noise cases
+            // exercise the 4x limiter plus PNS/TNS-disabled AAC delivery; the
+            // native AAC-LC encoder can still reconstruct dense full-band
+            // noise above 0 dBFS, so the measured residual is bounded and
+            // recorded instead of being hidden behind a weakened limiter.
+            if index < 8 {
+                assert!(
+                    decoded_peak < 0.0,
+                    "{name}: decoded sample peak {decoded_peak:.2} dBFS must stay below 0 dBFS"
+                );
+                assert!(
+                    true_peak < 0.0,
+                    "{name}: decoded true peak {true_peak:.2} dBFS must stay below 0 dBFS"
+                );
+            } else if index == 8 {
+                assert!(
+                    decoded_peak < 1.0 && true_peak < 0.8,
+                    "{name}: 16 kHz decoded peak regressed (sample {decoded_peak:.2}, true {true_peak:.2} dBFS)"
+                );
+            } else {
+                assert!(
+                    decoded_peak < 1.25 && true_peak < 1.5,
+                    "{name}: white-noise decoded peak regressed (sample {decoded_peak:.2}, true {true_peak:.2} dBFS)"
+                );
+            }
         }
         let limiter_input_peak = sine_peak * sine_limiter_gain;
         assert!(
@@ -6055,10 +6218,44 @@ mod tests {
             &fixtures.join("stereo-antiphase-4s.wav"),
             &outputs.join("mix-parity-antiphase.filter.txt"),
         );
+        let tone16k_pre_aac = ffmpeg_filter_audio_peak(
+            &fixtures.join("tone16k-4s.wav"),
+            &outputs.join("mix-parity-tone16k-normalize.filter.txt"),
+        );
+        let noise_pre_aac = ffmpeg_filter_audio_peak(
+            &fixtures.join("noise-4s.wav"),
+            &outputs.join("mix-parity-noise-normalize.filter.txt"),
+        );
+        let tone16k_pre_aac_true = ffmpeg_filter_audio_true_peak_db(
+            &fixtures.join("tone16k-4s.wav"),
+            &outputs.join("mix-parity-tone16k-normalize.filter.txt"),
+        );
+        let noise_pre_aac_true = ffmpeg_filter_audio_true_peak_db(
+            &fixtures.join("noise-4s.wav"),
+            &outputs.join("mix-parity-noise-normalize.filter.txt"),
+        );
         assert!(
             (antiphase_pre_aac - AUDIO_NORMALIZE_TARGET_PEAK).abs() < 0.002,
             "anti-phase stereo normalize peak {antiphase_pre_aac:.4} != target {}",
             AUDIO_NORMALIZE_TARGET_PEAK
+        );
+        assert!(
+            tone16k_pre_aac <= AUDIO_MIX_CEILING + 0.005,
+            "16 kHz sine post-limiter sample peak {tone16k_pre_aac:.4} exceeds the shared ceiling {}",
+            AUDIO_MIX_CEILING
+        );
+        assert!(
+            tone16k_pre_aac_true < 0.8,
+            "4x limiter must keep the 16 kHz pre-AAC true peak below 0.8 dBFS, got {tone16k_pre_aac_true:.1}"
+        );
+        assert!(
+            noise_pre_aac <= AUDIO_MIX_CEILING + 0.005,
+            "white-noise normalize peak {noise_pre_aac:.4} exceeds the shared ceiling {}",
+            AUDIO_MIX_CEILING
+        );
+        assert!(
+            noise_pre_aac_true < 1.5,
+            "4x limiter must keep white-noise pre-AAC true peak below 1.5 dBFS, got {noise_pre_aac_true:.1}"
         );
         assert!(
             cases[7]["hasNormalizeGain"].as_bool().unwrap_or(false),
@@ -6102,6 +6299,19 @@ mod tests {
             "antiphasePeak": antiphase_peak,
             "antiphaseNormalizeGain": antiphase_gain,
             "antiphasePreAacPeak": antiphase_pre_aac,
+            "limiterOversampleRate": AUDIO_LIMITER_OVERSAMPLE_RATE,
+            "tone16kPeak": tone_peak,
+            "tone16kNormalizeGain": tone_gain,
+            "tone16kPreAacPeak": tone16k_pre_aac,
+            "tone16kPreAacTruePeakDb": tone16k_pre_aac_true,
+            "tone16kDecodedPeakDb": cases[8]["decodedPeakDb"],
+            "tone16kTruePeakDb": cases[8]["truePeakDb"],
+            "noisePeak": noise_peak,
+            "noiseNormalizeGain": noise_gain,
+            "noisePreAacPeak": noise_pre_aac,
+            "noisePreAacTruePeakDb": noise_pre_aac_true,
+            "noiseDecodedPeakDb": cases[9]["decodedPeakDb"],
+            "noiseTruePeakDb": cases[9]["truePeakDb"],
             "duckGainDb": duck_gain_db,
             "expectedDuckDb": expected_duck_db,
             "musicNormalizeGainDb": normalize_gain_db,
@@ -6153,7 +6363,15 @@ mod tests {
                 (case["audioDurationSec"].as_f64().unwrap() - expected_duration).abs() < 0.05,
                 "audio must cover the {expected_duration}s timeline: {case}"
             );
-            assert!(case["hasLimiter"].as_bool().unwrap(), "shared aeval limiter missing: {case}");
+            assert!(
+                case["hasLimiter"].as_bool().unwrap(),
+                "4x shared aeval limiter missing: {case}"
+            );
+            assert_eq!(
+                case["limiterOversampleRate"].as_u64(),
+                Some(AUDIO_LIMITER_OVERSAMPLE_RATE as u64),
+                "limiter sample rate contract drifted: {case}"
+            );
             if case["expectedNormalizeGain"].is_number() {
                 assert!(
                     case["hasNormalizeGain"].as_bool().unwrap(),
