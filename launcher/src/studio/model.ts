@@ -924,9 +924,17 @@ export function trimClip(
     const nextEnd = clamp(time, clip.start + MIN_CLIP_SEC, clip.start + clip.duration + 3600);
     clip.duration = nextEnd - clip.start;
     if (clip.kind === "media" || clip.kind === "audio") {
-      const base = Math.max(0, clip.duration - clip.freeze);
-      clip.sourceSpan = Math.min(clip.sourceSpan, base * clamp(clip.speed, MIN_SPEED, MAX_SPEED));
-      clip.freeze = Math.max(0, clip.duration - clip.sourceSpan / clamp(clip.speed, MIN_SPEED, MAX_SPEED));
+      const speed = clamp(clip.speed, MIN_SPEED, MAX_SPEED);
+      const base = clip.sourceSpan / speed;
+      if (clip.duration >= base) {
+        // Trimming the out-point inside the tail freeze shortens the hold;
+        // it must not discard source frames before the freeze.
+        clip.freeze = clip.duration - base;
+      } else {
+        // Shortening through the source removes the tail freeze entirely.
+        clip.sourceSpan = clip.duration * speed;
+        clip.freeze = 0;
+      }
     }
   }
   next.updatedAt = nowIso();

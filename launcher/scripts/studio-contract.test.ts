@@ -860,6 +860,45 @@ test("E3: re-extending a trimmed in-point reveals hidden source instead of addin
   assert.ok(Math.abs(pinned.freeze) < 1e-6);
 });
 
+test("E3: trimming the out-point inside a tail freeze shortens freeze before source", () => {
+  const asset = {
+    id: "a-out-freeze",
+    name: "out-freeze.mp4",
+    kind: "video" as const,
+    path: "/out-freeze.mp4",
+    durationSec: 10,
+    width: 1920,
+    height: 1080,
+    fps: 60,
+    hasAudio: true,
+    sizeBytes: 10,
+  };
+  let project = model.createBlankProject("out-freeze");
+  const trackId = project.tracks[0].id;
+  project = model.addClip(project, trackId, model.mediaClipFromAsset(asset, "video", 0, "o1"));
+
+  // 10s source + 5s tail freeze = 15s; trimming to 12s removes 3s of freeze only.
+  project = model.setClipFreeze(project, "o1", 5);
+  project = model.trimClip(project, "o1", "end", 12);
+  let clip = model.locateClip(project, "o1")!.clip;
+  assert.ok(Math.abs(clip.duration - 12) < 1e-6);
+  assert.ok(Math.abs(clip.sourceSpan - 10) < 1e-6, "trimming the freeze must not discard source frames");
+  assert.ok(Math.abs(clip.freeze - 2) < 1e-6);
+
+  // Re-extending the out-point restores the original tail freeze without changing source.
+  project = model.trimClip(project, "o1", "end", 15);
+  clip = model.locateClip(project, "o1")!.clip;
+  assert.ok(Math.abs(clip.sourceSpan - 10) < 1e-6);
+  assert.ok(Math.abs(clip.freeze - 5) < 1e-6);
+
+  // Trimming inside the source removes the tail freeze before shortening source.
+  project = model.trimClip(project, "o1", "end", 8);
+  clip = model.locateClip(project, "o1")!.clip;
+  assert.ok(Math.abs(clip.duration - 8) < 1e-6);
+  assert.ok(Math.abs(clip.sourceSpan - 8) < 1e-6);
+  assert.ok(Math.abs(clip.freeze) < 1e-6);
+});
+
 test("E3: non-finite speed and freeze inputs are no-ops instead of collapsing the clip", () => {
   const asset = {
     id: "asset-effect-boundary",

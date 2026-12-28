@@ -649,3 +649,8 @@ E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 �
 
 - 미디어/오디오 클립의 시작점을 꼬리 `freeze` 구간 안으로 트림하면 `sourceStart`가 실제 소스 끝(`sourceStart + sourceSpan`)을 넘어가고, 이후 머리를 다시 늘릴 때 존재하지 않는 소스가 드러나 `sourceSpan`이 원본보다 커지던 경계를 수정했다. 이제 시작점 트림은 `sourceStart`를 실제 소스 끝에서 멈춘다.
 - 단위 검증: `node --experimental-strip-types --test scripts/studio-contract.test.ts` **62/62 pass**(신규 `E3: trimming the in-point into a tail freeze preserves the real source end` 포함), `npm test` **118/118 pass**, `tsc --noEmit` 통과. 로그: `/mnt/ssd120/evidence/fullmoon-studio/trim-freeze-unit.log`, `trim-freeze-npm-test.log`, `trim-freeze-tsc.log`.
+
+### 경계 수정: 꼬리 프리즈 클립 아웃포인트 트림 시 프리즈 우선 축소 (2026-12-29)
+
+- 미디어/오디오 클립의 아웃포인트를 꼬리 `freeze` 구간 안으로 줄이면 `sourceSpan`을 먼저 깎고 `freeze`를 유지해, 실제로는 소스 프레임이 사라지고 마지막 프레임이 고정되던 경계를 수정했다. 이제 아웃포인트 트림은 `freeze`를 먼저 줄이고, 소스 구간 안으로 들어가면 `freeze`를 0으로 만든 뒤 `sourceSpan`을 줄인다. 아웃포인트를 다시 늘리면 원래 `freeze`가 복원된다.
+- 단위 검증: `node --experimental-strip-types --test scripts/studio-contract.test.ts` **63/63 pass**(신규 `E3: trimming the out-point inside a tail freeze shortens freeze before source` 포함), `tsc --noEmit` 통과. 로그: `/mnt/ssd120/evidence/fullmoon-studio/trim-out-freeze-unit.log`, `trim-out-freeze-tsc.log`.
