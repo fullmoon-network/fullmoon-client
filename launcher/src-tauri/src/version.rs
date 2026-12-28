@@ -150,11 +150,13 @@ pub fn allowed(rules: &Option<Vec<Rule>>) -> bool {
     let mut ok = false;
     for r in rules {
         let matches = match (&r.os, &r.features) {
-            (Some(os), _) => {
+            // Any feature gate is declined, even when the rule also names an
+            // OS: the launcher never fills demo/custom-resolution features.
+            (_, Some(_)) => false,
+            (Some(os), None) => {
                 os.name.as_deref().map_or(true, |n| n == os_name())
                     && os.arch.as_deref().map_or(true, |a| a == os_arch())
             }
-            (None, Some(_)) => false,
             (None, None) => true,
         };
         if matches {
@@ -334,6 +336,32 @@ mod tests {
             features: Some(BTreeMap::from([("is_demo".to_string(), true)])),
         };
         assert!(!allowed(&Some(vec![r])));
+    }
+
+    #[test]
+    fn os_scoped_feature_rules_are_declined_too() {
+        // A rule naming both an OS and a feature gate used to be matched by
+        // the OS arm alone, so the feature gate was ignored and its arguments
+        // were allowed on a machine that cannot fill them in.
+        let r = Rule {
+            action: "allow".into(),
+            os: Some(OsRule {
+                name: Some(os_name().into()),
+                arch: None,
+            }),
+            features: Some(BTreeMap::from([("has_custom_resolution".to_string(), true)])),
+        };
+        assert!(!allowed(&Some(vec![r])));
+        // Plain OS-only allow rules still work.
+        let plain = Rule {
+            action: "allow".into(),
+            os: Some(OsRule {
+                name: Some(os_name().into()),
+                arch: None,
+            }),
+            features: None,
+        };
+        assert!(allowed(&Some(vec![plain])));
     }
 
     fn native(classifier: &str) -> Library {

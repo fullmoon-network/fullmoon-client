@@ -401,3 +401,9 @@
 - 수정: 정제 결과가 비면 `"instance"`로 대체해 항상 `instances` 아래 자식 폴더가 되게 했다(`..` → `__`, `a/b` → `a_b`는 기존과 동일).
 - 검증: `cargo test --offline -j 2 --bin fullmoon -- --test-threads=1` **161 passed / 0 failed / 51 ignored**(9.52 s). 게이트 io some avg10=0.59·MemAvailable 9.0 GiB, `CARGO_TARGET_DIR=/mnt/ssd120/build/fullmoon-pubg/cargo-target`. 증거 `/mnt/ssd120/evidence/fullmoon-pubg/paths-empty-id/`.
 - 한계(정직): `paths::sanitize`/`instance_dir` 단위 경계만 검증했다. UI에서 빈 id 인스턴스가 실제 생성되는 경로, `instance_delete` Tauri 커맨드 통합 실행, 기존 인스턴스의 id 마이그레이션은 미검증이다.
+
+## 후속 수정: OS+features를 함께 가진 규칙이 features 게이트를 무시 (2026-12-29 KST)
+- 대상: `version::allowed`의 매치가 `(Some(os), _)`로 features를 무시해, `{"os":{"name":"linux"},"features":{"has_custom_resolution":true}}` 같은 규칙이 OS만 맞으면 allow로 평가됐다. 문서 주석("Feature-gated args ... are declined")과 `(None, Some(_)) => false` 처리와 모순이다. pre-fix 신규 테스트 `os_scoped_feature_rules_are_declined_too` **0 passed / 1 failed**: `assertion failed: !allowed(&Some(vec![r]))`.
+- 수정: 매치 순서를 `(_, Some(_)) => false`를 먼저 두어 OS가 함께 있어도 모든 features 게이트 규칙을 거절한다. OS-only allow/disallow 규칙은 그대로다.
+- 검증: `cargo test --offline -j 2 --bin fullmoon -- --test-threads=1` **162 passed / 0 failed / 51 ignored**(9.59 s). 게이트 io some avg10=4.65·MemAvailable 8.8 GiB, `CARGO_TARGET_DIR=/mnt/ssd120/build/fullmoon-pubg/cargo-target`. 증거 `/mnt/ssd120/evidence/fullmoon-pubg/feature-rule-os-arm/`.
+- 한계(정직): 합성 `Rule` 2건만 단위 검증했다. 실제 Mojang/Fabric manifest에 OS+features 결합 규칙이 존재하는지, 실행 인자 조립 전체, 게임 실행은 미검증이다.
