@@ -715,3 +715,8 @@ E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 �
 
 - 현재 클립이 잠긴 트랙에 있을 때 인스펙터의 트랙 선택기가 잠긴 후보를 필터링해 `<select value={track.id}>`가 일치하는 `<option>` 없이 비어 보이던 경계를 수정했다. 순수 헬퍼 `trackMoveOptions`가 현재 트랙을 항상 유지하고, 다른 잠긴 트랙과 호환되지 않는 종류는 제외한다.
 - 선택기는 잠긴 트랙에서 `disabled`로 읽기 전용 표시되며, `moveClip`의 잠긴 소스 트랙 거부도 유지된다. 단위 검증: `studio-contract.test.ts` **75/75 pass**(신규 `E3: inspector track selector keeps a locked current track instead of going blank` 포함), `tsc --noEmit` 통과. 로그: `/mnt/ssd120/evidence/fullmoon-studio/locked-track-picker-unit.log`, `locked-track-picker-tsc.log`.
+
+### 경계 수정: 가로 클립 가상화 창의 비유한 레이아웃 입력 방어 (2026-12-29)
+
+- 타임라인 스크롤러가 분리되거나 0크기로 측정되는 순간 `viewport.left`/`width`가 NaN·Infinity가 될 수 있고, `virtualClipWindow`가 그 값으로 필터링하면 모든 클립이 탈락해 타임라인이 빈 레인처럼 보이던 경계를 수정했다. 이제 뷰 경계가 비유한 값이면 컬링하지 않고 보수적으로 전체 클립을 유지하며, 비유한/음수 오버스캔은 0으로 처리하고 역순 경계도 같은 구간으로 본다.
+- 단위 검증: `node --experimental-strip-types --test scripts/studio-contract.test.ts` **76/76 pass**(신규 `E2: horizontal clip culling keeps clips when layout bounds are non-finite` 포함), `tsc --noEmit` 통과. 로그: `/mnt/ssd120/evidence/fullmoon-studio/clip-window-guard-unit.log`, `clip-window-guard-tsc.log`.

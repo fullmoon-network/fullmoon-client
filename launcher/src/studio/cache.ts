@@ -201,8 +201,15 @@ export function virtualClipWindow(
   viewEndSec: number,
   overscanSec = 2,
 ): StudioClip[] {
-  const lo = viewStartSec - overscanSec;
-  const hi = viewEndSec + overscanSec;
+  // A detached/zero-size scroller can report NaN or Infinity for its viewport
+  // bounds. Culling against those values dropped every clip and blanked the
+  // timeline; keep all clips conservatively until a finite window arrives.
+  if (!Number.isFinite(viewStartSec) || !Number.isFinite(viewEndSec)) return clips;
+  const pad = Number.isFinite(overscanSec) ? Math.max(0, overscanSec) : 0;
+  const start = Math.min(viewStartSec, viewEndSec);
+  const end = Math.max(viewStartSec, viewEndSec);
+  const lo = start - pad;
+  const hi = end + pad;
   return clips.filter((clip) => clip.start + clip.duration >= lo && clip.start <= hi);
 }
 

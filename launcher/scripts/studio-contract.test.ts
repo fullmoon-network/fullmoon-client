@@ -2418,6 +2418,26 @@ test("E2: proxy cost ladder, timeline virtualization and frame meter", () => {
   assert.ok(summary.meanMs > 0 && summary.p95Ms >= summary.p50Ms);
 });
 
+test("E2: horizontal clip culling keeps clips when layout bounds are non-finite", () => {
+  const clips = Array.from({ length: 30 }, (_, i) =>
+    model.blankClip({ id: `clip-${i}`, start: i * 10, duration: 5 }),
+  );
+  const visible = cache.virtualClipWindow(clips, 100, 120, 2);
+  assert.ok(visible.length > 0 && visible.length < clips.length, "finite windows must still cull");
+
+  // Non-finite viewport bounds used to produce NaN comparisons and return [].
+  for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+    assert.equal(cache.virtualClipWindow(clips, bad, 120, 2).length, clips.length);
+    assert.equal(cache.virtualClipWindow(clips, 100, bad, 2).length, clips.length);
+    assert.equal(cache.virtualClipWindow(clips, bad, bad, 2).length, clips.length);
+  }
+  // Invalid/negative overscan must not shrink the window past visible clips.
+  assert.equal(cache.virtualClipWindow(clips, 100, 120, Number.NaN).length, visible.length);
+  assert.ok(cache.virtualClipWindow(clips, 100, 120, -20).length >= cache.virtualClipWindow(clips, 100, 120, 0).length);
+  // Reversed bounds are treated as the same span instead of dropping everything.
+  assert.equal(cache.virtualClipWindow(clips, 120, 100, 2).length, visible.length);
+});
+
 test("E2b: timeline virtual window survives non-finite layout reads", () => {
   // Layout reads can briefly be NaN/Infinity (detached scroller, zero-size
   // element). A non-finite window used to poison start/end with NaN, so
