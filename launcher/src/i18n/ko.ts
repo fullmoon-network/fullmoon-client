@@ -247,6 +247,7 @@ const ko = {
     incompatible: "이 버전과 호환되지 않음",
     toggleOn: "{name} 켜짐",
     toggleOff: "{name} 꺼짐",
+    saveError: "모드 설정을 저장하지 못했어요. 잠시 후 다시 시도해 주세요.",
     bundleNote: "번들 모드는 설치 시 자동 배치됩니다",
     sideTitle: "번들 상태",
     sideMix: "활성 모드 구성",

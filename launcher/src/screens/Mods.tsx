@@ -146,14 +146,28 @@ export function ModsScreen() {
   const toggle = async (modId: string, enabled: boolean, name: string) => {
     if (!selectedInstanceId) return;
     setMods((m) => m.map((x) => (x.id === modId ? { ...x, enabled } : x)));
-    await core.mod_toggle(selectedInstanceId, modId, enabled);
-    toast("info", t(enabled ? "mods.toggleOn" : "mods.toggleOff", { name }));
+    try {
+      await core.mod_toggle(selectedInstanceId, modId, enabled);
+      toast("info", t(enabled ? "mods.toggleOn" : "mods.toggleOff", { name }));
+    } catch {
+      setMods((m) =>
+        m.map((x) => (x.id === modId ? { ...x, enabled: !enabled } : x)),
+      );
+      toast("error", t("mods.saveError"));
+    }
   };
 
   const star = async (modId: string, favorite: boolean) => {
     if (!selectedInstanceId) return;
     setMods((m) => m.map((x) => (x.id === modId ? { ...x, favorite } : x)));
-    await core.mod_favorite(selectedInstanceId, modId, favorite);
+    try {
+      await core.mod_favorite(selectedInstanceId, modId, favorite);
+    } catch {
+      setMods((m) =>
+        m.map((x) => (x.id === modId ? { ...x, favorite: !favorite } : x)),
+      );
+      toast("error", t("mods.saveError"));
+    }
   };
 
   const vanilla = selectedInstance?.loader === "vanilla";

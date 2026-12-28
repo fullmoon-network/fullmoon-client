@@ -1206,3 +1206,10 @@
 - 실측(headless Chromium, vite dev 5921, ko/dark·en/light, 활성+다른 계정 2개 합성 상태에서 `auth_remove` 거부): 수정 전 `account-remove-error-ux-before.json` — 카드 1개 유지, 토스트 0, `pageErrors:1`(`account is in use`). 수정 후 `account-remove-error-ux-after.json` — 오류 토스트 ko/en 표시, 카드 1개 유지, `pageErrors:0`이 **2/2** 일치. 실행 직전 게이트 io_some10=49.76.
 - 단위 검증: `launcher/scripts/account-contract.test.ts`에 `removeAccount` try/catch·오류 토스트·양언어 키 계약 1건 추가 — `npm test` **82 passed / 0 failed**, `tsc --noEmit` exit 0. 대형 빌드·cargo 없음. 증거는 레포 밖 `/mnt/ssd120/evidence/fullmoon-clips/account-remove-error-ux.mjs`, `account-remove-error-ux-before.json`, `account-remove-error-ux-after.json`.
 - 한계(정직): 합성 `auth_remove` 거부로 실측했으며 실제 Rust 계정 저장소의 활성 계정/파일 잠김 오류는 재현하지 않았다. `selectAccount` 등 다른 store 액션의 미처리 거부는 이번 범위 밖이다.
+
+## 후속 수정: M6 모드 토글·즐겨찾기 실패 시 낙관적 상태가 남던 경계 (2026-12-29 05:01~05:21 KST)
+- 대상/결함: `launcher/src/screens/Mods.tsx`의 `toggle`/`star`는 UI를 먼저 낙관적으로 뒤집고 `core.mod_toggle`/`core.mod_favorite`를 await했지만 catch가 없었다. 쓰기가 거부되면 UI는 실제와 다른 상태(켜짐/즐겨찾기)로 남고, 오류 토스트는 없으며 미처리 거부만 발생했다.
+- 수정: 두 핸들러에 `try/catch`를 추가해 성공 시에만 토스트를 내고, 실패 시 해당 항목의 `enabled`/`favorite`를 `!enabled`/`!favorite`로 되돌린 뒤 `mods.saveError`("모드 설정을 저장하지 못했어요. 잠시 후 다시 시도해 주세요." / "Couldn’t save the mod setting. Try again in a moment.")를 띄운다.
+- 실측(headless Chromium, vite dev 5921, ko/dark·en/light, 합성 Fabric 인스턴스·mod 1개, `mod_toggle`/`mod_favorite` 거부): 수정 전 `mod-write-error-ux-before.json` — 토글 `false→true` 유지, 즐겨찾기 `false→true` 유지, 토스트 0, `pageErrors` 1→2. 수정 후 `mod-write-error-ux-after.json` — 두 동작 모두 `false`로 롤백, 오류 토스트 ko/en 표시, `pageErrors:0`이 **2/2** 일치. 게이트 io_some10=3.81.
+- 단위 검증: `launcher/scripts/shaders-contract.test.ts`에 두 핸들러의 try/catch·롤백·`mods.saveError`·양언어 키 계약 1건 추가 — `npm test` **83 passed / 0 failed**, `tsc --noEmit` exit 0. 대형 빌드·cargo 없음. 증거는 레포 밖 `/mnt/ssd120/evidence/fullmoon-clips/mod-write-error-ux.mjs`, `mod-write-error-ux-before.json`, `mod-write-error-ux-after.json`.
+- 한계(정직): 합성 거부로 실측했으며 실제 Rust `mod_toggle`/`mod_favorite`의 파일 잠김·권한 오류는 재현하지 않았다. 동시에 연속 클릭하는 경합과 성공 후 `mods_list` 재조회 정합성은 이번 범위 밖이다.

@@ -249,6 +249,7 @@ const en: Dict = {
     incompatible: "Incompatible with this version",
     toggleOn: "{name} enabled",
     toggleOff: "{name} disabled",
+    saveError: "Couldn’t save the mod setting. Try again in a moment.",
     bundleNote: "Bundle mods are placed automatically on install",
     sideTitle: "Bundle status",
     sideMix: "Enabled mod mix",

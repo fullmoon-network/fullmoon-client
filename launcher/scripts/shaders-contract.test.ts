@@ -19,6 +19,25 @@ test("the mods screen offers one-click shader install", () => {
   assert.match(en, /shaderInstall:\s*"Install shaders"/);
 });
 
+test("mod toggle and favorite writes roll back and report when the core rejects", () => {
+  const toggleStart = mods.indexOf("const toggle = async");
+  const starStart = mods.indexOf("const star = async");
+  assert.ok(toggleStart > 0 && starStart > toggleStart, "mod write handlers are missing");
+  const toggle = mods.slice(toggleStart, starStart);
+  const starEnd = mods.indexOf("\n  const vanilla", starStart);
+  assert.ok(starEnd > starStart, "star handler is not delimited");
+  const star = mods.slice(starStart, starEnd);
+  for (const body of [toggle, star]) {
+    assert.match(body, /try \{/);
+    assert.match(body, /catch \{/);
+    assert.match(body, /toast\("error", t\("mods\.saveError"\)\)/);
+  }
+  assert.match(toggle, /enabled: !enabled/);
+  assert.match(star, /favorite: !favorite/);
+  assert.match(ko, /saveError:\s*"모드 설정을 저장하지 못했어요/);
+  assert.match(en, /saveError:\s*"Couldn’t save the mod setting/);
+});
+
 test("shader commands exist on the core contract in browser and desktop", () => {
   assert.match(bindings, /shaders_install\(instanceId: string\): Promise<ShaderStatus>/);
   assert.match(client, /shaders_install = \(instanceId: string\)/);
