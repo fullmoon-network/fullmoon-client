@@ -966,11 +966,28 @@ fn extension_kind(path: &Path) -> Option<(String, StudioAssetKind)> {
 
 #[derive(Debug, Clone)]
 struct MediaProbe {
+    kind: StudioAssetKind,
     duration_sec: f64,
     width: u32,
     height: u32,
     fps: f64,
     has_audio: bool,
+}
+
+/// Video extensions include container formats that can legally hold audio-only
+/// files (for example an HE-AAC `.mp4`). Once ffprobe has seen the real
+/// streams, route a video-container file with audio and no video stream to the
+/// audio inspector/track instead of trying to build a missing video layer.
+fn effective_asset_kind(
+    kind: StudioAssetKind,
+    has_video: bool,
+    has_audio: bool,
+) -> StudioAssetKind {
+    if kind == StudioAssetKind::Video && !has_video && has_audio {
+        StudioAssetKind::Audio
+    } else {
+        kind
+    }
 }
 
 fn parse_rate(raw: &str) -> f64 {
@@ -1013,16 +1030,20 @@ async fn probe_media(settings: &crate::model::ClipSettings, path: &Path, kind: S
     let mut height = 0u32;
     let mut fps = 0.0f64;
     let mut has_audio = false;
+    let mut has_video = false;
     let mut stream_duration = 0.0f64;
     for stream in &streams {
         let codec_type = stream["codec_type"].as_str().unwrap_or("");
-        if codec_type == "video" && width == 0 {
-            width = stream["width"].as_u64().unwrap_or(0) as u32;
-            height = stream["height"].as_u64().unwrap_or(0) as u32;
-            let avg = stream["avg_frame_rate"].as_str().unwrap_or("");
-            let r = stream["r_frame_rate"].as_str().unwrap_or("");
-            let parsed = parse_rate(avg);
-            fps = if parsed > 0.0 { parsed } else { parse_rate(r) };
+        if codec_type == "video" {
+            has_video = true;
+            if width == 0 {
+                width = stream["width"].as_u64().unwrap_or(0) as u32;
+                height = stream["height"].as_u64().unwrap_or(0) as u32;
+                let avg = stream["avg_frame_rate"].as_str().unwrap_or("");
+                let r = stream["r_frame_rate"].as_str().unwrap_or("");
+                let parsed = parse_rate(avg);
+                fps = if parsed > 0.0 { parsed } else { parse_rate(r) };
+            }
         }
         if codec_type == "audio" {
             has_audio = true;
@@ -1043,6 +1064,7 @@ async fn probe_media(settings: &crate::model::ClipSettings, path: &Path, kind: S
     if !duration.is_finite() || duration <= 0.0 {
         duration = stream_duration;
     }
+    let kind = effective_asset_kind(kind, has_video, has_audio);
     match kind {
         StudioAssetKind::Image => {
             duration = 5.0;
@@ -1064,6 +1086,7 @@ async fn probe_media(settings: &crate::model::ClipSettings, path: &Path, kind: S
         )));
     }
     Ok(MediaProbe {
+        kind,
         duration_sec: duration,
         width,
         height,
@@ -1128,6 +1151,7 @@ async fn import_media_in(root: &Path, raw_paths: &[String]) -> Result<Vec<Studio
             ))
         })?;
         let probe = probe_media(&settings, &canonical, kind).await?;
+        let kind = probe.kind;
         let size = tokio::fs::metadata(&canonical).await?.len();
         let id = asset_id_for_path(&canonical);
         let name = canonical
@@ -4150,7 +4174,7 @@ where
             asset_id,
             ResolvedMedia {
                 path,
-                kind: asset.kind,
+                kind: probe.kind,
                 duration_sec: probe.duration_sec,
                 has_audio: probe.has_audio,
                 peak,
@@ -4681,6 +4705,34 @@ mod tests {
         delete_project_in(&root, "proj_roundtrip").await.unwrap();
         assert!(load_project_in(&root, "proj_roundtrip").await.is_err());
         let _ = tokio::fs::remove_dir_all(&root).await;
+    }
+
+    #[test]
+    fn audio_only_video_container_classifies_as_audio() {
+        assert_eq!(
+            effective_asset_kind(StudioAssetKind::Video, false, true),
+            StudioAssetKind::Audio
+        );
+        assert_eq!(
+            effective_asset_kind(StudioAssetKind::Video, true, true),
+            StudioAssetKind::Video
+        );
+        assert_eq!(
+            effective_asset_kind(StudioAssetKind::Video, true, false),
+            StudioAssetKind::Video
+        );
+        assert_eq!(
+            effective_asset_kind(StudioAssetKind::Video, false, false),
+            StudioAssetKind::Video
+        );
+        assert_eq!(
+            effective_asset_kind(StudioAssetKind::Audio, false, true),
+            StudioAssetKind::Audio
+        );
+        assert_eq!(
+            effective_asset_kind(StudioAssetKind::Image, false, false),
+            StudioAssetKind::Image
+        );
     }
 
     #[test]
@@ -6781,6 +6833,169 @@ mod tests {
             assert!(!case["hasSidechain"].as_bool().unwrap_or(true), "sidechain must be gone: {case}");
             assert!(!case["hasDynaudnorm"].as_bool().unwrap_or(true), "dynaudnorm must be gone: {case}");
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    #[ignore = "runs a real HE-AAC import + FFmpeg render and writes evidence"]
+    async fn he_aac_audio_only_mp4_evidence() {
+        let evidence = evidence_dir();
+        let fixtures = evidence.join("fixtures");
+        let fixture = fixtures.join("ct_nero-heaac.mp4");
+        assert!(
+            fixture.is_file(),
+            "missing real HE-AAC fixture: {} (see STUDIO_STATUS.md)",
+            fixture.display()
+        );
+        assert_eq!(
+            sha256_file(&fixture),
+            "e1890d642f7703961caa4954d59d858d755248d6118cb42c7d15c90bdf8b26a4",
+            "HE-AAC fixture hash drifted"
+        );
+        let source_probe = ffprobe_info(&fixture);
+        let source_audio = source_probe["streams"]
+            .as_array()
+            .and_then(|streams| streams.iter().find(|s| s["codec_type"] == "audio"))
+            .expect("HE-AAC fixture audio stream missing");
+        let source_codec = source_audio["codec_name"].as_str().unwrap_or("");
+        let source_profile = source_audio["profile"].as_str().unwrap_or("");
+        let source_sample_rate = source_audio["sample_rate"].as_str().unwrap_or("");
+        assert_eq!(source_codec, "aac");
+        assert_eq!(source_profile, "HE-AAC");
+        assert_eq!(source_sample_rate, "44100");
+        let settings = clips::load_settings().await;
+        let video_ext_probe = probe_media(&settings, &fixture, StudioAssetKind::Video)
+            .await
+            .unwrap();
+        assert_eq!(video_ext_probe.kind, StudioAssetKind::Audio);
+        assert_eq!((video_ext_probe.width, video_ext_probe.height), (0, 0));
+        assert!(video_ext_probe.has_audio);
+
+        let outputs = evidence.join("outputs");
+        std::fs::create_dir_all(&outputs).unwrap();
+        let root = evidence.join("he-aac-root");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let assets = imported_assets(&root, &fixtures, &["ct_nero-heaac.mp4"]).await;
+        let asset = asset_by_name(&assets, "ct_nero-heaac.mp4");
+        assert_eq!(
+            asset.kind,
+            StudioAssetKind::Audio,
+            "audio-only MP4 with HE-AAC must be imported as audio, not video"
+        );
+        assert!(asset.has_audio);
+        assert!((asset.duration_sec - 19.9516).abs() < 0.05);
+
+        let peaks = peaks_for(&root, asset).await.unwrap();
+        let source_peak = peaks.peak.unwrap_or(0.0);
+        assert!(
+            source_peak > 1.0,
+            "real HE-AAC fixture should demonstrate decoded >0 dBFS peaks, got {source_peak}"
+        );
+        let normalize_gain = normalize_gain_for_peak(source_peak);
+        assert!(normalize_gain < 1.0 && normalize_gain >= AUDIO_NORMALIZE_MIN_GAIN);
+
+        let mut clip = audio_clip("he-aac", &asset.id, 0.0, 4.0);
+        clip.volume = 1.0;
+        clip.normalize = true;
+        let mut project = base_project("he-aac-real", 640, 360, 30);
+        project.name = "HE-AAC real".into();
+        project.assets = assets.clone();
+        project.tracks = vec![StudioTrack {
+            id: "t-audio".into(),
+            kind: StudioTrackKind::Audio,
+            name: "Audio".into(),
+            clips: vec![clip],
+            ..StudioTrack::default()
+        }];
+        normalize_project(&mut project);
+
+        let destination = outputs.join("he-aac-4s.mp4");
+        let _ = std::fs::remove_file(&destination);
+        let req = StudioRenderRequest {
+            project,
+            preset: "local".into(),
+            codec: StudioCodec::H264,
+            width: 640,
+            height: 360,
+            fps: 30,
+            cap_mb: None,
+            bitrate_kbps: 1000,
+            destination: Some(destination.to_string_lossy().into_owned()),
+        };
+        let result = render_core(&req, &root, |_| {})
+            .await
+            .unwrap_or_else(|error| panic!("HE-AAC render failed: {error}"));
+        let graph = std::fs::read_to_string(&result.filter_graph_path).unwrap();
+        std::fs::write(outputs.join("he-aac-4s.filter.txt"), &graph).unwrap();
+
+        let graph_path = Path::new(&result.filter_graph_path);
+        let pre_aac_peak = ffmpeg_filter_audio_peak(&fixture, graph_path);
+        let pre_aac_true_peak_db =
+            ffmpeg_filter_audio_true_peak_db(&fixture, graph_path);
+        let decoded_peak_db = ffmpeg_decoded_peak_db(&destination);
+        let true_peak_db = ffmpeg_true_peak_db(&destination);
+        let probe = ffprobe_info(&destination);
+        let output_audio = probe["streams"]
+            .as_array()
+            .and_then(|streams| streams.iter().find(|s| s["codec_type"] == "audio"))
+            .expect("rendered audio stream missing");
+        let audio_bitrate = output_audio["bit_rate"]
+            .as_str()
+            .and_then(|value| value.parse::<f64>().ok())
+            .unwrap_or(f64::NAN);
+        let audio_duration = output_audio["duration"]
+            .as_str()
+            .and_then(|value| value.parse::<f64>().ok())
+            .unwrap_or(f64::NAN);
+        let has_normalize_gain = graph.contains(&format!("volume={normalize_gain:.4}"));
+        let has_limiter = graph.contains(&format!(
+            "aresample={AUDIO_LIMITER_OVERSAMPLE_RATE},aeval=exprs='"
+        )) && graph.contains(":c=stereo,aresample=48000")
+            && !graph.contains("alimiter=");
+        let has_audio_trim = result.audio_trim >= 1.0 - 1e-6
+            || graph.contains(&format!("volume={:.6}", result.audio_trim));
+
+        let summary = serde_json::json!({
+            "fixture": "ct_nero-heaac.mp4",
+            "fixtureSha256": sha256_file(&fixture),
+            "sourceCodec": source_codec,
+            "sourceProfile": source_profile,
+            "sourceSampleRate": source_sample_rate,
+            "sourcePeak": source_peak,
+            "importedKind": asset.kind,
+            "normalizeGain": normalize_gain,
+            "hasNormalizeGain": has_normalize_gain,
+            "hasLimiter": has_limiter,
+            "audioTrim": result.audio_trim,
+            "hasAudioTrim": has_audio_trim,
+            "preAacPeak": pre_aac_peak,
+            "preAacTruePeakDb": pre_aac_true_peak_db,
+            "decodedPeakDb": decoded_peak_db,
+            "truePeakDb": true_peak_db,
+            "audioBitrate": audio_bitrate,
+            "audioDurationSec": audio_duration,
+            "sizeBytes": result.size_bytes,
+            "hasSidechain": graph.contains("sidechaincompress="),
+            "hasDynaudnorm": graph.contains("dynaudnorm="),
+        });
+        std::fs::write(
+            evidence.join("he-aac-render.json"),
+            serde_json::to_vec_pretty(&summary).unwrap(),
+        )
+        .unwrap();
+
+        assert!(has_normalize_gain, "normalize gain missing from HE-AAC render graph");
+        assert!(has_limiter, "4x shared limiter missing from HE-AAC render graph");
+        assert!(has_audio_trim, "computed AAC trim missing from HE-AAC render graph");
+        assert!(pre_aac_peak <= AUDIO_MIX_CEILING + 0.005);
+        assert!(decoded_peak_db < 0.0, "HE-AAC source render decoded peak {decoded_peak_db:.2} dBFS");
+        assert!(true_peak_db < 0.0, "HE-AAC source render true peak {true_peak_db:.2} dBFS");
+        assert!(audio_bitrate > 140_000.0 && audio_bitrate < 180_000.0);
+        assert!((audio_duration - 4.0).abs() < 0.05);
+        assert!(!summary["hasSidechain"].as_bool().unwrap());
+        assert!(!summary["hasDynaudnorm"].as_bool().unwrap());
         let _ = std::fs::remove_dir_all(&root);
     }
 
