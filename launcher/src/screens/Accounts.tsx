@@ -67,7 +67,13 @@ function DeviceCodeModal({ open, onClose }: { open: boolean; onClose: () => void
         } else if (status.state === "done") {
           clearInterval(timer);
           clearInterval(dotTimer);
-          await syncAccounts();
+          try {
+            await syncAccounts();
+          } catch (e) {
+            if (alive.current) fail(e);
+            return;
+          }
+          if (!alive.current) return;
           toast("success", t("accounts.loggedIn", { name: status.account.username }));
           onClose();
         }

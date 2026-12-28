@@ -1285,3 +1285,9 @@
 - 수정: 네 진입점 모두 `openExternal(...).catch(() => toast("error", t("common.linkError")))`로 실패를 알리도록 변경하고 ko/en `common.linkError`를 추가했다. `external-links-contract.test.ts` 신규 계약을 `npm test`에 등록했다.
 - 검증(오프라인): 착수 시 `/proc/pressure/io` some avg10=10.98(검증 직전 14.07)이었으며 오프라인 소스/단위 검증으로 마감했다. 신규 계약은 수정 전 **0 passed / 1 failed**(예상), 수정 후 **1 passed / 0 failed**; 전체 `npm test` **96 passed / 0 failed**, `tsc --noEmit` exit 0. 대형 빌드·cargo 없음. 증거는 레포 밖 `/mnt/ssd120/evidence/fullmoon-clips/external-link-open-error-offline.json`.
 - 한계(정직): 실제 브라우저/headless에서 링크 열기 거부 UI를 관찰하지 않았고 실제 Tauri/OS 브라우저 오프너 오류도 재현하지 않았다. 실패 시 URL을 클립보드로 자동 복사하는 폴백은 추가하지 않았다.
+
+## 후속 수정: 디바이스 로그인 완료 후 계정 동기화 실패로 대화상자가 멈추던 경계 (2026-12-29 08:16 KST)
+- 대상/결함: `launcher/src/screens/Accounts.tsx`의 `DeviceCodeModal`이 로그인 완료 시 폴링 interval을 먼저 정리한 뒤 `await syncAccounts()`를 try/catch 없이 호출했다. 인증은 끝났지만 `auth_list`가 거부되면 미처리 거부가 남고 모달은 성공/오류 어느 쪽도 없이 대기 스피너에 영구히 멈췄다.
+- 수정: `syncAccounts()`를 try/catch로 감싸 실패 시 마운트 상태에서 `fail(e)`로 오류를 알리고 닫도록 했다. 성공 토스트와 닫기는 `alive.current` 확인 뒤에만 수행한다. `account-contract.test.ts`에 완료 분기 계약을 추가했다.
+- 검증(오프라인): 착수 시 `/proc/pressure/io` some avg10=13.47(검증 직전 8.85)이었으며 오프라인 소스/단위 검증으로 마감했다. 신규 계약은 수정 전 **7 passed / 1 failed**(예상), 수정 후 **8 passed / 0 failed**; 전체 `npm test` **97 passed / 0 failed**, `tsc --noEmit` exit 0. 대형 빌드·cargo 없음. 증거는 레포 밖 `/mnt/ssd120/evidence/fullmoon-clips/device-login-sync-error-offline.json`.
+- 한계(정직): 실제 브라우저/headless에서 로그인 완료 후 동기화 거부 UI를 관찰하지 않았고 실제 Rust `auth_list` 실패도 재현하지 않았다. 동기화 실패 시 모달은 오류 토스트와 함께 닫히며 같은 모달 안에서 목록 재조회를 재시도하지는 않는다.

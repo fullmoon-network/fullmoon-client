@@ -114,3 +114,15 @@ test("copyText distinguishes a completed clipboard write from a rejection", asyn
     false,
   );
 });
+
+test("a failed account sync after device login closes with an error instead of freezing", () => {
+  const start = accounts.indexOf("function DeviceCodeModal(");
+  const end = accounts.indexOf("function AddAccountModal(", start);
+  assert.ok(start > 0 && end > start, "DeviceCodeModal is missing or not delimited");
+  const body = accounts.slice(start, end);
+  assert.match(
+    body,
+    /else if \(status\.state === "done"\) \{[\s\S]*?try \{\s*await syncAccounts\(\);\s*\} catch \(e\) \{\s*if \(alive\.current\) fail\(e\);\s*return;\s*\}[\s\S]*?toast\("success", t\("accounts\.loggedIn"/,
+    "device-login completion must not leave a rejected syncAccounts unhandled or show success before syncing",
+  );
+});
