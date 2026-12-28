@@ -52,7 +52,7 @@ function RangeRow({
         <span>{label}</span>
         <strong className="num">{format ? format(value) : value.toFixed(2)}</strong>
       </span>
-      <input
+      <input style={{ ["--pct" as string]: `${Math.max(0, Math.min(100, ((value - min) / Math.max(1e-6, max - min)) * 100)).toFixed(1)}%` }}
         type="range"
         min={min}
         max={max}

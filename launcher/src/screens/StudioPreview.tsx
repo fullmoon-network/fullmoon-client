@@ -1024,12 +1024,6 @@ export function StudioPreview(props: StudioPreviewProps) {
         </div>
         <TransportTimecode clock={playheadClock} total={total} playing={playing} shuttleRate={shuttleRate} shuttleLabel={shuttleLabel} />
         <div className="studio-transport-group studio-transport-end">
-          <button className={`studio-tool-btn ${project.snap ? "is-on" : ""}`} title={project.snap ? t("studio.snapOn") : t("studio.snapOff")} aria-pressed={project.snap} onClick={onToggleSnap} data-studio-snap>
-            <Icon name="magnet" size={15} /> <span>{t("studio.snap")}</span>
-          </button>
-          <button className={`studio-tool-btn ${project.autoCrossfade ? "is-on" : ""}`} title={project.autoCrossfade ? t("studio.crossfadeOn") : t("studio.crossfadeOff")} aria-pressed={project.autoCrossfade} onClick={onToggleCrossfade} data-studio-crossfade>
-            <Icon name="layers" size={15} /> <span>{t("studio.crossfade")}</span>
-          </button>
           <button className="studio-tool-btn" title={t("studio.split")} onClick={onSplit}>
             <Icon name="scissors" size={15} /> <span>S</span>
           </button>
