@@ -526,6 +526,7 @@ const ko = {
   toast: {
     quickPlay: "Quick Play — {server}로 접속합니다",
     launchFail: "실행 실패: {reason}",
+    noInstalled: "설치된 인스턴스가 없어 실행할 수 없어요. 먼저 인스턴스를 설치해 주세요.",
   },
 };
 

@@ -61,7 +61,7 @@ export function PlayScreen() {
     const inst =
       (selectedInstance?.installed ? selectedInstance : null) ?? instances.find((i) => i.installed);
     if (!inst) {
-      toast("error", t("toast.launchFail", { reason: "no installed instance" }));
+      toast("error", t("toast.noInstalled"));
       return;
     }
     void launch(inst.id, address);

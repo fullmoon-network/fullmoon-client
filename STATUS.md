@@ -1304,3 +1304,9 @@
 - 수정: effect에 `live` 가드를 추가하고 계정 변경 시 시작 단계에서 `loadout`을 비운 뒤, 거부 시에도 `null`로 유지하면서 `cosmetics.loadError` 토스트를 띄운다. ko/en 키와 `cosmetics-contract.test.ts` 계약을 추가했다.
 - 검증(오프라인): 착수 시 `/proc/pressure/io` some avg10=16.68(검증 직전 10.96)이었으며 오프라인 소스/단위 검증으로 마감했다. 신규 계약은 수정 전 **1 passed / 1 failed**(예상), 수정 후 **2 passed / 0 failed**; 전체 `npm test` **99 passed / 0 failed**, `tsc --noEmit` exit 0. 대형 빌드·cargo 없음. 증거는 레포 밖 `/mnt/ssd120/evidence/fullmoon-clips/cosmetics-loadout-error-offline.json`.
 - 한계(정직): 실제 브라우저/headless에서 합성 `cosmetics_equipped` 거부 UI를 관찰하지 않았고 실제 Rust 오류도 재현하지 않았다. 실패 시 슬롯은 오류 토스트와 함께 빈 상태로 표시되며 화면 안 전용 재시도 버튼은 없다.
+
+## 후속 수정: 설치된 인스턴스 없이 실행 시 한국어 UI에 영어 사유가 노출되던 경계 (2026-12-29 08:46 KST)
+- 대상/결함: `Home.tsx`, `Play.tsx`, `CommandPalette.tsx`의 실행 진입점이 설치된 인스턴스가 없을 때 `toast.launchFail`에 `"no installed instance"`를 하드코딩해 넘겼다. 한국어 UI에서 `실행 실패: no installed instance`라는 영어 사유가 그대로 노출됐다.
+- 수정: `toast.noInstalled`를 ko/en에 추가하고 세 진입점 모두 `toast("error", t("toast.noInstalled"))`를 사용하도록 변경했다. `launch-overlay-contract.test.ts`에 세 화면과 양언어 사전 계약을 추가했다.
+- 검증(오프라인): 착수 시 `/proc/pressure/io` some avg10=13.14(검증 직전 16.02)이었으며 오프라인 소스/단위 검증으로 마감했다. 새 계약은 수정 전 **1 passed / 1 failed**(예상), 수정 후 **2 passed / 0 failed**; 전체 `npm test` **100 passed / 0 failed**, `tsc --noEmit` exit 0. 대형 빌드·cargo 없음. 증거는 레포 밖 `/mnt/ssd120/evidence/fullmoon-clips/launch-no-instance-i18n-offline.json`.
+- 한계(정직): 실제 브라우저/headless에서 해당 토스트를 관찰하지 않았고 소스 계약으로만 확인했다. 실제 코어 실행 실패의 `errText(reason)` 표시 방식은 이번 범위 밖이다.

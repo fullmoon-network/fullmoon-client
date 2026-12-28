@@ -65,7 +65,7 @@ export function CommandPalette({ open, onClose }: { open: boolean; onClose: () =
         group: "servers",
         run: () => {
           if (!inst) {
-            toast("error", t("toast.launchFail", { reason: "no installed instance" }));
+            toast("error", t("toast.noInstalled"));
             return;
           }
           void launch(inst.id, s.address);

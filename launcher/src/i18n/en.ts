@@ -528,6 +528,7 @@ const en: Dict = {
   toast: {
     quickPlay: "Quick Play — connecting to {server}",
     launchFail: "Launch failed: {reason}",
+    noInstalled: "No installed instance to launch. Install an instance first.",
   },
 };
 
