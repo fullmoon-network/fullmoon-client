@@ -99,6 +99,9 @@ struct Features {
     span_x: f32,
     bands: u8,
     changed: f32,
+    /// Fraction of the ROI's samples that stayed inside the captured frame.
+    /// It drops below 1.0 when only part of a Wayland window is on-screen.
+    coverage: f32,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -538,6 +541,7 @@ impl Vision {
             span_x,
             bands,
             changed: changed as f32 / count,
+            coverage: count / (roi.w * roi.h) as f32,
         }
     }
 
@@ -642,11 +646,18 @@ impl Vision {
             && center.span_x >= 0.20
             && ((center_energy - center_bg) > 0.024 || center.changed > 0.018);
         let darkened = cur_luma < self.baseline.global_luma * 0.76 && global_delta < -16.0;
+        // A clipped center ROI can expose only a sliver of a death banner.
+        // Keep the full-ROI thresholds for normal/X11 captures, but accept the
+        // same darkening plus red/white text evidence at lower foreground and
+        // edge fractions once part of the ROI is outside the output.
+        let clipped_center = center.coverage < 0.98;
+        let center_fg_min = if clipped_center { 0.003 } else { 0.012 };
+        let center_edge_min = if clipped_center { 0.004 } else { 0.010 };
         let death_visual = baseline_ready
             && darkened
             && center.bands >= 1
-            && center.edge >= 0.010
-            && center.fg >= 0.012
+            && center.edge >= center_edge_min
+            && center.fg >= center_fg_min
             && (center.white > 0.003 || center.red > 0.003)
             && center.changed > 0.055;
         let center_kind = if death_visual {
@@ -2664,6 +2675,23 @@ mod tests {
                 "flipped/cropped death overlay was not classified as Death for {content:?}: {kinds:?}"
             );
         }
+    }
+
+    #[test]
+    fn vision_detects_death_overlay_in_right_top_bottom_cropped_window() {
+        // A 1600x900 window at logical (700, -45) on a 1280x720 output leaves
+        // only its left 580x720 strip visible; the canonical content rect is
+        // {x:175, y:-11, w:400, h:225}. The centred death announcement is
+        // almost entirely off the right edge, so only a narrow red fragment
+        // remains in CENTER_ROI while the visible window content darkens.
+        let content = plain_content(175, -11, 400, 225);
+        let warm = with_window_background(320, 180, content);
+        let event = with_window_death(320, 180, content);
+        let kinds = analyze_with_content(content, &warm, &event);
+        assert!(
+            kinds.contains(&EventKind::Death),
+            "right/top/bottom cropped death overlay was not classified as Death: {kinds:?}"
+        );
     }
 
     #[test]
