@@ -1136,3 +1136,10 @@
 - 가벼운 실행 검증: 런처 `npm test` **71 passed / 0 failed**(`clips-contract.test.ts` 포함), SNS `node --test --experimental-strip-types web/test/clips-api.test.mjs` **48 passed / 0 failed**(0.37초). cargo 미실행.
 - 결함 여부: **계약 불일치 0건 — 제품 코드 수정 없음.**
 - 한계(정직): 정적 대조 + 순수 함수 테스트만 했고 SNS 실엔드포인트 HTTP 업로드·토큰 발급·프로덕션 확인은 하지 않았다. SNS 저장소는 로컬 HEAD 기준이며 원격 fetch는 하지 않았다.
+
+## 후속 수정: M5 업로드 큐 재시작 후 취소 작업 상태 문구 경계 (2026-12-29 00:55~01:02 KST)
+- 대상/결함: `launcher/src/core/uploads.ts`의 `createQueue` 복원 매핑이 `state: "cancelled"`은 유지하면서도 `error`를 `"interrupted"`로 채워 넣었다. `UploadQueue`는 `j.error ?? j.state`를 표시하므로, 사용자가 직접 취소한 업로드가 앱 재시작 뒤 "전송이 중단됐어요"(interrupted)로 바뀌어 표시됐다(같은 끝말이지만 원인 귀속이 다름).
+- 수정: 복원 매핑에서 `state === "cancelled"`인 작업은 `url: undefined, error: undefined, state: "cancelled"`로 그대로 두고, 진행 중이거나 원인 불명인 작업만 `failed` + `interrupted`로 바꾼다(자동 재게시 금지 정책은 그대로).
+- 실측(headless Chromium, vite dev 5921, ko/dark·en/light, `clips.uploads.v2`에 합성 취소 작업 주입 후 재시작 로드): 수정 전 `cancelled-job-reload-ux-before.json` — `data-state:"cancelled"`인데 문구는 ko `전송이 중단됐어요…`, en `Upload interrupted…`(`cancelledCopy:false`). 수정 후 `cancelled-job-reload-ux-after.json` — ko `전송을 중단했어요…`, en `Stopped. Check the feed before retrying.`(`cancelledCopy:true`)가 **2/2** 일치. 게이트 io_some10=1.79.
+- 단위 검증: `launcher/scripts/clips-contract.test.ts`에 1건 추가(취소 작업은 `cancelled`·`error:undefined` 유지, 진행 중 `working` 작업은 `failed`+`interrupted`·`url:undefined` 유지) — `npm test` **72 passed / 0 failed**, `tsc --noEmit` exit 0. 대형 빌드·cargo 없음. 증거는 레포 밖 `/mnt/ssd120/evidence/fullmoon-clips/cancelled-job-reload-ux.mjs`, `cancelled-job-reload-ux-before.json`, `cancelled-job-reload-ux-after.json`.
+- 한계(정직): `localStorage`에 주입한 합성 취소 작업으로 복원 경로만 실측했고, 실제 취소→종료→재실행의 전체 수명주기는 실측하지 않았다. `stopping` 상태로 저장된 작업은 기존대로 `interrupted`로 표시된다.

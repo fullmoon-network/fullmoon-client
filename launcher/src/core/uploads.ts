@@ -50,10 +50,14 @@ export function createQueue(
       .filter((j) => j.publication?.edit?.id && j.id)
       .map((j) => {
         if (j.state === "done" && j.url && shareUrl.test(j.url)) return j;
+        /* A deliberate cancellation stays a cancellation across a restart;
+           only an in-flight or unknown failure reads as interrupted. */
+        if (j.state === "cancelled")
+          return { ...j, url: undefined, error: undefined, state: "cancelled" };
         return {
           ...j,
           url: undefined,
-          state: j.state === "cancelled" ? "cancelled" : "failed",
+          state: "failed",
           error: errors.includes(j.error ?? "") ? j.error : "interrupted",
         };
       });

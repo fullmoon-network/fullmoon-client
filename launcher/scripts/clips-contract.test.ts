@@ -317,3 +317,22 @@ test("the clips hotkey field saves on a plain Enter and leaves a composing Enter
   assert.match(screen, /void saveSettings\(\);/);
   assert.doesNotMatch(screen, /onKeyDown=\{\(e\) => void saveSettings\(\)\}/);
 });
+
+test("a cancelled upload stays cancelled after a restart instead of becoming interrupted", () => {
+  const saved = JSON.stringify([
+    { id: "j-cancelled", state: "cancelled", percent: 0, publication: post },
+    { id: "j-working", state: "working", percent: 40, publication: post },
+  ]);
+  const store = { getItem: () => saved, setItem: () => {} };
+  const queue = createQueue(
+    { async publish() { return ""; }, async cancel() {} },
+    store,
+  );
+  const [cancelled, working] = queue.snapshot();
+  assert.equal(cancelled.state, "cancelled");
+  assert.equal(cancelled.error, undefined);
+  assert.equal(cancelled.url, undefined);
+  assert.equal(working.state, "failed");
+  assert.equal(working.error, "interrupted");
+  assert.equal(working.url, undefined);
+});
