@@ -644,3 +644,8 @@ E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 �
 
 - `createProjectFromClip`이 소스 클립의 `durationSec`에 `NaN`/`±Infinity`가 들어오면 `Math.max(0.5, …)`를 그대로 통과시켜 자산 `durationSec`이 비유한 값이 되고 클립 길이와 어긋나던 경계를 수정했다. 이제 누락·비유한 길이는 기본 30초로 폴백하며, 유한 길이는 기존 0.5초 하한을 유지한다.
 - 단위 검증: `node --experimental-strip-types --test scripts/studio-contract.test.ts` **61/61 pass**(신규 `E1: missing or non-finite imported clip durations fall back to safe asset metadata` 포함), `tsc --noEmit` 통과. 로그: `/mnt/ssd120/evidence/fullmoon-studio/import-duration-unit.log`, `import-duration-tsc.log`.
+
+### 경계 수정: 꼬리 프리즈 안으로 시작점 트림 시 실제 소스 끝 보존 (2026-12-29)
+
+- 미디어/오디오 클립의 시작점을 꼬리 `freeze` 구간 안으로 트림하면 `sourceStart`가 실제 소스 끝(`sourceStart + sourceSpan`)을 넘어가고, 이후 머리를 다시 늘릴 때 존재하지 않는 소스가 드러나 `sourceSpan`이 원본보다 커지던 경계를 수정했다. 이제 시작점 트림은 `sourceStart`를 실제 소스 끝에서 멈춘다.
+- 단위 검증: `node --experimental-strip-types --test scripts/studio-contract.test.ts` **62/62 pass**(신규 `E3: trimming the in-point into a tail freeze preserves the real source end` 포함), `npm test` **118/118 pass**, `tsc --noEmit` 통과. 로그: `/mnt/ssd120/evidence/fullmoon-studio/trim-freeze-unit.log`, `trim-freeze-npm-test.log`, `trim-freeze-tsc.log`.

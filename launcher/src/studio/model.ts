@@ -910,7 +910,10 @@ export function trimClip(
       if (delta >= 0) {
         const nextBase = Math.max(0, nextDuration - clip.freeze);
         const consumed = delta * speed;
-        clip.sourceStart = Math.max(0, clip.sourceStart + consumed);
+        // Trimming through the tail freeze must stop at the real source end;
+        // overshooting sourceStart lets a later head extension reveal phantom source.
+        const sourceEnd = clip.sourceStart + clip.sourceSpan;
+        clip.sourceStart = Math.min(sourceEnd, Math.max(0, clip.sourceStart + consumed));
         clip.sourceSpan = Math.min(clip.sourceSpan, nextBase * speed);
       }
       clip.freeze = Math.max(0, nextDuration - clip.sourceSpan / speed);

@@ -913,6 +913,52 @@ test("E3: non-finite clip moves are no-ops instead of teleporting to zero", () =
   assert.equal(model.locateClip(model.moveClip(project, "move-target", -3), "move-target")!.clip.start, 0);
 });
 
+test("E3: trimming the in-point into a tail freeze preserves the real source end", () => {
+  const asset = {
+    id: "a-freeze-trim",
+    name: "freeze-trim.mp4",
+    kind: "video" as const,
+    path: "/freeze-trim.mp4",
+    durationSec: 10,
+    width: 1920,
+    height: 1080,
+    fps: 60,
+    hasAudio: true,
+    sizeBytes: 10,
+  };
+  let project = model.createBlankProject("freeze-trim");
+  const trackId = project.tracks[0].id;
+  project = model.addClip(project, trackId, model.mediaClipFromAsset(asset, "video", 0, "f1"));
+
+  // 10s source + 5s tail freeze = 15s clip; trim 2s into the held tail.
+  project = model.setClipFreeze(project, "f1", 5);
+  project = model.trimClip(project, "f1", "start", 12);
+  let clip = model.locateClip(project, "f1")!.clip;
+  assert.equal(clip.start, 12);
+  assert.ok(Math.abs(clip.duration - 3) < 1e-6);
+  assert.ok(Math.abs(clip.sourceStart - 10) < 1e-6, "sourceStart must stop at the real source end");
+  assert.ok(Math.abs(clip.sourceSpan) < 1e-6);
+  assert.ok(Math.abs(clip.freeze - 3) < 1e-6);
+
+  // Pulling the head back out may reveal only the real 10s source, not phantom seconds.
+  project = model.trimClip(project, "f1", "start", 0);
+  clip = model.locateClip(project, "f1")!.clip;
+  assert.equal(clip.start, 2);
+  assert.ok(Math.abs(clip.duration - 13) < 1e-6);
+  assert.ok(Math.abs(clip.sourceStart) < 1e-6);
+  assert.ok(Math.abs(clip.sourceSpan - 10) < 1e-6);
+  assert.ok(Math.abs(clip.freeze - 3) < 1e-6);
+
+  // Repeated trimming through the freeze must not accumulate phantom source either.
+  project = model.trimClip(project, "f1", "start", 14);
+  clip = model.locateClip(project, "f1")!.clip;
+  assert.equal(clip.start, 14);
+  assert.ok(Math.abs(clip.duration - 1) < 1e-6);
+  assert.ok(Math.abs(clip.sourceStart - 10) < 1e-6);
+  assert.ok(Math.abs(clip.sourceSpan) < 1e-6);
+  assert.ok(Math.abs(clip.freeze - 1) < 1e-6);
+});
+
 test("E3: magnetic snap, ripple delete, auto crossfade and markers", () => {
   let project = model.createBlankProject("vegas");
   assert.equal(project.snap, true);
