@@ -535,6 +535,51 @@ final class ClipEventRulesTest {
     }
 
     @Test
+    void hoverlessArrowSuffixCollisionUsesWholeDecoratedAlias() {
+        // 26.1.2 death.attack.arrow passes [victim, shooter]. When a server strips ShowEntity
+        // hover and a team suffix equals our profile name, another player's victim name renders
+        // as "PvpVictim<me>" while our own killer name renders as "<me><me>". The full rendered
+        // killer argument must match a client-known alias; no trailing suffix leaf may match.
+        Component victim = Component.empty()
+            .append(Component.literal("PvpVictim"))
+            .append(Component.literal(ME));
+        Component selfKiller = Component.empty()
+            .append(Component.literal(ME))
+            .append(Component.literal(ME));
+        Set<String> suffixAliases = Set.of(ME, ME + ME);
+        assertEquals("kill", ClipEventRules.fromMessageWithAliases(
+            "death.attack.arrow", new Object[] { victim, selfKiller },
+            ME, suffixAliases, 20f, SELF_ID));
+        assertEquals("clutch", ClipEventRules.fromMessageWithAliases(
+            "death.attack.arrow", new Object[] { victim, selfKiller },
+            ME, suffixAliases, 4f, SELF_ID));
+
+        // Another shooter whose decorated name ends with our name is still not us.
+        Component otherKiller = Component.empty()
+            .append(Component.literal("Player999"))
+            .append(Component.literal(ME));
+        assertNull(ClipEventRules.fromMessageWithAliases(
+            "death.attack.arrow", new Object[] { victim, otherKiller },
+            ME, suffixAliases, 20f, SELF_ID));
+
+        // If we are the victim, the whole decorated name matches slot 0 and stays a death.
+        Component selfVictim = Component.empty()
+            .append(Component.literal(ME))
+            .append(Component.literal(ME));
+        assertNull(ClipEventRules.fromMessageWithAliases(
+            "death.attack.arrow", new Object[] { selfVictim, selfKiller },
+            ME, suffixAliases, 20f, SELF_ID));
+
+        // A decorated arrow/weapon item in slot 2 is never the killer; the shooter slot decides.
+        assertEquals("kill", ClipEventRules.fromMessageWithAliases(
+            "death.attack.arrow.item", new Object[] { victim, selfKiller, name(ME) },
+            ME, suffixAliases, 20f, SELF_ID));
+        assertNull(ClipEventRules.fromMessageWithAliases(
+            "death.attack.arrow.item", new Object[] { victim, otherKiller, name(ME) },
+            ME, suffixAliases, 20f, SELF_ID));
+    }
+
+    @Test
     void teamFormattedVictimSelfKillAndOthersAreNotKills() {
         assertNull(ClipEventRules.fromMessage(
             "death.attack.player", new Object[] { team(ME), team("Player825") }, ME, DISPLAY, 20f));
