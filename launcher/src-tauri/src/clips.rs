@@ -145,7 +145,7 @@ fn apply_patch(mut settings: ClipSettings, patch: ClipSettingsPatch) -> Result<C
             "the OBS address must start with ws:// or wss://".into(),
         ));
     }
-    parse_hotkey(&settings.hotkey).map_err(Error::Invalid)?;
+    parse_hotkey(&settings.hotkey).map_err(|_| Error::Invalid("hotkey".into()))?;
     Ok(settings)
 }
 

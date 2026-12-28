@@ -273,7 +273,10 @@ export function ClipsScreen() {
       if (state) setStatus(state);
       toast("success", t("clips.settingsSaved"));
     } catch (e) {
-      toast("error", t("clips.invalid"));
+      toast(
+        "error",
+        t(String(e) === "hotkey" ? "clips.invalid" : "clips.settingsSaveError"),
+      );
     } finally {
       setSaving(false);
     }

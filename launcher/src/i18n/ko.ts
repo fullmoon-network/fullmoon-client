@@ -366,6 +366,7 @@ const ko = {
     passwordNote: "직접 공유하기 전까지는 이 기기에만 저장돼요.",
     saveSettings: "설정 저장",
     settingsSaved: "설정을 저장했어요.",
+    settingsSaveError: "클립 설정을 저장하지 못했어요. 잠시 후 다시 시도해 주세요.",
     edit:"편집 및 공유", trim:"저장 구간", from:"시작", to:"끝", copy:"사본 저장", external:"외부에서 재생", format:"형식", limit:"최대 용량", compatible:"권장",
     codecs: { h264: "권장 · H.264", hevc: "작은 파일 · HEVC", av1: "최신 압축 · AV1" },
     exported:"편집한 사본을 저장했어요.", exportError:"사본을 저장하지 못했어요. 구간을 줄이거나 권장 형식을 선택해 주세요.",

@@ -368,6 +368,7 @@ const en: Dict = {
     passwordNote: "Clips stay on this device until you share them.",
     saveSettings: "Save settings",
     settingsSaved: "Settings saved.",
+    settingsSaveError: "Couldn’t save clip settings. Try again in a moment.",
     edit:"Edit & share", trim:"Keep selection", from:"Start", to:"End", copy:"Save copy", external:"Open in player", format:"Format", limit:"File limit", compatible:"Recommended",
     codecs: { h264: "Recommended · H.264", hevc: "Smaller file · HEVC", av1: "Newest format · AV1" },
     exported:"Edited copy saved.", exportError:"Could not export. Try a shorter selection or the recommended format.",

@@ -319,6 +319,25 @@ test("the clips hotkey field saves on a plain Enter and leaves a composing Enter
   assert.doesNotMatch(screen, /onKeyDown=\{\(e\) => void saveSettings\(\)\}/);
 });
 
+test("a settings save failure only blames the hotkey when the core says so", () => {
+  const rust = source("src-tauri/src/clips.rs");
+  assert.match(
+    rust,
+    /parse_hotkey\(&settings\.hotkey\)\.map_err\(\|_\| Error::Invalid\("hotkey"\.into\(\)\)\)\?;/,
+  );
+  const start = screen.indexOf("const saveSettings = async () => {");
+  assert.ok(start > 0, "saveSettings is missing");
+  const end = screen.indexOf("const patchDraft", start);
+  assert.ok(end > start, "saveSettings block is not delimited");
+  const body = screen.slice(start, end);
+  assert.match(
+    body,
+    /String\(e\) === "hotkey" \? "clips\.invalid" : "clips\.settingsSaveError"/,
+  );
+  assert.ok(flatten(ko.clips, "clips")["clips.settingsSaveError"]);
+  assert.ok(flatten(en.clips, "clips")["clips.settingsSaveError"]);
+});
+
 test("a refused clipboard write focuses the share link for manual copying", () => {
   assert.match(social, /import \{[\s\S]*?useRef[\s\S]*?\} from "react";/);
   const start = social.indexOf("function ShareLink(");
