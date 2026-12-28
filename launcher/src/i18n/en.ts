@@ -346,6 +346,8 @@ const en: Dict = {
     invalid: "Try another shortcut.",
     automatic: "Save highlights automatically",
     loadError: "Couldn’t load your clips. Try again in a moment.",
+    loadErrorHint: "Try again in a moment. Your clip files are still there.",
+    reload: "Reload clips",
     settingsError: "Couldn’t load clip settings.",
     openError: "Couldn’t open the clip.",
     revealError: "Couldn’t open the clip folder.",

@@ -159,6 +159,7 @@ export function ClipsScreen() {
   const [settings, setSettings] = useState<ClipSettings | null>(null);
   const [draft, setDraft] = useState<ClipSettings | null>(null);
   const [loading, setLoading] = useState(true);
+  const [loadFailed, setLoadFailed] = useState(false);
   const [saving, setSaving] = useState(false);
   const [replayBusy, setReplayBusy] = useState(false);
   const [setupOpen, setSetupOpen] = useState(false);
@@ -166,14 +167,14 @@ export function ClipsScreen() {
   const [deleting, setDeleting] = useState(false);
 
   const refresh = useCallback(async () => {
-    try {
-      const [list, state] = await Promise.all([
-        core.clips_list(),
-        core.clips_status(),
-      ]);
-      setClips(list);
-      setStatus(state);
-    } catch {
+    const [list, state] = await Promise.allSettled([
+      core.clips_list(),
+      core.clips_status(),
+    ]);
+    if (list.status === "fulfilled") setClips(list.value);
+    if (state.status === "fulfilled") setStatus(state.value);
+    setLoadFailed(list.status === "rejected");
+    if (list.status === "rejected" || state.status === "rejected") {
       toast("error", t("clips.loadError"));
     }
   }, [t, toast]);
@@ -498,6 +499,21 @@ export function ClipsScreen() {
             <div key={i} className="clip-card card clip-skeleton" />
           ))}
         </div>
+      ) : loadFailed && clips.length === 0 ? (
+        <Empty
+          icon="clips"
+          title={t("clips.loadError")}
+          hint={t("clips.loadErrorHint")}
+          action={
+            <Button
+              variant="primary"
+              icon="refresh"
+              onClick={() => void refresh()}
+            >
+              {t("clips.reload")}
+            </Button>
+          }
+        />
       ) : clips.length === 0 ? (
         <Empty
           icon="clips"

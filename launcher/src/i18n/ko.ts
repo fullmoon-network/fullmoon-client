@@ -344,6 +344,8 @@ const ko = {
     invalid: "사용할 수 있는 다른 단축키를 입력해 주세요.",
     automatic: "하이라이트 자동 저장",
     loadError: "클립을 불러오지 못했어요. 잠시 후 다시 시도해 주세요.",
+    loadErrorHint: "잠시 뒤 다시 불러와 주세요. 클립 파일은 그대로 남아 있어요.",
+    reload: "다시 불러오기",
     settingsError: "클립 설정을 불러오지 못했어요.",
     openError: "클립을 열지 못했어요.",
     revealError: "클립 폴더를 열지 못했어요.",

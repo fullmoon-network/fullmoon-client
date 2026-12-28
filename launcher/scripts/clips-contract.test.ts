@@ -397,6 +397,30 @@ test("a failed clip settings read retries from the setup toggle instead of openi
   assert.match(body, /catch\(\(\) => toast\("error", t\("clips\.settingsError"\)\)\)/);
 });
 
+test("a clip list read failure offers a persistent retry instead of claiming the library is empty", () => {
+  const start = screen.indexOf("const refresh = useCallback(async () => {");
+  assert.ok(start > 0, "refresh is missing");
+  const end = screen.indexOf("useEffect(() => {", start);
+  assert.ok(end > start, "refresh block is not delimited");
+  const body = screen.slice(start, end);
+  assert.match(body, /Promise\.allSettled\(\[/);
+  assert.match(body, /if \(list\.status === "fulfilled"\) setClips\(list\.value\);/);
+  assert.match(body, /if \(state\.status === "fulfilled"\) setStatus\(state\.value\);/);
+  assert.match(body, /setLoadFailed\(list\.status === "rejected"\);/);
+  const errorStart = screen.indexOf("loadFailed && clips.length === 0");
+  assert.ok(errorStart > 0, "the list failure branch is missing");
+  const errorEnd = screen.indexOf(") : clips.length === 0 ?", errorStart);
+  assert.ok(errorEnd > errorStart, "the list failure branch is not delimited");
+  const branch = screen.slice(errorStart, errorEnd);
+  assert.match(branch, /clips\.loadErrorHint/);
+  assert.match(branch, /clips\.reload/);
+  assert.match(branch, /onClick=\{\(\) => void refresh\(\)\}/);
+  const korean = flatten(ko.clips, "clips");
+  const english = flatten(en.clips, "clips");
+  assert.ok(korean["clips.loadErrorHint"] && korean["clips.reload"]);
+  assert.ok(english["clips.loadErrorHint"] && english["clips.reload"]);
+});
+
 test("the clip editor's external-open fallback reports a failure instead of dropping it", () => {
   assert.match(
     editor,
