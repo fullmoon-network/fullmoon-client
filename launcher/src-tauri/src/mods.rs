@@ -366,7 +366,10 @@ async fn sync(
                fail the sync. */
             let res = match resolve(client, source, game, resources).await {
                 Ok(res) => res,
-                Err(e) => match managed.get(id).filter(|f| dir.join(f.as_str()).is_file()) {
+                Err(e) => match managed
+                    .get(id)
+                    .filter(|f| safe_jar_file(f.as_str()) && dir.join(f.as_str()).is_file())
+                {
                     Some(file) => {
                         next.insert(id.clone(), file.clone());
                         continue;
@@ -470,6 +473,39 @@ mod tests {
         .expect("present");
         assert_eq!(good.file, "ok.jar");
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn a_failed_resolve_cannot_reuse_a_managed_path_outside_mods() {
+        let root = scratch("managed-fallback");
+        let previous = std::env::var_os("FULLMOON_DATA_ROOT");
+        std::env::set_var("FULLMOON_DATA_ROOT", &root);
+        let instance_id = "fallback";
+        let mods = paths::instance_mods_dir(instance_id);
+        std::fs::create_dir_all(&mods).expect("mods dir");
+        let outside = mods.parent().unwrap().join("escape.jar");
+        std::fs::write(&outside, b"jar").expect("outside jar");
+        let managed = BTreeMap::from([(
+            "fullmoon-client".to_string(),
+            "../escape.jar".to_string(),
+        )]);
+        let result = sync(
+            &reqwest::Client::new(),
+            &root.join("missing-resources"),
+            instance_id,
+            "26.1.2",
+            "fabric",
+            &["fullmoon-client".to_string()],
+            &managed,
+            1,
+        )
+        .await;
+        match previous {
+            Some(v) => std::env::set_var("FULLMOON_DATA_ROOT", v),
+            None => std::env::remove_var("FULLMOON_DATA_ROOT"),
+        }
+        assert!(result.is_err(), "fallback must not accept an out-of-folder managed jar");
         let _ = std::fs::remove_dir_all(&root);
     }
 
