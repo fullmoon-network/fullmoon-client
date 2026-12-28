@@ -34,6 +34,11 @@ const CANON_W: usize = 320;
 const CANON_H: usize = 180;
 /// Frames re-learned after a mid-session ROI re-anchor before emitting again.
 const RESEAT_WARMUP_FRAMES: u8 = 2;
+/// Kill-attribution hold once the death overlay is seen. Killcam and
+/// spectator frames keep showing other players' kill-feed rows and centre
+/// banners; those must not be reported as the local player's Kill/Knock/
+/// Headshot until the hold elapses.
+const DEATH_KILL_HOLD: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -126,6 +131,9 @@ pub struct Vision {
     feed_last_emit: Option<Instant>,
     center_state: Option<EventKind>,
     center_quiet: u8,
+    /// Kill attribution is held until this instant after the death overlay
+    /// (killcam / spectator flow). Not extended by feed or banner frames.
+    dead_until: Option<Instant>,
     /// Placement of the game window inside the captured frame. `None` means
     /// the frame is the window itself (X11) or the mapping is unknown.
     content: Option<ContentMap>,
@@ -330,6 +338,7 @@ impl Vision {
             feed_last_emit: None,
             center_state: None,
             center_quiet: 0,
+            dead_until: None,
             content,
             reseat_warmup: 0,
         }
@@ -589,6 +598,85 @@ impl Vision {
         let mut detections = Vec::new();
         let baseline_ready = self.frames >= 2;
 
+        // ── centre banner: chicken / death / kill / knock ────────────────
+        let center_energy = center.fg * 2.0 + center.edge;
+        let center_bg = self.baseline.center_fg * 2.0 + self.baseline.center_edge;
+        let center_present = baseline_ready
+            && center.bands >= 1
+            && center.bands <= 4
+            && (0.014..=0.55).contains(&center.fg)
+            && center.edge >= 0.012
+            && center.span_x >= 0.20
+            && ((center_energy - center_bg) > 0.024 || center.changed > 0.018);
+        let darkened = cur_luma < self.baseline.global_luma * 0.76 && global_delta < -16.0;
+        // A clipped center ROI can expose only a sliver of a death banner.
+        // Keep the full-ROI thresholds for normal/X11 captures, but accept the
+        // same darkening plus red/white text evidence at lower foreground and
+        // edge fractions once part of the ROI is outside the output.
+        let clipped_center = center.coverage < 0.98;
+        let center_fg_min = if clipped_center { 0.003 } else { 0.012 };
+        let center_edge_min = if clipped_center { 0.004 } else { 0.010 };
+        let death_visual = baseline_ready
+            && darkened
+            && center.bands >= 1
+            && center.edge >= center_edge_min
+            && center.fg >= center_fg_min
+            && (center.white > 0.003 || center.red > 0.003)
+            && center.changed > 0.055;
+        if death_visual {
+            // The player is dead. Hold kill attribution across the killcam and
+            // spectator flow even after the dark overlay itself fades out.
+            self.dead_until = Some(now + DEATH_KILL_HOLD);
+        }
+        let dead_hold = self.dead_until.is_some_and(|until| now < until);
+        let center_kind = if death_visual {
+            Some((EventKind::Death, (0.62 + (-global_delta / 100.0)).min(0.97), "visibility"))
+        } else if center_present && center.gold > 0.010 && center.fg > 0.045 && center.span_x > 0.42 {
+            Some((
+                EventKind::ChickenDinner,
+                (0.62 + center.gold * 10.0).min(0.99),
+                "banner",
+            ))
+        } else if center_present
+            && center.red > 0.0025
+            && center.span_x >= 0.24
+            && !darkened
+            && !dead_hold
+        {
+            // A held death overlay keeps red centre text on a darkened frame;
+            // only the darkening transition may report Death, so the red
+            // banner gate stays off while the frame still reads as darkened.
+            Some((EventKind::Kill, (0.56 + center.red * 18.0).min(0.96), "banner"))
+        } else if center_present
+            && (center.white > 0.010 || center.cyan > 0.0025)
+            && center.red < 0.002
+            && !dead_hold
+        {
+            Some((
+                EventKind::Knock,
+                (0.54 + (center.white + center.cyan) * 8.0).min(0.94),
+                "banner",
+            ))
+        } else {
+            None
+        };
+        if let Some((kind, confidence, roi)) = center_kind {
+            if self.center_state != Some(kind) {
+                detections.push(Detection {
+                    kind,
+                    confidence,
+                    roi,
+                });
+                self.center_state = Some(kind);
+            }
+            self.center_quiet = 0;
+        } else {
+            self.center_quiet = self.center_quiet.saturating_add(1);
+            if self.center_quiet >= 3 {
+                self.center_state = None;
+            }
+        }
+
         // ── kill feed (top-right) ────────────────────────────────────────
         let feed_energy = feed.fg * 2.0 + feed.edge * 1.2;
         let feed_bg_energy = self.baseline.feed_fg * 2.0 + self.baseline.feed_edge * 1.2;
@@ -605,7 +693,8 @@ impl Vision {
             let spacing_ok = self
                 .feed_last_emit
                 .is_none_or(|last| now.duration_since(last) >= Duration::from_millis(650));
-            if new_row && spacing_ok {
+            // Rows shown while dead belong to the killer / spectated player.
+            if new_row && spacing_ok && !dead_hold {
                 let (kind, confidence) = if feed.gold > 0.0016 {
                     (EventKind::Headshot, (0.55 + feed.gold * 80.0).min(0.98))
                 } else if feed.cyan > 0.0016 {
@@ -634,73 +723,6 @@ impl Vision {
             self.feed_quiet = self.feed_quiet.saturating_add(1);
             if self.feed_quiet >= 3 {
                 self.feed_active = false;
-            }
-        }
-
-        // ── centre banner: chicken / death / kill / knock ────────────────
-        let center_energy = center.fg * 2.0 + center.edge;
-        let center_bg = self.baseline.center_fg * 2.0 + self.baseline.center_edge;
-        let center_present = baseline_ready
-            && center.bands >= 1
-            && center.bands <= 4
-            && (0.014..=0.55).contains(&center.fg)
-            && center.edge >= 0.012
-            && center.span_x >= 0.20
-            && ((center_energy - center_bg) > 0.024 || center.changed > 0.018);
-        let darkened = cur_luma < self.baseline.global_luma * 0.76 && global_delta < -16.0;
-        // A clipped center ROI can expose only a sliver of a death banner.
-        // Keep the full-ROI thresholds for normal/X11 captures, but accept the
-        // same darkening plus red/white text evidence at lower foreground and
-        // edge fractions once part of the ROI is outside the output.
-        let clipped_center = center.coverage < 0.98;
-        let center_fg_min = if clipped_center { 0.003 } else { 0.012 };
-        let center_edge_min = if clipped_center { 0.004 } else { 0.010 };
-        let death_visual = baseline_ready
-            && darkened
-            && center.bands >= 1
-            && center.edge >= center_edge_min
-            && center.fg >= center_fg_min
-            && (center.white > 0.003 || center.red > 0.003)
-            && center.changed > 0.055;
-        let center_kind = if death_visual {
-            Some((EventKind::Death, (0.62 + (-global_delta / 100.0)).min(0.97), "visibility"))
-        } else if center_present && center.gold > 0.010 && center.fg > 0.045 && center.span_x > 0.42 {
-            Some((
-                EventKind::ChickenDinner,
-                (0.62 + center.gold * 10.0).min(0.99),
-                "banner",
-            ))
-        } else if center_present && center.red > 0.0025 && center.span_x >= 0.24 && !darkened {
-            // A held death overlay keeps red centre text on a darkened frame;
-            // only the darkening transition may report Death, so the red
-            // banner gate stays off while the frame still reads as darkened.
-            Some((EventKind::Kill, (0.56 + center.red * 18.0).min(0.96), "banner"))
-        } else if center_present
-            && (center.white > 0.010 || center.cyan > 0.0025)
-            && center.red < 0.002
-        {
-            Some((
-                EventKind::Knock,
-                (0.54 + (center.white + center.cyan) * 8.0).min(0.94),
-                "banner",
-            ))
-        } else {
-            None
-        };
-        if let Some((kind, confidence, roi)) = center_kind {
-            if self.center_state != Some(kind) {
-                detections.push(Detection {
-                    kind,
-                    confidence,
-                    roi,
-                });
-                self.center_state = Some(kind);
-            }
-            self.center_quiet = 0;
-        } else {
-            self.center_quiet = self.center_quiet.saturating_add(1);
-            if self.center_quiet >= 3 {
-                self.center_state = None;
             }
         }
 
@@ -2859,6 +2881,81 @@ mod tests {
         assert!(
             !kinds.contains(&EventKind::Kill),
             "long held death overlay was reclassified as Kill: {kinds:?}"
+        );
+    }
+
+    #[test]
+    fn vision_ignores_killcam_feed_and_banner_after_death_and_recovers() {
+        // After the death overlay the player is in the killcam / spectator
+        // flow. Other players' kill-feed rows and white centre banners keep
+        // appearing there and must not be attributed to the player, while a
+        // fresh kill feed after the hold elapses is reported again.
+        let (w, h) = (2560, 1440);
+        fn frame(bytes: &[u8], w: usize, h: usize) -> Frame<'_> {
+            Frame {
+                width: w,
+                height: h,
+                rgb: bytes,
+            }
+        }
+        let warm: Vec<Vec<u8>> = (0..4).map(|i| neutral(w, h, i as u8)).collect();
+        let dead = death(w, h);
+        let feed = with_killfeed(w, h, true, false);
+        let banner = with_banner(w, h, "ENEMY KNOCKED OUT", [238, 242, 246], 160);
+        let quiet = neutral(w, h, 9);
+        let fresh_feed = with_killfeed(w, h, false, true);
+        let start = Instant::now();
+        let mut vision = Vision::new();
+        for f in &warm {
+            let _ = vision.analyze(&frame(f, w, h), start);
+        }
+        let mut death_seen = Vec::new();
+        for _ in 0..3 {
+            for d in vision.analyze(&frame(&dead, w, h), start) {
+                death_seen.push(d.kind);
+            }
+        }
+        assert!(
+            death_seen.contains(&EventKind::Death),
+            "death overlay was not detected: {death_seen:?}"
+        );
+
+        let mut suppressed = Vec::new();
+        for (offset, bytes) in [(3u64, &feed), (5, &banner), (7, &feed)] {
+            let at = start + Duration::from_secs(offset);
+            for _ in 0..3 {
+                for d in vision.analyze(&frame(bytes, w, h), at) {
+                    if !suppressed.contains(&d.kind) {
+                        suppressed.push(d.kind);
+                    }
+                }
+            }
+        }
+        assert!(
+            !suppressed.iter().any(|k| matches!(
+                k,
+                EventKind::Kill | EventKind::Knock | EventKind::Headshot
+            )),
+            "killcam/spectator feed and banners were attributed as player kills: {suppressed:?}"
+        );
+
+        // Settle the scene, then confirm the hold is bounded and kill
+        // attribution resumes afterwards.
+        for _ in 0..3 {
+            let _ = vision.analyze(&frame(&quiet, w, h), start + Duration::from_secs(20));
+        }
+        let mut recovered = Vec::new();
+        let after = start + Duration::from_secs(45);
+        for _ in 0..3 {
+            for d in vision.analyze(&frame(&fresh_feed, w, h), after) {
+                if !recovered.contains(&d.kind) {
+                    recovered.push(d.kind);
+                }
+            }
+        }
+        assert!(
+            recovered.contains(&EventKind::Knock),
+            "kill feed stayed suppressed after the death hold elapsed: {recovered:?}"
         );
     }
 
