@@ -383,3 +383,9 @@
 - 수정: `markers`가 `self.events.iter().rev()`로 최신부터 50개를 고른 뒤 `offset_s` 오름차순으로 정렬한다. `events` deque가 최신 100개를 유지하는 방향과도 일치한다.
 - 검증: `cargo test --offline -j 2 --bin fullmoon pubg_events::tests:: -- --test-threads=1` **20 passed / 0 failed / 19 ignored**(9.15 s), 전체 단위 테스트 바이너리 **158 passed / 0 failed / 51 ignored**(9.82 s). 게이트 io some avg10 6.95·MemAvailable 9.1 GiB, `CARGO_TARGET_DIR=/mnt/ssd120/build/fullmoon-pubg/cargo-target`. 증거 `/mnt/ssd120/evidence/fullmoon-pubg/marker-cap-newest/`.
 - 한계(정직): 합성 Tracker 이벤트 60개(1초 간격)·duration 120 단일 케이스만 단위 검증했다. 실제 PUBG 경기에서 50개 초과 이벤트가 한 클립 구간에 몰리는 빈도, 클립 UI의 50개 마커 표시, 실제 PUBG/Proton/BattlEye는 미검증이다.
+
+## 후속 수정: `wss://` 스킴만 있는 OBS 주소가 유효로 통과 (2026-12-29 KST)
+- 대상: `clips::valid_obs_url`이 `(ws:// || wss://) && url.len() > 5`라 5바이트 `"ws://"`는 거부하지만 6바이트 `"wss://"`(host 없음)는 통과했고 `apply_patch`가 그대로 저장했다. pre-fix 신규 테스트 `scheme_only_obs_urls_are_refused` **0 passed / 1 failed**: `"wss://" must be refused`, `"  wss://  "`(trim 후 동일)도 통과.
+- 수정: `strip_prefix("wss://").or_else(|| strip_prefix("ws://"))`로 스킴을 떼어낸 뒤 host가 비어 있지 않은지 검사한다.
+- 검증: `cargo test --offline -j 2 --bin fullmoon -- --test-threads=1` **159 passed / 0 failed / 51 ignored**(9.52 s). 게이트 io some avg10=9.28·MemAvailable 8.5 GiB, `CARGO_TARGET_DIR=/mnt/ssd120/build/fullmoon-pubg/cargo-target`. 증거 `/mnt/ssd120/evidence/fullmoon-pubg/obs-url-scheme/`.
+- 한계(정직): `valid_obs_url`/`apply_patch` 단위 경계만 검증했고 실제 OBS WebSocket 서버 연결, host 형식 오류(포트 범위·경로), UI 저장 흐름은 미검증이다.

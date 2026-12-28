@@ -58,7 +58,9 @@ where
 
 fn valid_obs_url(url: &str) -> bool {
     let url = url.trim();
-    (url.starts_with("ws://") || url.starts_with("wss://")) && url.len() > 5
+    url.strip_prefix("wss://")
+        .or_else(|| url.strip_prefix("ws://"))
+        .is_some_and(|host| !host.is_empty())
 }
 
 fn parse_hotkey(raw: &str) -> std::result::Result<Shortcut, String> {
@@ -895,6 +897,30 @@ mod tests {
             },
         );
         assert!(bad_key.is_err());
+    }
+
+    #[test]
+    fn scheme_only_obs_urls_are_refused() {
+        // "ws://" is 5 bytes so the old length check rejected it, but the
+        // one-byte-longer "wss://" slipped through with no host at all.
+        for url in ["ws://", "wss://", "  wss://  "] {
+            assert!(!valid_obs_url(url), "{url:?} must be refused");
+            let patched = apply_patch(
+                ClipSettings::default(),
+                ClipSettingsPatch {
+                    automatic: None,
+                    enabled: None,
+                    obs_url: Some(url.into()),
+                    obs_password: None,
+                    hotkey: None,
+                    ffmpeg_path: None,
+                },
+            );
+            assert!(patched.is_err(), "{url:?} must be refused by apply_patch");
+        }
+        for url in ["ws://127.0.0.1:4455", "wss://obs.example:4455"] {
+            assert!(valid_obs_url(url), "{url:?} must be accepted");
+        }
     }
 
     #[test]
