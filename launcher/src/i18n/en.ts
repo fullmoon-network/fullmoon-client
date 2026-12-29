@@ -352,6 +352,8 @@ const en: Dict = {
     refresh: "Refresh status",
     obsLabel: "Capture",
     idle: "Capture starts automatically with your game.",
+    statusStale: "Couldn’t refresh capture status. Showing the last known state.",
+    statusUnknown: "Couldn’t read capture status. Refresh status to try again.",
     preparing: "Preparing capture. First launch can take a few minutes.",
     retry: "Retrying capture. Check your network and screen recording permission.",
     wayland: "Wayland screen capture did not start. Approve the screen-sharing prompt from your desktop portal, or run the game from an X11 (XWayland) session.",

@@ -1908,12 +1908,14 @@
 .clip-status-item > svg { color: var(--text-3); }
 .clip-status-label { font-size: var(--text-small); color: var(--text-2); }
 .clip-status > .iconbtn { margin-left: auto; }
+.clip-status[data-stale="true"] { border-color: var(--warning-line); }
 .clip-status-message {
   margin-top: var(--space-xs);
   font-size: var(--text-caption);
   color: var(--text-2);
   line-height: var(--leading-ui);
 }
+.clip-status-stale { color: var(--warning); }
 
 .clip-setup { margin-top: var(--space-md); overflow: hidden; }
 .clip-setup-toggle {

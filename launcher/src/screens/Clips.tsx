@@ -158,6 +158,7 @@ export function ClipsScreen() {
   const [editing, setEditing] = useState<Clip | null>(null);
   const [clips, setClips] = useState<Clip[]>([]);
   const [status, setStatus] = useState<ClipStatus | null>(null);
+  const [statusStale, setStatusStale] = useState(false);
   const [settings, setSettings] = useState<ClipSettings | null>(null);
   const [draft, setDraft] = useState<ClipSettings | null>(null);
   const [loading, setLoading] = useState(true);
@@ -175,11 +176,23 @@ export function ClipsScreen() {
     ]);
     if (list.status === "fulfilled") setClips(list.value);
     if (state.status === "fulfilled") setStatus(state.value);
+    setStatusStale(state.status === "rejected");
     setLoadFailed(list.status === "rejected");
-    if (list.status === "rejected" || state.status === "rejected") {
+    if (list.status === "rejected") {
       toast("error", t("clips.loadError"));
     }
   }, [t, toast]);
+
+  /* The 2.5 s poll must not toast on every miss, but a stale badge must never
+     keep pretending it knows whether capture is running. */
+  const syncStatus = useCallback(async () => {
+    try {
+      setStatus(await core.clips_status());
+      setStatusStale(false);
+    } catch {
+      setStatusStale(true);
+    }
+  }, []);
 
   useEffect(() => {
     let live = true;
@@ -204,10 +217,7 @@ export function ClipsScreen() {
 
   useEffect(() => {
     const timer = window.setInterval(() => {
-      void core
-        .clips_status()
-        .then(setStatus)
-        .catch(() => {});
+      void syncStatus();
     }, 2500);
     const offSaved = core.on("clips://saved", (clip) => {
       setClips((prev) =>
@@ -216,17 +226,14 @@ export function ClipsScreen() {
       void refresh();
     });
     const offError = core.on("clips://error", () => {
-      void core
-        .clips_status()
-        .then(setStatus)
-        .catch(() => {});
+      void syncStatus();
     });
     return () => {
       clearInterval(timer);
       offSaved();
       offError();
     };
-  }, [refresh]);
+  }, [refresh, syncStatus]);
 
   const saveNow = async () => {
     setSaving(true);
@@ -234,8 +241,7 @@ export function ClipsScreen() {
       const clip = await core.clips_save();
       setClips((prev) => [clip, ...prev.filter((c) => c.id !== clip.id)]);
       toast("success", t("clips.savedToast"));
-      const state = await core.clips_status().catch(() => null);
-      if (state) setStatus(state);
+      await syncStatus();
     } catch (e) {
       toast("error", t("clips.failed"));
     } finally {
@@ -271,8 +277,7 @@ export function ClipsScreen() {
       setDraft(next);
       /* the save already succeeded: a status refresh hiccup must not turn it
          into an "invalid hotkey" error toast */
-      const state = await core.clips_status().catch(() => null);
-      if (state) setStatus(state);
+      await syncStatus();
       toast("success", t("clips.settingsSaved"));
     } catch (e) {
       toast(
@@ -360,7 +365,11 @@ export function ClipsScreen() {
         </div>
       </div>
 
-      <div className="clip-status" aria-live="polite">
+      <div
+        className="clip-status"
+        aria-live="polite"
+        data-stale={statusStale ? "true" : undefined}
+      >
         <div className="clip-status-item">
           <Icon name="signal" size={15} />
           <span className="clip-status-label">{t("clips.obsLabel")}</span>
@@ -390,20 +399,29 @@ export function ClipsScreen() {
           onClick={() => void refresh()}
         />
       </div>
-      {status?.message && (
-        <p className="clip-status-message">
-          {t(
-            status.message === "idle"
-              ? "clips.idle"
-              : status.message === "preparing"
-                ? "clips.preparing"
-                : status.message === "wayland"
-                  ? "clips.wayland"
-                  : status.message === "wayland-cancelled"
-                    ? "clips.waylandCancelled"
-                    : "clips.retry",
-          )}
+      {statusStale ? (
+        <p
+          className="clip-status-message clip-status-stale"
+          role="alert"
+        >
+          {t(status ? "clips.statusStale" : "clips.statusUnknown")}
         </p>
+      ) : (
+        status?.message && (
+          <p className="clip-status-message">
+            {t(
+              status.message === "idle"
+                ? "clips.idle"
+                : status.message === "preparing"
+                  ? "clips.preparing"
+                  : status.message === "wayland"
+                    ? "clips.wayland"
+                    : status.message === "wayland-cancelled"
+                      ? "clips.waylandCancelled"
+                      : "clips.retry",
+            )}
+          </p>
+        )
       )}
 
       <section className={`clip-setup card ${setupOpen ? "open" : ""}`}>

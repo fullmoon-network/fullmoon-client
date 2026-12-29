@@ -405,13 +405,20 @@ test("a saved clip setting still reports success when the status refresh fails",
   const end = screen.indexOf("const patchDraft", start);
   assert.ok(end > start, "saveSettings block is not delimited");
   const body = screen.slice(start, end);
-  assert.match(body, /const state = await core\.clips_status\(\)\.catch\(\(\) => null\);/);
-  assert.match(body, /if \(state\) setStatus\(state\);/);
+  assert.match(body, /await syncStatus\(\);/);
   assert.match(body, /toast\("success", t\("clips\.settingsSaved"\)\);/);
   assert.doesNotMatch(
     body,
     /setStatus\(await core\.clips_status\(\)\)/,
     "an awaited status refresh would turn a saved setting into an error toast",
+  );
+  const syncStart = screen.indexOf("const syncStatus = useCallback");
+  assert.ok(syncStart > 0, "syncStatus is missing");
+  const sync = screen.slice(syncStart, screen.indexOf("useEffect", syncStart));
+  assert.match(
+    sync,
+    /try \{[\s\S]*?setStatus\(await core\.clips_status\(\)\);[\s\S]*?\} catch \{[\s\S]*?setStatusStale\(true\);/,
+    "syncStatus must swallow a status-refresh failure after the setting has already saved",
   );
 });
 
@@ -643,4 +650,47 @@ test("a 413 at the smallest cap stops offering a retry that would repost the sam
   assert.match(social, /import \{ limitExhausted, pending, type Job \} from "\.\.\/core\/uploads";/);
   assert.match(social, /const exhausted = limitExhausted\(j\);/);
   assert.match(social, /\) : exhausted \? null : \(\n\s+<Button/);
+});
+
+test("a failed capture-status poll marks the last-known badges stale instead of keeping them fresh", () => {
+  assert.match(
+    screen,
+    /const \[statusStale, setStatusStale\] = useState\(false\);/,
+  );
+  assert.match(
+    screen,
+    /const syncStatus = useCallback\(async \(\) => \{[\s\S]*?setStatus\(await core\.clips_status\(\)\);[\s\S]*?setStatusStale\(false\);[\s\S]*?\} catch \{[\s\S]*?setStatusStale\(true\);/,
+  );
+  const pollStart = screen.indexOf("window.setInterval");
+  const pollEnd = screen.indexOf("const offSaved", pollStart);
+  assert.ok(pollStart > 0 && pollEnd > pollStart, "the status poll is missing");
+  const poll = screen.slice(pollStart, pollEnd);
+  assert.match(poll, /void syncStatus\(\);/);
+  assert.match(screen, /data-stale=\{statusStale \? "true" : undefined\}/);
+  assert.match(
+    screen,
+    /className="clip-status-message clip-status-stale"[\s\S]*?role="alert"/,
+  );
+  assert.match(
+    screen,
+    /t\(status \? "clips\.statusStale" : "clips\.statusUnknown"\)/,
+  );
+  assert.match(
+    screen,
+    /if \(list\.status === "rejected"\) \{\n\s+toast\("error", t\("clips\.loadError"\)\);/,
+  );
+  assert.doesNotMatch(
+    screen,
+    /if \(list\.status === "rejected" \|\| state\.status === "rejected"\)/,
+    "a status hiccup must not be reported as a clip-list failure",
+  );
+
+  for (const dict of [ko.clips, en.clips]) {
+    assert.ok(dict.statusStale, "both dictionaries need the stale-status copy");
+    assert.ok(dict.statusUnknown, "both dictionaries need the unknown-status copy");
+  }
+  assert.match(
+    source("src/styles/screens.css"),
+    /\.clip-status\[data-stale="true"\]\s*\{\s*border-color:\s*var\(--warning-line\);\s*\}/,
+  );
 });
