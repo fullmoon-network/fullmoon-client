@@ -220,3 +220,64 @@ export function encodeProjectFile(project: StudioProject): string {
     2,
   );
 }
+
+export const RECOVERY_MAX_AGE_MS = 7 * 86400_000;
+
+export interface RecoveryCandidate {
+  project: StudioProject;
+  source: "core" | "draft";
+  /** Exact localStorage key when the candidate came from a draft slot. */
+  draftKey?: string;
+}
+
+/** Stamp a recovery snapshot with the save time, matching Rust's
+ *  `save_recovery_in` behavior so the 7-day recovery window reflects the
+ *  autosave, not the last manual save. */
+export function snapshotProjectForRecovery(
+  project: StudioProject,
+  at = new Date().toISOString(),
+): StudioProject {
+  const decoded = decodeProjectValue({ ...project, updatedAt: at }, at);
+  if (!decoded.ok) {
+    throw new Error(`cannot snapshot project for recovery (${decoded.code}): ${decoded.message}`);
+  }
+  return decoded.project;
+}
+
+/** Pick the newest valid recovery candidate. A corrupt/partial/future core
+ *  slot never blocks a valid local draft, and stale or empty snapshots are
+ *  ignored instead of popping a misleading recovery dialog. */
+export function pickRecoveryCandidate(
+  coreValue: unknown,
+  draftEntries: ReadonlyArray<{ key: string; raw: string }>,
+  nowMs = Date.now(),
+  maxAgeMs = RECOVERY_MAX_AGE_MS,
+): RecoveryCandidate | null {
+  const candidates: RecoveryCandidate[] = [];
+  const consider = (project: StudioProject, source: "core" | "draft", draftKey?: string) => {
+    const updatedMs = new Date(project.updatedAt).getTime();
+    if (!Number.isFinite(updatedMs)) return;
+    if (nowMs - updatedMs >= maxAgeMs) return;
+    if (!project.tracks.some((track) => track.clips.length > 0)) return;
+    candidates.push({ project, source, draftKey });
+  };
+
+  if (coreValue !== null && coreValue !== undefined) {
+    const decoded = decodeProjectValue(coreValue);
+    if (decoded.ok) consider(decoded.project, "core");
+  }
+  for (const entry of draftEntries) {
+    if (!entry.key.startsWith("pinion.studio.draft.")) continue;
+    const decoded = decodeProjectFile(entry.raw);
+    if (decoded.ok) consider(decoded.project, "draft", entry.key);
+  }
+
+  candidates.sort((a, b) => {
+    const at = new Date(a.project.updatedAt).getTime();
+    const bt = new Date(b.project.updatedAt).getTime();
+    if (bt !== at) return bt - at;
+    if (a.source === b.source) return 0;
+    return a.source === "core" ? -1 : 1;
+  });
+  return candidates[0] ?? null;
+}

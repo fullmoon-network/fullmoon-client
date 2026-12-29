@@ -701,12 +701,85 @@ test("E1: .fmproj codec rejects corrupt/partial/future files and migrates legacy
   );
 
   // Recovery/load paths use the codec instead of accepting raw parsed JSON.
-  assert.match(clipStudio, /decodeProjectValue\(saved\)/);
+  assert.match(clipStudio, /pickRecoveryCandidate\(saved, readStudioDraftEntries\(\)\)/);
   assert.match(clipStudio, /decodeProjectValue\(project\)/);
   assert.doesNotMatch(clipStudio, /saved\.version !== 1/);
   assert.match(mock, /encodeProjectFile\(project\)/);
   assert.match(mock, /decodeProjectFile\(raw\)/);
   assert.match(mock, /studio project store is corrupt/);
+});
+
+test("E1: recovery picks the newest valid .fmproj draft when core recovery is absent or corrupt", () => {
+  const project = model.createProjectFromClip({
+    id: "recovery-source",
+    path: "/media/recovery.mp4",
+    durationSec: 6,
+    sizeBytes: 1024,
+  });
+  const oldAt = "2026-12-28T10:00:00.000Z";
+  const newAt = "2026-12-29T10:00:00.000Z";
+  const nowMs = Date.parse("2026-12-29T10:00:05.000Z");
+
+  const older = projectFile.snapshotProjectForRecovery(project, oldAt);
+  assert.equal(older.updatedAt, oldAt);
+  assert.equal(older.version, model.PROJECT_VERSION);
+
+  const newer = projectFile.snapshotProjectForRecovery(project, newAt);
+  const newerRaw = projectFile.encodeProjectFile(newer);
+  const olderRaw = projectFile.encodeProjectFile(older);
+
+  // A valid newer draft wins over an older core recovery slot.
+  const draftWins = projectFile.pickRecoveryCandidate(older, [
+    { key: "pinion.studio.draft.other", raw: "{not-json" },
+    { key: `pinion.studio.draft.${newer.id}`, raw: newerRaw },
+  ], nowMs);
+  if (!draftWins) assert.fail("expected a draft recovery candidate");
+  assert.equal(draftWins.source, "draft");
+  assert.equal(draftWins.draftKey, `pinion.studio.draft.${newer.id}`);
+  assert.equal(draftWins.project.updatedAt, newAt);
+
+  // With no usable core slot, a valid draft still recovers past corrupt data.
+  const fallback = projectFile.pickRecoveryCandidate(
+    { version: 1, id: "broken", tracks: "not-an-array" },
+    [
+      { key: "pinion.studio.draft.corrupt", raw: "{truncated" },
+      { key: "pinion.studio.draft.valid", raw: olderRaw },
+    ],
+    nowMs,
+  );
+  if (!fallback) assert.fail("expected fallback to the valid draft");
+  assert.equal(fallback.source, "draft");
+  assert.equal(fallback.project.id, project.id);
+
+  // Empty, stale, and future-version snapshots must not raise recovery.
+  const empty = model.createBlankProject("empty");
+  const emptyRaw = projectFile.encodeProjectFile(projectFile.snapshotProjectForRecovery(empty, newAt));
+  const staleRaw = projectFile.encodeProjectFile(
+    projectFile.snapshotProjectForRecovery(project, "2026-01-01T00:00:00.000Z"),
+  );
+  const futureRaw = JSON.stringify({
+    format: projectFile.PROJECT_FILE_FORMAT,
+    version: projectFile.PROJECT_FILE_VERSION,
+    project: { ...project, version: model.PROJECT_VERSION + 1 },
+  });
+  const rejected = projectFile.pickRecoveryCandidate(null, [
+    { key: "pinion.studio.draft.empty", raw: emptyRaw },
+    { key: "pinion.studio.draft.stale", raw: staleRaw },
+    { key: "pinion.studio.draft.future", raw: futureRaw },
+  ], nowMs);
+  assert.equal(rejected, null);
+
+  // A core candidate wins a same-instant tie with a draft copy.
+  const coreTie = projectFile.pickRecoveryCandidate(newer, [
+    { key: `pinion.studio.draft.${newer.id}`, raw: newerRaw },
+  ], nowMs);
+  if (!coreTie) assert.fail("expected core tie candidate");
+  assert.equal(coreTie.source, "core");
+
+  assert.match(clipStudio, /pickRecoveryCandidate/);
+  assert.match(clipStudio, /pinion\.studio\.draft\.\$\{snapshot\.id\}/);
+  assert.match(clipStudio, /recovery\.draftKey/);
+  assert.match(mock, /snapshotProjectForRecovery\(project\)/);
 });
 
 test("E1: missing or non-finite imported clip durations fall back to safe asset metadata", () => {

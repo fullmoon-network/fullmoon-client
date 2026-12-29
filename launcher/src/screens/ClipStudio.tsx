@@ -69,7 +69,13 @@ import {
   visualClipsAt,
 } from "../studio/model.ts";
 import { createPlayheadClock, type PlayheadClock } from "../studio/playhead.ts";
-import { decodeProjectValue } from "../studio/projectFile.ts";
+import {
+  decodeProjectValue,
+  encodeProjectFile,
+  pickRecoveryCandidate,
+  snapshotProjectForRecovery,
+  type RecoveryCandidate,
+} from "../studio/projectFile.ts";
 import type {
   StudioAsset,
   StudioClip,
@@ -139,6 +145,39 @@ function initialProjectFor(clip: Clip): StudioProject {
     if (query.get("studio") === "stress") return createStressProject(64, 4);
   }
   return createProjectFromClip(clip);
+}
+
+function readStudioDraftEntries(): Array<{ key: string; raw: string }> {
+  if (typeof localStorage === "undefined") return [];
+  const entries: Array<{ key: string; raw: string }> = [];
+  try {
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i);
+      if (!key || !key.startsWith("pinion.studio.draft.")) continue;
+      const raw = localStorage.getItem(key);
+      if (raw) entries.push({ key, raw });
+    }
+  } catch {
+    /* storage denied: the core recovery slot is still probed */
+  }
+  return entries;
+}
+
+function writeRecoveryDraft(project: StudioProject): StudioProject | null {
+  let snapshot: StudioProject;
+  try {
+    snapshot = snapshotProjectForRecovery(project);
+  } catch {
+    return null;
+  }
+  if (typeof localStorage !== "undefined") {
+    try {
+      localStorage.setItem(`pinion.studio.draft.${snapshot.id}`, encodeProjectFile(snapshot));
+    } catch {
+      /* quota: core recovery is still attempted */
+    }
+  }
+  return snapshot;
 }
 
 function findSelected(project: StudioProject, clipId: string | null, trackId: string | null): { clip: StudioClip | null; track: StudioTrack | null } {
@@ -593,7 +632,7 @@ export function ClipStudio({
   const [projectsOpen, setProjectsOpen] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
   const [exportPresetId, setExportPresetId] = useState<StudioExportPresetId>("youtube-1080p60");
-  const [recovery, setRecovery] = useState<StudioProject | null>(null);
+  const [recovery, setRecovery] = useState<RecoveryCandidate | null>(null);
   const [notices, setNotices] = useState<Notice[]>([]);
   const noticeId = useRef(0);
   const projectRef = useRef(project);
@@ -805,38 +844,32 @@ export function ClipStudio({
     return t(height === 480 ? "studio.proxy480" : "studio.proxy720");
   }, [activeVideoKey, assets, project.lowSpec, previewScale, t]);
 
-  /* recovery probe */
+  /* recovery probe: core slot first, then validated local .fmproj drafts */
   useEffect(() => {
     if (new URLSearchParams(window.location.search).get("studio") === "stress") return;
     let live = true;
+    const offer = (saved: unknown) => {
+      if (!live) return;
+      const candidate = pickRecoveryCandidate(saved, readStudioDraftEntries());
+      if (candidate) setRecovery(candidate);
+    };
     void core
       .studio_recovery_load()
-      .then((saved) => {
-        if (!live || !saved) return;
-        const decoded = decodeProjectValue(saved);
-        if (!decoded.ok) return;
-        const candidate = decoded.project;
-        const age = Date.now() - new Date(candidate.updatedAt).getTime();
-        const hasWork = candidate.tracks.some((track) => track.clips.length > 0);
-        if (hasWork && Number.isFinite(age) && age < 7 * 86400_000) setRecovery(candidate);
-      })
-      .catch(() => {});
+      .then((saved) => offer(saved))
+      .catch(() => offer(null));
     return () => {
       live = false;
     };
   }, []);
 
-  /* autosave into both localStorage and the core recovery slot (debounced) */
+  /* autosave into both the local .fmproj draft and the core recovery slot */
   useEffect(() => {
     if (!dirty) return;
     const timer = window.setTimeout(() => {
-      try {
-        localStorage.setItem(`pinion.studio.draft.${project.id}`, JSON.stringify(project));
-      } catch {
-        /* quota */
-      }
+      const snapshot = writeRecoveryDraft(project);
+      if (!snapshot) return;
       void core
-        .studio_recovery_save(project)
+        .studio_recovery_save(snapshot)
         .then(() => setAutosaveAt(new Date()))
         .catch(() => {});
     }, 1200);
@@ -845,7 +878,9 @@ export function ClipStudio({
 
   useEffect(
     () => () => {
-      if (dirtyRef.current) void core.studio_recovery_save(projectRef.current).catch(() => {});
+      if (!dirtyRef.current) return;
+      const snapshot = writeRecoveryDraft(projectRef.current);
+      if (snapshot) void core.studio_recovery_save(snapshot).catch(() => {});
     },
     [],
   );
@@ -934,9 +969,17 @@ export function ClipStudio({
 
   const recoverDraft = useCallback(() => {
     if (!recovery) return;
-    replaceProject(normalizeProject(recovery), false);
+    replaceProject(normalizeProject(recovery.project), false);
     setRecovery(null);
     void core.studio_recovery_clear().catch(() => {});
+    for (const key of [recovery.draftKey, `pinion.studio.draft.${recovery.project.id}`]) {
+      if (!key) continue;
+      try {
+        localStorage.removeItem(key);
+      } catch {
+        /* ignore */
+      }
+    }
     notify(t("studio.recoveryRestored"), "success");
   }, [notify, recovery, replaceProject]);
 
@@ -1645,7 +1688,7 @@ export function ClipStudio({
       </div>
 
       {recovery && (
-        <RecoveryDialog project={recovery} onRecover={recoverDraft} onDiscard={discardRecovery} />
+        <RecoveryDialog project={recovery.project} onRecover={recoverDraft} onDiscard={discardRecovery} />
       )}
 
       <ProjectDialog

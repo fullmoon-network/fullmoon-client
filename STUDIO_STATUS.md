@@ -731,3 +731,9 @@ E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 �
 - 프로젝트 저장/복구 JSON을 검증 없이 `normalizeProject`로 넘기던 경계를 수정했다. 새 순수 코덱 `projectFile.ts`가 `.fmproj` 봉투(`format`/`version`/`project`)와 이전 bare JSON을 모두 디코드하고, 잘린 JSON·`project` 누락 봉투·필수 `tracks`/`id` 누락을 `malformed-json`/`partial`로 거부한다. v0(또는 버전 누락) 프로젝트는 v1로 마이그레이션하며, 더 새 빌드의 파일(`version > 1`)은 `future-version`으로 거부해 조용한 다운그레이드/덮어쓰기를 막는다.
 - `normalizeProject`도 v0를 v1로 올리고 비배열 `tracks`/`markers`를 복구한다. `ClipStudio`의 복구 프로브·프로젝트 열기·저장 경로가 코덱을 사용하고, `MockCore`는 프로젝트/복구 슬롯을 `.fmproj` 봉투로 저장하되 기존 bare 객체를 계속 읽는다. 손상된 프로젝트 맵 JSON이나 저장 quota 실패를 성공으로 삼키지 않고 거부해 복구 초안을 지우지 않는다.
 - 단위 검증: `node --experimental-strip-types --test scripts/studio-contract.test.ts` **78/78 pass**(신규 `E1: .fmproj codec rejects corrupt/partial/future files and migrates legacy v0` 포함), `tsc --noEmit` 통과. 로그: `/mnt/ssd120/evidence/fullmoon-studio/fmproj-compat-unit.log`, `fmproj-compat-tsc.log`.
+
+### 경계 수정: 자동저장 복구의 `.fmproj` 로컬 드래프트 폴백과 스냅샷 시각 (2026-12-29)
+
+- 자동저장이 `pinion.studio.draft.<id>`에 원본 JSON을 쓰고도 복구 프로브는 core recovery 슬롯만 읽어, core 슬롯이 없거나 손상되면 로컬 드래프트가 복구되지 않던 경계를 수정했다. 이제 드래프트도 `.fmproj` 봉투로 저장하고, `pickRecoveryCandidate`가 core와 로컬 드래프트 중 7일 이내·클립 보유·유효 버전의 최신 스냅샷을 선택한다(손상/빈/미래 버전 후보는 무시).
+- 자동저장·언마운트 스냅샷은 저장 시각으로 `updatedAt`을 찍어 Rust `save_recovery_in`과 동일하게 7일 복구 창이 마지막 수동 저장이 아니라 자동저장 시각을 기준으로 삼는다. MockCore 복구 저장도 같은 스냅샷을 사용하며, 복구 적용 시 해당 드래프트 키를 삭제한다.
+- 단위 검증: `node --experimental-strip-types --test scripts/studio-contract.test.ts` **79/79 pass**(신규 `E1: recovery picks the newest valid .fmproj draft when core recovery is absent or corrupt` 포함), `tsc --noEmit` 통과. 로그: `/mnt/ssd120/evidence/fullmoon-studio/recovery-draft-unit.log`, `recovery-draft-tsc.log`.

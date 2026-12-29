@@ -55,7 +55,7 @@ import { levelOf } from "./logLevel";
 import { loadState, saveState } from "./persistence";
 import BRAND from "../brand";
 import { stereoDownmixPeak } from "../studio/model";
-import { decodeProjectFile, decodeProjectValue, encodeProjectFile } from "../studio/projectFile";
+import { decodeProjectFile, decodeProjectValue, encodeProjectFile, snapshotProjectForRecovery } from "../studio/projectFile";
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 const latency = () => sleep(90 + Math.random() * 160);
@@ -1260,7 +1260,8 @@ export class MockCore implements PinionCore {
 
   async studio_recovery_save(project: StudioProject): Promise<void> {
     if (typeof localStorage === "undefined") return;
-    localStorage.setItem("pinion.studio.recovery.v1", encodeProjectFile(project));
+    const snapshot = snapshotProjectForRecovery(project);
+    localStorage.setItem("pinion.studio.recovery.v1", encodeProjectFile(snapshot));
   }
 
   async studio_recovery_load(): Promise<StudioProject | null> {
