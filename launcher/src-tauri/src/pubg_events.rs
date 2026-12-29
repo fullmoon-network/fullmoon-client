@@ -137,6 +137,9 @@ pub struct Vision {
     /// Placement of the game window inside the captured frame. `None` means
     /// the frame is the window itself (X11) or the mapping is unknown.
     content: Option<ContentMap>,
+    /// Horizontal squeeze of the window's HUD axes in the canonical grid
+    /// (see `hud_squeeze_for_size`). 1.0 for 16:9 and narrower windows.
+    hud_squeeze: f32,
     /// Frames left to re-learn the background model after the ROI mapping was
     /// re-anchored mid-session. Detections are held while this is non-zero.
     reseat_warmup: u8,
@@ -305,6 +308,42 @@ fn canonical_content_rect(
     })
 }
 
+/// Horizontal squeeze of a window's HUD axes in the 320x180 canonical grid.
+///
+/// PUBG scales its HUD with the window height (UE4 ShortestSide DPI), so a
+/// 21:9 window keeps the 16:9 text height while its kill feed and centre
+/// banners take up only ~75% of the horizontal room they get on 16:9. The
+/// capture path squashes the window into the 640x360 detector frame, which
+/// leaves those elements narrower in canonical cells; `feature` divides the
+/// horizontal densities by this factor so the 16:9 thresholds still apply.
+/// Windows narrower than 16:9 stay at 1.0 and very wide ones clamp to 32:9 so
+/// a bogus geometry cannot inflate feature values without bound.
+fn hud_squeeze_for_size(width: u32, height: u32) -> f32 {
+    if width == 0 || height == 0 {
+        return 1.0;
+    }
+    let aspect = width as f32 / height as f32;
+    ((16.0 / 9.0) / aspect).clamp(0.5, 1.0)
+}
+
+/// Upright physical size of the game window from its fraction of a Wayland
+/// output buffer. Rotation by 90/270 degrees swaps the buffer axes, matching
+/// `ContentMap::point`.
+fn window_size_from_fraction(
+    fraction: (f64, f64, f64, f64),
+    rotation: u16,
+    output: (u32, u32),
+) -> Option<(u32, u32)> {
+    let w = (fraction.2 * output.0 as f64).round();
+    let h = (fraction.3 * output.1 as f64).round();
+    if !(w > 0.0 && h > 0.0) {
+        return None;
+    }
+    let (w, h) = if rotation % 180 == 90 { (h, w) } else { (w, h) };
+    let (w, h) = (w as u32, h as u32);
+    (w > 0 && h > 0).then_some((w, h))
+}
+
 fn luma(r: u8, g: u8, b: u8) -> u8 {
     ((77u32 * r as u32 + 150u32 * g as u32 + 29u32 * b as u32) >> 8) as u8
 }
@@ -340,6 +379,7 @@ impl Vision {
             center_quiet: 0,
             dead_until: None,
             content,
+            hud_squeeze: 1.0,
             reseat_warmup: 0,
         }
     }
@@ -361,6 +401,12 @@ impl Vision {
         if self.set_content(content) {
             self.reseat_warmup = RESEAT_WARMUP_FRAMES;
         }
+    }
+
+    /// Record the physical size of the captured game window so ultrawide HUD
+    /// geometry is normalised back to the 16:9 calibration.
+    fn set_window_size(&mut self, width: u32, height: u32) {
+        self.hud_squeeze = hud_squeeze_for_size(width, height);
     }
 
     fn sample_canonical(&mut self, frame: &Frame) -> Option<()> {
@@ -542,16 +588,21 @@ impl Vision {
         } else {
             0.0
         };
+        // Ultrawide windows keep the 16:9 HUD height but squeeze the
+        // horizontal extent, so every density below is normalised back to the
+        // 16:9 calibration before the thresholds are applied.
+        let squeeze = self.hud_squeeze;
+        let normalise = |value: f32| (value / squeeze).min(1.0);
         Features {
-            fg: fg as f32 / count,
-            white: white as f32 / count,
-            gold: gold as f32 / count,
-            red: red as f32 / count,
-            cyan: cyan as f32 / count,
-            edge: edges as f32 / count,
-            span_x,
+            fg: normalise(fg as f32 / count),
+            white: normalise(white as f32 / count),
+            gold: normalise(gold as f32 / count),
+            red: normalise(red as f32 / count),
+            cyan: normalise(cyan as f32 / count),
+            edge: normalise(edges as f32 / count),
+            span_x: normalise(span_x),
             bands,
-            changed: changed as f32 / count,
+            changed: normalise(changed as f32 / count),
             coverage: count / (roi.w * roi.h) as f32,
         }
     }
@@ -1193,9 +1244,18 @@ async fn run_target(exe: &Path, target: &CaptureTarget, pid: u32) -> Result<()> 
     run_screen_target(exe, target, pid).await
 }
 
+/// Window geometry shared between the capture reader and the analyser: how
+/// the game window sits inside a Wayland output capture, plus the upright
+/// physical size of the window in source pixels.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct CaptureGeometry {
+    content: Option<ContentMap>,
+    window: Option<(u32, u32)>,
+}
+
 async fn analyse_stream(
     stdout: &mut tokio::process::ChildStdout,
-    content: Option<Arc<Mutex<Option<ContentMap>>>>,
+    geometry: Option<Arc<Mutex<CaptureGeometry>>>,
 ) {
     let mut vision = Vision::new();
     let mut frame = vec![0u8; FRAME_BYTES];
@@ -1211,8 +1271,12 @@ async fn analyse_stream(
         if !crate::recorder::playing() || crate::recorder::state() != 2 {
             break;
         }
-        if let Some(shared) = &content {
-            vision.reseat_content(*shared.lock().unwrap());
+        if let Some(shared) = &geometry {
+            let geometry = *shared.lock().unwrap();
+            vision.reseat_content(geometry.content);
+            if let Some((width, height)) = geometry.window {
+                vision.set_window_size(width, height);
+            }
         }
         let now = Instant::now();
         let frame_ref = Frame {
@@ -1370,20 +1434,29 @@ async fn run_screen_target(exe: &Path, target: &CaptureTarget, pid: u32) -> Resu
             .take()
             .ok_or_else(|| Error::Invalid("capture pipe".into()))?;
         #[cfg(target_os = "linux")]
+        let screen_geometry = initial.map(|state| {
+            Arc::new(Mutex::new(CaptureGeometry {
+                content: None,
+                window: Some((state.size.0 as u32, state.size.1 as u32)),
+            }))
+        });
+        #[cfg(not(target_os = "linux"))]
+        let screen_geometry: Option<Arc<Mutex<CaptureGeometry>>> = None;
+        #[cfg(target_os = "linux")]
         let changed = match (window, initial) {
             (Some(window), Some(state)) => tokio::select! {
-                _ = analyse_stream(&mut stdout, None) => false,
+                _ = analyse_stream(&mut stdout, screen_geometry.clone()) => false,
                 _ = wait_x11_window_change(window, state) => true,
             },
             _ => {
-                analyse_stream(&mut stdout, None).await;
+                analyse_stream(&mut stdout, screen_geometry).await;
                 false
             }
         };
         #[cfg(not(target_os = "linux"))]
         let changed = {
             let _ = initial;
-            analyse_stream(&mut stdout, None).await;
+            analyse_stream(&mut stdout, screen_geometry).await;
             false
         };
         let _ = child.kill().await;
@@ -1515,19 +1588,24 @@ async fn run_wayland_target(
             format: info.format,
         };
         let output_name = capture.output_name().map(str::to_owned);
-        let initial_content = match output_name.clone() {
+        let initial_fraction = match output_name.clone() {
             Some(name) => tokio::task::spawn_blocking(move || {
                 crate::wayland_capture::sway_content_fraction_for_pid(pid, &name)
             })
             .await
             .ok()
-            .flatten()
-            .and_then(|(fraction, rotation, flipped)| {
-                canonical_content_rect(fraction, rotation, flipped)
-            }),
+            .flatten(),
             None => None,
         };
-        let content = Arc::new(Mutex::new(initial_content));
+        let initial_geometry = CaptureGeometry {
+            content: initial_fraction.and_then(|(fraction, rotation, flipped)| {
+                canonical_content_rect(fraction, rotation, flipped)
+            }),
+            window: initial_fraction.and_then(|(fraction, rotation, _)| {
+                window_size_from_fraction(fraction, rotation, (info.width, info.height))
+            }),
+        };
+        let geometry = Arc::new(Mutex::new(initial_geometry));
         let spawned_at = Instant::now();
         let mut command = performance::background(exe);
         command
@@ -1549,7 +1627,7 @@ async fn run_wayland_target(
         let handle = tokio::runtime::Handle::current();
         let stop = Arc::new(AtomicBool::new(false));
         let stop_worker = stop.clone();
-        let content_worker = content.clone();
+        let geometry_worker = geometry.clone();
         let output_worker = output_name.clone();
         let pump =
             tokio::task::spawn_blocking(move || -> Result<Option<WaylandReaderExit>> {
@@ -1609,12 +1687,20 @@ async fn run_wayland_target(
                     let fraction = output_worker.as_deref().and_then(|name| {
                         crate::wayland_capture::sway_content_fraction_for_pid(pid, name)
                     });
-                    if let Some(content) = fraction.and_then(
-                        |(fraction, rotation, flipped)| {
+                    if let Some((fraction, rotation, flipped)) = fraction {
+                        let mut shared = geometry_worker.lock().unwrap();
+                        if let Some(content) =
                             canonical_content_rect(fraction, rotation, flipped)
-                        },
-                    ) {
-                        *content_worker.lock().unwrap() = Some(content);
+                        {
+                            shared.content = Some(content);
+                        }
+                        if let Some(size) = window_size_from_fraction(
+                            fraction,
+                            rotation,
+                            (info.width, info.height),
+                        ) {
+                            shared.window = Some(size);
+                        }
                     }
                     handle
                         .block_on(crate::wayland_capture::write_packed_async(
@@ -1630,7 +1716,7 @@ async fn run_wayland_target(
                 }
                 Ok(None)
             });
-        analyse_stream(&mut stdout, Some(content.clone())).await;
+        analyse_stream(&mut stdout, Some(geometry.clone())).await;
         stop.store(true, Ordering::Relaxed);
         let _ = child.kill().await;
         let _ = child.wait().await;
@@ -2155,6 +2241,52 @@ mod tests {
                 rotation: 90,
                 flipped: false,
             })
+        );
+    }
+
+    #[test]
+    fn hud_squeeze_tracks_ultrawide_window_geometry() {
+        // 16:9 resolutions keep the 1:1 calibration; 21:9 windows squeeze the
+        // HUD to ~75% horizontally and 32:9 to 50%.
+        assert_eq!(hud_squeeze_for_size(1920, 1080), 1.0);
+        assert_eq!(hud_squeeze_for_size(2560, 1440), 1.0);
+        assert_eq!(hud_squeeze_for_size(3840, 2160), 1.0);
+        assert_eq!(hud_squeeze_for_size(1280, 1024), 1.0);
+        assert!((hud_squeeze_for_size(2560, 1080) - 0.75).abs() < 0.01);
+        assert!((hud_squeeze_for_size(3440, 1440) - 0.75).abs() < 0.01);
+        assert!((hud_squeeze_for_size(5120, 1440) - 0.5).abs() < 0.01);
+        // Unknown or absurd geometry must not inflate detection features.
+        assert_eq!(hud_squeeze_for_size(0, 1080), 1.0);
+        assert_eq!(hud_squeeze_for_size(1080, 0), 1.0);
+        assert_eq!(hud_squeeze_for_size(10000, 100), 0.5);
+    }
+
+    #[test]
+    fn window_size_from_fraction_tracks_wayland_window_and_rotation() {
+        // Fullscreen 21:9 window on a 21:9 output.
+        assert_eq!(
+            window_size_from_fraction((0.0, 0.0, 1.0, 1.0), 0, (2560, 1080)),
+            Some((2560, 1080))
+        );
+        // Half-width window on a 3440x1440 output.
+        assert_eq!(
+            window_size_from_fraction((0.0, 0.0, 0.5, 1.0), 0, (3440, 1440)),
+            Some((1720, 1440))
+        );
+        // A 90-degree rotated output swaps the buffer axes back to the
+        // window's upright size.
+        assert_eq!(
+            window_size_from_fraction((0.0, 0.0, 0.75, 0.5), 90, (1920, 1080)),
+            Some((540, 1440))
+        );
+        // Empty or off-screen fractions carry no usable geometry.
+        assert_eq!(
+            window_size_from_fraction((0.0, 0.0, 0.0, 1.0), 0, (1920, 1080)),
+            None
+        );
+        assert_eq!(
+            window_size_from_fraction((2.0, 0.0, 1.0, 1.0), 0, (0, 0)),
+            None
         );
     }
 
@@ -2957,6 +3089,293 @@ mod tests {
             recovered.contains(&EventKind::Knock),
             "kill feed stayed suppressed after the death hold elapsed: {recovered:?}"
         );
+    }
+
+    /// PUBG scales HUD elements with the window height (UE4 ShortestSide
+    /// DPI): a 21:9 window keeps the 16:9 text height but squeezes the
+    /// horizontal HUD extent by `q` in the 320x180 window-fraction canonical
+    /// grid. These fixtures draw the HUD at that scale in frame pixels.
+    fn ui_rect(
+        f: &mut [u8],
+        fw: usize,
+        fh: usize,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        c: [u8; 3],
+    ) {
+        let sx = fw as f32 / CANON_W as f32;
+        let sy = fh as f32 / CANON_H as f32;
+        let px0 = (x0 * sx).round().max(0.0) as usize;
+        let py0 = (y0 * sy).round().max(0.0) as usize;
+        let px1 = (x1 * sx).round().max(0.0) as usize;
+        let py1 = (y1 * sy).round().max(0.0) as usize;
+        if px1 <= px0 || py1 <= py0 || px0 >= fw || py0 >= fh {
+            return;
+        }
+        fill(
+            f,
+            fw,
+            px0,
+            py0,
+            (px1 - px0).min(fw - px0),
+            (py1 - py0).min(fh - py0),
+            c,
+        );
+    }
+
+    fn ui_text(
+        f: &mut [u8],
+        fw: usize,
+        fh: usize,
+        x: f32,
+        y: f32,
+        q: f32,
+        value: &str,
+        c: [u8; 3],
+    ) {
+        let mut cx = x;
+        for ch in value.chars() {
+            for (gy, row) in glyph(ch).iter().enumerate() {
+                for gx in 0..5 {
+                    if row[gx] != 0 {
+                        ui_rect(
+                            f,
+                            fw,
+                            fh,
+                            cx + gx as f32 * q,
+                            y + gy as f32,
+                            cx + (gx + 1) as f32 * q,
+                            y + (gy + 1) as f32,
+                            c,
+                        );
+                    }
+                }
+            }
+            cx += 6.0 * q;
+        }
+    }
+
+    fn ui_feed(fw: usize, fh: usize, q: f32, headshot: bool, knock: bool) -> Vec<u8> {
+        let mut f = scene(fw, fh);
+        let pill_x = 320.0 - 112.0 * q;
+        ui_rect(&mut f, fw, fh, pill_x, 4.0, pill_x + 108.0 * q, 46.0, [8, 12, 18]);
+        ui_text(&mut f, fw, fh, pill_x + 8.0 * q, 9.0, q, "ALPHA", [245, 245, 245]);
+        ui_text(&mut f, fw, fh, pill_x + 60.0 * q, 9.0, q, "BETA", [245, 245, 245]);
+        if headshot {
+            ui_rect(
+                &mut f,
+                fw,
+                fh,
+                pill_x + 44.0 * q,
+                8.0,
+                pill_x + 49.0 * q,
+                16.0,
+                [255, 190, 55],
+            );
+        } else if knock {
+            ui_rect(
+                &mut f,
+                fw,
+                fh,
+                pill_x + 44.0 * q,
+                8.0,
+                pill_x + 49.0 * q,
+                16.0,
+                [75, 195, 255],
+            );
+        }
+        ui_text(&mut f, fw, fh, pill_x + 14.0 * q, 23.0, q, "GAMMA", [245, 245, 245]);
+        ui_text(&mut f, fw, fh, pill_x + 68.0 * q, 23.0, q, "DELTA", [245, 245, 245]);
+        f
+    }
+
+    fn ui_banner(
+        fw: usize,
+        fh: usize,
+        q: f32,
+        value: &str,
+        color: [u8; 3],
+        box_w: f32,
+    ) -> Vec<u8> {
+        let mut f = scene(fw, fh);
+        let tw = value.chars().count() as f32 * 6.0 * q;
+        let x = (320.0 - tw) / 2.0;
+        let bw = box_w * q;
+        ui_rect(
+            &mut f,
+            fw,
+            fh,
+            (320.0 - bw) / 2.0,
+            66.0,
+            (320.0 + bw) / 2.0,
+            100.0,
+            [7, 10, 14],
+        );
+        ui_text(&mut f, fw, fh, x, 72.0, q, value, color);
+        f
+    }
+
+    fn ui_chicken(fw: usize, fh: usize, q: f32) -> Vec<u8> {
+        let mut f = scene(fw, fh);
+        let msg = "WINNER WINNER CHICKEN DINNER!";
+        let tw = msg.chars().count() as f32 * 6.0 * q;
+        let x = (320.0 - tw) / 2.0;
+        let bw = 192.0 * q;
+        ui_rect(
+            &mut f,
+            fw,
+            fh,
+            (320.0 - bw) / 2.0,
+            62.0,
+            (320.0 + bw) / 2.0,
+            102.0,
+            [20, 16, 8],
+        );
+        ui_rect(
+            &mut f,
+            fw,
+            fh,
+            (320.0 - bw) / 2.0,
+            62.0,
+            (320.0 + bw) / 2.0,
+            64.0,
+            [255, 196, 62],
+        );
+        ui_rect(
+            &mut f,
+            fw,
+            fh,
+            (320.0 - bw) / 2.0,
+            100.0,
+            (320.0 + bw) / 2.0,
+            102.0,
+            [255, 196, 62],
+        );
+        ui_text(&mut f, fw, fh, x, 77.0, q, msg, [255, 205, 72]);
+        f
+    }
+
+    fn ui_death(fw: usize, fh: usize, q: f32) -> Vec<u8> {
+        let mut f = scene(fw, fh);
+        for i in (0..f.len()).step_by(3) {
+            f[i] /= 4;
+            f[i + 1] /= 4;
+            f[i + 2] /= 4;
+        }
+        let msg = "YOU ARE DEAD";
+        let tw = msg.chars().count() as f32 * 6.0 * q;
+        ui_text(&mut f, fw, fh, (320.0 - tw) / 2.0, 76.0, q, msg, [235, 70, 62]);
+        f
+    }
+
+    fn analyze_window_frame(
+        window: (u32, u32),
+        fw: usize,
+        fh: usize,
+        warm: &[Vec<u8>],
+        event: Option<&[u8]>,
+    ) -> Vec<EventKind> {
+        let mut vision = Vision::new();
+        vision.set_window_size(window.0, window.1);
+        let now = Instant::now();
+        for f in warm {
+            let _ = vision.analyze(
+                &Frame {
+                    width: fw,
+                    height: fh,
+                    rgb: f,
+                },
+                now,
+            );
+        }
+        let Some(bytes) = event else {
+            let quiet = neutral(fw, fh, 9);
+            return vision
+                .analyze(
+                    &Frame {
+                        width: fw,
+                        height: fh,
+                        rgb: &quiet,
+                    },
+                    now,
+                )
+                .into_iter()
+                .map(|d| d.kind)
+                .collect();
+        };
+        let mut found = Vec::new();
+        for _ in 0..3 {
+            for d in vision.analyze(
+                &Frame {
+                    width: fw,
+                    height: fh,
+                    rgb: bytes,
+                },
+                now,
+            ) {
+                if !found.contains(&d.kind) {
+                    found.push(d.kind);
+                }
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn vision_detects_ultrawide_and_4k_hud_events_with_the_captured_window_size() {
+        // Production frames reach the detector at 640x360 after the capture
+        // scale, so only the source window size tells a 21:9 HUD apart from
+        // 16:9. The HUD is drawn the way PUBG lays it out for each window.
+        let cases: [(u32, u32, usize, usize); 6] = [
+            (1920, 1080, 640, 360),
+            (2560, 1440, 640, 360),
+            (3840, 2160, 640, 360),
+            (2560, 1080, 640, 360),
+            (3440, 1440, 640, 360),
+            (2560, 1080, 2560, 1080),
+        ];
+        for (ww, wh, fw, fh) in cases {
+            let q = hud_squeeze_for_size(ww, wh);
+            let warm: Vec<Vec<u8>> = (0..4).map(|i| neutral(fw, fh, i as u8)).collect();
+            let tag = format!("{ww}x{wh}@{fw}x{fh}");
+            let kill = ui_banner(fw, fh, q, "YOU KILLED ENEMY", [240, 72, 62], 150.0);
+            assert!(
+                analyze_window_frame((ww, wh), fw, fh, &warm, Some(&kill)).contains(&EventKind::Kill),
+                "{tag} kill banner missed"
+            );
+            let knock = ui_banner(fw, fh, q, "ENEMY KNOCKED OUT", [238, 242, 246], 160.0);
+            assert!(
+                analyze_window_frame((ww, wh), fw, fh, &warm, Some(&knock)).contains(&EventKind::Knock),
+                "{tag} knock banner missed"
+            );
+            let hs = ui_feed(fw, fh, q, true, false);
+            let got = analyze_window_frame((ww, wh), fw, fh, &warm, Some(&hs));
+            assert!(
+                got.contains(&EventKind::Headshot) && got.contains(&EventKind::Kill),
+                "{tag} headshot feed missed: {got:?}"
+            );
+            let kn = ui_feed(fw, fh, q, false, true);
+            assert!(
+                analyze_window_frame((ww, wh), fw, fh, &warm, Some(&kn)).contains(&EventKind::Knock),
+                "{tag} knock feed missed"
+            );
+            let win = ui_chicken(fw, fh, q);
+            assert!(
+                analyze_window_frame((ww, wh), fw, fh, &warm, Some(&win)).contains(&EventKind::ChickenDinner),
+                "{tag} chicken dinner missed"
+            );
+            let dead = ui_death(fw, fh, q);
+            assert!(
+                analyze_window_frame((ww, wh), fw, fh, &warm, Some(&dead)).contains(&EventKind::Death),
+                "{tag} death overlay missed"
+            );
+            assert!(
+                analyze_window_frame((ww, wh), fw, fh, &warm, None).is_empty(),
+                "{tag} quiet scene must stay quiet"
+            );
+        }
     }
 
     #[test]
