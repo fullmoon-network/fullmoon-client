@@ -1180,6 +1180,22 @@ test("E1: native project list orders by parsed timestamp, not raw Rfc3339 text",
   assert.ok(rustTests.includes("fn project_list_orders_by_parsed_timestamp_not_raw_text()"));
 });
 
+test("E1: native save rejects future-version projects before writing a v1 envelope", () => {
+  const production = studioRs.slice(0, studioRs.indexOf("#[cfg(test)]"));
+  assert.ok(
+    production.includes("fn ensure_supported_project_version(project: &StudioProject) -> Result<()>"),
+  );
+  assert.ok(production.includes("if project.version > PROJECT_FILE_VERSION {"));
+  assert.equal(
+    (production.match(/ensure_supported_project_version\(&project\)\?;/g) ?? []).length,
+    2,
+    "both project and recovery saves must reject future versions",
+  );
+
+  const rustTests = studioRs.slice(studioRs.indexOf("#[cfg(test)]"));
+  assert.ok(rustTests.includes("fn future_version_projects_are_rejected_before_save()"));
+});
+
 test("E1: persisted asset metadata is normalized and transient preview URLs are dropped", () => {
   const raw = model.createBlankProject("asset-normalize");
   raw.assets = [

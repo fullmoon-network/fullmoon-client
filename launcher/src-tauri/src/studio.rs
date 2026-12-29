@@ -1268,6 +1268,19 @@ fn encode_project_file(project: &StudioProject) -> Result<Vec<u8>> {
 
 // ── project / recovery persistence ───────────────────────────
 
+/// A project from a newer build must never be written into a v1 envelope:
+/// the decoder would reject the file we just produced. Reject the write
+/// before it happens instead (the TypeScript codec does the same).
+fn ensure_supported_project_version(project: &StudioProject) -> Result<()> {
+    if project.version > PROJECT_FILE_VERSION {
+        return Err(Error::Invalid(format!(
+            "project version {} is newer than supported version {PROJECT_FILE_VERSION}",
+            project.version
+        )));
+    }
+    Ok(())
+}
+
 fn project_file_path(root: &Path, id: &str) -> PathBuf {
     projects_dir(root).join(format!("{id}.{PROJECT_FILE_EXTENSION}"))
 }
@@ -1277,6 +1290,7 @@ fn legacy_project_file_path(root: &Path, id: &str) -> PathBuf {
 }
 
 async fn save_project_in(root: &Path, mut project: StudioProject) -> Result<StudioProjectSummary> {
+    ensure_supported_project_version(&project)?;
     normalize_project(&mut project);
     project.updated_at = now_iso();
     let bytes = encode_project_file(&project)?;
@@ -1380,6 +1394,7 @@ async fn delete_project_in(root: &Path, id: &str) -> Result<()> {
 }
 
 async fn save_recovery_in(root: &Path, mut project: StudioProject) -> Result<()> {
+    ensure_supported_project_version(&project)?;
     normalize_project(&mut project);
     project.updated_at = now_iso();
     let bytes = encode_project_file(&project)?;
@@ -5411,6 +5426,17 @@ mod tests {
         delete_project_in(&root, "proj_roundtrip").await.unwrap();
         assert!(load_project_in(&root, "proj_roundtrip").await.is_err());
         let _ = tokio::fs::remove_dir_all(&root).await;
+    }
+
+    #[test]
+    fn future_version_projects_are_rejected_before_save() {
+        let mut project = base_project("future_save", 1920, 1080, 60);
+        project.version = PROJECT_FILE_VERSION + 1;
+        assert!(ensure_supported_project_version(&project).is_err());
+        project.version = 0;
+        assert!(ensure_supported_project_version(&project).is_ok());
+        project.version = PROJECT_FILE_VERSION;
+        assert!(ensure_supported_project_version(&project).is_ok());
     }
 
     #[test]
