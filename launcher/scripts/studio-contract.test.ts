@@ -1168,6 +1168,33 @@ test("E1: an in-flight save never clears dirty or recovery for newer edits", () 
   assert.equal((undoRedo.match(/revisionRef\.current \+= 1;/g) ?? []).length, 2, "undo and redo bump too");
 });
 
+test("E1: a failed project save reports a save error, not a media import error", () => {
+  const saveStart = clipStudio.indexOf("const saveProject = useCallback");
+  const preserveStart = clipStudio.indexOf("const preserveDirtyProject = useCallback");
+  assert.ok(saveStart >= 0 && preserveStart > saveStart);
+  const section = clipStudio.slice(saveStart, preserveStart);
+  assert.match(section, /notify\(t\("studio\.saveError"\), "error"\)/);
+  assert.ok(!section.includes("studio.importError"), "save failure must not reuse the media import error");
+
+  // Media import paths still report the import error.
+  assert.match(clipStudio, /notify\(t\("studio\.importError"\), "error"\)/);
+
+  const enFlat = flatten((en as Record<string, unknown>).studio, "studio");
+  const koFlat = flatten((ko as Record<string, unknown>).studio, "studio");
+  assert.ok(enFlat["studio.saveError"]?.trim(), "missing en studio.saveError");
+  assert.ok(koFlat["studio.saveError"]?.trim(), "missing ko studio.saveError");
+  assert.notEqual(enFlat["studio.saveError"], enFlat["studio.importError"]);
+  assert.notEqual(koFlat["studio.saveError"], koFlat["studio.importError"]);
+
+  // Only the success branch clears dirty/recovery; a failed save keeps both.
+  const failureIdx = section.indexOf('notify(t("studio.saveError"), "error")');
+  assert.ok(failureIdx > 0);
+  assert.ok(section.indexOf("setDirty(false)") > 0);
+  assert.ok(section.indexOf("setDirty(false)") < failureIdx);
+  assert.ok(section.indexOf("recoveryQueue.clear()") < failureIdx);
+  assert.ok(!section.slice(failureIdx).includes("setDirty(false)"));
+});
+
 test("E1: native project list orders by parsed timestamp, not raw Rfc3339 text", () => {
   const production = studioRs.slice(0, studioRs.indexOf("#[cfg(test)]"));
   assert.ok(production.includes("fn timestamp_millis(value: &str) -> i64"));

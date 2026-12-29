@@ -764,6 +764,7 @@ const ko = {
     shortcutAltSnap: "Alt를 누르면 스냅을 잠시 꺼요",
     toastProjectCreated: "새 빈 프로젝트를 만들었어요.",
     toastSaved: "프로젝트를 저장했어요.",
+    saveError: "프로젝트를 저장하지 못했어요. 저장 공간과 파일 권한을 확인해 주세요.",
     toastLoaded: "프로젝트를 불러왔어요.",
     toastDeleted: "프로젝트를 삭제했어요.",
     toastClipAdded: "타임라인에 추가했어요.",

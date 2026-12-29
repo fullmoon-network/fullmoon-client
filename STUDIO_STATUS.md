@@ -857,3 +857,9 @@ E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 �
 - Rust 목록은 파싱 시각 정렬로 고쳤지만 브라우저 `MockCore.studio_project_list()`는 여전히 `updatedAt.localeCompare` 문자열 비교를 써서, 오프셋이 다른 타임스탬프(`+09:00`)나 소수 자릿수가 다른 값이 섞인 프로젝트 목록 순서가 어긋나던 경계를 수정했다.
 - `Date.parse`가 유효하면 밀리초 차이로 내림차순 정렬하고, 파싱 불가 문자열만 기존 문자열 비교로 폴백한다. 이제 네이티브와 브라우저 코어가 같은 순서 규칙을 쓴다.
 - 단위 검증: `node --experimental-strip-types --test scripts/studio-contract.test.ts` **97/97 pass**(신규 `E1: mock project list also orders by parsed timestamps` 포함), `tsc --noEmit` 통과. 로그: `/mnt/ssd120/evidence/fullmoon-studio/mock-timestamp-sort-unit.log`, `mock-timestamp-sort-tsc.log`.
+
+### 경계 수정: 프로젝트 저장 실패 토스트가 미디어 가져오기 오류를 재사용하던 문제 (2026-12-29)
+
+- `saveProject`의 실패 경로가 `studio.importError`("미디어를 가져오지 못했어요…")를 띄워, 저장 실패(용량·권한·손상 프로젝트)를 사용자가 미디어 가져오기 실패로 오인하던 i18n/UX 경계를 수정했다.
+- `studio.saveError` 키를 ko/en 사전에 추가하고 저장 실패 catch에서만 사용한다. 미디어 가져오기 경로는 계속 `studio.importError`를 쓴다. 저장 실패 시에는 기존대로 `setDirty`/`recoveryQueue.clear()`를 호출하지 않아 dirty와 복구 슬롯을 보존한다.
+- 단위 검증: `node --experimental-strip-types --test scripts/studio-contract.test.ts` **98/98 pass**(신규 `E1: a failed project save reports a save error, not a media import error` 포함), `tsc --noEmit` 통과. 로그: `/mnt/ssd120/evidence/fullmoon-studio/save-error-toast-unit.log`, `save-error-toast-tsc.log`.

@@ -766,6 +766,7 @@ const en: Dict = {
     shortcutAltSnap: "Hold Alt to temporarily disable snapping",
     toastProjectCreated: "Created a new blank project.",
     toastSaved: "Project saved.",
+    saveError: "Couldn’t save the project. Check storage space and file permissions.",
     toastLoaded: "Project loaded.",
     toastDeleted: "Project deleted.",
     toastClipAdded: "Added to the timeline.",

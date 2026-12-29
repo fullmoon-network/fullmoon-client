@@ -1037,7 +1037,7 @@ export function ClipStudio({
       }
       notify(t("studio.toastSaved"), "success");
     } catch {
-      notify(t("studio.importError"), "error");
+      notify(t("studio.saveError"), "error");
     } finally {
       setSaving(false);
     }
