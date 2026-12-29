@@ -30,6 +30,9 @@ export const pending = (job: Job) =>
    same size again; only a shorter trim can get under the server cap. */
 export const limitExhausted = (job: Job) =>
   job.error === "limit" && job.publication.edit.cap <= 8;
+/* A 400/415 metadata rejection is deterministic for this stored publication:
+   retrying the same fields would just repeat the same rejected post. */
+export const metadataRejected = (job: Job) => job.error === "metadata";
 const errors = [
   "token",
   "vault",
@@ -156,7 +159,7 @@ export function createQueue(
     },
     retry(j: Job) {
       if (!jobs.includes(j) || pending(j) || j.state === "done") return;
-      if (limitExhausted(j)) return;
+      if (limitExhausted(j) || metadataRejected(j)) return;
       const { edit } = j.publication;
       const cap =
         j.error !== "limit"

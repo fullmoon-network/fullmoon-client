@@ -166,7 +166,11 @@ test("neither dictionary misses a leaf key", () => {
   assert.ok(koKeys.includes("clips.setupTitle"));
 });
 
-import { createQueue, limitExhausted } from "../src/core/uploads.ts";
+import {
+  createQueue,
+  limitExhausted,
+  metadataRejected,
+} from "../src/core/uploads.ts";
 const post = {
   edit: { id: "master", start: 1, end: 4, codec: "h264" as const, cap: 300 },
   server: "S",
@@ -647,9 +651,10 @@ test("a 413 at the smallest cap stops offering a retry that would repost the sam
   await flush();
   assert.deepEqual(netCaps, [8, 8], "a non-413 failure at the smallest cap still retries");
 
-  assert.match(social, /import \{ limitExhausted, pending, type Job \} from "\.\.\/core\/uploads";/);
+  assert.match(social, /limitExhausted,/);
   assert.match(social, /const exhausted = limitExhausted\(j\);/);
-  assert.match(social, /\) : exhausted \? null : \(\n\s+<Button/);
+  assert.match(social, /const blocked = exhausted \|\| metadataRejected\(j\);/);
+  assert.match(social, /\) : blocked \? null : \(\n\s+<Button/);
 });
 
 test("a failed capture-status poll marks the last-known badges stale instead of keeping them fresh", () => {
@@ -693,4 +698,50 @@ test("a failed capture-status poll marks the last-known badges stale instead of 
     source("src/styles/screens.css"),
     /\.clip-status\[data-stale="true"\]\s*\{\s*border-color:\s*var\(--warning-line\);\s*\}/,
   );
+});
+
+test("a deterministic metadata rejection cannot be retried with the same stored publication", async () => {
+  const calls: string[] = [];
+  const queue = createQueue({
+    async publish(_, publication) {
+      calls.push(publication.title);
+      throw "metadata";
+    },
+    async cancel() {},
+  });
+  queue.add({ ...post, title: "bad fields" });
+  await flush();
+  const rejected = queue.snapshot()[0];
+  assert.equal(rejected.state, "failed");
+  assert.equal(rejected.error, "metadata");
+  assert.equal(metadataRejected(rejected), true);
+  queue.retry(rejected);
+  queue.retry(queue.snapshot()[0]);
+  await flush();
+  assert.deepEqual(calls, ["bad fields"], "the same metadata must not be posted again");
+  assert.equal(queue.snapshot()[0].state, "failed");
+  assert.equal(queue.snapshot()[0].error, "metadata");
+
+  let tries = 0;
+  const transient = createQueue({
+    async publish() {
+      tries++;
+      if (tries === 1) throw "unavailable";
+      return "https://fullmoon.ink/clips/clp_0123456789abcdef";
+    },
+    async cancel() {},
+  });
+  transient.add(post);
+  await flush();
+  assert.equal(transient.snapshot()[0].error, "unavailable");
+  transient.retry(transient.snapshot()[0]);
+  await flush();
+  assert.equal(tries, 2, "a 503 remains manually retryable");
+  assert.equal(transient.snapshot()[0].state, "done");
+
+  assert.match(social, /metadataRejected,/);
+  assert.match(social, /const blocked = exhausted \|\| metadataRejected\(j\);/);
+  assert.match(social, /\) : blocked \? null : \(\n\s+<Button/);
+  assert.match(ko.clips.metadata, /지우고 다시 공유/);
+  assert.match(en.clips.metadata, /remove this upload/);
 });

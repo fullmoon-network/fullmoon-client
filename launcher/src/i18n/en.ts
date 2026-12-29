@@ -333,7 +333,7 @@ const en: Dict = {
     done: "Published",
     token: "Token expired. Reconnect with a new token.",
     tooLarge: "File too large. Reduce the size or choose a shorter selection.",
-    metadata: "Check the server, world, title and selection before posting again.",
+    metadata: "Check the server, world, title and trim, then remove this upload and share it again.",
     encode: "Check the original video and available disk space.",
     network: "Could not confirm the upload. Check the feed before retrying.",
     unavailable: "Clips is temporarily unavailable. Try again shortly.",
