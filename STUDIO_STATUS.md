@@ -779,3 +779,9 @@ E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 �
 - 자동저장은 1.2초 디바운스 뒤에 로컬 `.fmproj` 드래프트와 core 복구 슬롯을 쓰고, 언마운트 정리는 React 트리 해제 때만 실행되므로 웹뷰 문서가 곧바로 파괴되는 창 종료·새로고침에서는 디바운스 안에 있던 마지막 편집이 유실되던 경계를 수정했다.
 - `pagehide`/`beforeunload` 핸들러가 dirty일 때 `writeRecoveryDraft`로 로컬 드래프트를 동기 기록하고 같은 직렬화 큐로 core 복구 슬롯 저장을 큐잉하며, 등록 해제도 짝으로 처리한다. 큐잉 덕분에 직전 clear/저장 순서를 뒤집지 않고, 다음 실행의 복구 프로브가 이 드래프트를 그대로 제안한다.
 - 단위 검증: `node --experimental-strip-types --test scripts/studio-contract.test.ts` **85/85 pass**(신규 `E1: window close flushes a dirty snapshot before the autosave debounce fires` 포함), `tsc --noEmit` 통과. 로그: `/mnt/ssd120/evidence/fullmoon-studio/window-close-flush-unit.log`, `window-close-flush-tsc.log`.
+
+### 경계 수정: 자동저장 시각 표시가 다른 프로젝트·이후 편집으로 새지 않도록 (2026-12-29)
+
+- 헤더의 자동저장 표시(`autosaveAt`)는 한 번 설정되면 지워지지 않아, 프로젝트를 전환하거나 새 프로젝트를 연 뒤 첫 편집에서 이전 프로젝트의 "자동저장됨 · HH:MM"이 그대로 보이고, 수동 저장 뒤 새로 편집해도 이전 자동저장 시각이 남아 실제로 저장되지 않은 변경을 저장된 것처럼 표시하던 경계를 수정했다.
+- 이제 편집(`mutate`)과 프로젝트 교체(`replaceProject`)에서 `autosaveAt`을 초기화하고, 직렬화 큐에 남아 있던 이전 프로젝트의 저장이 늦게 완료돼도 현재 프로젝트 id와 일치할 때만 시각을 갱신한다. `dirty` 기반의 saved/unsaved/autosaved 구분은 그대로 유지된다.
+- 단위 검증: `node --experimental-strip-types --test scripts/studio-contract.test.ts` **86/86 pass**(신규 `E1: autosave timestamp never leaks across projects or newer edits` 포함), `tsc --noEmit` 통과. 로그: `/mnt/ssd120/evidence/fullmoon-studio/autosave-timestamp-unit.log`, `autosave-timestamp-tsc.log`.

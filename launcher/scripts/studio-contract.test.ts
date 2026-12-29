@@ -910,6 +910,28 @@ test("E1: window close flushes a dirty snapshot before the autosave debounce fir
   assert.match(flushSection, /if \(snapshot\) void recoveryQueue\.save\(snapshot\)\.catch\(\(\) => \{\}\);/);
 });
 
+test("E1: autosave timestamp never leaks across projects or newer edits", () => {
+  const mutateStart = clipStudio.indexOf("const mutate = useCallback");
+  const replaceStart = clipStudio.indexOf("const replaceProject = useCallback");
+  const seekStart = clipStudio.indexOf("const seek = useCallback");
+  assert.ok(mutateStart >= 0 && replaceStart > mutateStart && seekStart > replaceStart);
+  assert.match(
+    clipStudio.slice(mutateStart, replaceStart),
+    /setAutosaveAt\(null\)/,
+    "a new edit must invalidate the previous autosave timestamp",
+  );
+  assert.match(
+    clipStudio.slice(replaceStart, seekStart),
+    /setAutosaveAt\(null\)/,
+    "switching projects must drop the previous project's autosave timestamp",
+  );
+
+  // A queued core save from an earlier project must not stamp the header.
+  assert.match(clipStudio, /if \(projectRef\.current\.id === snapshot\.id\) setAutosaveAt\(new Date\(\)\);/);
+  // The label still distinguishes autosaved / unsaved / saved by `dirty`.
+  assert.match(clipStudio, /dirty\s*\n\s*\? autosaveAt/);
+});
+
 test("E1: persisted asset metadata is normalized and transient preview URLs are dropped", () => {
   const raw = model.createBlankProject("asset-normalize");
   raw.assets = [

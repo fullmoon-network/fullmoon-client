@@ -681,6 +681,9 @@ export function ClipStudio({
     (updater: StudioProject | ((current: StudioProject) => StudioProject)) => {
       apply(updater);
       setDirty(true);
+      /* A fresh edit invalidates the previous autosave timestamp, so the
+       * header cannot claim "autosaved" for text that changed after it. */
+      setAutosaveAt(null);
     },
     [apply],
   );
@@ -693,6 +696,7 @@ export function ClipStudio({
     playheadClock.set(0);
     setPlaying(false);
     setShuttleRate(0);
+    setAutosaveAt(null);
     setDirty(markDirty);
   }, [playheadClock]);
 
@@ -879,7 +883,10 @@ export function ClipStudio({
       if (!snapshot) return;
       void recoveryQueue
         .save(snapshot)
-        .then(() => setAutosaveAt(new Date()))
+        .then(() => {
+          /* A queued save from another project must not stamp the header. */
+          if (projectRef.current.id === snapshot.id) setAutosaveAt(new Date());
+        })
         .catch(() => {});
     }, 1200);
     return () => window.clearTimeout(timer);
