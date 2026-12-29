@@ -32,6 +32,9 @@ const FRAME_H: usize = 360;
 const FRAME_BYTES: usize = FRAME_W * FRAME_H * 3;
 const CANON_W: usize = 320;
 const CANON_H: usize = 180;
+/// Canonical height of one HUD text line at the default 16:9 1.0 HUD scale.
+/// A smaller in-game HUD scale shrinks the measured band proportionally.
+const HUD_TEXT_ROWS: f32 = 7.0;
 /// Frames re-learned after a mid-session ROI re-anchor before emitting again.
 const RESEAT_WARMUP_FRAMES: u8 = 2;
 /// Kill-attribution hold once the death overlay is seen. Killcam and
@@ -610,12 +613,23 @@ impl Vision {
         let row_min = ((visible_w / 32).max(2) * SUB_SQ) as u16;
         let mut bands = 0u8;
         let mut in_band = false;
+        let mut band_len = 0u8;
+        let mut tallest_band = 0u8;
         for yy in 0..roi.h {
             let on = rows[yy] >= row_min;
-            if on && !in_band {
-                bands = bands.saturating_add(1);
+            if on {
+                if !in_band {
+                    bands = bands.saturating_add(1);
+                }
+                band_len = band_len.saturating_add(1);
+            } else if in_band {
+                tallest_band = tallest_band.max(band_len);
+                band_len = 0;
             }
             in_band = on;
+        }
+        if in_band {
+            tallest_band = tallest_band.max(band_len);
         }
         let span_x = if fg > 0 {
             (max_x.saturating_sub(min_x) + 1) as f32 / visible_w as f32
@@ -623,20 +637,30 @@ impl Vision {
             0.0
         };
         // Ultrawide windows keep the 16:9 HUD height but squeeze the
-        // horizontal extent, so every density below is normalised back to the
-        // 16:9 calibration before the thresholds are applied.
-        let squeeze = self.hud_squeeze;
-        let normalise = |value: f32| (value / squeeze).min(1.0);
+        // horizontal extent; a smaller in-game HUD scale shrinks both axes.
+        // The 16:9 thresholds assume the default 7-row text, so normalise
+        // area-like fractions by qx*qy and edge/span by qx, where qx is the
+        // aspect squeeze times the text scale estimated from the tallest text
+        // band. Quiet frames and 1-2 row decorative bars keep the 1.0 scale.
+        let text_scale = if tallest_band < 3 {
+            1.0
+        } else {
+            (tallest_band as f32 / HUD_TEXT_ROWS).clamp(0.6, 1.0)
+        };
+        let line_scale = self.hud_squeeze * text_scale;
+        let area_scale = line_scale * text_scale;
+        let normalise_area = |value: f32| (value / area_scale).min(1.0);
+        let normalise_line = |value: f32| (value / line_scale).min(1.0);
         Features {
-            fg: normalise(fg as f32 / count),
-            white: normalise(white as f32 / count),
-            gold: normalise(gold as f32 / count),
-            red: normalise(red as f32 / count),
-            cyan: normalise(cyan as f32 / count),
-            edge: normalise(edges as f32 / count),
-            span_x: normalise(span_x),
+            fg: normalise_area(fg as f32 / count),
+            white: normalise_area(white as f32 / count),
+            gold: normalise_area(gold as f32 / count),
+            red: normalise_area(red as f32 / count),
+            cyan: normalise_area(cyan as f32 / count),
+            edge: normalise_line(edges as f32 / count),
+            span_x: normalise_line(span_x),
             bands,
-            changed: normalise(changed as f32 / count),
+            changed: normalise_area(changed as f32 / count),
             coverage: (sampled as f32 / SUB_SQ as f32) / (roi.w * roi.h) as f32,
         }
     }
@@ -3051,6 +3075,73 @@ mod tests {
     }
 
     #[test]
+    fn vision_detects_scaled_hud_and_4_3_events() {
+        // PUBG's HUD scale setting shrinks both glyph axes; the window aspect
+        // independently widens (4:3) or squeezes (ultrawide) the canonical
+        // horizontal extent. Widgets stay anchored (centre banners at the
+        // centre, the kill feed at the top-right), so a smaller HUD scale
+        // shrinks text and its ROI densities instead of moving it off-ROI.
+        // At 70% the default 16:9 thresholds miss the kill/knock/death cues.
+        let cases: [(&str, (u32, u32), f32); 5] = [
+            ("16:9 hud1.0", (1920, 1080), 1.0),
+            ("16:9 hud0.8", (1920, 1080), 0.8),
+            ("16:9 hud0.7", (1920, 1080), 0.7),
+            ("21:9 hud0.8", (2560, 1080), 0.8),
+            ("4:3 hud1.0", (1024, 768), 1.0),
+        ];
+        for (label, (ww, wh), hud) in cases {
+            let (fw, fh) = (640usize, 360usize);
+            // 16:9 is the 1:1 calibration; narrower/wider windows scale the
+            // horizontal HUD axis in the captured 320x180 canonical grid.
+            let qy = hud;
+            let qx = ((16.0 / 9.0) / (ww as f32 / wh as f32)) * hud;
+            let warm: Vec<Vec<u8>> = (0..4).map(|i| neutral(fw, fh, i as u8)).collect();
+            let tag = format!("{label} {ww}x{wh}@{fw}x{fh} qx={qx:.3} qy={qy:.3}");
+            let kill = ui_banner(fw, fh, qx, qy, "YOU KILLED ENEMY", [240, 72, 62], 150.0);
+            assert!(
+                analyze_window_frame((ww, wh), fw, fh, &warm, Some(&kill))
+                    .contains(&EventKind::Kill),
+                "{tag} kill banner missed"
+            );
+            let knock =
+                ui_banner(fw, fh, qx, qy, "ENEMY KNOCKED OUT", [238, 242, 246], 160.0);
+            assert!(
+                analyze_window_frame((ww, wh), fw, fh, &warm, Some(&knock))
+                    .contains(&EventKind::Knock),
+                "{tag} knock banner missed"
+            );
+            let hs = ui_feed(fw, fh, qx, qy, true, false);
+            let got = analyze_window_frame((ww, wh), fw, fh, &warm, Some(&hs));
+            assert!(
+                got.contains(&EventKind::Headshot) && got.contains(&EventKind::Kill),
+                "{tag} headshot feed missed: {got:?}"
+            );
+            let kn = ui_feed(fw, fh, qx, qy, false, true);
+            assert!(
+                analyze_window_frame((ww, wh), fw, fh, &warm, Some(&kn))
+                    .contains(&EventKind::Knock),
+                "{tag} knock feed missed"
+            );
+            let win = ui_chicken(fw, fh, qx, qy);
+            assert!(
+                analyze_window_frame((ww, wh), fw, fh, &warm, Some(&win))
+                    .contains(&EventKind::ChickenDinner),
+                "{tag} chicken dinner missed"
+            );
+            let dead = ui_death(fw, fh, qx, qy);
+            assert!(
+                analyze_window_frame((ww, wh), fw, fh, &warm, Some(&dead))
+                    .contains(&EventKind::Death),
+                "{tag} death overlay missed"
+            );
+            assert!(
+                analyze_window_frame((ww, wh), fw, fh, &warm, None).is_empty(),
+                "{tag} quiet scene must stay quiet"
+            );
+        }
+    }
+
+    #[test]
     fn vision_detects_32_9_hud_events_with_subcell_sampling() {
         // A 32:9 window halves the horizontal HUD extent. Squashed into the
         // 640x360 capture frame its glyph strokes are 1px wide, so a single
@@ -3059,34 +3150,34 @@ mod tests {
         let (ww, wh, fw, fh) = (5120u32, 1440u32, 640usize, 360usize);
         let q = hud_squeeze_for_size(ww, wh);
         let warm: Vec<Vec<u8>> = (0..4).map(|i| neutral(fw, fh, i as u8)).collect();
-        let kill = ui_banner(fw, fh, q, "YOU KILLED ENEMY", [240, 72, 62], 150.0);
+        let kill = ui_banner(fw, fh, q, 1.0, "YOU KILLED ENEMY", [240, 72, 62], 150.0);
         assert!(
             analyze_window_frame((ww, wh), fw, fh, &warm, Some(&kill)).contains(&EventKind::Kill),
             "32:9 kill banner missed"
         );
-        let knock = ui_banner(fw, fh, q, "ENEMY KNOCKED OUT", [238, 242, 246], 160.0);
+        let knock = ui_banner(fw, fh, q, 1.0, "ENEMY KNOCKED OUT", [238, 242, 246], 160.0);
         assert!(
             analyze_window_frame((ww, wh), fw, fh, &warm, Some(&knock)).contains(&EventKind::Knock),
             "32:9 knock banner missed"
         );
-        let hs = ui_feed(fw, fh, q, true, false);
+        let hs = ui_feed(fw, fh, q, 1.0, true, false);
         let got = analyze_window_frame((ww, wh), fw, fh, &warm, Some(&hs));
         assert!(
             got.contains(&EventKind::Headshot) && got.contains(&EventKind::Kill),
             "32:9 headshot feed missed: {got:?}"
         );
-        let kn = ui_feed(fw, fh, q, false, true);
+        let kn = ui_feed(fw, fh, q, 1.0, false, true);
         assert!(
             analyze_window_frame((ww, wh), fw, fh, &warm, Some(&kn)).contains(&EventKind::Knock),
             "32:9 knock feed missed"
         );
-        let win = ui_chicken(fw, fh, q);
+        let win = ui_chicken(fw, fh, q, 1.0);
         assert!(
             analyze_window_frame((ww, wh), fw, fh, &warm, Some(&win))
                 .contains(&EventKind::ChickenDinner),
             "32:9 chicken dinner missed"
         );
-        let dead = ui_death(fw, fh, q);
+        let dead = ui_death(fw, fh, q, 1.0);
         assert!(
             analyze_window_frame((ww, wh), fw, fh, &warm, Some(&dead)).contains(&EventKind::Death),
             "32:9 death overlay missed"
@@ -3174,8 +3265,12 @@ mod tests {
 
     /// PUBG scales HUD elements with the window height (UE4 ShortestSide
     /// DPI): a 21:9 window keeps the 16:9 text height but squeezes the
-    /// horizontal HUD extent by `q` in the 320x180 window-fraction canonical
-    /// grid. These fixtures draw the HUD at that scale in frame pixels.
+    /// horizontal HUD extent, while a 4:3 window widens it, all in the
+    /// 320x180 window-fraction canonical grid. A smaller in-game HUD scale
+    /// shrinks both axes. `qx`/`qy` are those canonical per-axis scales; each
+    /// widget stays anchored to the same screen point (centre banners at the
+    /// centre, the kill feed at the top-right) so changing the scale resizes
+    /// it instead of drifting it out of the ROI.
     fn ui_rect(
         f: &mut [u8],
         fw: usize,
@@ -3212,7 +3307,8 @@ mod tests {
         fh: usize,
         x: f32,
         y: f32,
-        q: f32,
+        qx: f32,
+        qy: f32,
         value: &str,
         c: [u8; 3],
     ) {
@@ -3225,34 +3321,66 @@ mod tests {
                             f,
                             fw,
                             fh,
-                            cx + gx as f32 * q,
-                            y + gy as f32,
-                            cx + (gx + 1) as f32 * q,
-                            y + (gy + 1) as f32,
+                            cx + gx as f32 * qx,
+                            y + gy as f32 * qy,
+                            cx + (gx + 1) as f32 * qx,
+                            y + (gy + 1) as f32 * qy,
                             c,
                         );
                     }
                 }
             }
-            cx += 6.0 * q;
+            cx += 6.0 * qx;
         }
     }
 
-    fn ui_feed(fw: usize, fh: usize, q: f32, headshot: bool, knock: bool) -> Vec<u8> {
+    fn ui_feed(fw: usize, fh: usize, qx: f32, qy: f32, headshot: bool, knock: bool) -> Vec<u8> {
         let mut f = scene(fw, fh);
-        let pill_x = 320.0 - 112.0 * q;
-        ui_rect(&mut f, fw, fh, pill_x, 4.0, pill_x + 108.0 * q, 46.0, [8, 12, 18]);
-        ui_text(&mut f, fw, fh, pill_x + 8.0 * q, 9.0, q, "ALPHA", [245, 245, 245]);
-        ui_text(&mut f, fw, fh, pill_x + 60.0 * q, 9.0, q, "BETA", [245, 245, 245]);
+        // Top-right anchored: the right margin scales, the widget grows left.
+        let right = 320.0 - 4.0 * qx;
+        let pill_x = right - 108.0 * qx;
+        let top = 4.0 * qy;
+        ui_rect(
+            &mut f,
+            fw,
+            fh,
+            pill_x,
+            top,
+            right,
+            top + 42.0 * qy,
+            [8, 12, 18],
+        );
+        ui_text(
+            &mut f,
+            fw,
+            fh,
+            pill_x + 8.0 * qx,
+            top + 5.0 * qy,
+            qx,
+            qy,
+            "ALPHA",
+            [245, 245, 245],
+        );
+        ui_text(
+            &mut f,
+            fw,
+            fh,
+            pill_x + 60.0 * qx,
+            top + 5.0 * qy,
+            qx,
+            qy,
+            "BETA",
+            [245, 245, 245],
+        );
         if headshot {
             ui_rect(
                 &mut f,
                 fw,
                 fh,
-                pill_x + 44.0 * q,
-                8.0,
-                pill_x + 49.0 * q,
-                16.0,
+                pill_x + 44.0 * qx,
+                top + 4.0 * qy,
+                pill_x + 49.0 * qx,
+                top + 12.0 * qy,
                 [255, 190, 55],
             );
         } else if knock {
@@ -3260,58 +3388,83 @@ mod tests {
                 &mut f,
                 fw,
                 fh,
-                pill_x + 44.0 * q,
-                8.0,
-                pill_x + 49.0 * q,
-                16.0,
+                pill_x + 44.0 * qx,
+                top + 4.0 * qy,
+                pill_x + 49.0 * qx,
+                top + 12.0 * qy,
                 [75, 195, 255],
             );
         }
-        ui_text(&mut f, fw, fh, pill_x + 14.0 * q, 23.0, q, "GAMMA", [245, 245, 245]);
-        ui_text(&mut f, fw, fh, pill_x + 68.0 * q, 23.0, q, "DELTA", [245, 245, 245]);
+        ui_text(
+            &mut f,
+            fw,
+            fh,
+            pill_x + 14.0 * qx,
+            top + 19.0 * qy,
+            qx,
+            qy,
+            "GAMMA",
+            [245, 245, 245],
+        );
+        ui_text(
+            &mut f,
+            fw,
+            fh,
+            pill_x + 68.0 * qx,
+            top + 19.0 * qy,
+            qx,
+            qy,
+            "DELTA",
+            [245, 245, 245],
+        );
         f
     }
 
     fn ui_banner(
         fw: usize,
         fh: usize,
-        q: f32,
+        qx: f32,
+        qy: f32,
         value: &str,
         color: [u8; 3],
         box_w: f32,
     ) -> Vec<u8> {
         let mut f = scene(fw, fh);
-        let tw = value.chars().count() as f32 * 6.0 * q;
+        let tw = value.chars().count() as f32 * 6.0 * qx;
         let x = (320.0 - tw) / 2.0;
-        let bw = box_w * q;
+        let bw = box_w * qx;
+        let cy = 83.0;
         ui_rect(
             &mut f,
             fw,
             fh,
             (320.0 - bw) / 2.0,
-            66.0,
+            cy - 17.0 * qy,
             (320.0 + bw) / 2.0,
-            100.0,
+            cy + 17.0 * qy,
             [7, 10, 14],
         );
-        ui_text(&mut f, fw, fh, x, 72.0, q, value, color);
+        ui_text(&mut f, fw, fh, x, 75.5 - 3.5 * qy, qx, qy, value, color);
         f
     }
 
-    fn ui_chicken(fw: usize, fh: usize, q: f32) -> Vec<u8> {
+    fn ui_chicken(fw: usize, fh: usize, qx: f32, qy: f32) -> Vec<u8> {
         let mut f = scene(fw, fh);
         let msg = "WINNER WINNER CHICKEN DINNER!";
-        let tw = msg.chars().count() as f32 * 6.0 * q;
+        let tw = msg.chars().count() as f32 * 6.0 * qx;
         let x = (320.0 - tw) / 2.0;
-        let bw = 192.0 * q;
+        let bw = 192.0 * qx;
+        let cy = 82.0;
+        let top = cy - 20.0 * qy;
+        let bottom = cy + 20.0 * qy;
         ui_rect(
             &mut f,
             fw,
             fh,
             (320.0 - bw) / 2.0,
-            62.0,
+            top,
             (320.0 + bw) / 2.0,
-            102.0,
+            bottom,
             [20, 16, 8],
         );
         ui_rect(
@@ -3319,9 +3472,9 @@ mod tests {
             fw,
             fh,
             (320.0 - bw) / 2.0,
-            62.0,
+            top,
             (320.0 + bw) / 2.0,
-            64.0,
+            top + 2.0 * qy,
             [255, 196, 62],
         );
         ui_rect(
@@ -3329,16 +3482,16 @@ mod tests {
             fw,
             fh,
             (320.0 - bw) / 2.0,
-            100.0,
+            bottom - 2.0 * qy,
             (320.0 + bw) / 2.0,
-            102.0,
+            bottom,
             [255, 196, 62],
         );
-        ui_text(&mut f, fw, fh, x, 77.0, q, msg, [255, 205, 72]);
+        ui_text(&mut f, fw, fh, x, 80.5 - 3.5 * qy, qx, qy, msg, [255, 205, 72]);
         f
     }
 
-    fn ui_death(fw: usize, fh: usize, q: f32) -> Vec<u8> {
+    fn ui_death(fw: usize, fh: usize, qx: f32, qy: f32) -> Vec<u8> {
         let mut f = scene(fw, fh);
         for i in (0..f.len()).step_by(3) {
             f[i] /= 4;
@@ -3346,8 +3499,18 @@ mod tests {
             f[i + 2] /= 4;
         }
         let msg = "YOU ARE DEAD";
-        let tw = msg.chars().count() as f32 * 6.0 * q;
-        ui_text(&mut f, fw, fh, (320.0 - tw) / 2.0, 76.0, q, msg, [235, 70, 62]);
+        let tw = msg.chars().count() as f32 * 6.0 * qx;
+        ui_text(
+            &mut f,
+            fw,
+            fh,
+            (320.0 - tw) / 2.0,
+            79.5 - 3.5 * qy,
+            qx,
+            qy,
+            msg,
+            [235, 70, 62],
+        );
         f
     }
 
@@ -3421,33 +3584,33 @@ mod tests {
             let q = hud_squeeze_for_size(ww, wh);
             let warm: Vec<Vec<u8>> = (0..4).map(|i| neutral(fw, fh, i as u8)).collect();
             let tag = format!("{ww}x{wh}@{fw}x{fh}");
-            let kill = ui_banner(fw, fh, q, "YOU KILLED ENEMY", [240, 72, 62], 150.0);
+            let kill = ui_banner(fw, fh, q, 1.0, "YOU KILLED ENEMY", [240, 72, 62], 150.0);
             assert!(
                 analyze_window_frame((ww, wh), fw, fh, &warm, Some(&kill)).contains(&EventKind::Kill),
                 "{tag} kill banner missed"
             );
-            let knock = ui_banner(fw, fh, q, "ENEMY KNOCKED OUT", [238, 242, 246], 160.0);
+            let knock = ui_banner(fw, fh, q, 1.0, "ENEMY KNOCKED OUT", [238, 242, 246], 160.0);
             assert!(
                 analyze_window_frame((ww, wh), fw, fh, &warm, Some(&knock)).contains(&EventKind::Knock),
                 "{tag} knock banner missed"
             );
-            let hs = ui_feed(fw, fh, q, true, false);
+            let hs = ui_feed(fw, fh, q, 1.0, true, false);
             let got = analyze_window_frame((ww, wh), fw, fh, &warm, Some(&hs));
             assert!(
                 got.contains(&EventKind::Headshot) && got.contains(&EventKind::Kill),
                 "{tag} headshot feed missed: {got:?}"
             );
-            let kn = ui_feed(fw, fh, q, false, true);
+            let kn = ui_feed(fw, fh, q, 1.0, false, true);
             assert!(
                 analyze_window_frame((ww, wh), fw, fh, &warm, Some(&kn)).contains(&EventKind::Knock),
                 "{tag} knock feed missed"
             );
-            let win = ui_chicken(fw, fh, q);
+            let win = ui_chicken(fw, fh, q, 1.0);
             assert!(
                 analyze_window_frame((ww, wh), fw, fh, &warm, Some(&win)).contains(&EventKind::ChickenDinner),
                 "{tag} chicken dinner missed"
             );
-            let dead = ui_death(fw, fh, q);
+            let dead = ui_death(fw, fh, q, 1.0);
             assert!(
                 analyze_window_frame((ww, wh), fw, fh, &warm, Some(&dead)).contains(&EventKind::Death),
                 "{tag} death overlay missed"
