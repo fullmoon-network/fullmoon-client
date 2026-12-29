@@ -98,6 +98,28 @@ test("clip preview retries with a WebKit-safe proxy before giving up", () => {
   assert.match(tauri, /media-src[^"]*blob:/);
 });
 
+test("a failed clip preview explains itself and announces the error", () => {
+  const styles = source("src/styles/screens.css");
+  assert.match(
+    editor,
+    /phase === "failed" \? \([\s\S]*?role="alert"[\s\S]*?clips\.previewError[\s\S]*?clips\.external/,
+    "the failed preview state must announce why the clip cannot play and keep the external-player action",
+  );
+  assert.match(
+    editor,
+    /core\.clips_open\(clip\.id\)\.catch\(/,
+    "an external-player failure must be handled instead of leaking an unhandled rejection",
+  );
+  assert.match(styles, /\.clip-preview-failed\s*\{/);
+  assert.ok(en.clips.previewError, "en has clips.previewError");
+  assert.ok(ko.clips.previewError, "ko has clips.previewError");
+  assert.match(
+    ko.clips.previewError,
+    /(요\.|세요\.)$/,
+    "the preview failure copy stays polite 해요체",
+  );
+});
+
 test("clip editor selects stay legible in the WebKitGTK Tauri webview", () => {
   const selects = [...editor.matchAll(/<select\b[\s\S]*?<\/select>/g)];
   assert.ok(selects.length >= 2, "clip editor selects are missing");

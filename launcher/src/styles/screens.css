@@ -2024,6 +2024,20 @@
 .clip-editor { display: grid; gap: 10px; padding: 3px 6px; }
 .clip-video-frame { position: relative; }
 .clip-editor video { width: 100%; height: min(38vh, 350px); border-radius: var(--radius-2); background: #050816; }
+.clip-preview-failed {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  min-height: min(38vh, 350px);
+  padding: var(--space-md);
+  border-radius: var(--radius-2);
+  background: #050816;
+  color: var(--text-2);
+  font-size: var(--text-caption);
+  text-align: center;
+}
 .clip-preview-loading {
   position: absolute;
   inset: 0;

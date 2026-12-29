@@ -120,9 +120,19 @@ export function ClipEditor({
         )}
         <div className="clip-video-frame">
           {phase === "failed" ? (
-            <Button onClick={() => void core.clips_open(clip.id)}>
-              {t("clips.external")}
-            </Button>
+            <div className="clip-preview-failed" role="alert">
+              <p>{t("clips.previewError")}</p>
+              <Button
+                icon="external"
+                onClick={() => {
+                  void core.clips_open(clip.id).catch(() => {
+                    toast("error", t("clips.openError"));
+                  });
+                }}
+              >
+                {t("clips.external")}
+              </Button>
+            </div>
           ) : (
             <>
               <video
