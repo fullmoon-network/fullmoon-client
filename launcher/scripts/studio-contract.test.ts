@@ -960,6 +960,46 @@ test("E1: deleting a project forgets its local draft and matching recovery slot"
   );
 });
 
+test("E1: project deletion requires an explicit confirmation", () => {
+  // Deleting a saved project also purges its draft and matching recovery slot,
+  // so the trash button on a project card must only arm a confirmation — never
+  // call the destructive IPC on the first click.
+  assert.equal((clipStudio.match(/\.studio_project_delete\(item\.id\)/g) ?? []).length, 1);
+  assert.equal((clipStudio.match(/setPendingDeleteId\(item\.id\)/g) ?? []).length, 1);
+  assert.match(clipStudio, /pendingDeleteId === item\.id/);
+
+  const trashMarker = clipStudio.indexOf("data-studio-project-delete\n");
+  assert.ok(trashMarker >= 0, "the project card must keep an explicit trash trigger marker");
+  const trashBlock = clipStudio.slice(trashMarker - 220, trashMarker + 120);
+  assert.match(trashBlock, /setPendingDeleteId\(item\.id\)/);
+  assert.doesNotMatch(trashBlock, /studio_project_delete/);
+
+  const confirmMarker = clipStudio.indexOf("data-studio-project-delete-confirm");
+  assert.ok(confirmMarker >= 0, "the card must render an inline confirmation bar");
+  const confirmBlock = clipStudio.slice(confirmMarker, confirmMarker + 1500);
+  assert.match(confirmBlock, /t\("studio\.deleteConfirm"\)/);
+  assert.match(confirmBlock, /t\("common\.cancel"\)/);
+  assert.match(confirmBlock, /t\("common\.delete"\)/);
+  assert.match(confirmBlock, /\.studio_project_delete\(item\.id\)/);
+  assert.ok(
+    confirmBlock.indexOf("onDeleted(item.id)") > confirmBlock.indexOf(".studio_project_delete(item.id)"),
+    "draft/recovery cleanup must still run after the confirmed store delete resolves",
+  );
+
+  const cancelMarker = clipStudio.indexOf("data-studio-project-delete-cancel");
+  assert.ok(cancelMarker >= 0);
+  const cancelBlock = clipStudio.slice(cancelMarker - 240, cancelMarker + 80);
+  assert.match(cancelBlock, /setPendingDeleteId\(null\)/);
+  assert.doesNotMatch(cancelBlock, /studio_project_delete/);
+
+  // Reopening the project dialog always starts with no pending destructive action.
+  const openStart = clipStudio.indexOf("const [pendingDeleteId");
+  const openReset = clipStudio.indexOf("setPendingDeleteId(null)", openStart);
+  assert.ok(openReset > 0 && openReset < clipStudio.indexOf("void refresh();", openStart));
+  assert.ok(studioCss.includes(".studio-project-delete-confirm"));
+  assert.match(studioCss, /\.studio-project-card \{[^}]*flex-wrap: wrap/);
+});
+
 test("E1: recovery probe prunes dead .fmproj drafts but keeps offerable ones", () => {
   const project = model.createProjectFromClip({
     id: "prune-source",

@@ -283,6 +283,8 @@ function ProjectDialog({
   const [loading, setLoading] = useState(false);
   const [query, setQuery] = useState("");
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [pendingDeleteId, setPendingDeleteId] = useState<string | null>(null);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
 
   const refresh = useCallback(async () => {
     setLoading(true);
@@ -298,6 +300,7 @@ function ProjectDialog({
   useEffect(() => {
     if (open) {
       setQuery("");
+      setPendingDeleteId(null);
       void refresh();
     }
   }, [open, refresh]);
@@ -328,54 +331,92 @@ function ProjectDialog({
           ) : filtered.length === 0 ? (
             <Empty icon="folder" title={t("studio.noProjects")} hint={t("studio.projectsHint")} />
           ) : (
-            filtered.map((item) => (
-              <article key={item.id} className={`studio-project-card ${item.id === currentId ? "is-current" : ""}`}>
-                <div className="studio-project-card-icon"><Icon name="clips" size={20} /></div>
-                <div className="studio-project-card-info">
-                  <strong>{item.name}</strong>
-                  <span>{t("studio.projectStats", { tracks: item.trackCount, clips: item.clipCount, duration: formatBytes(item.sizeBytes) })}</span>
-                  <em className="num">{new Date(item.updatedAt).toLocaleString(lang === "ko" ? "ko-KR" : "en-US")}</em>
-                </div>
-                {item.id === currentId && <span className="studio-chip studio-chip-accent">{t("studio.selected")}</span>}
-                <Button
-                  size="sm"
-                  variant="soft"
-                  loading={busyId === item.id}
-                  onClick={() => {
-                    setBusyId(item.id);
-                    void core
-                      .studio_project_load(item.id)
-                      .then((project) => {
-                        const decoded = decodeProjectValue(project);
-                        if (!decoded.ok) throw new Error(decoded.code);
-                        onLoad(decoded.project);
-                        notify(t("studio.toastLoaded"), "success");
-                      })
-                      .catch(() => notify(t("studio.importError"), "error"))
-                      .finally(() => setBusyId(null));
-                  }}
-                >
-                  {t("studio.openProject")}
-                </Button>
-                <button
-                  className="studio-icon-btn danger"
-                  title={t("studio.deleteProject")}
-                  aria-label={t("studio.deleteProject")}
-                  onClick={() => {
-                    void core
-                      .studio_project_delete(item.id)
-                      .then(() => {
-                        onDeleted(item.id);
-                        notify(t("studio.toastDeleted"), "info");
-                        void refresh();
-                      })
-                      .catch(() => notify(t("studio.importError"), "error"));
-                  }}
-                >
-                  <Icon name="trash" size={15} />
-                </button>
-              </article>
-            ))
+            filtered.map((item) => {
+              const confirmDelete = pendingDeleteId === item.id;
+              const deleting = deletingId === item.id;
+              return (
+                <article key={item.id} className={`studio-project-card ${item.id === currentId ? "is-current" : ""}`} data-studio-project-card={item.id}>
+                  <div className="studio-project-card-icon"><Icon name="clips" size={20} /></div>
+                  <div className="studio-project-card-info">
+                    <strong>{item.name}</strong>
+                    <span>{t("studio.projectStats", { tracks: item.trackCount, clips: item.clipCount, duration: formatBytes(item.sizeBytes) })}</span>
+                    <em className="num">{new Date(item.updatedAt).toLocaleString(lang === "ko" ? "ko-KR" : "en-US")}</em>
+                  </div>
+                  {item.id === currentId && <span className="studio-chip studio-chip-accent">{t("studio.selected")}</span>}
+                  {confirmDelete ? (
+                    <div className="studio-project-delete-confirm" role="group" aria-label={t("studio.deleteProject")} data-studio-project-delete-confirm>
+                      <span>{t("studio.deleteConfirm")}</span>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        disabled={deleting}
+                        autoFocus
+                        onClick={() => setPendingDeleteId(null)}
+                        data-studio-project-delete-cancel
+                      >
+                        {t("common.cancel")}
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="danger"
+                        icon="trash"
+                        loading={deleting}
+                        onClick={() => {
+                          setDeletingId(item.id);
+                          void core
+                            .studio_project_delete(item.id)
+                            .then(() => {
+                              setPendingDeleteId(null);
+                              onDeleted(item.id);
+                              notify(t("studio.toastDeleted"), "info");
+                              void refresh();
+                            })
+                            .catch(() => notify(t("studio.importError"), "error"))
+                            .finally(() => setDeletingId(null));
+                        }}
+                        data-studio-project-delete-commit
+                      >
+                        {t("common.delete")}
+                      </Button>
+                    </div>
+                  ) : (
+                    <div className="studio-project-card-actions">
+                      <Button
+                        size="sm"
+                        variant="soft"
+                        loading={busyId === item.id}
+                        disabled={deletingId !== null}
+                        onClick={() => {
+                          setBusyId(item.id);
+                          void core
+                            .studio_project_load(item.id)
+                            .then((project) => {
+                              const decoded = decodeProjectValue(project);
+                              if (!decoded.ok) throw new Error(decoded.code);
+                              onLoad(decoded.project);
+                              notify(t("studio.toastLoaded"), "success");
+                            })
+                            .catch(() => notify(t("studio.importError"), "error"))
+                            .finally(() => setBusyId(null));
+                        }}
+                      >
+                        {t("studio.openProject")}
+                      </Button>
+                      <button
+                        className="studio-icon-btn danger"
+                        title={t("studio.deleteProject")}
+                        aria-label={t("studio.deleteProject")}
+                        disabled={deletingId !== null}
+                        onClick={() => setPendingDeleteId(item.id)}
+                        data-studio-project-delete
+                      >
+                        <Icon name="trash" size={15} />
+                      </button>
+                    </div>
+                  )}
+                </article>
+              );
+            })
           )}
         </div>
         <div className="studio-dialog-footnote"><Icon name="info" size={13} /> {t("studio.deleteConfirm")}</div>
