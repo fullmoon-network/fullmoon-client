@@ -863,3 +863,10 @@ E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 �
 - `saveProject`의 실패 경로가 `studio.importError`("미디어를 가져오지 못했어요…")를 띄워, 저장 실패(용량·권한·손상 프로젝트)를 사용자가 미디어 가져오기 실패로 오인하던 i18n/UX 경계를 수정했다.
 - `studio.saveError` 키를 ko/en 사전에 추가하고 저장 실패 catch에서만 사용한다. 미디어 가져오기 경로는 계속 `studio.importError`를 쓴다. 저장 실패 시에는 기존대로 `setDirty`/`recoveryQueue.clear()`를 호출하지 않아 dirty와 복구 슬롯을 보존한다.
 - 단위 검증: `node --experimental-strip-types --test scripts/studio-contract.test.ts` **98/98 pass**(신규 `E1: a failed project save reports a save error, not a media import error` 포함), `tsc --noEmit` 통과. 로그: `/mnt/ssd120/evidence/fullmoon-studio/save-error-toast-unit.log`, `save-error-toast-tsc.log`.
+
+### 경계 수정: 키프레임·속도·크로마키·더킹 편집의 Undo/Redo 경계 (2026-12-29)
+
+- 키프레임·속도·크로마키·오디오 더킹 편집은 모두 `updateClip`/`updateKeyframe`/`removeKeyframe`/`changeClipSpeed`/`setClipFreeze` → `mutate` 경로를 타는데, 값이 그대로인 편집(활성 속도 프리셋 재클릭, 현재 크로마·더킹 값 재전송, 같은 키프레임 값 재입력, 없는 키프레임 id 삭제)도 새 스냅샷을 commit해 **죽은 Undo 단계**가 쌓이고 Redo 스택을 지우던 경계를 수정했다. 이제 이 함수들은 정규화 결과가 `updatedAt`만 다른 동일 문서면 원본 프로젝트를 그대로 반환한다(`documentUnchanged`).
+- `changeClipSpeed`는 `sourceTime / newSpeed`로 **이전 속도와 새 속도를 두 번 나눠** 2×→4×에서 길이가 두 번 줄고 4×→1×에서 복원되지 않던 결함이 있었다(1×에서만 우연히 맞음). `sourceSpan / speed + freeze`(=`setClipFreeze`·`syncClipSpanToDuration`과 같은 base)로 고쳐 같은 소스 구간을 유지하고, 같은 속도 재선택은 조기 반환한다.
+- `mutate`는 모델이 같은 프로젝트 객체를 돌려준 거부/무변경 편집(잠긴 트랙·비유한 값)에서 revision·dirty·autosaveAt을 건드리지 않는다(히스토리에 없어 Undo로 되돌릴 수 없는 "저장되지 않은 변경"이 생기던 경계). `undo`/`redo`는 스택 끝에서 조기 반환해 깨끗한 프로젝트를 dirty로 뒤집고 자동저장을 재가동하지 않는다(`historyRef`).
+- 단위 검증: `PATH=/opt/node22/bin:$PATH npm test` **155/155 pass**(신규 `E1: no-op keyframe/speed/chroma/ducking edits leave no undo step or dirty flag` 포함, `studio-contract.test.ts` 99/99), `npx tsc --noEmit` 통과. 로그: `/mnt/ssd120/evidence/fullmoon-studio/undo-boundary-npm-test.log`, `undo-boundary-tsc.log`.

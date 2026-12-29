@@ -113,3 +113,7 @@
 - 격리 검증: 실행 전후 실제 사용자 키링 디렉터리(`~/.local/share/keyrings`, 기존 파일 0개) 해시 `e3b0c442…b855` 동일 (`real_keyring_unchanged=yes`, `keyring-proof.txt`), 임시 `/dev/shm/fm-keyring-run.*` 정리 완료
 - 회귀 테스트: `cargo test` **102 passed / 0 failed / 8 ignored** (`keyring-cargo.log`, exit 0)
 - 한계(정직): Linux gnome-keyring에서만 실측했다. Windows Credential Manager·macOS Keychain 실측, 실서비스 인증/게시·Discord 실전송은 미검증이다.
+
+## 후속: Fullmoon Clip Studio Undo/Redo 경계 수정 (2026-12-29)
+- 키프레임·속도·크로마키·오디오 더킹의 무변경 편집이 죽은 Undo 단계/Redo 초기화·dirty 오염을 만들던 경계를 수정(모델 `documentUnchanged`·속도 길이 재계산, `mutate`·`undo`/`redo` 가드). 상세: `STUDIO_STATUS.md` 동일 날짜 절.
+- 검증: `PATH=/opt/node22/bin:$PATH npm test` 155/155 pass, `npx tsc --noEmit` 통과. 증적: `/mnt/ssd120/evidence/fullmoon-studio/undo-boundary-npm-test.log`, `undo-boundary-tsc.log`.

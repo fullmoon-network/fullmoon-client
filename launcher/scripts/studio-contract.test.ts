@@ -1549,6 +1549,71 @@ test("E1: bounded Undo/Redo history with future reset", () => {
   assert.deepEqual(model.historyFlags(branch), { canUndo: true, canRedo: false });
 });
 
+test("E1: no-op keyframe/speed/chroma/ducking edits leave no undo step or dirty flag", () => {
+  let project = model.createBlankProject("noop-effects");
+  const videoTrack = project.tracks[0].id;
+  const audioTrack = project.tracks[1].id;
+  project = model.addClip(project, videoTrack, model.blankClip({ id: "v", start: 0, duration: 4, sourceSpan: 4 }));
+  project = model.addClip(project, audioTrack, {
+    ...model.blankClip({ id: "aud", start: 0, duration: 4 }),
+    kind: "audio",
+    assetId: "asset-a",
+    ducking: false,
+  });
+
+  // Speed: re-clicking the active preset is not an edit, and 1x -> 2x -> 4x
+  // keeps the same source span instead of compounding the division.
+  const speed2 = model.applyOneClickEffect(project, "v", { type: "speed", speed: 2 });
+  assert.notEqual(speed2, project);
+  assert.equal(model.locateClip(speed2, "v")!.clip.duration, 2);
+  assert.equal(model.applyOneClickEffect(speed2, "v", { type: "speed", speed: 2 }), speed2);
+  const speed4 = model.applyOneClickEffect(speed2, "v", { type: "speed", speed: 4 });
+  assert.equal(model.locateClip(speed4, "v")!.clip.duration, 1, "2x -> 4x must halve once, not twice");
+  assert.equal(model.applyOneClickEffect(speed4, "v", { type: "freeze", seconds: 0 }), speed4);
+
+  // Chroma key: sending the value the clip already holds must not commit.
+  const chromaOn = model.applyOneClickEffect(speed4, "v", { type: "chroma", enabled: true });
+  assert.notEqual(chromaOn, speed4);
+  assert.equal(model.applyOneClickEffect(chromaOn, "v", { type: "chroma", enabled: true }), chromaOn);
+  const chroma = model.locateClip(chromaOn, "v")!.clip.chromaKey;
+  assert.equal(model.updateClip(chromaOn, "v", { chromaKey: { ...chroma } }), chromaOn);
+
+  // Audio ducking: toggling to the value it already holds is not an edit.
+  const ducked = model.applyOneClickEffect(chromaOn, "aud", { type: "ducking", enabled: true });
+  assert.notEqual(ducked, chromaOn);
+  assert.equal(model.applyOneClickEffect(ducked, "aud", { type: "ducking", enabled: true }), ducked);
+
+  // Keyframes: the same value again and a missing keyframe id are no-ops too.
+  const added = model.addKeyframeAt(ducked, "v", 0.5);
+  assert.ok(added.keyframeId, "a fresh keyframe must report its id");
+  const scaled = model.updateKeyframe(added.project, "v", added.keyframeId!, { scale: 1.5 });
+  assert.notEqual(scaled, added.project);
+  assert.equal(model.updateKeyframe(scaled, "v", added.keyframeId!, { scale: 1.5 }), scaled);
+  assert.equal(model.removeKeyframe(scaled, "v", "missing-keyframe"), scaled);
+
+  // Real edits still walk the history one step at a time, both ways.
+  let history = model.createHistory(project);
+  for (const next of [speed2, speed4, chromaOn, ducked, added.project, scaled]) {
+    history = model.commitHistory(history, next);
+  }
+  assert.equal(history.past.length, 6, "only real edits may enter the undo stack");
+  for (let i = 0; i < 6; i++) history = model.undoHistory(history);
+  assert.equal(history.present, project, "undo walks back to the untouched project");
+  assert.equal(model.historyFlags(history).canUndo, false);
+  for (let i = 0; i < 6; i++) history = model.redoHistory(history);
+  assert.equal(history.present, scaled);
+
+  // The screen layer never churns history/dirty for an identity return or an
+  // undo/redo that sits on the stack boundary.
+  assert.match(clipStudio, /if \(typeof updater !== "function" && updater === projectRef\.current\) return;/);
+  const undoStart = clipStudio.indexOf("const undo = useCallback");
+  const afterRedo = clipStudio.indexOf("/* media import + media-bin drops */");
+  assert.ok(undoStart >= 0 && afterRedo > undoStart);
+  const undoRedo = clipStudio.slice(undoStart, afterRedo);
+  assert.match(undoRedo, /if \(!historyFlags\(historyRef\.current\)\.canUndo\) return;/);
+  assert.match(undoRedo, /if \(!historyFlags\(historyRef\.current\)\.canRedo\) return;/);
+});
+
 /* ───────────────────────── E3: Vegas operations ───────────────────────── */
 
 test("E3: S split keeps both halves non-destructive and preserves source ranges", () => {

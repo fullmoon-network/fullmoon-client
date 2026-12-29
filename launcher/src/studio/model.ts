@@ -186,6 +186,18 @@ export function cloneProject<T>(value: T): T {
   return JSON.parse(JSON.stringify(value)) as T;
 }
 
+/** True when a mutator produced the same document as it was given, apart from
+ *  the `updatedAt` stamp. Effect/keyframe edits call this so that a value that
+ *  did not actually change (re-clicking the active speed preset, sending the
+ *  current chroma/ducking setting, re-applying the same keyframe value or
+ *  removing a keyframe id that is not there) hands the original project back.
+ *  Otherwise the screen would push a duplicate snapshot: the first Undo would
+ *  restore an identical document (and wipe the Redo future) for no reason. */
+function documentUnchanged(before: StudioProject, after: StudioProject): boolean {
+  if (after === before) return true;
+  return JSON.stringify({ ...after, updatedAt: before.updatedAt }) === JSON.stringify(before);
+}
+
 export function blankClip(patch: Partial<StudioClip> = {}): StudioClip {
   return {
     id: uid("clip"),
@@ -804,7 +816,8 @@ export function updateClip(
     syncClipSpanToDuration(found.clip);
   }
   next.updatedAt = nowIso();
-  return normalizeProject(next);
+  const normalized = normalizeProject(next);
+  return documentUnchanged(project, normalized) ? project : normalized;
 }
 
 export function moveClip(
@@ -1006,9 +1019,16 @@ export function changeClipSpeed(project: StudioProject, clipId: string, speed: n
   const { clip } = found;
   if (clip.kind !== "media" && clip.kind !== "audio") return project;
   if (!Number.isFinite(speed)) return project;
-  const sourceTime = clip.sourceSpan / clamp(clip.speed, MIN_SPEED, MAX_SPEED);
-  clip.speed = clamp(speed, MIN_SPEED, MAX_SPEED);
-  clip.duration = Math.max(MIN_CLIP_SEC, sourceTime / clip.speed + clip.freeze);
+  const nextSpeed = clamp(speed, MIN_SPEED, MAX_SPEED);
+  // Re-selecting the active preset is not an edit: returning the same project
+  // keeps a dead undo step (and the wiped Redo future) out of the history.
+  if (nextSpeed === clip.speed) return project;
+  // Keep the same source range on screen: timeline length is
+  // sourceSpan / speed + freeze (same base as setClipFreeze and
+  // syncClipSpanToDuration). Dividing by the old and the new speed compounded
+  // the change, so 2x -> 4x halved the clip twice and 4x -> 1x never came back.
+  clip.speed = nextSpeed;
+  clip.duration = Math.max(MIN_CLIP_SEC, clip.sourceSpan / clip.speed + clip.freeze);
   next.updatedAt = nowIso();
   return normalizeProject(next);
 }
@@ -1020,7 +1040,9 @@ export function setClipFreeze(project: StudioProject, clipId: string, freeze: nu
   const { clip } = found;
   if (clip.kind !== "media" && clip.kind !== "audio") return project;
   if (!Number.isFinite(freeze)) return project;
-  clip.freeze = clamp(freeze, 0, 10);
+  const nextFreeze = clamp(freeze, 0, 10);
+  if (nextFreeze === clip.freeze) return project;
+  clip.freeze = nextFreeze;
   const base = clip.sourceSpan / clamp(clip.speed, MIN_SPEED, MAX_SPEED);
   clip.duration = Math.max(MIN_CLIP_SEC, base + clip.freeze);
   next.updatedAt = nowIso();
@@ -1821,14 +1843,18 @@ export function updateKeyframe(
   kf.rotation = clamp(kf.rotation, -180, 180);
   found.clip.keyframes.sort((a, b) => a.at - b.at);
   next.updatedAt = nowIso();
-  return normalizeProject(next);
+  const normalized = normalizeProject(next);
+  return documentUnchanged(project, normalized) ? project : normalized;
 }
 
 export function removeKeyframe(project: StudioProject, clipId: string, keyframeId: string): StudioProject {
   const next = cloneProject(project);
   const found = locateClip(next, clipId);
   if (!found || found.track.locked) return project;
-  found.clip.keyframes = found.clip.keyframes.filter((k) => k.id !== keyframeId);
+  const remaining = found.clip.keyframes.filter((k) => k.id !== keyframeId);
+  // Removing a keyframe that is no longer in the clip is not an edit either.
+  if (remaining.length === found.clip.keyframes.length) return project;
+  found.clip.keyframes = remaining;
   next.updatedAt = nowIso();
   return normalizeProject(next);
 }

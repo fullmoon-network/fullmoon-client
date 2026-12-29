@@ -659,9 +659,13 @@ export function ClipStudio({
   /* Bumped by every document mutation so an in-flight save can tell whether
    * the editor still holds the exact snapshot it started from. */
   const revisionRef = useRef(0);
+  /* Mirrors the history so undo/redo can tell a real step from a stack edge
+   * without closing over a stale render. */
+  const historyRef = useRef(history);
   const actionsRef = useRef({} as Record<string, (...args: never[]) => unknown>);
   projectRef.current = project;
   dirtyRef.current = dirty;
+  historyRef.current = history;
 
   const notify = useCallback((text: string, tone: Notice["tone"] = "info") => {
     const id = ++noticeId.current;
@@ -691,6 +695,11 @@ export function ClipStudio({
 
   const mutate = useCallback(
     (updater: StudioProject | ((current: StudioProject) => StudioProject)) => {
+      /* Effect/keyframe mutators hand the same project back for a rejected or
+       * unchanged edit (locked track, non-finite value, same preset/setting).
+       * Nothing reaches the history in that case, so Undo could never revert
+       * the "unsaved" flag: leave the revision, dirty and autosave stamp alone. */
+      if (typeof updater !== "function" && updater === projectRef.current) return;
       apply(updater);
       revisionRef.current += 1;
       setDirty(true);
@@ -1138,6 +1147,10 @@ export function ClipStudio({
   }, [recovery, recoveryQueue]);
 
   const undo = useCallback(() => {
+    /* Ctrl+Z at the start of the stack changes nothing: marking a clean
+     * document dirty here would re-arm autosave and offer a recovery draft for
+     * a project that was never edited. */
+    if (!historyFlags(historyRef.current).canUndo) return;
     revisionRef.current += 1;
     setHistory((current) => undoHistory(current) as HistoryState);
     setDirty(true);
@@ -1145,6 +1158,7 @@ export function ClipStudio({
   }, []);
 
   const redo = useCallback(() => {
+    if (!historyFlags(historyRef.current).canRedo) return;
     revisionRef.current += 1;
     setHistory((current) => redoHistory(current) as HistoryState);
     setDirty(true);
