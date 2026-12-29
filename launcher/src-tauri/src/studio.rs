@@ -686,6 +686,15 @@ fn now_iso() -> String {
         .unwrap_or_else(|_| "1970-01-01T00:00:00Z".into())
 }
 
+/// `Rfc3339` formatting drops trailing fractional zeroes, so comparing
+/// timestamps as raw strings misorders e.g. `...00.5Z` ahead of `...00.55Z`.
+/// Project lists must order by the parsed instant instead.
+fn timestamp_millis(value: &str) -> i64 {
+    time::OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339)
+        .map(|parsed| (parsed.unix_timestamp_nanos() / 1_000_000) as i64)
+        .unwrap_or(0)
+}
+
 fn sanitize_key(value: &str, fallback: &str) -> String {
     let cleaned: String = value
         .chars()
@@ -1327,7 +1336,7 @@ async fn list_projects_in(root: &Path) -> Vec<StudioProjectSummary> {
             items.push(project_summary(&project, bytes.len() as u64));
         }
     }
-    items.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    items.sort_by(|a, b| timestamp_millis(&b.updated_at).cmp(&timestamp_millis(&a.updated_at)));
     items
 }
 
@@ -5402,6 +5411,19 @@ mod tests {
         delete_project_in(&root, "proj_roundtrip").await.unwrap();
         assert!(load_project_in(&root, "proj_roundtrip").await.is_err());
         let _ = tokio::fs::remove_dir_all(&root).await;
+    }
+
+    #[test]
+    fn project_list_orders_by_parsed_timestamp_not_raw_text() {
+        // Rfc3339 formatting drops trailing fractional zeroes: a raw string
+        // compare ranks "...00.5Z" above "...00.55Z" because 'Z' > '5'.
+        assert!(
+            timestamp_millis("2026-12-29T09:00:00.55Z") > timestamp_millis("2026-12-29T09:00:00.5Z")
+        );
+        assert!(
+            timestamp_millis("2026-12-29T09:00:01Z") > timestamp_millis("2026-12-29T09:00:00.999Z")
+        );
+        assert_eq!(timestamp_millis("not-a-timestamp"), 0);
     }
 
     #[test]

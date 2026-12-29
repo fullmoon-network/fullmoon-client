@@ -1165,6 +1165,21 @@ test("E1: an in-flight save never clears dirty or recovery for newer edits", () 
   assert.equal((undoRedo.match(/revisionRef\.current \+= 1;/g) ?? []).length, 2, "undo and redo bump too");
 });
 
+test("E1: native project list orders by parsed timestamp, not raw Rfc3339 text", () => {
+  const production = studioRs.slice(0, studioRs.indexOf("#[cfg(test)]"));
+  assert.ok(production.includes("fn timestamp_millis(value: &str) -> i64"));
+  assert.ok(
+    production.includes(
+      "items.sort_by(|a, b| timestamp_millis(&b.updated_at).cmp(&timestamp_millis(&a.updated_at)));",
+    ),
+    "list_projects_in must sort by parsed instants",
+  );
+  assert.ok(!production.includes("b.updated_at.cmp(&a.updated_at)"));
+
+  const rustTests = studioRs.slice(studioRs.indexOf("#[cfg(test)]"));
+  assert.ok(rustTests.includes("fn project_list_orders_by_parsed_timestamp_not_raw_text()"));
+});
+
 test("E1: persisted asset metadata is normalized and transient preview URLs are dropped", () => {
   const raw = model.createBlankProject("asset-normalize");
   raw.assets = [

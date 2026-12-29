@@ -833,3 +833,9 @@ E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 �
 - `saveProject`가 `await core.studio_project_save(saved)` 동안 사용자가 계속 편집하면, 저장 완료 후 `setHistory(present: saved)`로 더 새로운 편집을 덮어쓰고 `recoveryQueue.clear()`·드래프트 삭제로 복구 슬롯까지 비운 뒤 `setDirty(false)`를 걸어, 저장 완료 직전의 편집이 유실될 수 있던 경계를 수정했다.
 - `revisionRef`를 도입해 `mutate`·`replaceProject`·`undo`·`redo`가 문서 변경 시 동기적으로 증가시키고, `saveProject`는 저장 시작 시점의 revision과 완료 시점을 비교해 같을 때만 history present 교체·복구 정리·`setDirty(false)`를 수행한다. 저장 중 편집이 끼면 더 새로운 문서와 dirty, 복구 슬롯을 그대로 유지해 다음 자동저장·저장이 이어받는다. `undo`/`redo`도 자동저장 시각을 초기화한다.
 - 단위 검증: `node --experimental-strip-types --test scripts/studio-contract.test.ts` **93/93 pass**(신규 `E1: an in-flight save never clears dirty or recovery for newer edits` 포함), `tsc --noEmit` 통과. 로그: `/mnt/ssd120/evidence/fullmoon-studio/save-revision-guard-unit.log`, `save-revision-guard-tsc.log`.
+
+### 경계 수정: 네이티브 프로젝트 목록의 타임스탬프 정렬을 파싱 값 기준으로 (2026-12-29)
+
+- Rust `now_iso()`는 `Rfc3339` 포맷으로 소수점 이하 0을 생략하므로(`...00.5Z`), `list_projects_in`의 문자열 비교는 `...00.5Z`를 `...00.55Z`보다 뒤(최신)로 잘못 정렬하던 경계를 수정했다. 프로젝트 목록 최신순이 틀어지면 프로젝트 다이얼로그 순서와 최신 프로젝트 판단이 어긋난다.
+- `timestamp_millis()`(파싱된 UTC 밀리초, 실패 시 0)를 추가하고 `items.sort_by(|a, b| timestamp_millis(&b.updated_at).cmp(&timestamp_millis(&a.updated_at)))`로 정렬한다. Rust 단위 테스트 `project_list_orders_by_parsed_timestamp_not_raw_text`를 추가했다.
+- 검증: `studio-contract.test.ts` **94/94 pass**(신규 `E1: native project list orders by parsed timestamp, not raw Rfc3339 text` 포함), `tsc --noEmit` 통과, `rustfmt --emit stdout` 파싱 통과(대형 cargo 빌드 생략). 로그: `/mnt/ssd120/evidence/fullmoon-studio/rust-timestamp-sort-unit.log`, `rust-timestamp-sort-tsc.log`.
