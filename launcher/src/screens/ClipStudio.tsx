@@ -69,6 +69,7 @@ import {
   visualClipsAt,
 } from "../studio/model.ts";
 import { createPlayheadClock, type PlayheadClock } from "../studio/playhead.ts";
+import { createRecoveryQueue, type RecoveryQueue } from "../studio/recoveryQueue.ts";
 import {
   decodeProjectValue,
   encodeProjectFile,
@@ -621,6 +622,14 @@ export function ClipStudio({
   const playheadClockRef = useRef<PlayheadClock | null>(null);
   if (!playheadClockRef.current) playheadClockRef.current = createPlayheadClock(0);
   const playheadClock = playheadClockRef.current;
+  const recoveryQueueRef = useRef<RecoveryQueue<StudioProject> | null>(null);
+  if (!recoveryQueueRef.current) {
+    recoveryQueueRef.current = createRecoveryQueue(
+      (snapshot) => core.studio_recovery_save(snapshot),
+      () => core.studio_recovery_clear(),
+    );
+  }
+  const recoveryQueue = recoveryQueueRef.current;
   const [playing, setPlaying] = useState(false);
   const [shuttleRate, setShuttleRate] = useState(0);
   const [previewScale, setPreviewScale] = useState<1 | 0.5 | 0.25>(1);
@@ -868,21 +877,21 @@ export function ClipStudio({
     const timer = window.setTimeout(() => {
       const snapshot = writeRecoveryDraft(project);
       if (!snapshot) return;
-      void core
-        .studio_recovery_save(snapshot)
+      void recoveryQueue
+        .save(snapshot)
         .then(() => setAutosaveAt(new Date()))
         .catch(() => {});
     }, 1200);
     return () => window.clearTimeout(timer);
-  }, [project, dirty]);
+  }, [project, dirty, recoveryQueue]);
 
   useEffect(
     () => () => {
       if (!dirtyRef.current) return;
       const snapshot = writeRecoveryDraft(projectRef.current);
-      if (snapshot) void core.studio_recovery_save(snapshot).catch(() => {});
+      if (snapshot) void recoveryQueue.save(snapshot).catch(() => {});
     },
-    [],
+    [recoveryQueue],
   );
 
   /* native Tauri file drops (browser drops go through the Media Bin handler) */
@@ -936,7 +945,7 @@ export function ClipStudio({
       const saved = decoded.project;
       await core.studio_project_save(saved);
       setHistory((current) => ({ ...current, present: saved }) as HistoryState);
-      await core.studio_recovery_clear().catch(() => {});
+      await recoveryQueue.clear().catch(() => {});
       try {
         localStorage.removeItem(`pinion.studio.draft.${saved.id}`);
       } catch {
@@ -949,13 +958,13 @@ export function ClipStudio({
     } finally {
       setSaving(false);
     }
-  }, [notify, t]);
+  }, [notify, recoveryQueue, t]);
 
   const preserveDirtyProject = useCallback(() => {
     if (!dirtyRef.current) return;
     const snapshot = writeRecoveryDraft(projectRef.current);
-    if (snapshot) void core.studio_recovery_save(snapshot).catch(() => {});
-  }, []);
+    if (snapshot) void recoveryQueue.save(snapshot).catch(() => {});
+  }, [recoveryQueue]);
 
   const newBlankProject = useCallback(() => {
     preserveDirtyProject();
@@ -978,7 +987,7 @@ export function ClipStudio({
     if (!recovery) return;
     replaceProject(normalizeProject(recovery.project), false);
     setRecovery(null);
-    void core.studio_recovery_clear().catch(() => {});
+    void recoveryQueue.clear().catch(() => {});
     for (const key of [recovery.draftKey, `pinion.studio.draft.${recovery.project.id}`]) {
       if (!key) continue;
       try {
@@ -988,11 +997,11 @@ export function ClipStudio({
       }
     }
     notify(t("studio.recoveryRestored"), "success");
-  }, [notify, recovery, replaceProject]);
+  }, [notify, recovery, recoveryQueue, replaceProject]);
 
   const discardRecovery = useCallback(() => {
     setRecovery(null);
-    void core.studio_recovery_clear().catch(() => {});
+    void recoveryQueue.clear().catch(() => {});
     for (const key of Object.keys(localStorage)) {
       if (key.startsWith("pinion.studio.draft.")) {
         try {
@@ -1002,7 +1011,7 @@ export function ClipStudio({
         }
       }
     }
-  }, []);
+  }, [recoveryQueue]);
 
   const undo = useCallback(() => {
     setHistory((current) => undoHistory(current) as HistoryState);

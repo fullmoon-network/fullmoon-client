@@ -17,6 +17,7 @@ import en from "../src/i18n/en.ts";
 import ko from "../src/i18n/ko.ts";
 import * as model from "../src/studio/model.ts";
 import * as projectFile from "../src/studio/projectFile.ts";
+import { createRecoveryQueue } from "../src/studio/recoveryQueue.ts";
 import { mediaElementHasAudio, webAudioRouteKeepsMediaClock } from "../src/studio/mediaProbe.ts";
 import type { StudioAsset } from "../src/studio/types.ts";
 import * as chroma from "../src/studio/chroma.ts";
@@ -874,6 +875,51 @@ test("E1: persisted asset metadata is normalized and transient preview URLs are 
     JSON.stringify(clean),
     "asset normalization must be idempotent",
   );
+});
+
+test("E1: recovery writes are serialized so an older autosave cannot overwrite a clear", async () => {
+  const calls: string[] = [];
+  const gates: Array<() => void> = [];
+  const queue = createRecoveryQueue<number>(
+    (snapshot) =>
+      new Promise<void>((resolve, reject) => {
+        calls.push(`save:${snapshot}:start`);
+        gates.push(() => {
+          if (snapshot === 1) {
+            reject(new Error("quota"));
+          } else {
+            calls.push(`save:${snapshot}:end`);
+            resolve();
+          }
+        });
+      }),
+    async () => {
+      calls.push("clear");
+    },
+  );
+
+  const first = queue.save(1);
+  const second = queue.save(2);
+  const cleared = queue.clear();
+  for (let i = 0; i < 20 && gates.length < 1; i++) await Promise.resolve();
+  assert.equal(gates.length, 1, "the first recovery write must start immediately");
+  assert.deepEqual(calls, ["save:1:start"], "later writes must wait for the in-flight save");
+  gates[0]();
+  await assert.rejects(first, /quota/);
+  for (let i = 0; i < 20 && gates.length < 2; i++) await Promise.resolve();
+  assert.equal(gates.length, 2, "a failed save must not block the queued save");
+  gates[1]();
+  await second;
+  await cleared;
+  assert.deepEqual(calls, ["save:1:start", "save:2:start", "save:2:end", "clear"]);
+  await queue.idle();
+
+  // Every editor recovery mutation goes through the serialized queue adapter.
+  assert.match(clipStudio, /createRecoveryQueue/);
+  assert.match(clipStudio, /recoveryQueue\.save\(snapshot\)/);
+  assert.match(clipStudio, /recoveryQueue\.clear\(\)/);
+  assert.equal((clipStudio.match(/core\.studio_recovery_save\(/g) ?? []).length, 1);
+  assert.equal((clipStudio.match(/core\.studio_recovery_clear\(/g) ?? []).length, 1);
 });
 
 test("E1: missing or non-finite imported clip durations fall back to safe asset metadata", () => {

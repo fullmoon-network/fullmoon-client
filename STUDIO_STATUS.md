@@ -755,3 +755,9 @@ E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 �
 - `.fmproj` 봉투에 정규화된 프로젝트 페이로드의 FNV-1a 32-bit 체크섬(`fnv1a32:xxxxxxxx`)을 기록하고, 디코드 시 키 순서에 무관한 canonical JSON으로 재계산해 값 변조·부분 손상이면 `checksum-mismatch`로 거부하도록 했다. 잘린 JSON은 기존 `malformed-json`, 필수 필드 누락은 `partial`로 계속 구분한다.
 - 체크섬이 없는 직전 v1 봉투와 legacy bare JSON은 계속 읽고 v0→v1 마이그레이션도 유지한다. 키 순서만 다른 봉투는 canonical 정렬 덕분에 정상 통과하며, 더 새 버전은 체크섬 검증보다 먼저 `future-version`으로 거부한다.
 - 단위 검증: `node --experimental-strip-types --test scripts/studio-contract.test.ts` **81/81 pass**(기존 `.fmproj codec` 계약 테스트에 체크섬 변조·무체크섬 호환·키 재정렬 단언 추가), `tsc --noEmit` 통과. 로그: `/mnt/ssd120/evidence/fullmoon-studio/fmproj-checksum-unit.log`, `fmproj-checksum-tsc.log`.
+
+### 경계 수정: 자동저장 복구 저장·삭제의 순차 직렬화 (2026-12-29)
+
+- 자동저장 디바운스·언마운트 플러시·프로젝트 전환·수동 저장이 겹치면 `studio_recovery_save` IPC가 비동기로 완료되는 순서에 따라 오래된 스냅샷이 최신 스냅샷을 덮거나, 수동 저장이 지운 복구 슬롯을 뒤늦게 되살릴 수 있던 경계를 수정했다. `recoveryQueue.ts`의 `createRecoveryQueue`가 save/clear를 FIFO 체인으로 직렬화하고 이전 작업 실패 후에도 다음 작업을 계속 실행한다.
+- `ClipStudio`의 자동저장·언마운트·전환 보존·수동 저장 후 clear·복구 적용/폐기 clear가 모두 같은 큐 어댑터를 사용하며, 직접 core 복구 호출은 어댑터 1곳씩만 남겼다. 수동 저장은 진행 중인 자동저장 완료를 기다린 뒤 clear하므로 저장 직후 stale recovery가 부활하지 않는다.
+- 단위 검증: `node --experimental-strip-types --test scripts/studio-contract.test.ts` **82/82 pass**(신규 `E1: recovery writes are serialized so an older autosave cannot overwrite a clear` 포함), `tsc --noEmit` 통과. 로그: `/mnt/ssd120/evidence/fullmoon-studio/recovery-queue-unit.log`, `recovery-queue-tsc.log`.
