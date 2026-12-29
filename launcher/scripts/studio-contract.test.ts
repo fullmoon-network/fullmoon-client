@@ -872,6 +872,28 @@ test("E1: switching or creating a project preserves a dirty recovery snapshot fi
   assert.match(clipStudio, /const snapshot = writeRecoveryDraft\(projectRef\.current\);/);
 });
 
+test("E1: restored recovery stays dirty so autosave re-arms the recovery slots", () => {
+  const recoverStart = clipStudio.indexOf("const recoverDraft = useCallback");
+  const discardStart = clipStudio.indexOf("const discardRecovery = useCallback");
+  assert.ok(recoverStart >= 0 && discardStart > recoverStart);
+  const recoverSection = clipStudio.slice(recoverStart, discardStart);
+
+  // Recovered work was never committed to the project store, yet accepting it
+  // clears the core recovery slot and the local .fmproj draft. Marking the
+  // document dirty is what lets autosave/unmount write the snapshot back.
+  assert.match(recoverSection, /replaceProject\(normalizeProject\(recovery\.project\), true\)/);
+  assert.doesNotMatch(recoverSection, /replaceProject\(normalizeProject\(recovery\.project\), false\)/);
+  assert.match(recoverSection, /recoveryQueue\.clear\(\)/);
+
+  // Both writers are gated on `dirty`, so a clean restored document would
+  // never persist the recovered snapshot again.
+  assert.match(clipStudio, /if \(!dirty\) return;\s*\n\s*const timer = window\.setTimeout/);
+  assert.match(
+    clipStudio,
+    /if \(!dirtyRef\.current\) return;\s*\n\s*const snapshot = writeRecoveryDraft\(projectRef\.current\);/,
+  );
+});
+
 test("E1: persisted asset metadata is normalized and transient preview URLs are dropped", () => {
   const raw = model.createBlankProject("asset-normalize");
   raw.assets = [

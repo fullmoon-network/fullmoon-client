@@ -985,7 +985,11 @@ export function ClipStudio({
 
   const recoverDraft = useCallback(() => {
     if (!recovery) return;
-    replaceProject(normalizeProject(recovery.project), false);
+    /* The recovered snapshot has not been committed to the project store yet:
+     * keep the document dirty so autosave/unmount re-arm the local draft and
+     * core recovery slot instead of clearing them and losing the restored work
+     * if the app closes before an explicit save. */
+    replaceProject(normalizeProject(recovery.project), true);
     setRecovery(null);
     void recoveryQueue.clear().catch(() => {});
     for (const key of [recovery.draftKey, `pinion.studio.draft.${recovery.project.id}`]) {

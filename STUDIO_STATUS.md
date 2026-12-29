@@ -767,3 +767,9 @@ E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 �
 - Rust 코어(`studio.rs`)가 프로젝트와 복구 슬롯을 bare `<id>.json`으로만 읽고 써서, TS 코덱이 거부하는 잘린 JSON·부분 프로젝트·체크섬 변조·미래 버전 파일도 네이티브 경로에서 그대로 로드되던 경계를 수정했다. 이제 네이티브도 `{format:"fullmoon-studio-project", version:1, checksum, project}` `.fmproj` 봉투로 저장하고, 디코드 시 `empty`/`malformed-json`/`unsupported-format`/`partial`/`future-version`/`checksum-mismatch`를 구분해 거부한다.
 - 저장은 `<id>.fmproj`, 복구는 `recovery.fmproj`로 쓰고 성공 후 legacy `<id>.json`/`recovery.json`은 best-effort로 정리한다. 목록·로드는 `.fmproj`를 우선하며 legacy `.json`은 쌍이 없을 때만 읽고, 손상된 `.fmproj`가 있으면 오래된 legacy 사본을 되살리지 않는다. 삭제와 `studio_recovery_clear`는 두 경로를 모두 지운다. 체크섬은 canonical JSON(키 정렬·정수 float 정규화) + UTF-16 코드 유닛 FNV-1a 32-bit로 TS `projectFile.ts` 코덱과 같은 값을 낸다.
 - 검증: `studio-contract.test.ts` **83/83 pass**(신규 `E1: native .fmproj persistence mirrors the TS envelope and keeps legacy JSON readable` 포함), `tsc --noEmit` 통과, Rust 코덱은 `rustfmt --emit stdout` 파싱 통과 + TS/emulated-Rust 체크섬 패리티 일치(대형 cargo 빌드 생략). 로그: `/mnt/ssd120/evidence/fullmoon-studio/native-fmproj-unit.log`, `native-fmproj-tsc.log`, `native-fmproj-checksum-parity.log`.
+
+### 경계 수정: 복구 수락 시 문서를 dirty로 유지해 자동저장 재가동 (2026-12-29)
+
+- 복구 다이얼로그에서 스냅샷을 수락하면 `replaceProject(normalizeProject(recovery.project), false)`로 dirty를 내리고 core 복구 슬롯과 로컬 `.fmproj` 드래프트를 바로 지워, 복원된 작업이 프로젝트 저장소에 커밋되지 않은 상태로 앱을 닫으면 조용히 유실되던 경계를 수정했다. 이제 수락 시 `dirty=true`로 두어 1.2초 자동저장과 언마운트 플러시가 같은 직렬화 큐로 드래프트·복구 슬롯을 다시 채운다.
+- 복구 스냅샷은 수동 저장이나 프로젝트 전환 없이도 다음 실행에서 다시 제안되며, 사용자가 명시적으로 저장하면 그때 복구 슬롯과 드래프트가 정리된다.
+- 단위 검증: `node --experimental-strip-types --test scripts/studio-contract.test.ts` **84/84 pass**(신규 `E1: restored recovery stays dirty so autosave re-arms the recovery slots` 포함), `tsc --noEmit` 통과. 로그: `/mnt/ssd120/evidence/fullmoon-studio/recovery-restore-dirty-unit.log`, `recovery-restore-dirty-tsc.log`.
