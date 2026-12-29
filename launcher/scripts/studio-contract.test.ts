@@ -1217,6 +1217,33 @@ test("E1: the ?studio=stress fixture never writes autosave drafts or recovery sl
   );
 });
 
+test("E1: mock project list also orders by parsed timestamps", () => {
+  assert.match(mock, /const at = Date\.parse\(a\.updatedAt\);/);
+  assert.match(mock, /const bt = Date\.parse\(b\.updatedAt\);/);
+  assert.match(mock, /if \(Number\.isFinite\(at\) && Number\.isFinite\(bt\)\) return bt - at;/);
+  assert.doesNotMatch(mock, /\.sort\(\(a, b\) => b\.updatedAt\.localeCompare\(a\.updatedAt\)\);/);
+
+  // The comparator ranks by instant even when raw strings sort the other way
+  // ("...00.5Z" vs "...00.55Z") or carry an explicit UTC offset.
+  const sort = (stamps: string[]) =>
+    [...stamps].sort((a, b) => {
+      const at = Date.parse(a);
+      const bt = Date.parse(b);
+      if (Number.isFinite(at) && Number.isFinite(bt)) return bt - at;
+      return b.localeCompare(a);
+    });
+  const ordered = sort([
+    "2026-12-29T09:00:00.5Z",
+    "2026-12-29T09:00:00.55Z",
+    "2026-12-29T18:00:01+09:00",
+  ]);
+  assert.deepEqual(ordered, [
+    "2026-12-29T18:00:01+09:00",
+    "2026-12-29T09:00:00.55Z",
+    "2026-12-29T09:00:00.5Z",
+  ]);
+});
+
 test("E1: persisted asset metadata is normalized and transient preview URLs are dropped", () => {
   const raw = model.createBlankProject("asset-normalize");
   raw.assets = [

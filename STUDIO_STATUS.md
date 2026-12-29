@@ -851,3 +851,9 @@ E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 �
 - 벤치마크 픽스처(`?studio=stress`, 64트랙×4클립)는 복구 프로브만 건너뛰고 자동저장·언마운트 플러시·`pagehide` 플러시·프로젝트 전환 보존은 그대로 실행해, 로컬 `.fmproj` 드래프트와 core 복구 슬롯에 256클립 픽스처를 남기던 경계를 수정했다. 이후 일반 실행에서 이 픽스처가 복구 후보로 제안된다.
 - `isStressStudioFixture()` 헬퍼로 스트레스 감지를 한 곳에 모으고, 네 복구 쓰기 경로가 모두 즉시 반환하도록 했다. 수동 저장처럼 명시적 동작은 그대로 둔다.
 - 단위 검증: `node --experimental-strip-types --test scripts/studio-contract.test.ts` **96/96 pass**(신규 `E1: the ?studio=stress fixture never writes autosave drafts or recovery slots` 포함), `tsc --noEmit` 통과. 로그: `/mnt/ssd120/evidence/fullmoon-studio/stress-fixture-recovery-unit.log`, `stress-fixture-recovery-tsc.log`.
+
+### 경계 수정: MockCore 프로젝트 목록도 파싱 시각으로 정렬 (2026-12-29)
+
+- Rust 목록은 파싱 시각 정렬로 고쳤지만 브라우저 `MockCore.studio_project_list()`는 여전히 `updatedAt.localeCompare` 문자열 비교를 써서, 오프셋이 다른 타임스탬프(`+09:00`)나 소수 자릿수가 다른 값이 섞인 프로젝트 목록 순서가 어긋나던 경계를 수정했다.
+- `Date.parse`가 유효하면 밀리초 차이로 내림차순 정렬하고, 파싱 불가 문자열만 기존 문자열 비교로 폴백한다. 이제 네이티브와 브라우저 코어가 같은 순서 규칙을 쓴다.
+- 단위 검증: `node --experimental-strip-types --test scripts/studio-contract.test.ts` **97/97 pass**(신규 `E1: mock project list also orders by parsed timestamps` 포함), `tsc --noEmit` 통과. 로그: `/mnt/ssd120/evidence/fullmoon-studio/mock-timestamp-sort-unit.log`, `mock-timestamp-sort-tsc.log`.

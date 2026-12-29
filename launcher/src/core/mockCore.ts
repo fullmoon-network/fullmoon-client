@@ -1236,7 +1236,14 @@ export class MockCore implements PinionCore {
       .map((raw) => this.decodeStudioProject(raw))
       .filter((project): project is StudioProject => project !== null)
       .map((project) => this.studioSummary(project))
-      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+      .sort((a, b) => {
+        /* Match the Rust list: order by parsed instants so mixed UTC offsets
+         * or variable fractional digits cannot reorder the project list. */
+        const at = Date.parse(a.updatedAt);
+        const bt = Date.parse(b.updatedAt);
+        if (Number.isFinite(at) && Number.isFinite(bt)) return bt - at;
+        return b.updatedAt.localeCompare(a.updatedAt);
+      });
   }
 
   async studio_project_load(id: string): Promise<StudioProject> {
