@@ -95,18 +95,22 @@ export function Toggle({
 export function Segmented<T extends string>({
   options,
   value,
+  label,
   onChange,
 }: {
   options: Array<{ value: T; label: ReactNode }>;
   value: T;
+  label?: string;
   onChange: (v: T) => void;
 }) {
   return (
-    <div className="segmented">
+    <div className="segmented" role="group" aria-label={label}>
       {options.map((o) => (
         <button
           key={o.value}
+          type="button"
           className={`segmented-item ${o.value === value ? "active" : ""}`}
+          aria-pressed={o.value === value}
           onClick={() => onChange(o.value)}
         >
           {o.label}

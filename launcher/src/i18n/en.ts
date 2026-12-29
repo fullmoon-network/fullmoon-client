@@ -452,6 +452,7 @@ const en: Dict = {
     light: "Light",
     accent: "Accent color",
     accentDesc: "Overrides the brand.json default",
+    accentNames: { gold: "Gold", mint: "Mint", blue: "Blue", pink: "Pink", orange: "Orange" },
     language: "Language",
     telemetry: "Telemetry",
     telemetryDesc: "Anonymous usage stats. Off by default; gameplay data is never collected.",

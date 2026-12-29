@@ -1322,3 +1322,7 @@
 - 수정: `launcher/src/core/hudSave.ts`에 저장 큐를 추가했다. 로드·리셋으로 확인한 마지막 저장 배치를 기준으로 유지하고, 쓰기를 발행 순서대로 직렬화하며, 최신 쓰기가 실패했을 때만 그 기준으로 롤백한다. 이전 쓰기 실패는 더 늦은 전체 스냅샷 쓰기로 대체된다. `HudEditor`는 로드/리셋 시 기준을 확정하고, 리셋 전에 대기 중인 저장을 기다리며, 최신 저장 실패 시 `hudWriteFailed` 토스트와 함께 화면을 되돌린다.
 - 검증(오프라인): 착수 시 `/proc/pressure/io` some avg10=27.27(검증 직전 15.60)으로 높아 부하 게이트에 따라 브라우저 실측·대형 빌드는 시작하지 않았다. `hud-contract.test.ts`는 수정 전 **30 passed / 1 failed**(새 편집기 배선 계약만 실패, 주입 싱크 기반 큐 동작 테스트는 통과), 수정 후 **31 passed / 0 failed**; 전체 `npm test` **106 passed / 0 failed**, `tsc --noEmit` exit 0. 대형 빌드·cargo 없음. 증거는 레포 밖 `/mnt/ssd120/evidence/fullmoon-clips/hud-write-rollback-offline.json`.
 - 한계(정직): 실제 브라우저/headless에서 합성 `hud_set` 거부와 화면 롤백을 관찰하지 않았고 실제 Rust 파일 쓰기 오류(권한·디스크)도 재현하지 않았다. 드래그 중 이전 저장이 실패하면 포인터 업 전까지 저장 기준 위치로 잠깐 돌아갈 수 있으며, 리셋은 대기 중인 저장 뒤에 실행되지만 리셋 RPC 도중 새로 시작한 쓰기와의 경합은 별도로 막지 않는다.
+
+## 후속 수정: 설정 선택 컨트롤의 ARIA 선택 상태 누락 (2026-12-29 09:26 KST)
+- 대상/수정: Settings 탭·Java 카드·액센트 스와치와 공용 Segmented가 선택 상태를 `.active` CSS로만 표시해 스크린리더가 활성 항목을 알 수 없었다. 버튼 `type="button"`, 그룹 라벨(`role="group"`/`aria-label`), 선택 상태(`aria-pressed`), 현지화된 스와치 이름을 추가했다.
+- 검증/한계: io some avg10이 97.30(검증 중 99.00)으로 높아 브라우저 실측·대형 빌드 없이 오프라인으로만 확인했다. 신규 `settings-accessibility` **4 passed / 0 failed**, 전체 `npm test` **110 passed / 0 failed**, `tsc --noEmit` exit 0; 증거 `/mnt/ssd120/evidence/fullmoon-clips/settings-selection-aria-offline.json`. 실제 스크린리더 낭독·방향키 로빙 포커스는 검증하지 않았고 Segmented는 Tab 이동 버튼 그룹으로 유지했다.

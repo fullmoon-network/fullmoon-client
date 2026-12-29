@@ -14,7 +14,13 @@ const APP_VERSION = typeof __APP_VERSION__ !== "undefined" ? __APP_VERSION__ : "
 
 /* the accent picker's swatches are data, not design: each value is stored
    verbatim in settings.accent and re-lit per theme by the store effect */
-const ACCENTS = ["#F5D06E", "#5EE6D0", "#8B9DFF", "#FF8FA3", "#FF9D5C"];
+const ACCENTS = [
+  { value: "#F5D06E", name: "gold" },
+  { value: "#5EE6D0", name: "mint" },
+  { value: "#8B9DFF", name: "blue" },
+  { value: "#FF8FA3", name: "pink" },
+  { value: "#FF9D5C", name: "orange" },
+] as const;
 
 /* Mirrors java.rs `major_of` — Java 8 reports itself as 1.8.0_x. The floor is
    MIN_MAJOR there; the two have to move together. */
@@ -53,7 +59,9 @@ function JavaSection() {
         {runtimes.map((j) => (
           <button
             key={j.path}
+            type="button"
             className={`java-card card ${settings?.javaPath === j.path ? "active" : ""}`}
+            aria-pressed={settings?.javaPath === j.path}
             onClick={() => void patchSettings({ javaPath: j.path })}
           >
             <span className="java-icon">
@@ -126,9 +134,15 @@ export function SettingsScreen() {
   return (
     <div className="screen-pad">
       <div className="set-layout">
-        <nav className="set-nav">
+        <nav className="set-nav" aria-label={t("nav.settings")}>
           {tabs.map((x) => (
-            <button key={x.id} className={tab === x.id ? "active" : ""} onClick={() => setTab(x.id)}>
+            <button
+              key={x.id}
+              type="button"
+              className={tab === x.id ? "active" : ""}
+              aria-pressed={tab === x.id}
+              onClick={() => setTab(x.id)}
+            >
               <Icon name={x.icon} size={16} />
               {x.label}
             </button>
@@ -197,19 +211,23 @@ export function SettingsScreen() {
                     { value: "light", label: t("settings.light") },
                   ]}
                   value={settings.theme}
+                  label={t("settings.theme")}
                   onChange={(v) => void patchSettings({ theme: v })}
                 />
               </div>
               <div className="field">
                 <label className="field-label">{t("settings.accent")}</label>
                 <div className="accent-row">
-                  {ACCENTS.map((c) => (
+                  {ACCENTS.map((a) => (
                     <button
-                      key={c}
-                      className={`accent-dot ${settings.accent === c ? "active" : ""}`}
-                      style={{ background: c }}
-                      onClick={() => void patchSettings({ accent: c })}
-                      title={c}
+                      key={a.value}
+                      type="button"
+                      className={`accent-dot ${settings.accent === a.value ? "active" : ""}`}
+                      style={{ background: a.value }}
+                      aria-label={t(`settings.accentNames.${a.name}`)}
+                      aria-pressed={settings.accent === a.value}
+                      onClick={() => void patchSettings({ accent: a.value })}
+                      title={a.value}
                     />
                   ))}
                 </div>
@@ -223,6 +241,7 @@ export function SettingsScreen() {
                     { value: "en", label: "English" },
                   ]}
                   value={settings.language}
+                  label={t("settings.language")}
                   onChange={(v) => {
                     void patchSettings({ language: v }).then((saved) => {
                       if (saved) setLang(v);

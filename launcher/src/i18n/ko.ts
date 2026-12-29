@@ -450,6 +450,7 @@ const ko = {
     light: "라이트",
     accent: "액센트 컬러",
     accentDesc: "brand.json 기본값 위에 덮어씁니다",
+    accentNames: { gold: "골드", mint: "민트", blue: "블루", pink: "핑크", orange: "오렌지" },
     language: "언어",
     telemetry: "텔레메트리",
     telemetryDesc: "익명 사용 통계. 기본값은 꺼짐이며, 켜도 게임플레이 데이터는 수집하지 않습니다.",

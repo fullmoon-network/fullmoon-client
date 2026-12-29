@@ -448,6 +448,7 @@ export function HudEditor({ instanceId }: { instanceId: string }) {
             <Segmented<string>
               options={SNAP_STEPS.map((s) => ({ value: s as string, label: `${s}px` }))}
               value={String(step)}
+              label={t("settings.hudSnap")}
               onChange={(v) => cfg && write({ ...cfg, gridSnap: Number(v) })}
             />
           </span>
