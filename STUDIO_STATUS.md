@@ -827,3 +827,9 @@ E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 �
 - 직전 수정으로 폐기가 제안된 스냅샷만 지우게 되면서, 다른 프로젝트의 유효한 복구(코어 슬롯 또는 드래프트)가 남아 있어도 다이얼로그가 닫힌 채 다음 실행까지 제안되지 않던 경계를 수정했다.
 - 이제 폐기는 제거 후 `studio_recovery_load()`로 남은 코어 슬롯을 확인하고(그 프로젝트면 직렬화 큐로 clear), `pruneDeadDrafts(readStudioDraftEntries())` 결과와 함께 `pickRecoveryCandidate`를 다시 실행해 남은 후보가 있으면 즉시 `setRecovery`로 제안한다. 거절한 스냅샷은 드래프트 키·매칭 코어 슬롯이 모두 제거되므로 같은 후보가 반복 제안되지 않는다.
 - 단위 검증: `node --experimental-strip-types --test scripts/studio-contract.test.ts` **92/92 pass**(기존 `E1: discarding a recovery leaves other projects' drafts and core slots intact`에 재제안 단언 추가), `tsc --noEmit` 통과. 로그: `/mnt/ssd120/evidence/fullmoon-studio/discard-next-candidate-unit.log`, `discard-next-candidate-tsc.log`.
+
+### 경계 수정: 저장 IPC 진행 중 편집이 저장 완료 처리로 덮이지 않도록 (2026-12-29)
+
+- `saveProject`가 `await core.studio_project_save(saved)` 동안 사용자가 계속 편집하면, 저장 완료 후 `setHistory(present: saved)`로 더 새로운 편집을 덮어쓰고 `recoveryQueue.clear()`·드래프트 삭제로 복구 슬롯까지 비운 뒤 `setDirty(false)`를 걸어, 저장 완료 직전의 편집이 유실될 수 있던 경계를 수정했다.
+- `revisionRef`를 도입해 `mutate`·`replaceProject`·`undo`·`redo`가 문서 변경 시 동기적으로 증가시키고, `saveProject`는 저장 시작 시점의 revision과 완료 시점을 비교해 같을 때만 history present 교체·복구 정리·`setDirty(false)`를 수행한다. 저장 중 편집이 끼면 더 새로운 문서와 dirty, 복구 슬롯을 그대로 유지해 다음 자동저장·저장이 이어받는다. `undo`/`redo`도 자동저장 시각을 초기화한다.
+- 단위 검증: `node --experimental-strip-types --test scripts/studio-contract.test.ts` **93/93 pass**(신규 `E1: an in-flight save never clears dirty or recovery for newer edits` 포함), `tsc --noEmit` 통과. 로그: `/mnt/ssd120/evidence/fullmoon-studio/save-revision-guard-unit.log`, `save-revision-guard-tsc.log`.

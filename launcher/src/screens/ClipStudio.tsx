@@ -652,6 +652,9 @@ export function ClipStudio({
   const projectRef = useRef(project);
   const playheadRef = useRef(0);
   const dirtyRef = useRef(dirty);
+  /* Bumped by every document mutation so an in-flight save can tell whether
+   * the editor still holds the exact snapshot it started from. */
+  const revisionRef = useRef(0);
   const actionsRef = useRef({} as Record<string, (...args: never[]) => unknown>);
   projectRef.current = project;
   dirtyRef.current = dirty;
@@ -685,6 +688,7 @@ export function ClipStudio({
   const mutate = useCallback(
     (updater: StudioProject | ((current: StudioProject) => StudioProject)) => {
       apply(updater);
+      revisionRef.current += 1;
       setDirty(true);
       /* A fresh edit invalidates the previous autosave timestamp, so the
        * header cannot claim "autosaved" for text that changed after it. */
@@ -694,6 +698,7 @@ export function ClipStudio({
   );
 
   const replaceProject = useCallback((next: StudioProject, markDirty = false) => {
+    revisionRef.current += 1;
     setHistory(createHistory(next) as HistoryState);
     setSelectedClipId(null);
     setSelectedTrackId(null);
@@ -1007,19 +1012,25 @@ export function ClipStudio({
   /* project list / recovery / save actions */
   const saveProject = useCallback(async () => {
     setSaving(true);
+    const startedAtRevision = revisionRef.current;
     try {
       const decoded = decodeProjectValue({ ...projectRef.current, updatedAt: nowIso() });
       if (!decoded.ok) throw new Error(decoded.code);
       const saved = decoded.project;
       await core.studio_project_save(saved);
-      setHistory((current) => ({ ...current, present: saved }) as HistoryState);
-      await recoveryQueue.clear().catch(() => {});
-      try {
-        localStorage.removeItem(`pinion.studio.draft.${saved.id}`);
-      } catch {
-        /* ignore */
+      /* Edits that landed while the IPC was in flight are not part of `saved`:
+       * keep the newer document, its dirty flag and its recovery slots instead
+       * of overwriting history and clearing recovery with the stale snapshot. */
+      if (revisionRef.current === startedAtRevision) {
+        setHistory((current) => ({ ...current, present: saved }) as HistoryState);
+        await recoveryQueue.clear().catch(() => {});
+        try {
+          localStorage.removeItem(`pinion.studio.draft.${saved.id}`);
+        } catch {
+          /* ignore */
+        }
+        setDirty(false);
       }
-      setDirty(false);
       notify(t("studio.toastSaved"), "success");
     } catch {
       notify(t("studio.importError"), "error");
@@ -1123,13 +1134,17 @@ export function ClipStudio({
   }, [recovery, recoveryQueue]);
 
   const undo = useCallback(() => {
+    revisionRef.current += 1;
     setHistory((current) => undoHistory(current) as HistoryState);
     setDirty(true);
+    setAutosaveAt(null);
   }, []);
 
   const redo = useCallback(() => {
+    revisionRef.current += 1;
     setHistory((current) => redoHistory(current) as HistoryState);
     setDirty(true);
+    setAutosaveAt(null);
   }, []);
 
   /* media import + media-bin drops */

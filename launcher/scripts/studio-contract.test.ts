@@ -1138,6 +1138,33 @@ test("E1: discarding a recovery leaves other projects' drafts and core slots int
   assert.match(section, /if \(next\) setRecovery\(next\);/);
 });
 
+test("E1: an in-flight save never clears dirty or recovery for newer edits", () => {
+  const saveStart = clipStudio.indexOf("const saveProject = useCallback");
+  const preserveStart = clipStudio.indexOf("const preserveDirtyProject = useCallback");
+  assert.ok(saveStart >= 0 && preserveStart > saveStart);
+  const section = clipStudio.slice(saveStart, preserveStart);
+
+  assert.match(section, /const startedAtRevision = revisionRef\.current;/);
+  const guard = section.indexOf("if (revisionRef.current === startedAtRevision) {");
+  const clear = section.indexOf("recoveryQueue.clear()");
+  const dirtyFalse = section.indexOf("setDirty(false)");
+  assert.ok(guard >= 0, "saveProject must compare the document revision after the IPC");
+  assert.ok(clear > guard && dirtyFalse > guard, "recovery clear and dirty=false stay inside the guard");
+
+  // Every document mutation bumps the revision synchronously.
+  const mutateStart = clipStudio.indexOf("const mutate = useCallback");
+  const replaceStart = clipStudio.indexOf("const replaceProject = useCallback");
+  const seekStart = clipStudio.indexOf("const seek = useCallback");
+  assert.match(clipStudio.slice(mutateStart, replaceStart), /revisionRef\.current \+= 1;/);
+  assert.match(clipStudio.slice(replaceStart, seekStart), /revisionRef\.current \+= 1;/);
+
+  const undoStart = clipStudio.indexOf("const undo = useCallback");
+  const afterRedo = clipStudio.indexOf("/* media import + media-bin drops */");
+  assert.ok(undoStart >= 0 && afterRedo > undoStart);
+  const undoRedo = clipStudio.slice(undoStart, afterRedo);
+  assert.equal((undoRedo.match(/revisionRef\.current \+= 1;/g) ?? []).length, 2, "undo and redo bump too");
+});
+
 test("E1: persisted asset metadata is normalized and transient preview URLs are dropped", () => {
   const raw = model.createBlankProject("asset-normalize");
   raw.assets = [
