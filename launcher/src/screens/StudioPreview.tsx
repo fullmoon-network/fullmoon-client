@@ -11,6 +11,7 @@ import { webAudioRouteKeepsMediaClock } from "../studio/mediaProbe.ts";
 import { Icon } from "../components/Icon";
 import { core } from "../core/client";
 import { useT } from "../i18n";
+import { StudioTransformGizmo } from "./StudioTransformGizmo";
 import { studioPeakCache } from "../studio/cache.ts";
 import {
   COLOR_PRESETS,
@@ -113,6 +114,7 @@ interface PreviewMediaProps {
   playbackRate: number;
   muted: boolean;
   shorts: boolean;
+  onSelectClip?: (clipId: string) => void;
 }
 
 function sameTransform(a: ReturnType<typeof transformAt>, b: ReturnType<typeof transformAt>): boolean {
@@ -190,6 +192,7 @@ const PreviewMedia = memo(function PreviewMedia({
   playbackRate,
   muted,
   shorts,
+  onSelectClip,
 }: PreviewMediaProps) {
   const video = useRef<HTMLVideoElement>(null);
   const bgVideo = useRef<HTMLVideoElement>(null);
@@ -369,6 +372,11 @@ const PreviewMedia = memo(function PreviewMedia({
         className={`studio-preview-layer ${clip.kind === "media" || clip.kind === "image" ? "is-media" : "is-graphic"} ${clip.chromaKey.enabled ? "has-key" : ""}`}
         style={transform}
         data-clip-id={clip.id}
+        onPointerDown={(e) => {
+          e.stopPropagation();
+          onSelectClip?.(clip.id);
+        }}
+        onClick={(e) => e.stopPropagation()}
       >
         {content}
         {clip.chromaKey.enabled && clip.kind !== "text" && clip.kind !== "sticker" && (
@@ -657,6 +665,9 @@ export interface StudioPreviewProps {
   onToggleCrossfade: () => void;
   onAddCaption: () => void;
   onAddSticker: () => void;
+  selectedClipId?: string | null;
+  onSelectClip?: (clipId: string) => void;
+  onUpdateClip?: (clipId: string, patch: Partial<StudioClip>) => void;
 }
 
 /* ── leaf subscribers: only these re-render while the transport runs ───────── */
@@ -735,6 +746,9 @@ function PreviewStage({
   previewScale,
   shorts,
   onTogglePlay,
+  selectedClipId,
+  onSelectClip,
+  onUpdateClip,
 }: {
   project: StudioProject;
   assets: Record<string, StudioAsset>;
@@ -748,7 +762,11 @@ function PreviewStage({
   previewScale: 1 | 0.5 | 0.25;
   shorts: boolean;
   onTogglePlay: () => void;
+  selectedClipId?: string | null;
+  onSelectClip?: (clipId: string) => void;
+  onUpdateClip?: (clipId: string, patch: Partial<StudioClip>) => void;
 }) {
+  const stageRef = useRef<HTMLDivElement | null>(null);
   const { t } = useT();
   const playhead = usePlayhead(clock);
   const active = useMemo(
@@ -766,6 +784,7 @@ function PreviewStage({
   return (
     <div className={`studio-stage-scroll ${shorts ? "is-shorts" : ""}`}>
       <div
+        ref={stageRef}
         className={`studio-stage scale-${previewScale === 1 ? "full" : previewScale === 0.5 ? "half" : "quarter"}`}
         style={stageStyle}
         data-studio-stage
@@ -811,9 +830,23 @@ function PreviewStage({
               playbackRate={playbackRate}
               muted
               shorts={shorts}
+              onSelectClip={onSelectClip}
             />
           ))
         )}
+        {selectedClipId && onUpdateClip && (() => {
+          const hit = active.find((item) => item.clip.id === selectedClipId);
+          if (!hit) return null;
+          return (
+            <StudioTransformGizmo
+              stageRef={stageRef}
+              project={project}
+              clip={hit.clip}
+              localTime={hit.localTime}
+              onUpdateClip={onUpdateClip}
+            />
+          );
+        })()}
         <div className="studio-stage-corner studio-stage-corner-tl" aria-hidden>{project.name}</div>
         <div className="studio-stage-corner studio-stage-corner-br num" aria-hidden>{formatStudioTime(playhead, "hundredths")}</div>
       </div>
@@ -843,6 +876,9 @@ export function StudioPreview(props: StudioPreviewProps) {
     onToggleCrossfade,
     onAddCaption,
     onAddSticker,
+    selectedClipId,
+    onSelectClip,
+    onUpdateClip,
   } = props;
   const { t } = useT();
   const [assetPeaks, setAssetPeaks] = useState<Record<string, number>>({});
@@ -997,6 +1033,9 @@ export function StudioPreview(props: StudioPreviewProps) {
         previewScale={previewScale}
         shorts={shorts}
         onTogglePlay={onTogglePlay}
+        selectedClipId={selectedClipId}
+        onSelectClip={onSelectClip}
+        onUpdateClip={onUpdateClip}
       />
 
       <div className="studio-transport" role="toolbar" aria-label={t("studio.preview")}>

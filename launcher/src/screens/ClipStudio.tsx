@@ -1572,6 +1572,9 @@ export function ClipStudio({
           onToggleCrossfade={handleToggleCrossfade}
           onAddCaption={addTextAt}
           onAddSticker={addStickerAt}
+          selectedClipId={selected.clip?.id ?? null}
+          onSelectClip={(clipId) => setSelectedClipId(clipId)}
+          onUpdateClip={handleUpdateClip}
         />
 
         <StudioInspector
