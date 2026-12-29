@@ -330,10 +330,20 @@ export function pickRecoveryCandidate(
   draftEntries: ReadonlyArray<{ key: string; raw: string }>,
   nowMs = Date.now(),
   maxAgeMs = RECOVERY_MAX_AGE_MS,
+  savedStamps: Readonly<Record<string, string>> = {},
 ): RecoveryCandidate | null {
   const candidates: RecoveryCandidate[] = [];
   const consider = (project: StudioProject, source: "core" | "draft", draftKey?: string) => {
     if (!isRecoverableSnapshot(project, nowMs, maxAgeMs)) return;
+    // A snapshot that is not newer than the saved project would roll a newer
+    // store revision back if restored (e.g. the save completed but its
+    // recovery clear was interrupted); never offer it.
+    const savedAt = savedStamps[project.id];
+    if (savedAt) {
+      const savedMs = new Date(savedAt).getTime();
+      const snapshotMs = new Date(project.updatedAt).getTime();
+      if (Number.isFinite(savedMs) && Number.isFinite(snapshotMs) && savedMs >= snapshotMs) return;
+    }
     candidates.push({ project, source, draftKey });
   };
 

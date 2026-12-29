@@ -797,3 +797,9 @@ E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 �
 - 로컬 `pinion.studio.draft.*` 드래프트는 복구 프로브가 손상·빈 프로젝트·7일 초과 사유로 무시하기만 하고 삭제하지 않아, 프로젝트를 전환·삭제할 때마다 쌓여 localStorage 할당량을 소비하던 경계를 수정했다. 할당량이 차면 이후 자동저장 드래프트 쓰기가 조용히 실패한다.
 - `projectFile.ts`에 `isRecoverableSnapshot`을 공유 술어로 추출하고 `pruneDeadDrafts(entries, nowMs, maxAgeMs)`를 추가해 복구 불가능한 키(`deadKeys`)와 계속 제안 가능한 `live`를 분리한다. 복구 프로브는 `pickRecoveryCandidate` 전에 dead 키만 삭제하므로 7일 이내의 다른 유효 드래프트나 코어 슬롯은 건드리지 않는다.
 - 단위 검증: `node --experimental-strip-types --test scripts/studio-contract.test.ts` **88/88 pass**(신규 `E1: recovery probe prunes dead .fmproj drafts but keeps offerable ones` 포함), `tsc --noEmit` 통과. 로그: `/mnt/ssd120/evidence/fullmoon-studio/prune-dead-drafts-unit.log`, `prune-dead-drafts-tsc.log`.
+
+### 경계 수정: 저장된 프로젝트보다 오래된 복구 스냅샷 제안 차단 (2026-12-29)
+
+- 수동 저장이 프로젝트 파일 쓰기를 마친 직후 복구 슬롯 정리·로컬 드래프트 삭제가 끊기면(앱 종료·IPC 오류), 다음 실행의 복구 프로브가 방금 저장한 것보다 오래된 스냅샷을 제안해 복원 시 더 새로운 저장본을 조용히 되돌릴 수 있던 경계를 수정했다.
+- `pickRecoveryCandidate`가 선택적 `savedStamps`(id → 저장본 `updatedAt`)를 받아, 저장본 시각이 스냅샷과 같거나 더 새로우면 후보에서 제외하도록 했다. ClipStudio 프로브는 후보가 있을 때만 `studio_project_list()`로 저장본 시각을 조회해 전달하고, 조회 실패 시 기존 후보로 안전하게 폴백한다. 탈락한 상위 후보 때문에 다른 프로젝트의 유효 드래프트가 가려지지 않는다.
+- 단위 검증: `node --experimental-strip-types --test scripts/studio-contract.test.ts` **89/89 pass**(신규 `E1: recovery never offers a snapshot older than the saved project` 포함), `tsc --noEmit` 통과. 로그: `/mnt/ssd120/evidence/fullmoon-studio/recovery-saved-stamp-unit.log`, `recovery-saved-stamp-tsc.log`.

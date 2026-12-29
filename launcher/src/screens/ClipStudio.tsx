@@ -71,6 +71,7 @@ import {
 import { createPlayheadClock, type PlayheadClock } from "../studio/playhead.ts";
 import { createRecoveryQueue, type RecoveryQueue } from "../studio/recoveryQueue.ts";
 import {
+  RECOVERY_MAX_AGE_MS,
   decodeProjectValue,
   encodeProjectFile,
   pickRecoveryCandidate,
@@ -878,7 +879,22 @@ export function ClipStudio({
         }
       }
       const candidate = pickRecoveryCandidate(saved, drafts);
-      if (candidate) setRecovery(candidate);
+      if (!candidate) return;
+      /* The store may already hold a revision at least as new as this snapshot
+       * (a save finished but its recovery clear was interrupted). Only pay for
+       * the project list when a candidate is actually on the table. */
+      void core
+        .studio_project_list()
+        .then((summaries) => {
+          if (!live) return;
+          const stamps: Record<string, string> = {};
+          for (const summary of summaries) stamps[summary.id] = summary.updatedAt;
+          const fresh = pickRecoveryCandidate(saved, drafts, Date.now(), RECOVERY_MAX_AGE_MS, stamps);
+          if (fresh) setRecovery(fresh);
+        })
+        .catch(() => {
+          if (live) setRecovery(candidate);
+        });
     };
     void core
       .studio_recovery_load()

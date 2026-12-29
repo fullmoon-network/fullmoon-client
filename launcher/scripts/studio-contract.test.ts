@@ -1000,6 +1000,66 @@ test("E1: recovery probe prunes dead .fmproj drafts but keeps offerable ones", (
   assert.ok(pruneIndex >= 0 && pickIndex > pruneIndex);
 });
 
+test("E1: recovery never offers a snapshot older than the saved project", () => {
+  const project = model.createProjectFromClip({
+    id: "stamp-source",
+    path: "/media/stamp.mp4",
+    durationSec: 5,
+    sizeBytes: 640,
+  });
+  const nowMs = Date.parse("2026-12-29T10:00:00.000Z");
+  const snapshotAt = "2026-12-28T10:00:00.000Z";
+  const newerSave = "2026-12-28T10:05:00.000Z";
+  const olderSave = "2026-12-28T09:55:00.000Z";
+  const snapshot = projectFile.snapshotProjectForRecovery(project, snapshotAt);
+
+  // The store already holds a newer revision (save completed, clear interrupted).
+  assert.equal(
+    projectFile.pickRecoveryCandidate(snapshot, [], nowMs, undefined, { [project.id]: newerSave }),
+    null,
+    "a snapshot older than the saved project must never be offered",
+  );
+  // Equal timestamps are superseded as well.
+  assert.equal(
+    projectFile.pickRecoveryCandidate(snapshot, [], nowMs, undefined, { [project.id]: snapshotAt }),
+    null,
+  );
+  // A genuinely newer snapshot is still offered.
+  const live = projectFile.pickRecoveryCandidate(snapshot, [], nowMs, undefined, { [project.id]: olderSave });
+  assert.equal(live?.source, "core");
+  assert.equal(live?.project.id, project.id);
+
+  // A superseded top candidate must not hide another project's valid draft.
+  const other = projectFile.snapshotProjectForRecovery(
+    model.createProjectFromClip({
+      id: "stamp-other",
+      path: "/media/other.mp4",
+      durationSec: 3,
+      sizeBytes: 100,
+    }),
+    "2026-12-28T09:00:00.000Z",
+  );
+  const otherDraftKey = `pinion.studio.draft.${other.id}`;
+  const fallback = projectFile.pickRecoveryCandidate(
+    snapshot,
+    [{ key: otherDraftKey, raw: projectFile.encodeProjectFile(other) }],
+    nowMs,
+    undefined,
+    { [project.id]: newerSave },
+  );
+  assert.equal(fallback?.project.id, other.id);
+  assert.equal(fallback?.draftKey, otherDraftKey);
+
+  // The probe resolves saved stamps from the store and passes them through.
+  assert.match(clipStudio, /const stamps: Record<string, string> = \{\};/);
+  assert.match(
+    clipStudio,
+    /pickRecoveryCandidate\(saved, drafts, Date\.now\(\), RECOVERY_MAX_AGE_MS, stamps\)/,
+  );
+  const listIndex = clipStudio.indexOf("studio_project_list()");
+  assert.ok(listIndex > 0 && listIndex < clipStudio.indexOf("pickRecoveryCandidate(saved, drafts, Date.now()"));
+});
+
 test("E1: persisted asset metadata is normalized and transient preview URLs are dropped", () => {
   const raw = model.createBlankProject("asset-normalize");
   raw.assets = [
