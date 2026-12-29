@@ -743,3 +743,9 @@ E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 �
 - 편집 중인 프로젝트가 dirty인 상태에서 프로젝트 목록에서 다른 프로젝트를 열거나 새 프로젝트를 만들면 기존 변경이 저장·복구 스냅샷 없이 사라지던 경계를 수정했다. `newBlankProject`는 core 복구 슬롯만 저장하고 로컬 `.fmproj` 드래프트를 남기지 않았고, `loadProject`는 dirty 여부를 확인하지 않았다.
 - 이제 두 경로 모두 `preserveDirtyProject()`로 현재 프로젝트를 `.fmproj` 드래프트와 core 복구 슬롯에 먼저 스냅샷한 뒤 `replaceProject`를 수행한다. 기존 `writeRecoveryDraft`를 공유해 저장 시각(`updatedAt`)과 손상/버전 검증 규칙이 자동저장·언마운트 경로와 동일하다.
 - 단위 검증: `node --experimental-strip-types --test scripts/studio-contract.test.ts` **80/80 pass**(신규 `E1: switching or creating a project preserves a dirty recovery snapshot first` 포함), `tsc --noEmit` 통과. 로그: `/mnt/ssd120/evidence/fullmoon-studio/project-switch-recovery-unit.log`, `project-switch-recovery-tsc.log`.
+
+### 경계 수정: 저장 프로젝트의 손상된 자산 메타데이터 정규화와 임시 프리뷰 URL 제거 (2026-12-29)
+
+- 저장된 프로젝트의 `assets[]`에 `name:null`, 잘못된 `kind`, 비유한 `durationSec`/`width`/`height`/`fps`, 음수 `sizeBytes`가 들어오면 `normalizeProject`가 이를 방치해 미디어 빈·타임라인 추가 시 `asset.name.replace()`와 크기/길이 계산이 오염되던 경계를 수정했다. 이제 자산 `id`/`name`/`kind`/`path`/`sourceClipId`/`durationSec`/`width`/`height`/`fps`/`hasAudio`/`sizeBytes`/`channels`/`missing`을 유한·허용 범위로 정규화하고 유효한 값은 그대로 보존한다.
+- `StudioAsset.url`은 현재 세션의 blob/asset 프리뷰 핸들이므로 라이브 정규화에서는 유지하되, `.fmproj` 인코딩·디코딩 시 제거해 재시작 후 죽은 blob URL을 재사용하지 않고 코어에서 다시 해석하게 했다. 자산 정규화는 멱등적이다.
+- 단위 검증: `node --experimental-strip-types --test scripts/studio-contract.test.ts` **81/81 pass**(신규 `E1: persisted asset metadata is normalized and transient preview URLs are dropped` 포함), `tsc --noEmit` 통과. 로그: `/mnt/ssd120/evidence/fullmoon-studio/asset-normalize-unit.log`, `asset-normalize-tsc.log`.

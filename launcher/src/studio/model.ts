@@ -1161,6 +1161,39 @@ export function normalizeProject(project: StudioProject): StudioProject {
   }
   if (!Array.isArray(next.tracks)) next.tracks = [];
   if (!Array.isArray(next.markers)) next.markers = [];
+  // Persisted assets can be hand-edited or written by an older build. Keep
+  // transient preview URLs for the live session, but guarantee every field
+  // consumed by the media bin/timeline is finite and typed.
+  next.assets = (Array.isArray(next.assets) ? next.assets : [])
+    .filter((asset): asset is StudioAsset => Boolean(asset) && typeof asset === "object")
+    .map((asset): StudioAsset => {
+      const kind: StudioAsset["kind"] =
+        asset.kind === "image" || asset.kind === "audio" ? asset.kind : "video";
+      const normalized: StudioAsset = {
+        ...asset,
+        id: typeof asset.id === "string" && asset.id.trim() ? asset.id.trim() : uid("asset"),
+        name: typeof asset.name === "string" ? asset.name.trim().slice(0, 200) || "Asset" : "Asset",
+        kind,
+        path: typeof asset.path === "string" ? asset.path : "",
+        sourceClipId: typeof asset.sourceClipId === "string" ? asset.sourceClipId : null,
+        durationSec: clamp(Number.isFinite(asset.durationSec) ? asset.durationSec : 0, 0, 86_400),
+        width: Math.max(0, Math.round(Number.isFinite(asset.width) ? asset.width : 0)),
+        height: Math.max(0, Math.round(Number.isFinite(asset.height) ? asset.height : 0)),
+        fps: Math.max(0, Math.round(Number.isFinite(asset.fps) ? asset.fps : 0)),
+        hasAudio: asset.hasAudio === true,
+        sizeBytes: Math.max(0, Math.round(Number.isFinite(asset.sizeBytes) ? asset.sizeBytes : 0)),
+      };
+      if (typeof asset.channels === "number" && Number.isFinite(asset.channels) && asset.channels > 0) {
+        normalized.channels = Math.round(asset.channels);
+      } else {
+        delete normalized.channels;
+      }
+      if (asset.missing === true) normalized.missing = true;
+      else delete normalized.missing;
+      if (typeof asset.url === "string" && asset.url) normalized.url = asset.url;
+      else delete normalized.url;
+      return normalized;
+    });
   for (const track of next.tracks) {
     for (const clip of track.clips) {
       clip.start = Math.max(0, Number.isFinite(clip.start) ? clip.start : 0);

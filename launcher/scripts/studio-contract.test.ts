@@ -800,6 +800,56 @@ test("E1: switching or creating a project preserves a dirty recovery snapshot fi
   assert.match(clipStudio, /const snapshot = writeRecoveryDraft\(projectRef\.current\);/);
 });
 
+test("E1: persisted asset metadata is normalized and transient preview URLs are dropped", () => {
+  const raw = model.createBlankProject("asset-normalize");
+  raw.assets = [
+    {
+      id: "  asset-1  ",
+      name: null as unknown as string,
+      kind: "bogus" as unknown as StudioAsset["kind"],
+      path: null as unknown as string,
+      sourceClipId: null,
+      url: "blob:http://localhost/dead-preview",
+      durationSec: Number.NaN,
+      width: Number.NaN,
+      height: null as unknown as number,
+      fps: Number.POSITIVE_INFINITY,
+      hasAudio: null as unknown as boolean,
+      channels: -1,
+      sizeBytes: -10,
+    } as unknown as StudioAsset,
+  ];
+
+  // JSON persistence turns NaN/Infinity into null; normalization must recover.
+  const clean = model.normalizeProject(JSON.parse(JSON.stringify(raw)));
+  const asset = clean.assets[0];
+  assert.equal(asset.id, "asset-1");
+  assert.equal(asset.name, "Asset");
+  assert.equal(asset.kind, "video");
+  assert.equal(asset.path, "");
+  assert.equal(asset.durationSec, 0);
+  assert.equal(asset.width, 0);
+  assert.equal(asset.height, 0);
+  assert.equal(asset.fps, 0);
+  assert.equal(asset.hasAudio, false);
+  assert.equal(asset.sizeBytes, 0);
+  assert.equal(asset.channels, undefined);
+  assert.equal(asset.url, "blob:http://localhost/dead-preview", "live session keeps its preview URL");
+  const clip = model.mediaClipFromAsset(asset, "video");
+  assert.equal(clip.name, "Asset");
+  assert.ok(Number.isFinite(clip.duration) && Number.isFinite(clip.sourceSpan));
+
+  const decoded = projectFile.decodeProjectFile(projectFile.encodeProjectFile(clean));
+  if (!decoded.ok) assert.fail(`asset roundtrip failed: ${decoded.code}: ${decoded.message}`);
+  assert.equal(decoded.project.assets[0].url, undefined, "persisted .fmproj must drop session blob URLs");
+  assert.equal(decoded.project.assets[0].name, "Asset");
+  assert.equal(
+    JSON.stringify(model.normalizeProject(JSON.parse(JSON.stringify(clean)))),
+    JSON.stringify(clean),
+    "asset normalization must be idempotent",
+  );
+});
+
 test("E1: missing or non-finite imported clip durations fall back to safe asset metadata", () => {
   let index = 0;
   for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, null]) {

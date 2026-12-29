@@ -188,6 +188,9 @@ export function decodeProjectValue(
   cloned.updatedAt = updatedAt || now;
 
   const project = normalizeProject(cloned as unknown as StudioProject);
+  // Preview URLs are session-scoped blob/asset handles. Persisted files must
+  // not resurrect a dead handle after reload; the editor resolves them again.
+  for (const asset of project.assets) delete asset.url;
   return { ok: true, project, legacy, migrated };
 }
 
