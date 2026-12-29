@@ -1110,6 +1110,26 @@ test("E1: superseded drafts are pruned once the saved project is newer", () => {
   assert.match(clipStudio, /for \(const key of supersededKeys\)/);
 });
 
+test("E1: discarding a recovery leaves other projects' drafts and core slots intact", () => {
+  const discardStart = clipStudio.indexOf("const discardRecovery = useCallback");
+  const undoStart = clipStudio.indexOf("const undo = useCallback");
+  assert.ok(discardStart >= 0 && undoStart > discardStart);
+  const section = clipStudio.slice(discardStart, undoStart);
+
+  // Only the rejected candidate's draft keys are removed, never every draft.
+  assert.match(section, /const projectId = recovery\.project\.id;/);
+  assert.match(
+    section,
+    /for \(const key of \[recovery\.draftKey, `pinion\.studio\.draft\.\$\{projectId\}`\]\)/,
+  );
+  assert.doesNotMatch(section, /Object\.keys\(localStorage\)/);
+
+  // The core slot is cleared only when it holds the rejected project.
+  assert.match(section, /void core\s*\n\s*\.studio_recovery_load\(\)/);
+  assert.match(section, /if \(slot && slot\.id === projectId\) return recoveryQueue\.clear\(\);/);
+  assert.doesNotMatch(section, /core\.studio_recovery_clear\(/);
+});
+
 test("E1: persisted asset metadata is normalized and transient preview URLs are dropped", () => {
   const raw = model.createBlankProject("asset-normalize");
   raw.assets = [

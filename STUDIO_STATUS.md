@@ -815,3 +815,9 @@ E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 �
 - 직전 수정으로 저장본보다 오래된 스냅샷은 제안하지 않게 됐지만, 그런 `.fmproj` 드래프트는 7일 동안 저장소에 남아 매 실행마다 `studio_project_list()` 조회를 유발하고 할당량을 차지하던 경계를 수정했다.
 - `isSupersededBySaved`를 공유 술어로 분리해 `pickRecoveryCandidate`와 `pruneDeadDrafts(entries, nowMs, maxAgeMs, savedStamps)`가 같은 기준을 쓰도록 했다. 프로브는 저장본 시각을 얻은 뒤 슈퍼시드된 드래프트 키만 추가로 삭제하고, 그 뒤 후보를 다시 고른다. 저장본보다 새로운 드래프트와 다른 프로젝트의 유효 드래프트는 유지된다.
 - 단위 검증: `node --experimental-strip-types --test scripts/studio-contract.test.ts` **91/91 pass**(신규 `E1: superseded drafts are pruned once the saved project is newer` 포함), `tsc --noEmit` 통과. 로그: `/mnt/ssd120/evidence/fullmoon-studio/prune-superseded-drafts-unit.log`, `prune-superseded-drafts-tsc.log`.
+
+### 경계 수정: 복구 폐기가 제안된 스냅샷만 버리도록 범위 축소 (2026-12-29)
+
+- 복구 다이얼로그의 "폐기"가 core 복구 슬롯을 무조건 지우고 `pinion.studio.draft.*` 키를 전부 삭제해, 제안된 후보와 다른 프로젝트의 유효한 드래프트·복구 슬롯까지 함께 사라지던 경계를 수정했다. 또한 `Object.keys(localStorage)`가 저장소 접근 거부 환경에서 예외를 던지던 경로도 제거했다.
+- 이제 폐기는 제안된 후보의 `draftKey`와 같은 프로젝트 id의 드래프트만 제거하고, `studio_recovery_load()`로 확인한 core 슬롯이 그 프로젝트일 때만 직렬화 큐의 `recoveryQueue.clear()`를 호출한다. 다른 프로젝트의 복구는 그대로 남아 다음 실행에서 제안된다.
+- 단위 검증: `node --experimental-strip-types --test scripts/studio-contract.test.ts` **92/92 pass**(신규 `E1: discarding a recovery leaves other projects' drafts and core slots intact` 포함), `tsc --noEmit` 통과. 로그: `/mnt/ssd120/evidence/fullmoon-studio/discard-scoped-recovery-unit.log`, `discard-scoped-recovery-tsc.log`.

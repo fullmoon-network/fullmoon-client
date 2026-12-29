@@ -1092,18 +1092,27 @@ export function ClipStudio({
   );
 
   const discardRecovery = useCallback(() => {
+    if (!recovery) return;
+    const projectId = recovery.project.id;
     setRecovery(null);
-    void recoveryQueue.clear().catch(() => {});
-    for (const key of Object.keys(localStorage)) {
-      if (key.startsWith("pinion.studio.draft.")) {
-        try {
-          localStorage.removeItem(key);
-        } catch {
-          /* ignore */
-        }
+    /* Only the rejected snapshot is discarded: other projects' drafts and a
+     * core slot that belongs to another project stay recoverable. */
+    for (const key of [recovery.draftKey, `pinion.studio.draft.${projectId}`]) {
+      if (!key) continue;
+      try {
+        localStorage.removeItem(key);
+      } catch {
+        /* storage denied: nothing local to purge */
       }
     }
-  }, [recoveryQueue]);
+    void core
+      .studio_recovery_load()
+      .then((slot) => {
+        if (slot && slot.id === projectId) return recoveryQueue.clear();
+        return undefined;
+      })
+      .catch(() => {});
+  }, [recovery, recoveryQueue]);
 
   const undo = useCallback(() => {
     setHistory((current) => undoHistory(current) as HistoryState);
