@@ -370,7 +370,7 @@ const en: Dict = {
     exported:"Edited copy saved.", exportError:"Could not export. Try a shorter selection or the recommended format.",
     preserve:"The selected range is saved as a copy. Your original stays intact.", deferred:"Video processing starts when you leave the game.",
     kinds:{kill:"Kill",knock:"Knock",headshot:"Headshot",chicken_dinner:"Chicken dinner",death:"Death",clutch:"Clutch",advancement:"Advancement",boss:"Boss",casino:"Jackpot",rare_drop:"Rare drop",highlight:"Highlight"},
-    games: { all: "All", minecraft: "Minecraft", pubg: "PUBG" },
+    games: { all: "All", minecraft: "Minecraft", pubg: "PUBG", other: "Other" },
     filterLabel: "Filter by game",
     filterEmptyTitle: "No clips for this game yet",
     filterEmptyHint: "Pick another game or switch back to All.",

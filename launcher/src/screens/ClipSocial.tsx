@@ -7,6 +7,11 @@ import { connection, uploads, type Edit } from "../core/video";
 import { pending, type Job } from "../core/uploads";
 import { useStore } from "../state/store";
 import { useT } from "../i18n";
+import {
+  clipConnectionErrorLabel,
+  clipGameLabel,
+  clipJobStatusKey,
+} from "./clipLabels";
 
 const feed = "https://fullmoon.ink/clips";
 export function useUploads() {
@@ -61,7 +66,7 @@ function Connect({
         />
       </label>
       <p className="clip-sub">{t(locked ? "clips.locked" : "clips.secret")}</p>
-      {error && <p role="alert">{t(`clips.${error}`)}</p>}
+      {error && <p role="alert">{clipConnectionErrorLabel(t, error)}</p>}
       <div className="clip-edit-line">
         {replace && (
           <Button
@@ -174,7 +179,7 @@ export function PublishForm({
           ‹ {t("clips.back")}
         </Button>
         <strong>
-          {t(`clips.games.${clip.game}`)} · {(edit.end - edit.start).toFixed(2)} s
+          {clipGameLabel(t, clip.game)} · {(edit.end - edit.start).toFixed(2)} s
         </strong>
       </div>
       {connected === undefined ? (
@@ -359,14 +364,12 @@ export function UploadQueue({ jobs }: { jobs: Job[] }) {
             <div className="clip-job-info">
               <strong>
                 <Badge tone={jobGame === "pubg" ? "info" : "accent"}>
-                  {t(`clips.games.${jobGame}`)}
+                  {clipGameLabel(t, jobGame)}
                 </Badge>{" "}
                 {title || place}
               </strong>
               <span role="status">
-                {t(
-                  `clips.${waiting ? "deferred" : active && j.percent ? "sending" : j.error === "limit" ? "tooLarge" : (j.error ?? j.state)}`,
-                )}{" "}
+                {t(clipJobStatusKey(j, game.state))}{" "}
                 {active && j.percent > 0 ? `${j.percent}%` : ""}
               </span>
               {active && !waiting && (

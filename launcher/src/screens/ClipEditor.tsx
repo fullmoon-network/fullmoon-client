@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { PublishForm } from "./ClipSocial";
+import { clipKindLabel } from "./clipLabels";
 import { Modal, Button } from "../components/ui";
 import { useT } from "../i18n";
 import { core, isRealCore } from "../core/client";
@@ -74,10 +75,7 @@ export function ClipEditor({
       setBusy(false);
     }
   }
-  const kindLabel = (kind: string) => {
-    const label = t(`clips.kinds.${kind}`);
-    return label.startsWith("clips.kinds.") ? kind : label;
-  };
+  const kindLabel = (kind: string) => clipKindLabel(t, kind);
   const replayBits = clip.replay
     ? [
         clip.replay.map,

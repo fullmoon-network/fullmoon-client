@@ -12,6 +12,7 @@ import type {
   Clip,
   ClipSettings,
   ClipStatus,
+  CoreClipSettings,
   Cosmetic,
   CosmeticSlot,
   DeviceCodePrompt,
@@ -38,6 +39,7 @@ import type {
   LaunchOpts,
   LogLevel,
 } from "./bindings";
+import { clipEventPayload, clipSettingsView } from "./clipView";
 
 type Invoke = <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
 
@@ -152,9 +154,10 @@ export class TauriCore implements PinionCore {
   clips_delete = (id: string) => this.call<void>("clips_delete", { id });
   clips_reveal = (id: string) => this.call<void>("clips_reveal", { id });
   clips_open = (id: string) => this.call<void>("clips_open", { id });
-  clips_settings_get = () => this.call<ClipSettings>("clips_settings_get");
-  clips_settings_set = (patch: Partial<ClipSettings>) =>
-    this.call<ClipSettings>("clips_settings_set", { patch });
+  clips_settings_get = async (): Promise<ClipSettings> =>
+    clipSettingsView(await this.call<CoreClipSettings>("clips_settings_get"));
+  clips_settings_set = async (patch: Partial<ClipSettings>): Promise<ClipSettings> =>
+    clipSettingsView(await this.call<CoreClipSettings>("clips_settings_set", { patch }));
   clips_thumbnail = (id: string) => this.call<string | null>("clips_thumbnail", { id });
 
   /* Events go through the event plugin, not the raw internals object — the
@@ -164,7 +167,11 @@ export class TauriCore implements PinionCore {
     let stop: (() => void) | null = null;
     let cancelled = false;
     void import("@tauri-apps/api/event")
-      .then(({ listen }) => listen<CoreEvents[E]>(event, (e) => cb(e.payload)))
+      .then(({ listen }) =>
+        listen<CoreEvents[E]>(event, (e) =>
+          cb(clipEventPayload(event, e.payload) as CoreEvents[E]),
+        ),
+      )
       .then((un) => {
         if (cancelled) un();
         else stop = un;

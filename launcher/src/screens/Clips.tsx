@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState, type CSSProperties } from "react";
 import { ClipConnection, UploadQueue, useUploads } from "./ClipSocial";
 import { ClipEditor } from "./ClipEditor";
+import { clipGameLabel, clipKindLabel, clipObsLabel } from "./clipLabels";
 import { Icon } from "../components/Icon";
 import {
   Badge,
@@ -103,14 +104,14 @@ function ClipCard({
         )}
         {clip.events?.[0] && (
           <span className="clip-kind">
-            {t(`clips.kinds.${clip.events[0].kind}`)}
+            {clipKindLabel(t, clip.events[0].kind)}
           </span>
         )}
         <span
           className={`clip-game clip-game-${clip.game}`}
           data-game={clip.game}
         >
-          {t(`clips.games.${clip.game}`)}
+          {clipGameLabel(t, clip.game)}
         </span>
         <span className="clip-cover-time num">{time}</span>
       </button>
@@ -364,7 +365,7 @@ export function ClipsScreen() {
         <div className="clip-status-item">
           <Icon name="signal" size={15} />
           <span className="clip-status-label">{t("clips.obsLabel")}</span>
-          <Badge tone={obsTone}>{t(`clips.obs.${obs}`)}</Badge>
+          <Badge tone={obsTone}>{clipObsLabel(t, obs)}</Badge>
         </div>
         <div className="clip-status-item">
           <Icon name="refresh" size={15} />

@@ -368,7 +368,7 @@ const ko = {
     exported:"편집한 사본을 저장했어요.", exportError:"사본을 저장하지 못했어요. 구간을 줄이거나 권장 형식을 선택해 주세요.",
     preserve:"원본은 그대로 두고 선택한 구간만 저장해요.", deferred:"게임이 끝나면 동영상 처리를 시작해요.",
     kinds:{kill:"처치",knock:"기절",headshot:"헤드샷",chicken_dinner:"치킨 디너",death:"사망",clutch:"위기 탈출",advancement:"도전 과제",boss:"보스 처치",casino:"잭팟",rare_drop:"희귀 드롭",highlight:"하이라이트"},
-    games: { all: "전체", minecraft: "마크", pubg: "배그" },
+    games: { all: "전체", minecraft: "마크", pubg: "배그", other: "기타" },
     filterLabel: "게임별로 보기",
     filterEmptyTitle: "이 게임의 클립이 없어요",
     filterEmptyHint: "다른 게임을 고르거나 전체를 선택해 보세요.",
