@@ -894,6 +894,22 @@ test("E1: restored recovery stays dirty so autosave re-arms the recovery slots",
   );
 });
 
+test("E1: window close flushes a dirty snapshot before the autosave debounce fires", () => {
+  // React unmount cleanup never runs when the webview document is torn down,
+  // so pagehide/beforeunload must flush the pending debounce window.
+  assert.match(clipStudio, /window\.addEventListener\("pagehide", flush\)/);
+  assert.match(clipStudio, /window\.addEventListener\("beforeunload", flush\)/);
+  assert.match(clipStudio, /window\.removeEventListener\("pagehide", flush\)/);
+  assert.match(clipStudio, /window\.removeEventListener\("beforeunload", flush\)/);
+
+  const flushStart = clipStudio.indexOf("const flush = () => {");
+  assert.ok(flushStart >= 0, "pagehide/beforeunload flush handler must be defined");
+  const flushSection = clipStudio.slice(flushStart, flushStart + 500);
+  assert.match(flushSection, /if \(!dirtyRef\.current\) return;/);
+  assert.match(flushSection, /const snapshot = writeRecoveryDraft\(projectRef\.current\);/);
+  assert.match(flushSection, /if \(snapshot\) void recoveryQueue\.save\(snapshot\)\.catch\(\(\) => \{\}\);/);
+});
+
 test("E1: persisted asset metadata is normalized and transient preview URLs are dropped", () => {
   const raw = model.createBlankProject("asset-normalize");
   raw.assets = [

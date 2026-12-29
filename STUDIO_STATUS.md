@@ -773,3 +773,9 @@ E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 �
 - 복구 다이얼로그에서 스냅샷을 수락하면 `replaceProject(normalizeProject(recovery.project), false)`로 dirty를 내리고 core 복구 슬롯과 로컬 `.fmproj` 드래프트를 바로 지워, 복원된 작업이 프로젝트 저장소에 커밋되지 않은 상태로 앱을 닫으면 조용히 유실되던 경계를 수정했다. 이제 수락 시 `dirty=true`로 두어 1.2초 자동저장과 언마운트 플러시가 같은 직렬화 큐로 드래프트·복구 슬롯을 다시 채운다.
 - 복구 스냅샷은 수동 저장이나 프로젝트 전환 없이도 다음 실행에서 다시 제안되며, 사용자가 명시적으로 저장하면 그때 복구 슬롯과 드래프트가 정리된다.
 - 단위 검증: `node --experimental-strip-types --test scripts/studio-contract.test.ts` **84/84 pass**(신규 `E1: restored recovery stays dirty so autosave re-arms the recovery slots` 포함), `tsc --noEmit` 통과. 로그: `/mnt/ssd120/evidence/fullmoon-studio/recovery-restore-dirty-unit.log`, `recovery-restore-dirty-tsc.log`.
+
+### 경계 수정: 창 종료 시 자동저장 디바운스 중 편집분 플러시 (2026-12-29)
+
+- 자동저장은 1.2초 디바운스 뒤에 로컬 `.fmproj` 드래프트와 core 복구 슬롯을 쓰고, 언마운트 정리는 React 트리 해제 때만 실행되므로 웹뷰 문서가 곧바로 파괴되는 창 종료·새로고침에서는 디바운스 안에 있던 마지막 편집이 유실되던 경계를 수정했다.
+- `pagehide`/`beforeunload` 핸들러가 dirty일 때 `writeRecoveryDraft`로 로컬 드래프트를 동기 기록하고 같은 직렬화 큐로 core 복구 슬롯 저장을 큐잉하며, 등록 해제도 짝으로 처리한다. 큐잉 덕분에 직전 clear/저장 순서를 뒤집지 않고, 다음 실행의 복구 프로브가 이 드래프트를 그대로 제안한다.
+- 단위 검증: `node --experimental-strip-types --test scripts/studio-contract.test.ts` **85/85 pass**(신규 `E1: window close flushes a dirty snapshot before the autosave debounce fires` 포함), `tsc --noEmit` 통과. 로그: `/mnt/ssd120/evidence/fullmoon-studio/window-close-flush-unit.log`, `window-close-flush-tsc.log`.

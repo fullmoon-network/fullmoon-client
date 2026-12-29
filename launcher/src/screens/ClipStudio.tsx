@@ -894,6 +894,24 @@ export function ClipStudio({
     [recoveryQueue],
   );
 
+  /* Window close/lifecycle flush: React cleanup does not run when the webview
+   * document is torn down, so persist the in-memory snapshot synchronously to
+   * the local `.fmproj` draft slot (and queue the core slot) before unload
+   * instead of losing the edits that are still inside the autosave debounce. */
+  useEffect(() => {
+    const flush = () => {
+      if (!dirtyRef.current) return;
+      const snapshot = writeRecoveryDraft(projectRef.current);
+      if (snapshot) void recoveryQueue.save(snapshot).catch(() => {});
+    };
+    window.addEventListener("pagehide", flush);
+    window.addEventListener("beforeunload", flush);
+    return () => {
+      window.removeEventListener("pagehide", flush);
+      window.removeEventListener("beforeunload", flush);
+    };
+  }, [recoveryQueue]);
+
   /* native Tauri file drops (browser drops go through the Media Bin handler) */
   useEffect(() => {
     if (!isRealCore) return;
