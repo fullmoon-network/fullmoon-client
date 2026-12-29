@@ -2053,3 +2053,6 @@
 .clip-job[data-state=done] [role=status] { color:var(--success); }
 .clip-job progress { width:100%; height:6px; accent-color:var(--accent); }
 .clip-job .clip-url { flex:1 1 290px; min-width:120px; font-size:var(--text-caption); user-select:text; }
+.clip-job-edit { flex:1 1 100%; display:grid; gap:10px; padding-top:4px; }
+.clip-job-edit label { display:grid; gap:6px; font-weight:600; font-size:var(--text-small); min-width:0; }
+.clip-job-edit .input { width:100%; font-weight:400; }

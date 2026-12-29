@@ -167,9 +167,11 @@ test("neither dictionary misses a leaf key", () => {
 });
 
 import {
+  cooldownRemaining,
   createQueue,
   limitExhausted,
   metadataRejected,
+  validFields,
 } from "../src/core/uploads.ts";
 const post = {
   edit: { id: "master", start: 1, end: 4, codec: "h264" as const, cap: 300 },
@@ -298,21 +300,25 @@ test("the connect token field submits on a plain Enter and leaves a composing En
 });
 
 test("the publish fields submit on a plain Enter and leave a composing Enter to the IME", () => {
+  const start = social.indexOf("export function PublishForm(");
+  const end = social.indexOf("export function ClipConnection(", start);
+  assert.ok(start > 0 && end > start, "PublishForm is not delimited");
+  const publish = social.slice(start, end);
   assert.match(
-    social,
+    publish,
     /function onEnter\(e: ReactKeyboardEvent<HTMLInputElement>\)/,
   );
-  assert.match(social, /if \(composing\(e\) \|\| e\.key !== "Enter"\) return;/);
-  assert.match(social, /const ready = !duplicate && Boolean\(server\.trim\(\) && world\.trim\(\)\);/);
-  assert.match(social, /if \(!ready\) return;/);
-  assert.match(social, /e\.preventDefault\(\);\n\s+submit\(\);/);
+  assert.match(publish, /if \(composing\(e\) \|\| e\.key !== "Enter"\) return;/);
+  assert.match(publish, /const ready = !duplicate && Boolean\(server\.trim\(\) && world\.trim\(\)\);/);
+  assert.match(publish, /if \(!ready\) return;/);
+  assert.match(publish, /e\.preventDefault\(\);\n\s+submit\(\);/);
   assert.equal(
-    social.match(/onKeyDown=\{onEnter\}/g)?.length,
+    publish.match(/onKeyDown=\{onEnter\}/g)?.length,
     3,
     "title, server and world all need the IME-safe Enter handler",
   );
-  assert.match(social, /disabled=\{!ready\}/);
-  assert.doesNotMatch(social, /onKeyDown=\{\(e\) => submit\(\)\}/);
+  assert.match(publish, /disabled=\{!ready\}/);
+  assert.doesNotMatch(publish, /onKeyDown=\{\(e\) => submit\(\)\}/);
 });
 
 test("the clips hotkey field saves on a plain Enter and leaves a composing Enter to the IME", () => {
@@ -653,8 +659,8 @@ test("a 413 at the smallest cap stops offering a retry that would repost the sam
 
   assert.match(social, /limitExhausted,/);
   assert.match(social, /const exhausted = limitExhausted\(j\);/);
-  assert.match(social, /const blocked = exhausted \|\| metadataRejected\(j\);/);
-  assert.match(social, /\) : blocked \? null : \(\n\s+<Button/);
+  assert.match(social, /const blocked = exhausted;/);
+  assert.match(social, /\) : blocked \? null : cooling \? \(\n\s+<Button size="sm" disabled>/);
 });
 
 test("a failed capture-status poll marks the last-known badges stale instead of keeping them fresh", () => {
@@ -700,28 +706,81 @@ test("a failed capture-status poll marks the last-known badges stale instead of 
   );
 });
 
-test("a deterministic metadata rejection cannot be retried with the same stored publication", async () => {
-  const calls: string[] = [];
+test("a metadata rejection can be corrected and retried in place without dismissing the row", async () => {
+  const calls: Array<{ server: string; world: string; title: string }> = [];
+  let accept = false;
   const queue = createQueue({
     async publish(_, publication) {
-      calls.push(publication.title);
-      throw "metadata";
+      calls.push({
+        server: publication.server,
+        world: publication.world,
+        title: publication.title,
+      });
+      if (!accept) throw "metadata";
+      return "https://fullmoon.ink/clips/clp_0123456789abcdef";
     },
     async cancel() {},
   });
-  queue.add({ ...post, title: "bad fields" });
+  queue.add({ ...post, server: "S", world: "W", title: "bad fields" });
   await flush();
   const rejected = queue.snapshot()[0];
   assert.equal(rejected.state, "failed");
   assert.equal(rejected.error, "metadata");
   assert.equal(metadataRejected(rejected), true);
-  queue.retry(rejected);
-  queue.retry(queue.snapshot()[0]);
-  await flush();
-  assert.deepEqual(calls, ["bad fields"], "the same metadata must not be posted again");
-  assert.equal(queue.snapshot()[0].state, "failed");
-  assert.equal(queue.snapshot()[0].error, "metadata");
+  assert.deepEqual(rejected.rejected, { server: "S", world: "W", title: "bad fields" });
 
+  assert.equal(queue.retry(rejected), false);
+  assert.equal(queue.retry(rejected, { title: "bad fields" }), false);
+  assert.equal(queue.retry(rejected, { title: "  bad fields  " }), false);
+  await flush();
+  assert.deepEqual(calls.map((c) => c.title), ["bad fields"], "the same metadata must not be posted again");
+
+  assert.equal(queue.retry(rejected, { title: "x".repeat(81) }), false);
+  assert.equal(queue.retry(rejected, { server: "   " }), false);
+  assert.equal(queue.retry(rejected, { world: "w".repeat(61) }), false);
+  await flush();
+  assert.equal(calls.length, 1, "an invalid edit is never posted");
+
+  accept = true;
+  assert.equal(queue.retry(rejected, { title: "fixed title" }), true);
+  await flush();
+  assert.equal(queue.snapshot()[0].state, "done");
+  assert.deepEqual(calls[1], { server: "S", world: "W", title: "fixed title" });
+
+  /* A restart of an old metadata failure has no snapshot; its stored fields
+     still have to stay blocked until the player edits them. */
+  let saved = "";
+  const store = {
+    getItem: () => saved,
+    setItem: (_: string, v: string) => {
+      saved = v;
+    },
+  };
+  saved = JSON.stringify([
+    { id: "old", publication: post, state: "failed", percent: 0, error: "metadata" },
+  ]);
+  let oldCalls = 0;
+  const old = createQueue(
+    {
+      async publish() {
+        oldCalls++;
+        return "https://fullmoon.ink/clips/clp_0123456789abcdef";
+      },
+      async cancel() {},
+    },
+    store,
+  );
+  assert.equal(metadataRejected(old.snapshot()[0]), true);
+  assert.equal(old.retry(old.snapshot()[0]), false);
+  await flush();
+  assert.equal(oldCalls, 0);
+  assert.equal(old.retry(old.snapshot()[0], { title: "corrected" }), true);
+  await flush();
+  assert.equal(oldCalls, 1);
+
+  /* A different field also unlocks the retry; a 503 stays manually retryable. */
+  assert.equal(validFields({ server: "S", world: "W", title: "" }), true);
+  assert.equal(validFields({ server: "", world: "W", title: "t" }), false);
   let tries = 0;
   const transient = createQueue({
     async publish() {
@@ -734,14 +793,110 @@ test("a deterministic metadata rejection cannot be retried with the same stored 
   transient.add(post);
   await flush();
   assert.equal(transient.snapshot()[0].error, "unavailable");
-  transient.retry(transient.snapshot()[0]);
+  assert.equal(transient.retry(transient.snapshot()[0]), true);
   await flush();
   assert.equal(tries, 2, "a 503 remains manually retryable");
   assert.equal(transient.snapshot()[0].state, "done");
 
   assert.match(social, /metadataRejected,/);
-  assert.match(social, /const blocked = exhausted \|\| metadataRejected\(j\);/);
-  assert.match(social, /\) : blocked \? null : \(\n\s+<Button/);
-  assert.match(ko.clips.metadata, /지우고 다시 공유/);
-  assert.match(en.clips.metadata, /remove this upload/);
+  assert.match(social, /const rejected = metadataRejected\(j\);/);
+  assert.match(social, /function EditUpload\(/);
+  assert.match(social, /uploads\.retry\(job, fields\)/);
+  assert.match(social, /t\("clips\.editFields"\)/);
+  assert.match(social, /t\("clips\.saveRetry"\)/);
+  assert.equal(flatten(ko.clips, "clips")["clips.metadata"]?.includes("지우고 다시 공유"), false);
+  assert.ok(flatten(ko.clips, "clips")["clips.editFields"]);
+  assert.ok(flatten(en.clips, "clips")["clips.editFields"]);
+});
+
+test("a 429 upload cooldown blocks early retries and survives a restart", async () => {
+  const rust = source("src-tauri/src/social.rs");
+  assert.match(rust, /429 => \{/);
+  assert.match(rust, /reqwest::header::RETRY_AFTER/);
+  assert.match(rust, /clamp\(1, 600\)/);
+  assert.match(rust, /unwrap_or\(60\)/);
+  assert.match(rust, /invalid\(&format!\("rate:\{wait\}"\)\)/);
+
+  let clock = 5_000_000;
+  let tries = 0;
+  let saved = "";
+  const store = {
+    getItem: () => saved,
+    setItem: (_: string, value: string) => {
+      saved = value;
+    },
+  };
+  const transport = {
+    async publish() {
+      tries++;
+      if (tries === 1) throw "rate:30";
+      return "https://fullmoon.ink/clips/clp_0123456789abcdef";
+    },
+    async cancel() {},
+  };
+  const queue = createQueue(transport, store, () => clock);
+  queue.add(post);
+  await flush();
+  const limited = queue.snapshot()[0];
+  assert.equal(limited.state, "failed");
+  assert.equal(limited.error, "rate");
+  assert.equal(limited.retryAt, clock + 30_000);
+  assert.equal(cooldownRemaining(limited, clock), 30_000);
+  assert.equal(queue.retry(limited), false);
+  assert.equal(queue.retry(queue.snapshot()[0]), false);
+  await flush();
+  assert.equal(tries, 1, "a rate-limited upload must not be reposted during its cooldown");
+
+  const restarted = createQueue(transport, store, () => clock);
+  assert.equal(restarted.snapshot()[0].error, "rate");
+  assert.equal(restarted.snapshot()[0].retryAt, clock + 30_000);
+  assert.equal(restarted.retry(restarted.snapshot()[0]), false);
+  await flush();
+  assert.equal(tries, 1);
+
+  clock += 30_000;
+  assert.equal(restarted.retry(restarted.snapshot()[0]), true);
+  await flush();
+  assert.equal(tries, 2);
+  assert.equal(restarted.snapshot()[0].state, "done");
+  assert.equal(restarted.snapshot()[0].retryAt, undefined);
+
+  let zero = 0;
+  const bare = createQueue(
+    {
+      async publish() {
+        throw "rate";
+      },
+      async cancel() {},
+    },
+    undefined,
+    () => zero,
+  );
+  bare.add(post);
+  await flush();
+  assert.equal(bare.snapshot()[0].retryAt, 60_000, "a bare 429 uses the one-minute default");
+
+  const capped = createQueue(
+    {
+      async publish() {
+        throw "rate:9999";
+      },
+      async cancel() {},
+    },
+    undefined,
+    () => zero,
+  );
+  capped.add(post);
+  await flush();
+  assert.equal(capped.snapshot()[0].retryAt, 600_000, "Retry-After is clamped to 600 s");
+
+  assert.match(social, /cooldownRemaining,/);
+  assert.match(social, /const wait = cooldownRemaining\(j, now\);/);
+  assert.match(social, /const cooling = wait > 0;/);
+  assert.match(social, /j\.error === "rate"\n\s+\? cooling\n\s+\? "rateWait"\n\s+: "rateReady"/);
+  assert.match(social, /disabled=\{!ready\}/);
+  assert.ok(flatten(ko.clips, "clips")["clips.rate"]);
+  assert.ok(flatten(ko.clips, "clips")["clips.rateWait"]);
+  assert.ok(flatten(en.clips, "clips")["clips.rate"]);
+  assert.ok(flatten(en.clips, "clips")["clips.rateWait"]);
 });

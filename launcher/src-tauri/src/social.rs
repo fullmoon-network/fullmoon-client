@@ -284,6 +284,16 @@ async fn send(
         201 => (),
         401 => return Err(invalid("token")),
         413 => return Err(invalid("limit")),
+        429 => {
+            let wait = response
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .map(|s| s.clamp(1, 600))
+                .unwrap_or(60);
+            return Err(invalid(&format!("rate:{wait}")));
+        }
         400 | 415 => return Err(invalid("metadata")),
         503 => return Err(invalid("unavailable")),
         _ => return Err(invalid("network")),

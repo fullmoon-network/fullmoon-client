@@ -9,9 +9,11 @@ import { Button, IconButton, Modal } from "../components/ui";
 import { openExternal } from "../core/client";
 import { connection, uploads, type Edit } from "../core/video";
 import {
+  cooldownRemaining,
   limitExhausted,
   metadataRejected,
   pending,
+  validFields,
   type Job,
 } from "../core/uploads";
 import { composing } from "../core/keys";
@@ -299,10 +301,107 @@ function ShareLink({ url }: { url: string }) {
   );
 }
 
+/* A 400/415 rejection is deterministic, so the row keeps its stored job and
+   lets the player fix the editable metadata instead of dismissing it. */
+function EditUpload({ job, cancel }: { job: Job; cancel: () => void }) {
+  const { t } = useT();
+  const [title, setTitle] = useState(job.publication.title);
+  const [server, setServer] = useState(job.publication.server);
+  const [world, setWorld] = useState(job.publication.world);
+  const fields = {
+    server: server.trim(),
+    world: world.trim(),
+    title: title.trim(),
+  };
+  const before = {
+    server: job.publication.server.trim(),
+    world: job.publication.world.trim(),
+    title: job.publication.title.trim(),
+  };
+  const changed =
+    fields.server !== before.server ||
+    fields.world !== before.world ||
+    fields.title !== before.title;
+  const ready = changed && validFields(fields);
+  function submit() {
+    if (!ready) return;
+    if (uploads.retry(job, fields)) cancel();
+  }
+  function onEnter(e: ReactKeyboardEvent<HTMLInputElement>) {
+    // Hangul IME composition owns Enter until the syllable is committed.
+    if (composing(e) || e.key !== "Enter") return;
+    if (!ready) return;
+    e.preventDefault();
+    submit();
+  }
+  return (
+    <div className="clip-job-edit">
+      <label>
+        {t("clips.headline")}
+        <input
+          className="input"
+          value={title}
+          maxLength={80}
+          autoFocus
+          placeholder={t("clips.autoTitle")}
+          onChange={(e) => setTitle(e.target.value)}
+          onKeyDown={onEnter}
+        />
+      </label>
+      <div className="clip-places">
+        <label>
+          {t("clips.server")}
+          <input
+            className="input"
+            value={server}
+            maxLength={40}
+            required
+            onChange={(e) => setServer(e.target.value)}
+            onKeyDown={onEnter}
+          />
+        </label>
+        <label>
+          {t("clips.world")}
+          <input
+            className="input"
+            value={world}
+            maxLength={60}
+            required
+            onChange={(e) => setWorld(e.target.value)}
+            onKeyDown={onEnter}
+          />
+        </label>
+      </div>
+      <div className="clip-edit-line">
+        <Button size="sm" variant="ghost" onClick={cancel}>
+          {t("common.cancel")}
+        </Button>
+        <Button
+          size="sm"
+          variant="primary"
+          disabled={!ready}
+          onClick={submit}
+        >
+          {t("clips.saveRetry")}
+        </Button>
+      </div>
+    </div>
+  );
+}
+
 export function UploadQueue({ jobs }: { jobs: Job[] }) {
   const { t } = useT();
   const { game } = useStore();
   const [retry, setRetry] = useState<Job>();
+  const [editing, setEditing] = useState<string>();
+  const [now, setNow] = useState(() => Date.now());
+  const anyCooling = jobs.some((j) => cooldownRemaining(j, now) > 0);
+  useEffect(() => {
+    if (!anyCooling) return;
+    setNow(Date.now());
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [anyCooling]);
   if (!jobs.length) return null;
   return (
     <section className="clip-queue card">
@@ -315,14 +414,29 @@ export function UploadQueue({ jobs }: { jobs: Job[] }) {
         const reconnect = j.error === "token" || j.error === "vault";
         const retrySmall = j.error === "limit" && edit.cap > 8;
         const exhausted = limitExhausted(j);
-        const blocked = exhausted || metadataRejected(j);
+        const rejected = metadataRejected(j);
+        const wait = cooldownRemaining(j, now);
+        const cooling = wait > 0;
+        const blocked = exhausted;
+        const status = waiting
+          ? "deferred"
+          : active && j.percent
+            ? "sending"
+            : j.error === "limit"
+              ? "tooLarge"
+              : j.error === "rate"
+                ? cooling
+                  ? "rateWait"
+                  : "rateReady"
+                : (j.error ?? j.state);
         return (
           <div className="clip-job" key={j.id} data-state={j.state}>
             <div className="clip-job-info">
               <strong>{title || `${server} · ${world}`}</strong>
               <span role="status">
                 {t(
-                  `clips.${waiting ? "deferred" : active && j.percent ? "sending" : j.error === "limit" ? "tooLarge" : (j.error ?? j.state)}`,
+                  `clips.${status}`,
+                  cooling ? { seconds: Math.ceil(wait / 1000) } : undefined,
                 )}{" "}
                 {active && j.percent > 0 ? `${j.percent}%` : ""}
               </span>
@@ -347,7 +461,17 @@ export function UploadQueue({ jobs }: { jobs: Job[] }) {
               <>
                 {j.url ? (
                   <ShareLink url={j.url} />
-                ) : blocked ? null : (
+                ) : rejected ? (
+                  editing === j.id ? null : (
+                    <Button size="sm" onClick={() => setEditing(j.id)}>
+                      {t("clips.editFields")}
+                    </Button>
+                  )
+                ) : blocked ? null : cooling ? (
+                  <Button size="sm" disabled>
+                    {t("clips.tryAgain")}
+                  </Button>
+                ) : (
                   <Button
                     size="sm"
                     onClick={() => (reconnect ? setRetry(j) : uploads.retry(j))}
@@ -366,6 +490,12 @@ export function UploadQueue({ jobs }: { jobs: Job[] }) {
                   label={t("clips.dismiss")}
                   onClick={() => uploads.dismiss(j)}
                 />
+                {editing === j.id && !j.url && (
+                  <EditUpload
+                    job={j}
+                    cancel={() => setEditing(undefined)}
+                  />
+                )}
               </>
             )}
           </div>

@@ -75,8 +75,8 @@ machine only when the player explicitly publishes it.
   webview, put in a toast, or written to logs. Disconnecting clears the vault entry for this
   device and does not revoke the site token.
 - **Upload queue:** webview `localStorage` key `clips.uploads.v2` (jobs, states, errors,
-  confirmed share URLs). No file path in it is read from disk by the UI; the core resolves
-  clips by index id.
+  rejected metadata snapshots, rate-limit cooldown instants, confirmed share URLs). No file
+  path in it is read from disk by the UI; the core resolves clips by index id.
 - The webview has no filesystem access: thumbnails are read over IPC as `data:` URLs,
   previews come from the asset protocol after the core allows exactly that file, and every
   other operation takes a clip id or a bounded `Edit` — never a file path, codec name, or
@@ -103,6 +103,7 @@ machine only when the player explicitly publishes it.
   thumbnail, which could show a trimmed-out frame.
 - **Response:** `201 {"clip":{"id":"clp_<16 hex>"}}` becomes
   `https://fullmoon.ink/clips/clp_<16 hex>`. Status mapping: 401 → `token`, 413 → `limit`,
+  429 → `rate` (cooldown from `Retry-After` seconds, clamped 1..600, or 60 s when absent),
   400/415 → `metadata`, 503 → `unavailable`, anything else (or a transport failure) →
   `network`. Response bodies and server error text are never shown to the player.
 - **Concurrency & cancellation:** the core allows one transfer at a time and rejects a
@@ -115,9 +116,14 @@ machine only when the player explicitly publishes it.
   a deliberate cancellation stays `cancelled`. A job becomes `done` only with a URL matching
   `https://fullmoon.ink/clips/clp_<16 hex>`. Retrying a `limit` failure shrinks the cap
   (300 → 25 → 10 → 8 MB) and re-encodes from the master; retrying `token`/`vault` first asks
-  the player to reconnect. A pending job cannot be dismissed, and a failed/cancelled job
-  keeps its clip's delete button held until it is dismissed so the queue never points at a
-  deleted master.
+  the player to reconnect. A `metadata` job stores the rejected `server`/`world`/`title`
+  snapshot: retrying the same fields stays blocked, while the row's inline editor can amend
+  those fields (UTF-16 bounds 1–40 / 1–60 / ≤ 80, title empty for automatic) and retry
+  without dismissing the row. A `rate` job records `retryAt` and cannot be re-posted until
+  that cooldown passes, including after a restart; the row's status counts down and the
+  retry button enables when the cooldown ends. A pending job cannot be dismissed, and a
+  failed/cancelled job keeps its clip's delete button held until it is dismissed so the
+  queue never points at a deleted master.
 
 ## Discord
 
