@@ -20,9 +20,11 @@ export function useUploads() {
 
 function Connect({
   onSave,
+  onCancel,
   replace = false,
 }: {
   onSave: () => void;
+  onCancel?: () => void;
   replace?: boolean;
 }) {
   const { t } = useT();
@@ -75,6 +77,11 @@ function Connect({
       <p className="clip-sub">{t(locked ? "clips.locked" : "clips.secret")}</p>
       {error && <p role="alert">{t(`clips.${error}`)}</p>}
       <div className="clip-edit-line">
+        {onCancel && (
+          <Button disabled={busy} variant="ghost" onClick={onCancel}>
+            {t("common.cancel")}
+          </Button>
+        )}
         {replace && (
           <Button
             disabled={locked || busy}
@@ -108,6 +115,9 @@ export function PublishForm({
 }) {
   const { t } = useT();
   const [connected, setConnected] = useState<boolean>();
+  /* "switch account" swaps the form for the token panel; the switch must be
+     cancellable so the typed title/server/world are not lost */
+  const [changing, setChanging] = useState(false);
   const [server, setServer] = useState("");
   const [world, setWorld] = useState("");
   const [title, setTitle] = useState("");
@@ -152,8 +162,14 @@ export function PublishForm({
       </div>
       {connected === undefined ? (
         <span className="spinner" />
-      ) : !connected ? (
-        <Connect onSave={() => setConnected(true)} />
+      ) : connected === false || changing ? (
+        <Connect
+          onSave={() => {
+            setChanging(false);
+            setConnected(true);
+          }}
+          onCancel={connected ? () => setChanging(false) : undefined}
+        />
       ) : (
         <>
           <label>
@@ -195,7 +211,7 @@ export function PublishForm({
           </div>
           <p className="clip-sub">{t("clips.public")}</p>
           <div className="clip-edit-line">
-            <Button variant="ghost" onClick={() => setConnected(false)}>
+            <Button variant="ghost" onClick={() => setChanging(true)}>
               {t("clips.change")}
             </Button>
             <Button

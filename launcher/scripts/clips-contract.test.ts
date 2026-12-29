@@ -564,3 +564,37 @@ test("a clip held by an unfinished upload explains the block instead of a dead d
   );
   assert.match(uiCss, /\.iconbtn\[aria-disabled="true"\]:hover\s*\{[^}]*background:\s*transparent/);
 });
+
+test("switching the clip SNS account inside the publish form can be cancelled without losing the form", () => {
+  const connectStart = social.indexOf("function Connect(");
+  const connectEnd = social.indexOf("export function PublishForm(", connectStart);
+  assert.ok(connectStart > 0 && connectEnd > connectStart, "Connect is not delimited");
+  const connect = social.slice(connectStart, connectEnd);
+  assert.match(connect, /onCancel\?: \(\) => void;/);
+  assert.match(
+    connect,
+    /\{onCancel && \(\n\s+<Button disabled=\{busy\} variant="ghost" onClick=\{onCancel\}>\n\s+\{t\("common\.cancel"\)\}\n\s+<\/Button>\n\s+\)\}/,
+    "Connect must render a cancel control only when the caller allows going back",
+  );
+
+  const publishStart = social.indexOf("export function PublishForm(");
+  const publishEnd = social.indexOf("export function ClipConnection(", publishStart);
+  assert.ok(publishStart > 0 && publishEnd > publishStart, "PublishForm is not delimited");
+  const publish = social.slice(publishStart, publishEnd);
+  assert.match(publish, /const \[changing, setChanging\] = useState\(false\);/);
+  assert.match(publish, /: connected === false \|\| changing \? \(\n\s+<Connect\n\s+onSave=\{\(\) => \{\n\s+setChanging\(false\);\n\s+setConnected\(true\);\n\s+\}\}\n\s+onCancel=\{connected \? \(\) => setChanging\(false\) : undefined\}\n\s+\/>/);
+  assert.match(
+    publish,
+    /<Button variant="ghost" onClick=\{\(\) => setChanging\(true\)\}>\n\s+\{t\("clips\.change"\)\}/,
+  );
+  assert.doesNotMatch(
+    publish,
+    /onClick=\{\(\) => setConnected\(false\)\}/,
+    "switch account must not tear the publish form down without a way back",
+  );
+
+  assert.ok(
+    flatten(ko)["common.cancel"] && flatten(en)["common.cancel"],
+    "both dictionaries keep the shared cancel copy",
+  );
+});
