@@ -870,3 +870,9 @@ E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 �
 - `changeClipSpeed`는 `sourceTime / newSpeed`로 **이전 속도와 새 속도를 두 번 나눠** 2×→4×에서 길이가 두 번 줄고 4×→1×에서 복원되지 않던 결함이 있었다(1×에서만 우연히 맞음). `sourceSpan / speed + freeze`(=`setClipFreeze`·`syncClipSpanToDuration`과 같은 base)로 고쳐 같은 소스 구간을 유지하고, 같은 속도 재선택은 조기 반환한다.
 - `mutate`는 모델이 같은 프로젝트 객체를 돌려준 거부/무변경 편집(잠긴 트랙·비유한 값)에서 revision·dirty·autosaveAt을 건드리지 않는다(히스토리에 없어 Undo로 되돌릴 수 없는 "저장되지 않은 변경"이 생기던 경계). `undo`/`redo`는 스택 끝에서 조기 반환해 깨끗한 프로젝트를 dirty로 뒤집고 자동저장을 재가동하지 않는다(`historyRef`).
 - 단위 검증: `PATH=/opt/node22/bin:$PATH npm test` **155/155 pass**(신규 `E1: no-op keyframe/speed/chroma/ducking edits leave no undo step or dirty flag` 포함, `studio-contract.test.ts` 99/99), `npx tsc --noEmit` 통과. 로그: `/mnt/ssd120/evidence/fullmoon-studio/undo-boundary-npm-test.log`, `undo-boundary-tsc.log`.
+
+### 경계 수정: 복구 폐기 후 재제안에도 저장본 스탬프 게이트 적용 (2026-12-29)
+
+- 복구 다이얼로그에서 한 후보를 폐기한 뒤 다음 후보를 즉시 다시 제안하는 경로(`discardRecovery`)가 마운트 프로브와 달리 `studio_project_list()`의 저장 시각 스탬프를 조회하지 않고 `pickRecoveryCandidate(slot, live)`를 그대로 호출했다. 그래서 다른 프로젝트에 남은 드래프트가 이미 저장된 리비전보다 오래되어도(저장은 끝났고 복구 슬롯 정리만 끊긴 경우) 재제안되어, 복구하면 프로젝트가 저장본보다 뒤로 롤백될 수 있던 경계를 수정했다.
+- 이제 폐기 후 재제안도 프로브와 같은 게이트를 탄다: 후보가 있을 때만 프로젝트 목록을 읽어 `stamps`를 만들고, `pruneDeadDrafts(live, Date.now(), RECOVERY_MAX_AGE_MS, stamps)`로 대체된 드래프트를 제거한 뒤 `pickRecoveryCandidate(slot, freshDrafts, Date.now(), RECOVERY_MAX_AGE_MS, stamps)`로 고른다. 목록 조회가 실패하면 기존 후보를 그대로 제안한다.
+- 단위 검증: `PATH=/opt/node22/bin:$PATH npm test` **155/155 pass**(기존 `E1: discarding a recovery leaves other projects' drafts and core slots intact`에 재제안 스탬프 게이트 단언·대체 드래프트 제외 동작 단언 추가, `studio-contract.test.ts` 99/99), `npx tsc --noEmit` 통과. 로그: `/mnt/ssd120/evidence/fullmoon-studio/discard-reoffer-stamps-npm-test.log`, `discard-reoffer-stamps-tsc.log`.

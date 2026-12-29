@@ -1140,8 +1140,39 @@ export function ClipStudio({
          * instead of leaving another project's recovery unshown until the
          * next launch. */
         const { live } = pruneDeadDrafts(readStudioDraftEntries());
-        const next = pickRecoveryCandidate(slot, live);
-        if (next) setRecovery(next);
+        const candidate = pickRecoveryCandidate(slot, live);
+        if (!candidate) return;
+        /* Same gate as the mount probe: a draft a newer saved revision
+         * supersedes (a save that finished before its recovery clear) must not
+         * be re-offered just because a different snapshot was discarded first. */
+        return core
+          .studio_project_list()
+          .then((summaries) => {
+            const stamps: Record<string, string> = {};
+            for (const summary of summaries) stamps[summary.id] = summary.updatedAt;
+            const { live: freshDrafts, deadKeys: staleKeys } = pruneDeadDrafts(
+              live,
+              Date.now(),
+              RECOVERY_MAX_AGE_MS,
+              stamps,
+            );
+            for (const key of staleKeys) {
+              try {
+                localStorage.removeItem(key);
+              } catch {
+                /* storage denied: the superseded draft simply stays put */
+              }
+            }
+            const next = pickRecoveryCandidate(
+              slot,
+              freshDrafts,
+              Date.now(),
+              RECOVERY_MAX_AGE_MS,
+              stamps,
+            );
+            if (next) setRecovery(next);
+          })
+          .catch(() => setRecovery(candidate));
       })
       .catch(() => {});
   }, [recovery, recoveryQueue]);

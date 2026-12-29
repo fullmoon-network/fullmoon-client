@@ -1135,10 +1135,39 @@ test("E1: discarding a recovery leaves other projects' drafts and core slots int
   );
   assert.doesNotMatch(section, /core\.studio_recovery_clear\(/);
 
-  // After discarding, the next valid candidate is offered immediately.
+  // After discarding, the next valid candidate is offered immediately — but
+  // only through the same saved-stamp gate the mount probe applies.
   assert.match(section, /const \{ live \} = pruneDeadDrafts\(readStudioDraftEntries\(\)\);/);
-  assert.match(section, /const next = pickRecoveryCandidate\(slot, live\);/);
-  assert.match(section, /if \(next\) setRecovery\(next\);/);
+  assert.match(section, /const candidate = pickRecoveryCandidate\(slot, live\);/);
+  assert.match(section, /if \(!candidate\) return;/);
+  assert.match(section, /\.studio_project_list\(\)/);
+  assert.match(section, /const stamps: Record<string, string> = \{\};/);
+  assert.match(
+    section,
+    /pickRecoveryCandidate\(\s*slot,\s*freshDrafts,\s*Date\.now\(\),\s*RECOVERY_MAX_AGE_MS,\s*stamps,?\s*\)/,
+  );
+  assert.match(section, /\.catch\(\(\) => setRecovery\(candidate\)\);/);
+
+  // Behaviour: a draft superseded by a newer saved revision is dropped from the
+  // re-offer list, while another project's live draft is still offered.
+  const nowMs = Date.parse("2026-12-29T10:00:00.000Z");
+  const stale = projectFile.snapshotProjectForRecovery(
+    model.createProjectFromClip({ id: "discard-stale", path: "/media/stale.mp4", durationSec: 3, sizeBytes: 10 }),
+    "2026-12-28T09:00:00.000Z",
+  );
+  const fresh = projectFile.snapshotProjectForRecovery(
+    model.createProjectFromClip({ id: "discard-live", path: "/media/live.mp4", durationSec: 3, sizeBytes: 10 }),
+    "2026-12-28T10:00:00.000Z",
+  );
+  const entries = [
+    { key: "pinion.studio.draft.discard-stale", raw: projectFile.encodeProjectFile(stale) },
+    { key: "pinion.studio.draft.discard-live", raw: projectFile.encodeProjectFile(fresh) },
+  ];
+  const stamps = { [stale.id]: "2026-12-28T09:30:00.000Z" };
+  const pruned = projectFile.pruneDeadDrafts(entries, nowMs, undefined, stamps);
+  assert.deepEqual(pruned.deadKeys, ["pinion.studio.draft.discard-stale"]);
+  const next = projectFile.pickRecoveryCandidate(null, pruned.live, nowMs, undefined, stamps);
+  assert.equal(next?.project.id, fresh.id, "only the non-superseded project may be re-offered");
 });
 
 test("E1: an in-flight save never clears dirty or recovery for newer edits", () => {
