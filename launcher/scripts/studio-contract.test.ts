@@ -736,6 +736,51 @@ test("E1: .fmproj codec rejects corrupt/partial/future files and migrates legacy
   assert.match(mock, /studio project store is corrupt/);
 });
 
+test("E1: native .fmproj persistence mirrors the TS envelope and keeps legacy JSON readable", () => {
+  const production = studioRs.slice(0, studioRs.indexOf("#[cfg(test)]"));
+
+  // Same envelope constants/format as the TypeScript codec.
+  assert.ok(production.includes('const PROJECT_FILE_EXTENSION: &str = "fmproj";'));
+  assert.ok(production.includes('const PROJECT_FILE_FORMAT: &str = "fullmoon-studio-project";'));
+  assert.ok(production.includes("const PROJECT_FILE_VERSION: u32 = 1;"));
+
+  // Native decode rejects empty/corrupt/partial/future/tampered files explicitly.
+  assert.ok(
+    production.includes(
+      "fn decode_project_file(bytes: &[u8]) -> std::result::Result<StudioProject, ProjectFileError>",
+    ),
+  );
+  assert.ok(production.includes("fn decode_project_value("));
+  assert.ok(production.includes("fn encode_project_file(project: &StudioProject) -> Result<Vec<u8>>"));
+  assert.ok(production.includes("ProjectFileError::Empty"));
+  assert.ok(production.includes("ProjectFileError::MalformedJson"));
+  assert.ok(production.includes("ProjectFileError::Partial("));
+  assert.ok(production.includes("ProjectFileError::FutureVersion("));
+  assert.ok(production.includes("ProjectFileError::ChecksumMismatch"));
+  assert.ok(production.includes("ProjectFileError::UnsupportedFormat("));
+  assert.ok(production.includes("fn project_file_checksum(project: &serde_json::Value) -> String"));
+  assert.ok(production.includes('format!("fnv1a32:{hash:08x}")'));
+
+  // Saves write `<id>.fmproj`; legacy `<id>.json` is only a read fallback.
+  assert.ok(production.includes("fn project_file_path(root: &Path, id: &str) -> PathBuf"));
+  assert.ok(production.includes("fn legacy_project_file_path(root: &Path, id: &str) -> PathBuf"));
+  assert.ok(production.includes("let bytes = encode_project_file(&project)?;"));
+  assert.ok(production.includes("let file = project_file_path(root, &project.id);"));
+  assert.ok(production.includes("tokio::fs::read(project_file_path(root, &key)).await"));
+  assert.ok(production.includes("tokio::fs::read(legacy_project_file_path(root, &key))"));
+  assert.ok(production.includes("fmproj_stems"), "list skips legacy twins when .fmproj exists");
+  assert.ok(production.includes("fn legacy_recovery_file(root: &Path) -> PathBuf"));
+  assert.ok(
+    production.includes("for file in [recovery_file(&root), legacy_recovery_file(&root)]"),
+    "recovery clear must remove both the .fmproj slot and the legacy .json slot",
+  );
+
+  // Native roundtrip/corruption coverage exists in the Rust test module.
+  const rustTests = studioRs.slice(studioRs.indexOf("#[cfg(test)]"));
+  assert.ok(rustTests.includes("fn fmproj_codec_rejects_corrupt_partial_future_and_tampered_files()"));
+  assert.ok(rustTests.includes("fn legacy_json_projects_and_recovery_still_load()"));
+});
+
 test("E1: recovery picks the newest valid .fmproj draft when core recovery is absent or corrupt", () => {
   const project = model.createProjectFromClip({
     id: "recovery-source",

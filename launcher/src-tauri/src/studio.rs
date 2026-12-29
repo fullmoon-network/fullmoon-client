@@ -659,7 +659,10 @@ fn projects_dir(root: &Path) -> PathBuf {
     studio_root(root).join("projects")
 }
 fn recovery_file(root: &Path) -> PathBuf {
-    studio_root(root).join("recovery.json")
+    studio_root(root).join(format!("recovery.{PROJECT_FILE_EXTENSION}"))
+}
+fn legacy_recovery_file(root: &Path) -> PathBuf {
+    studio_root(root).join(format!("recovery.{LEGACY_PROJECT_EXTENSION}"))
 }
 fn media_registry_file(root: &Path) -> PathBuf {
     studio_root(root).join("media.json")
@@ -896,17 +899,386 @@ fn project_duration(project: &StudioProject) -> f64 {
         .fold(0.0_f64, f64::max)
 }
 
+// ── `.fmproj` project file codec ─────────────────────────────
+
+const PROJECT_FILE_EXTENSION: &str = "fmproj";
+const LEGACY_PROJECT_EXTENSION: &str = "json";
+const PROJECT_FILE_FORMAT: &str = "fullmoon-studio-project";
+const PROJECT_FILE_VERSION: u32 = 1;
+
+#[derive(Debug)]
+enum ProjectFileError {
+    Empty,
+    MalformedJson,
+    UnsupportedFormat(String),
+    FutureVersion(u64),
+    ChecksumMismatch,
+    Partial(String),
+    InvalidProject(String),
+}
+
+impl ProjectFileError {
+    fn code(&self) -> &'static str {
+        match self {
+            Self::Empty => "empty",
+            Self::MalformedJson => "malformed-json",
+            Self::UnsupportedFormat(_) => "unsupported-format",
+            Self::FutureVersion(_) => "future-version",
+            Self::ChecksumMismatch => "checksum-mismatch",
+            Self::Partial(_) => "partial",
+            Self::InvalidProject(_) => "invalid-project",
+        }
+    }
+}
+
+impl std::fmt::Display for ProjectFileError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Empty => write!(f, "project file is empty"),
+            Self::MalformedJson => {
+                write!(f, "project file is not valid JSON (truncated or corrupted)")
+            }
+            Self::UnsupportedFormat(format) => {
+                write!(f, "unsupported project file format: {format}")
+            }
+            Self::FutureVersion(version) => write!(
+                f,
+                "project version {version} is newer than supported version {PROJECT_FILE_VERSION}"
+            ),
+            Self::ChecksumMismatch => write!(f, "project file checksum does not match its payload"),
+            Self::Partial(reason) => write!(f, "project file is partial: {reason}"),
+            Self::InvalidProject(reason) => write!(f, "project file is invalid: {reason}"),
+        }
+    }
+}
+
+fn is_valid_project_checksum(value: &str) -> bool {
+    let Some((prefix, hex)) = value.split_once(':') else {
+        return false;
+    };
+    prefix.eq_ignore_ascii_case("fnv1a32")
+        && hex.len() == 8
+        && hex.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// JS `JSON.stringify` prints whole floats without a trailing `.0`, so the
+/// canonical form mirrors that to keep checksums compatible with the
+/// TypeScript encoder in `launcher/src/studio/projectFile.ts`.
+fn canonical_number(number: &serde_json::Number) -> String {
+    if let Some(value) = number.as_i64() {
+        return value.to_string();
+    }
+    if let Some(value) = number.as_u64() {
+        return value.to_string();
+    }
+    let value = number.as_f64().unwrap_or(0.0);
+    if value.is_finite() && value.fract() == 0.0 && value.abs() < 1e15 {
+        return format!("{}", value as i64);
+    }
+    number.to_string()
+}
+
+fn canonical_json_into(value: &serde_json::Value, out: &mut String) {
+    match value {
+        serde_json::Value::Null => out.push_str("null"),
+        serde_json::Value::Bool(flag) => out.push_str(if *flag { "true" } else { "false" }),
+        serde_json::Value::Number(number) => out.push_str(&canonical_number(number)),
+        serde_json::Value::String(text) => {
+            out.push_str(&serde_json::to_string(text).unwrap_or_else(|_| "\"\"".into()));
+        }
+        serde_json::Value::Array(items) => {
+            out.push('[');
+            for (index, item) in items.iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                canonical_json_into(item, out);
+            }
+            out.push(']');
+        }
+        serde_json::Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            out.push('{');
+            for (index, key) in keys.iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                out.push_str(&serde_json::to_string(key).unwrap_or_else(|_| "\"\"".into()));
+                out.push(':');
+                if let Some(entry) = map.get(key.as_str()) {
+                    canonical_json_into(entry, out);
+                }
+            }
+            out.push('}');
+        }
+    }
+}
+
+/// FNV-1a 32-bit over canonical JSON, hashing UTF-16 code units exactly like
+/// the TypeScript `.fmproj` encoder.
+fn project_file_checksum(project: &serde_json::Value) -> String {
+    let mut canonical = String::new();
+    canonical_json_into(project, &mut canonical);
+    let mut hash: u32 = 0x811c_9dc5;
+    for unit in canonical.encode_utf16() {
+        hash ^= unit as u32;
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    format!("fnv1a32:{hash:08x}")
+}
+
+fn validate_project_shape(
+    raw: &serde_json::Map<String, serde_json::Value>,
+) -> std::result::Result<(), ProjectFileError> {
+    match raw.get("id") {
+        None | Some(serde_json::Value::Null) => {
+            return Err(ProjectFileError::Partial("project id is missing".into()));
+        }
+        Some(serde_json::Value::String(id)) if !id.trim().is_empty() => {}
+        Some(_) => {
+            return Err(ProjectFileError::InvalidProject(
+                "project id must be a non-empty string".into(),
+            ));
+        }
+    }
+    let tracks = match raw.get("tracks") {
+        None | Some(serde_json::Value::Null) => {
+            return Err(ProjectFileError::Partial("project tracks are missing".into()));
+        }
+        Some(serde_json::Value::Array(tracks)) => tracks,
+        Some(_) => {
+            return Err(ProjectFileError::InvalidProject(
+                "project tracks must be an array".into(),
+            ));
+        }
+    };
+    for (track_index, track) in tracks.iter().enumerate() {
+        let Some(track) = track.as_object() else {
+            return Err(ProjectFileError::InvalidProject(format!(
+                "track {track_index} must be an object"
+            )));
+        };
+        match track.get("id") {
+            None | Some(serde_json::Value::Null) => {
+                return Err(ProjectFileError::Partial(format!(
+                    "track {track_index} id is missing"
+                )));
+            }
+            Some(serde_json::Value::String(id)) if !id.trim().is_empty() => {}
+            Some(_) => {
+                return Err(ProjectFileError::InvalidProject(format!(
+                    "track {track_index} id must be a non-empty string"
+                )));
+            }
+        }
+        let clips = match track.get("clips") {
+            None | Some(serde_json::Value::Null) => {
+                return Err(ProjectFileError::Partial(format!(
+                    "track {track_index} clips are missing"
+                )));
+            }
+            Some(serde_json::Value::Array(clips)) => clips,
+            Some(_) => {
+                return Err(ProjectFileError::InvalidProject(format!(
+                    "track {track_index} clips must be an array"
+                )));
+            }
+        };
+        for (clip_index, clip) in clips.iter().enumerate() {
+            let Some(clip) = clip.as_object() else {
+                return Err(ProjectFileError::InvalidProject(format!(
+                    "track {track_index} clip {clip_index} must be an object"
+                )));
+            };
+            match clip.get("id") {
+                None | Some(serde_json::Value::Null) => {
+                    return Err(ProjectFileError::Partial(format!(
+                        "track {track_index} clip {clip_index} id is missing"
+                    )));
+                }
+                Some(serde_json::Value::String(id)) if !id.trim().is_empty() => {}
+                Some(_) => {
+                    return Err(ProjectFileError::InvalidProject(format!(
+                        "track {track_index} clip {clip_index} id must be a non-empty string"
+                    )));
+                }
+            }
+        }
+    }
+    if let Some(assets) = raw.get("assets") {
+        let Some(assets) = assets.as_array() else {
+            return Err(ProjectFileError::InvalidProject(
+                "project assets must be an array".into(),
+            ));
+        };
+        for (asset_index, asset) in assets.iter().enumerate() {
+            let valid = asset
+                .as_object()
+                .and_then(|asset| asset.get("id"))
+                .and_then(|id| id.as_str())
+                .map(|id| !id.trim().is_empty())
+                .unwrap_or(false);
+            if !valid {
+                return Err(ProjectFileError::InvalidProject(format!(
+                    "asset {asset_index} must be an object with an id"
+                )));
+            }
+        }
+    }
+    if let Some(markers) = raw.get("markers") {
+        if !markers.is_array() {
+            return Err(ProjectFileError::InvalidProject(
+                "project markers must be an array".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn decode_project_value(
+    value: serde_json::Value,
+) -> std::result::Result<StudioProject, ProjectFileError> {
+    if !value.is_object() {
+        return Err(ProjectFileError::InvalidProject(
+            "project file must be a JSON object".into(),
+        ));
+    }
+
+    let payload = if value.get("format").is_some() {
+        let format = value
+            .get("format")
+            .and_then(|format| format.as_str())
+            .unwrap_or_default()
+            .to_owned();
+        if format != PROJECT_FILE_FORMAT {
+            return Err(ProjectFileError::UnsupportedFormat(format));
+        }
+        let file_version = value
+            .get("version")
+            .and_then(|version| version.as_u64())
+            .filter(|version| *version >= 1)
+            .ok_or_else(|| {
+                ProjectFileError::InvalidProject(
+                    "project file version must be a positive integer".into(),
+                )
+            })?;
+        if file_version > PROJECT_FILE_VERSION as u64 {
+            return Err(ProjectFileError::FutureVersion(file_version));
+        }
+        let project = match value.get("project") {
+            Some(project) if project.is_object() => project.clone(),
+            _ => {
+                return Err(ProjectFileError::Partial(
+                    "project file envelope is missing its project payload".into(),
+                ));
+            }
+        };
+        if let Some(checksum) = value.get("checksum") {
+            let checksum = checksum.as_str().ok_or_else(|| {
+                ProjectFileError::InvalidProject("project file checksum is malformed".into())
+            })?;
+            if !is_valid_project_checksum(checksum) {
+                return Err(ProjectFileError::InvalidProject(
+                    "project file checksum is malformed".into(),
+                ));
+            }
+            if project_file_checksum(&project) != checksum.to_ascii_lowercase() {
+                return Err(ProjectFileError::ChecksumMismatch);
+            }
+        }
+        project
+    } else if value.get("project").is_some()
+        && value.get("tracks").is_none()
+        && value.get("id").is_none()
+    {
+        return Err(ProjectFileError::Partial(
+            "project file envelope is missing its format marker".into(),
+        ));
+    } else {
+        value
+    };
+
+    let Some(raw_project) = payload.as_object() else {
+        return Err(ProjectFileError::InvalidProject(
+            "project payload must be a JSON object".into(),
+        ));
+    };
+
+    let raw_version = match raw_project.get("version") {
+        None | Some(serde_json::Value::Null) => 0u64,
+        Some(serde_json::Value::Number(number)) => number.as_u64().ok_or_else(|| {
+            ProjectFileError::InvalidProject(
+                "project version must be a non-negative integer".into(),
+            )
+        })?,
+        Some(_) => {
+            return Err(ProjectFileError::InvalidProject(
+                "project version must be a non-negative integer".into(),
+            ));
+        }
+    };
+    if raw_version > PROJECT_FILE_VERSION as u64 {
+        return Err(ProjectFileError::FutureVersion(raw_version));
+    }
+
+    validate_project_shape(raw_project)?;
+
+    let mut project: StudioProject = serde_json::from_value(payload).map_err(|err| {
+        let message = err.to_string();
+        if message.starts_with("missing field") {
+            ProjectFileError::Partial(message)
+        } else {
+            ProjectFileError::InvalidProject(message)
+        }
+    })?;
+    project.version = PROJECT_FILE_VERSION;
+    normalize_project(&mut project);
+    Ok(project)
+}
+
+fn decode_project_file(bytes: &[u8]) -> std::result::Result<StudioProject, ProjectFileError> {
+    if bytes.iter().all(|byte| byte.is_ascii_whitespace()) {
+        return Err(ProjectFileError::Empty);
+    }
+    let value: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|_| ProjectFileError::MalformedJson)?;
+    decode_project_value(value)
+}
+
+fn encode_project_file(project: &StudioProject) -> Result<Vec<u8>> {
+    let payload = serde_json::to_value(project)?;
+    let envelope = serde_json::json!({
+        "format": PROJECT_FILE_FORMAT,
+        "version": PROJECT_FILE_VERSION,
+        "checksum": project_file_checksum(&payload),
+        "project": payload,
+    });
+    Ok(serde_json::to_vec_pretty(&envelope)?)
+}
+
 // ── project / recovery persistence ───────────────────────────
+
+fn project_file_path(root: &Path, id: &str) -> PathBuf {
+    projects_dir(root).join(format!("{id}.{PROJECT_FILE_EXTENSION}"))
+}
+
+fn legacy_project_file_path(root: &Path, id: &str) -> PathBuf {
+    projects_dir(root).join(format!("{id}.{LEGACY_PROJECT_EXTENSION}"))
+}
 
 async fn save_project_in(root: &Path, mut project: StudioProject) -> Result<StudioProjectSummary> {
     normalize_project(&mut project);
     project.updated_at = now_iso();
-    let bytes = serde_json::to_vec_pretty(&project)?;
+    let bytes = encode_project_file(&project)?;
     if bytes.len() > 64 * 1024 * 1024 {
         return Err(Error::Invalid("project is too large".into()));
     }
-    let file = projects_dir(root).join(format!("{}.json", project.id));
+    let file = project_file_path(root, &project.id);
     atomic_write(&file, &bytes).await?;
+    // A successful `.fmproj` save supersedes the legacy bare `<id>.json`;
+    // best-effort cleanup keeps list/load from resurrecting an older revision.
+    let _ = tokio::fs::remove_file(legacy_project_file_path(root, &project.id)).await;
     Ok(project_summary(&project, bytes.len() as u64))
 }
 
@@ -915,19 +1287,45 @@ async fn list_projects_in(root: &Path) -> Vec<StudioProjectSummary> {
     let Ok(mut entries) = tokio::fs::read_dir(&dir).await else {
         return Vec::new();
     };
-    let mut items = Vec::new();
+    let mut paths = Vec::new();
     while let Ok(Some(entry)) = entries.next_entry().await {
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("json") {
-            continue;
+        paths.push(entry.path());
+    }
+    let mut items = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    // `.fmproj` wins over a legacy `.json` twin for the same project id; a
+    // corrupt `.fmproj` never lets an older legacy revision resurface.
+    let fmproj_stems: HashSet<String> = paths
+        .iter()
+        .filter(|path| path.extension().and_then(|e| e.to_str()) == Some(PROJECT_FILE_EXTENSION))
+        .filter_map(|path| path.file_stem().and_then(|stem| stem.to_str()))
+        .map(|stem| stem.to_owned())
+        .collect();
+    for extension in [PROJECT_FILE_EXTENSION, LEGACY_PROJECT_EXTENSION] {
+        for path in &paths {
+            if path.extension().and_then(|e| e.to_str()) != Some(extension) {
+                continue;
+            }
+            if extension == LEGACY_PROJECT_EXTENSION
+                && path
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .map(|stem| fmproj_stems.contains(stem))
+                    .unwrap_or(false)
+            {
+                continue;
+            }
+            let Ok(bytes) = tokio::fs::read(path).await else {
+                continue;
+            };
+            let Ok(project) = decode_project_file(&bytes) else {
+                continue;
+            };
+            if !seen.insert(project.id.clone()) {
+                continue;
+            }
+            items.push(project_summary(&project, bytes.len() as u64));
         }
-        let Ok(bytes) = tokio::fs::read(&path).await else {
-            continue;
-        };
-        let Ok(project) = serde_json::from_slice::<StudioProject>(&bytes) else {
-            continue;
-        };
-        items.push(project_summary(&project, bytes.len() as u64));
     }
     items.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
     items
@@ -938,12 +1336,14 @@ async fn load_project_in(root: &Path, id: &str) -> Result<StudioProject> {
     if key.is_empty() {
         return Err(Error::Invalid("project id is empty".into()));
     }
-    let path = projects_dir(root).join(format!("{key}.json"));
-    let bytes = tokio::fs::read(&path)
-        .await
-        .map_err(|_| Error::NotFound(format!("project {key}")))?;
-    let mut project: StudioProject = serde_json::from_slice(&bytes)?;
-    normalize_project(&mut project);
+    let bytes = match tokio::fs::read(project_file_path(root, &key)).await {
+        Ok(bytes) => bytes,
+        Err(_) => tokio::fs::read(legacy_project_file_path(root, &key))
+            .await
+            .map_err(|_| Error::NotFound(format!("project {key}")))?,
+    };
+    let project = decode_project_file(&bytes)
+        .map_err(|err| Error::Invalid(format!("project {key} is corrupt ({}): {err}", err.code())))?;
     Ok(project)
 }
 
@@ -952,26 +1352,39 @@ async fn delete_project_in(root: &Path, id: &str) -> Result<()> {
     if key.is_empty() {
         return Err(Error::Invalid("project id is empty".into()));
     }
-    let path = projects_dir(root).join(format!("{key}.json"));
-    match tokio::fs::remove_file(&path).await {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            Err(Error::NotFound(format!("project {key}")))
+    let mut removed = false;
+    for path in [
+        project_file_path(root, &key),
+        legacy_project_file_path(root, &key),
+    ] {
+        match tokio::fs::remove_file(&path).await {
+            Ok(()) => removed = true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
         }
-        Err(e) => Err(e.into()),
+    }
+    if removed {
+        Ok(())
+    } else {
+        Err(Error::NotFound(format!("project {key}")))
     }
 }
 
 async fn save_recovery_in(root: &Path, mut project: StudioProject) -> Result<()> {
     normalize_project(&mut project);
     project.updated_at = now_iso();
-    let bytes = serde_json::to_vec(&project)?;
-    atomic_write(&recovery_file(root), &bytes).await
+    let bytes = encode_project_file(&project)?;
+    atomic_write(&recovery_file(root), &bytes).await?;
+    let _ = tokio::fs::remove_file(legacy_recovery_file(root)).await;
+    Ok(())
 }
 
 async fn load_recovery_in(root: &Path) -> Option<StudioProject> {
-    let bytes = tokio::fs::read(recovery_file(root)).await.ok()?;
-    let mut project: StudioProject = serde_json::from_slice(&bytes).ok()?;
+    let bytes = match tokio::fs::read(recovery_file(root)).await {
+        Ok(bytes) => bytes,
+        Err(_) => tokio::fs::read(legacy_recovery_file(root)).await.ok()?,
+    };
+    let mut project = decode_project_file(&bytes).ok()?;
     normalize_project(&mut project);
     Some(project)
 }
@@ -1296,12 +1709,15 @@ pub async fn studio_recovery_load() -> Result<Option<StudioProject>> {
 
 #[tauri::command]
 pub async fn studio_recovery_clear() -> Result<()> {
-    let file = recovery_file(&paths::root());
-    match tokio::fs::remove_file(file).await {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e.into()),
+    let root = paths::root();
+    for file in [recovery_file(&root), legacy_recovery_file(&root)] {
+        match tokio::fs::remove_file(file).await {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
     }
+    Ok(())
 }
 
 // ── Tauri commands: media import / preview ───────────────────
@@ -4985,6 +5401,96 @@ mod tests {
 
         delete_project_in(&root, "proj_roundtrip").await.unwrap();
         assert!(load_project_in(&root, "proj_roundtrip").await.is_err());
+        let _ = tokio::fs::remove_dir_all(&root).await;
+    }
+
+    #[test]
+    fn fmproj_codec_rejects_corrupt_partial_future_and_tampered_files() {
+        let mut project = base_project("codec_roundtrip", 1920, 1080, 60);
+        normalize_project(&mut project);
+
+        let encoded = encode_project_file(&project).unwrap();
+        let envelope: serde_json::Value = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(envelope["format"], PROJECT_FILE_FORMAT);
+        assert_eq!(envelope["version"], PROJECT_FILE_VERSION);
+        assert!(is_valid_project_checksum(
+            envelope["checksum"].as_str().unwrap_or_default()
+        ));
+
+        let decoded = decode_project_file(&encoded).unwrap();
+        assert_eq!(decoded.id, "codec_roundtrip");
+        assert_eq!(decoded.version, PROJECT_FILE_VERSION);
+        let reencoded = encode_project_file(&decoded).unwrap();
+        assert_eq!(decode_project_file(&reencoded).unwrap().id, "codec_roundtrip");
+
+        assert!(matches!(decode_project_file(b""), Err(ProjectFileError::Empty)));
+        assert!(matches!(
+            decode_project_file(b"{\"format\":\"fullmoon-studio-project\",\"version\":1"),
+            Err(ProjectFileError::MalformedJson)
+        ));
+
+        let partial = serde_json::json!({
+            "format": PROJECT_FILE_FORMAT,
+            "version": PROJECT_FILE_VERSION,
+            "project": { "id": "p1" },
+        });
+        assert!(matches!(
+            decode_project_file(&serde_json::to_vec(&partial).unwrap()),
+            Err(ProjectFileError::Partial(_))
+        ));
+
+        let future = serde_json::json!({
+            "format": PROJECT_FILE_FORMAT,
+            "version": PROJECT_FILE_VERSION + 1,
+            "project": { "id": "p1", "tracks": [] },
+        });
+        assert!(matches!(
+            decode_project_file(&serde_json::to_vec(&future).unwrap()),
+            Err(ProjectFileError::FutureVersion(_))
+        ));
+
+        let mut tampered = envelope.clone();
+        tampered["project"]["name"] = serde_json::json!("Tampered");
+        assert!(matches!(
+            decode_project_file(&serde_json::to_vec(&tampered).unwrap()),
+            Err(ProjectFileError::ChecksumMismatch)
+        ));
+
+        let mut legacy = serde_json::to_value(&project).unwrap();
+        legacy["version"] = serde_json::json!(0);
+        let migrated = decode_project_file(&serde_json::to_vec(&legacy).unwrap()).unwrap();
+        assert_eq!(migrated.version, PROJECT_FILE_VERSION);
+    }
+
+    #[tokio::test]
+    async fn legacy_json_projects_and_recovery_still_load() {
+        let root = scratch_dir("legacy_projects");
+        let mut project = base_project("legacy_proj", 1920, 1080, 60);
+        normalize_project(&mut project);
+        let bytes = serde_json::to_vec_pretty(&project).unwrap();
+        atomic_write(&legacy_project_file_path(&root, "legacy_proj"), &bytes)
+            .await
+            .unwrap();
+
+        let listed = list_projects_in(&root).await;
+        assert_eq!(listed.len(), 1);
+        let loaded = load_project_in(&root, "legacy_proj").await.unwrap();
+        assert_eq!(loaded.id, "legacy_proj");
+        assert_eq!(loaded.version, PROJECT_FILE_VERSION);
+        assert!(!project_file_path(&root, "legacy_proj").exists());
+
+        // A corrupt `.fmproj` must fail loudly and never let the stale legacy
+        // `.json` twin resurface through list or load.
+        atomic_write(&project_file_path(&root, "legacy_proj"), b"{broken")
+            .await
+            .unwrap();
+        assert!(load_project_in(&root, "legacy_proj").await.is_err());
+        assert!(list_projects_in(&root).await.is_empty());
+
+        atomic_write(&legacy_recovery_file(&root), &bytes)
+            .await
+            .unwrap();
+        assert_eq!(load_recovery_in(&root).await.unwrap().id, "legacy_proj");
         let _ = tokio::fs::remove_dir_all(&root).await;
     }
 
