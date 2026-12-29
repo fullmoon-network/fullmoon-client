@@ -1126,8 +1126,16 @@ test("E1: discarding a recovery leaves other projects' drafts and core slots int
 
   // The core slot is cleared only when it holds the rejected project.
   assert.match(section, /void core\s*\n\s*\.studio_recovery_load\(\)/);
-  assert.match(section, /if \(slot && slot\.id === projectId\) return recoveryQueue\.clear\(\);/);
+  assert.match(
+    section,
+    /if \(slot && slot\.id === projectId\) return recoveryQueue\.clear\(\)\.then\(\(\) => null\);/,
+  );
   assert.doesNotMatch(section, /core\.studio_recovery_clear\(/);
+
+  // After discarding, the next valid candidate is offered immediately.
+  assert.match(section, /const \{ live \} = pruneDeadDrafts\(readStudioDraftEntries\(\)\);/);
+  assert.match(section, /const next = pickRecoveryCandidate\(slot, live\);/);
+  assert.match(section, /if \(next\) setRecovery\(next\);/);
 });
 
 test("E1: persisted asset metadata is normalized and transient preview URLs are dropped", () => {

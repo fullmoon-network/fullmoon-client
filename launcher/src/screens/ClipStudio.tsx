@@ -1108,8 +1108,16 @@ export function ClipStudio({
     void core
       .studio_recovery_load()
       .then((slot) => {
-        if (slot && slot.id === projectId) return recoveryQueue.clear();
-        return undefined;
+        if (slot && slot.id === projectId) return recoveryQueue.clear().then(() => null);
+        return slot;
+      })
+      .then((slot) => {
+        /* The rejected snapshot is gone: offer the next valid candidate now
+         * instead of leaving another project's recovery unshown until the
+         * next launch. */
+        const { live } = pruneDeadDrafts(readStudioDraftEntries());
+        const next = pickRecoveryCandidate(slot, live);
+        if (next) setRecovery(next);
       })
       .catch(() => {});
   }, [recovery, recoveryQueue]);

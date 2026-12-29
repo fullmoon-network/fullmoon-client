@@ -821,3 +821,9 @@ E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 �
 - 복구 다이얼로그의 "폐기"가 core 복구 슬롯을 무조건 지우고 `pinion.studio.draft.*` 키를 전부 삭제해, 제안된 후보와 다른 프로젝트의 유효한 드래프트·복구 슬롯까지 함께 사라지던 경계를 수정했다. 또한 `Object.keys(localStorage)`가 저장소 접근 거부 환경에서 예외를 던지던 경로도 제거했다.
 - 이제 폐기는 제안된 후보의 `draftKey`와 같은 프로젝트 id의 드래프트만 제거하고, `studio_recovery_load()`로 확인한 core 슬롯이 그 프로젝트일 때만 직렬화 큐의 `recoveryQueue.clear()`를 호출한다. 다른 프로젝트의 복구는 그대로 남아 다음 실행에서 제안된다.
 - 단위 검증: `node --experimental-strip-types --test scripts/studio-contract.test.ts` **92/92 pass**(신규 `E1: discarding a recovery leaves other projects' drafts and core slots intact` 포함), `tsc --noEmit` 통과. 로그: `/mnt/ssd120/evidence/fullmoon-studio/discard-scoped-recovery-unit.log`, `discard-scoped-recovery-tsc.log`.
+
+### 경계 수정: 복구 폐기 후 남은 후보를 같은 세션에서 다시 제안 (2026-12-29)
+
+- 직전 수정으로 폐기가 제안된 스냅샷만 지우게 되면서, 다른 프로젝트의 유효한 복구(코어 슬롯 또는 드래프트)가 남아 있어도 다이얼로그가 닫힌 채 다음 실행까지 제안되지 않던 경계를 수정했다.
+- 이제 폐기는 제거 후 `studio_recovery_load()`로 남은 코어 슬롯을 확인하고(그 프로젝트면 직렬화 큐로 clear), `pruneDeadDrafts(readStudioDraftEntries())` 결과와 함께 `pickRecoveryCandidate`를 다시 실행해 남은 후보가 있으면 즉시 `setRecovery`로 제안한다. 거절한 스냅샷은 드래프트 키·매칭 코어 슬롯이 모두 제거되므로 같은 후보가 반복 제안되지 않는다.
+- 단위 검증: `node --experimental-strip-types --test scripts/studio-contract.test.ts` **92/92 pass**(기존 `E1: discarding a recovery leaves other projects' drafts and core slots intact`에 재제안 단언 추가), `tsc --noEmit` 통과. 로그: `/mnt/ssd120/evidence/fullmoon-studio/discard-next-candidate-unit.log`, `discard-next-candidate-tsc.log`.
