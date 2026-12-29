@@ -932,6 +932,30 @@ test("E1: autosave timestamp never leaks across projects or newer edits", () => 
   assert.match(clipStudio, /dirty\s*\n\s*\? autosaveAt/);
 });
 
+test("E1: deleting a project forgets its local draft and matching recovery slot", () => {
+  const deleteIndex = clipStudio.indexOf(".studio_project_delete(item.id)");
+  assert.ok(deleteIndex >= 0, "project delete IPC must exist");
+  const deleteSection = clipStudio.slice(deleteIndex, deleteIndex + 400);
+  assert.match(deleteSection, /onDeleted\(item\.id\);/);
+  assert.ok(
+    deleteSection.indexOf("onDeleted(item.id)") < deleteSection.indexOf("studio.toastDeleted"),
+    "draft/recovery cleanup must run after the store delete resolves",
+  );
+  assert.match(clipStudio, /onDeleted=\{forgetDeletedProject\}/);
+
+  const forgetStart = clipStudio.indexOf("const forgetDeletedProject = useCallback");
+  assert.ok(forgetStart >= 0, "forgetDeletedProject callback must exist");
+  const forgetSection = clipStudio.slice(forgetStart, forgetStart + 800);
+  assert.match(forgetSection, /localStorage\.removeItem\(`pinion\.studio\.draft\.\$\{id\}`\)/);
+  assert.match(forgetSection, /void core\s*\n\s*\.studio_recovery_load\(\)/);
+  assert.match(forgetSection, /if \(slot && slot\.id === id\) return recoveryQueue\.clear\(\);/);
+  assert.doesNotMatch(
+    forgetSection,
+    /core\.studio_recovery_clear\(/,
+    "recovery clears must stay on the serialized queue",
+  );
+});
+
 test("E1: persisted asset metadata is normalized and transient preview URLs are dropped", () => {
   const raw = model.createBlankProject("asset-normalize");
   raw.assets = [

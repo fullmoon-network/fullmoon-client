@@ -785,3 +785,9 @@ E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 �
 - 헤더의 자동저장 표시(`autosaveAt`)는 한 번 설정되면 지워지지 않아, 프로젝트를 전환하거나 새 프로젝트를 연 뒤 첫 편집에서 이전 프로젝트의 "자동저장됨 · HH:MM"이 그대로 보이고, 수동 저장 뒤 새로 편집해도 이전 자동저장 시각이 남아 실제로 저장되지 않은 변경을 저장된 것처럼 표시하던 경계를 수정했다.
 - 이제 편집(`mutate`)과 프로젝트 교체(`replaceProject`)에서 `autosaveAt`을 초기화하고, 직렬화 큐에 남아 있던 이전 프로젝트의 저장이 늦게 완료돼도 현재 프로젝트 id와 일치할 때만 시각을 갱신한다. `dirty` 기반의 saved/unsaved/autosaved 구분은 그대로 유지된다.
 - 단위 검증: `node --experimental-strip-types --test scripts/studio-contract.test.ts` **86/86 pass**(신규 `E1: autosave timestamp never leaks across projects or newer edits` 포함), `tsc --noEmit` 통과. 로그: `/mnt/ssd120/evidence/fullmoon-studio/autosave-timestamp-unit.log`, `autosave-timestamp-tsc.log`.
+
+### 경계 수정: 프로젝트 삭제 시 자동저장 드래프트·복구 슬롯 정리 (2026-12-29)
+
+- 프로젝트 목록에서 프로젝트를 삭제해도 `pinion.studio.draft.<id>` 로컬 `.fmproj` 드래프트와 해당 프로젝트의 core 복구 슬롯이 남아, 다음 실행의 복구 프로브가 삭제한 프로젝트를 그대로 다시 제안하던 경계를 수정했다.
+- `ProjectDialog` 삭제 성공 콜백이 상위 `forgetDeletedProject`를 호출해 로컬 드래프트를 지우고, `studio_recovery_load()` 결과의 id가 삭제 대상과 일치할 때만 직렬화된 `recoveryQueue.clear()`로 복구 슬롯을 비운다(직접 `studio_recovery_clear` 호출 없음). 다른 프로젝트의 복구 슬롯은 건드리지 않는다.
+- 단위 검증: `node --experimental-strip-types --test scripts/studio-contract.test.ts` **87/87 pass**(신규 `E1: deleting a project forgets its local draft and matching recovery slot` 포함), `tsc --noEmit` 통과. 로그: `/mnt/ssd120/evidence/fullmoon-studio/delete-draft-purge-unit.log`, `delete-draft-purge-tsc.log`.

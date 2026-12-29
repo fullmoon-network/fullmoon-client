@@ -261,6 +261,7 @@ function ProjectDialog({
   onClose,
   onLoad,
   onNew,
+  onDeleted,
   notify,
 }: {
   open: boolean;
@@ -268,6 +269,7 @@ function ProjectDialog({
   onClose: () => void;
   onLoad: (project: StudioProject) => void;
   onNew: () => void;
+  onDeleted: (id: string) => void;
   notify: (text: string, tone?: Notice["tone"]) => void;
 }) {
   const { t, lang } = useT();
@@ -357,6 +359,7 @@ function ProjectDialog({
                     void core
                       .studio_project_delete(item.id)
                       .then(() => {
+                        onDeleted(item.id);
                         notify(t("studio.toastDeleted"), "info");
                         void refresh();
                       })
@@ -1027,6 +1030,26 @@ export function ClipStudio({
     }
     notify(t("studio.recoveryRestored"), "success");
   }, [notify, recovery, recoveryQueue, replaceProject]);
+
+  /* Deleting a project must also forget its autosaved copies: otherwise the
+   * next launch would offer the deleted project straight back as a recovery. */
+  const forgetDeletedProject = useCallback(
+    (id: string) => {
+      try {
+        localStorage.removeItem(`pinion.studio.draft.${id}`);
+      } catch {
+        /* storage unavailable: nothing local to purge */
+      }
+      void core
+        .studio_recovery_load()
+        .then((slot) => {
+          if (slot && slot.id === id) return recoveryQueue.clear();
+          return undefined;
+        })
+        .catch(() => {});
+    },
+    [recoveryQueue],
+  );
 
   const discardRecovery = useCallback(() => {
     setRecovery(null);
@@ -1742,6 +1765,7 @@ export function ClipStudio({
         onClose={() => setProjectsOpen(false)}
         onLoad={loadProject}
         onNew={newBlankProject}
+        onDeleted={forgetDeletedProject}
         notify={notify}
       />
 
