@@ -845,3 +845,9 @@ E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 �
 - Rust `normalize_project`는 `version == 0`만 v1로 올리고 더 큰 버전은 그대로 두므로, 미래 빌드의 프로젝트(`version > 1`)를 `save_project_in`/`save_recovery_in`에 넘기면 봉투 `version: 1` 안에 `project.version: 5`가 들어간 파일이 만들어지고, 그 직후 디코더가 `future-version`으로 거부해 방금 저장한 파일을 스스로 읽지 못하는 경계가 있었다.
 - `ensure_supported_project_version()`을 추가해 프로젝트·복구 저장 모두 정규화 전에 `version > PROJECT_FILE_VERSION`을 `Error::Invalid`로 거부한다(v0 마이그레이션과 v1은 계속 허용). TypeScript `encodeProjectFile`이 이미 하는 거부와 네이티브 경로가 같아졌다.
 - 검증: `studio-contract.test.ts` **95/95 pass**(신규 `E1: native save rejects future-version projects before writing a v1 envelope` 포함), `tsc --noEmit` 통과, `rustfmt --emit stdout` 파싱 통과(대형 cargo 빌드 생략). 로그: `/mnt/ssd120/evidence/fullmoon-studio/rust-future-save-unit.log`, `rust-future-save-tsc.log`.
+
+### 경계 수정: `?studio=stress` 벤치마크 픽스처가 복구 드래프트를 남기지 않도록 (2026-12-29)
+
+- 벤치마크 픽스처(`?studio=stress`, 64트랙×4클립)는 복구 프로브만 건너뛰고 자동저장·언마운트 플러시·`pagehide` 플러시·프로젝트 전환 보존은 그대로 실행해, 로컬 `.fmproj` 드래프트와 core 복구 슬롯에 256클립 픽스처를 남기던 경계를 수정했다. 이후 일반 실행에서 이 픽스처가 복구 후보로 제안된다.
+- `isStressStudioFixture()` 헬퍼로 스트레스 감지를 한 곳에 모으고, 네 복구 쓰기 경로가 모두 즉시 반환하도록 했다. 수동 저장처럼 명시적 동작은 그대로 둔다.
+- 단위 검증: `node --experimental-strip-types --test scripts/studio-contract.test.ts` **96/96 pass**(신규 `E1: the ?studio=stress fixture never writes autosave drafts or recovery slots` 포함), `tsc --noEmit` 통과. 로그: `/mnt/ssd120/evidence/fullmoon-studio/stress-fixture-recovery-unit.log`, `stress-fixture-recovery-tsc.log`.

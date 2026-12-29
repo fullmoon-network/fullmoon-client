@@ -142,11 +142,15 @@ function formatDuration(sec: number): string {
   return `${m}:${String(s).padStart(2, "0")}`;
 }
 
+/** The `?studio=stress` benchmark fixture is throwaway: it must never write
+ *  autosave drafts or a recovery slot a real launch would then offer. */
+function isStressStudioFixture(): boolean {
+  if (typeof window === "undefined") return false;
+  return new URLSearchParams(window.location.search).get("studio") === "stress";
+}
+
 function initialProjectFor(clip: Clip): StudioProject {
-  if (typeof window !== "undefined") {
-    const query = new URLSearchParams(window.location.search);
-    if (query.get("studio") === "stress") return createStressProject(64, 4);
-  }
+  if (isStressStudioFixture()) return createStressProject(64, 4);
   return createProjectFromClip(clip);
 }
 
@@ -869,7 +873,7 @@ export function ClipStudio({
 
   /* recovery probe: core slot first, then validated local .fmproj drafts */
   useEffect(() => {
-    if (new URLSearchParams(window.location.search).get("studio") === "stress") return;
+    if (isStressStudioFixture()) return;
     let live = true;
     const offer = (saved: unknown) => {
       if (!live) return;
@@ -925,7 +929,7 @@ export function ClipStudio({
 
   /* autosave into both the local .fmproj draft and the core recovery slot */
   useEffect(() => {
-    if (!dirty) return;
+    if (isStressStudioFixture() || !dirty) return;
     const timer = window.setTimeout(() => {
       const snapshot = writeRecoveryDraft(project);
       if (!snapshot) return;
@@ -942,7 +946,7 @@ export function ClipStudio({
 
   useEffect(
     () => () => {
-      if (!dirtyRef.current) return;
+      if (isStressStudioFixture() || !dirtyRef.current) return;
       const snapshot = writeRecoveryDraft(projectRef.current);
       if (snapshot) void recoveryQueue.save(snapshot).catch(() => {});
     },
@@ -955,7 +959,7 @@ export function ClipStudio({
    * instead of losing the edits that are still inside the autosave debounce. */
   useEffect(() => {
     const flush = () => {
-      if (!dirtyRef.current) return;
+      if (isStressStudioFixture() || !dirtyRef.current) return;
       const snapshot = writeRecoveryDraft(projectRef.current);
       if (snapshot) void recoveryQueue.save(snapshot).catch(() => {});
     };
@@ -1040,7 +1044,7 @@ export function ClipStudio({
   }, [notify, recoveryQueue, t]);
 
   const preserveDirtyProject = useCallback(() => {
-    if (!dirtyRef.current) return;
+    if (isStressStudioFixture() || !dirtyRef.current) return;
     const snapshot = writeRecoveryDraft(projectRef.current);
     if (snapshot) void recoveryQueue.save(snapshot).catch(() => {});
   }, [recoveryQueue]);

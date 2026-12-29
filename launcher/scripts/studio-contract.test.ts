@@ -888,10 +888,13 @@ test("E1: restored recovery stays dirty so autosave re-arms the recovery slots",
 
   // Both writers are gated on `dirty`, so a clean restored document would
   // never persist the recovered snapshot again.
-  assert.match(clipStudio, /if \(!dirty\) return;\s*\n\s*const timer = window\.setTimeout/);
   assert.match(
     clipStudio,
-    /if \(!dirtyRef\.current\) return;\s*\n\s*const snapshot = writeRecoveryDraft\(projectRef\.current\);/,
+    /if \(isStressStudioFixture\(\) \|\| !dirty\) return;\s*\n\s*const timer = window\.setTimeout/,
+  );
+  assert.match(
+    clipStudio,
+    /if \(isStressStudioFixture\(\) \|\| !dirtyRef\.current\) return;\s*\n\s*const snapshot = writeRecoveryDraft\(projectRef\.current\);/,
   );
 });
 
@@ -906,7 +909,7 @@ test("E1: window close flushes a dirty snapshot before the autosave debounce fir
   const flushStart = clipStudio.indexOf("const flush = () => {");
   assert.ok(flushStart >= 0, "pagehide/beforeunload flush handler must be defined");
   const flushSection = clipStudio.slice(flushStart, flushStart + 500);
-  assert.match(flushSection, /if \(!dirtyRef\.current\) return;/);
+  assert.match(flushSection, /if \(isStressStudioFixture\(\) \|\| !dirtyRef\.current\) return;/);
   assert.match(flushSection, /const snapshot = writeRecoveryDraft\(projectRef\.current\);/);
   assert.match(flushSection, /if \(snapshot\) void recoveryQueue\.save\(snapshot\)\.catch\(\(\) => \{\}\);/);
 });
@@ -1194,6 +1197,24 @@ test("E1: native save rejects future-version projects before writing a v1 envelo
 
   const rustTests = studioRs.slice(studioRs.indexOf("#[cfg(test)]"));
   assert.ok(rustTests.includes("fn future_version_projects_are_rejected_before_save()"));
+});
+
+test("E1: the ?studio=stress fixture never writes autosave drafts or recovery slots", () => {
+  assert.match(clipStudio, /function isStressStudioFixture\(\): boolean \{/);
+  assert.match(clipStudio, /if \(isStressStudioFixture\(\)\) return createStressProject\(64, 4\);/);
+  assert.match(clipStudio, /if \(isStressStudioFixture\(\)\) return;/);
+
+  // Autosave, unmount flush, pagehide flush and project-switch preserve all bail.
+  assert.equal((clipStudio.match(/isStressStudioFixture\(\) \|\| !dirty\)/g) ?? []).length, 1);
+  assert.equal(
+    (clipStudio.match(/isStressStudioFixture\(\) \|\| !dirtyRef\.current\)/g) ?? []).length,
+    3,
+  );
+  assert.equal(
+    (clipStudio.match(/get\("studio"\) === "stress"/g) ?? []).length,
+    1,
+    "stress detection lives in one helper",
+  );
 });
 
 test("E1: persisted asset metadata is normalized and transient preview URLs are dropped", () => {
