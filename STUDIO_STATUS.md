@@ -791,3 +791,9 @@ E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 �
 - 프로젝트 목록에서 프로젝트를 삭제해도 `pinion.studio.draft.<id>` 로컬 `.fmproj` 드래프트와 해당 프로젝트의 core 복구 슬롯이 남아, 다음 실행의 복구 프로브가 삭제한 프로젝트를 그대로 다시 제안하던 경계를 수정했다.
 - `ProjectDialog` 삭제 성공 콜백이 상위 `forgetDeletedProject`를 호출해 로컬 드래프트를 지우고, `studio_recovery_load()` 결과의 id가 삭제 대상과 일치할 때만 직렬화된 `recoveryQueue.clear()`로 복구 슬롯을 비운다(직접 `studio_recovery_clear` 호출 없음). 다른 프로젝트의 복구 슬롯은 건드리지 않는다.
 - 단위 검증: `node --experimental-strip-types --test scripts/studio-contract.test.ts` **87/87 pass**(신규 `E1: deleting a project forgets its local draft and matching recovery slot` 포함), `tsc --noEmit` 통과. 로그: `/mnt/ssd120/evidence/fullmoon-studio/delete-draft-purge-unit.log`, `delete-draft-purge-tsc.log`.
+
+### 경계 수정: 복구 프로브가 죽은 `.fmproj` 드래프트를 정리해 저장소 할당량 누수 방지 (2026-12-29)
+
+- 로컬 `pinion.studio.draft.*` 드래프트는 복구 프로브가 손상·빈 프로젝트·7일 초과 사유로 무시하기만 하고 삭제하지 않아, 프로젝트를 전환·삭제할 때마다 쌓여 localStorage 할당량을 소비하던 경계를 수정했다. 할당량이 차면 이후 자동저장 드래프트 쓰기가 조용히 실패한다.
+- `projectFile.ts`에 `isRecoverableSnapshot`을 공유 술어로 추출하고 `pruneDeadDrafts(entries, nowMs, maxAgeMs)`를 추가해 복구 불가능한 키(`deadKeys`)와 계속 제안 가능한 `live`를 분리한다. 복구 프로브는 `pickRecoveryCandidate` 전에 dead 키만 삭제하므로 7일 이내의 다른 유효 드래프트나 코어 슬롯은 건드리지 않는다.
+- 단위 검증: `node --experimental-strip-types --test scripts/studio-contract.test.ts` **88/88 pass**(신규 `E1: recovery probe prunes dead .fmproj drafts but keeps offerable ones` 포함), `tsc --noEmit` 통과. 로그: `/mnt/ssd120/evidence/fullmoon-studio/prune-dead-drafts-unit.log`, `prune-dead-drafts-tsc.log`.

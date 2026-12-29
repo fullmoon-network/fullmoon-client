@@ -74,6 +74,7 @@ import {
   decodeProjectValue,
   encodeProjectFile,
   pickRecoveryCandidate,
+  pruneDeadDrafts,
   snapshotProjectForRecovery,
   type RecoveryCandidate,
 } from "../studio/projectFile.ts";
@@ -866,7 +867,17 @@ export function ClipStudio({
     let live = true;
     const offer = (saved: unknown) => {
       if (!live) return;
-      const candidate = pickRecoveryCandidate(saved, readStudioDraftEntries());
+      /* Drop drafts that can never be offered again (corrupt, empty, or past
+       * the 7-day window) so they cannot slowly consume the storage quota. */
+      const { live: drafts, deadKeys } = pruneDeadDrafts(readStudioDraftEntries());
+      for (const key of deadKeys) {
+        try {
+          localStorage.removeItem(key);
+        } catch {
+          /* storage denied: the dead draft simply stays put */
+        }
+      }
+      const candidate = pickRecoveryCandidate(saved, drafts);
       if (candidate) setRecovery(candidate);
     };
     void core

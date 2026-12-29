@@ -728,7 +728,8 @@ test("E1: .fmproj codec rejects corrupt/partial/future files and migrates legacy
   );
 
   // Recovery/load paths use the codec instead of accepting raw parsed JSON.
-  assert.match(clipStudio, /pickRecoveryCandidate\(saved, readStudioDraftEntries\(\)\)/);
+  assert.match(clipStudio, /pruneDeadDrafts\(readStudioDraftEntries\(\)\)/);
+  assert.match(clipStudio, /pickRecoveryCandidate\(saved, drafts\)/);
   assert.match(clipStudio, /decodeProjectValue\(project\)/);
   assert.doesNotMatch(clipStudio, /saved\.version !== 1/);
   assert.match(mock, /encodeProjectFile\(project\)/);
@@ -954,6 +955,49 @@ test("E1: deleting a project forgets its local draft and matching recovery slot"
     /core\.studio_recovery_clear\(/,
     "recovery clears must stay on the serialized queue",
   );
+});
+
+test("E1: recovery probe prunes dead .fmproj drafts but keeps offerable ones", () => {
+  const project = model.createProjectFromClip({
+    id: "prune-source",
+    path: "/media/prune.mp4",
+    durationSec: 4,
+    sizeBytes: 512,
+  });
+  const nowMs = Date.parse("2026-12-29T10:00:00.000Z");
+
+  const fresh = projectFile.snapshotProjectForRecovery(project, "2026-12-28T10:00:00.000Z");
+  const stale = projectFile.snapshotProjectForRecovery(project, "2026-12-20T10:00:00.000Z");
+  const empty = projectFile.snapshotProjectForRecovery(
+    model.createBlankProject("empty-prune"),
+    "2026-12-28T10:00:00.000Z",
+  );
+
+  const entries = [
+    { key: "pinion.studio.draft.fresh", raw: projectFile.encodeProjectFile(fresh) },
+    { key: "pinion.studio.draft.stale", raw: projectFile.encodeProjectFile(stale) },
+    { key: "pinion.studio.draft.empty", raw: projectFile.encodeProjectFile(empty) },
+    { key: "pinion.studio.draft.corrupt", raw: "{truncated" },
+    { key: "unrelated.key", raw: projectFile.encodeProjectFile(fresh) },
+  ];
+  const { live, deadKeys } = projectFile.pruneDeadDrafts(entries, nowMs);
+  assert.deepEqual(live.map((entry) => entry.key), ["pinion.studio.draft.fresh"]);
+  assert.deepEqual(deadKeys.sort(), [
+    "pinion.studio.draft.corrupt",
+    "pinion.studio.draft.empty",
+    "pinion.studio.draft.stale",
+  ]);
+
+  // Pruned live entries are exactly the ones the probe would still offer.
+  const candidate = projectFile.pickRecoveryCandidate(null, live, nowMs);
+  assert.equal(candidate?.draftKey, "pinion.studio.draft.fresh");
+
+  // The probe deletes the dead keys before picking a candidate.
+  assert.match(clipStudio, /for \(const key of deadKeys\)/);
+  assert.match(clipStudio, /localStorage\.removeItem\(key\)/);
+  const pruneIndex = clipStudio.indexOf("pruneDeadDrafts(readStudioDraftEntries())");
+  const pickIndex = clipStudio.indexOf("pickRecoveryCandidate(saved, drafts)");
+  assert.ok(pruneIndex >= 0 && pickIndex > pruneIndex);
 });
 
 test("E1: persisted asset metadata is normalized and transient preview URLs are dropped", () => {

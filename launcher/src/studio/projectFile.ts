@@ -261,6 +261,45 @@ export function encodeProjectFile(project: StudioProject): string {
 }
 
 export const RECOVERY_MAX_AGE_MS = 7 * 86400_000;
+export const STUDIO_DRAFT_KEY_PREFIX = "pinion.studio.draft.";
+
+/** A snapshot is only worth offering while it is decodable, inside the 7-day
+ *  window, and actually contains clips (an empty draft would pop a dialog for
+ *  nothing). The probe and the dead-draft pruner share this predicate. */
+function isRecoverableSnapshot(
+  project: StudioProject,
+  nowMs: number,
+  maxAgeMs: number,
+): boolean {
+  const updatedMs = new Date(project.updatedAt).getTime();
+  if (!Number.isFinite(updatedMs)) return false;
+  if (nowMs - updatedMs >= maxAgeMs) return false;
+  if (!project.tracks.some((track) => track.clips.length > 0)) return false;
+  return true;
+}
+
+/** Split local `.fmproj` drafts into still-offerable snapshots and keys that
+ *  can never be recovered again (undecodable, empty, or past the recovery
+ *  window). Callers delete `deadKeys` so storage quota is not slowly eaten by
+ *  drafts the recovery probe would ignore forever. */
+export function pruneDeadDrafts(
+  draftEntries: ReadonlyArray<{ key: string; raw: string }>,
+  nowMs = Date.now(),
+  maxAgeMs = RECOVERY_MAX_AGE_MS,
+): { live: Array<{ key: string; raw: string }>; deadKeys: string[] } {
+  const live: Array<{ key: string; raw: string }> = [];
+  const deadKeys: string[] = [];
+  for (const entry of draftEntries) {
+    if (!entry.key.startsWith(STUDIO_DRAFT_KEY_PREFIX)) continue;
+    const decoded = decodeProjectFile(entry.raw);
+    if (decoded.ok && isRecoverableSnapshot(decoded.project, nowMs, maxAgeMs)) {
+      live.push(entry);
+    } else {
+      deadKeys.push(entry.key);
+    }
+  }
+  return { live, deadKeys };
+}
 
 export interface RecoveryCandidate {
   project: StudioProject;
@@ -294,10 +333,7 @@ export function pickRecoveryCandidate(
 ): RecoveryCandidate | null {
   const candidates: RecoveryCandidate[] = [];
   const consider = (project: StudioProject, source: "core" | "draft", draftKey?: string) => {
-    const updatedMs = new Date(project.updatedAt).getTime();
-    if (!Number.isFinite(updatedMs)) return;
-    if (nowMs - updatedMs >= maxAgeMs) return;
-    if (!project.tracks.some((track) => track.clips.length > 0)) return;
+    if (!isRecoverableSnapshot(project, nowMs, maxAgeMs)) return;
     candidates.push({ project, source, draftKey });
   };
 
@@ -306,7 +342,7 @@ export function pickRecoveryCandidate(
     if (decoded.ok) consider(decoded.project, "core");
   }
   for (const entry of draftEntries) {
-    if (!entry.key.startsWith("pinion.studio.draft.")) continue;
+    if (!entry.key.startsWith(STUDIO_DRAFT_KEY_PREFIX)) continue;
     const decoded = decodeProjectFile(entry.raw);
     if (decoded.ok) consider(decoded.project, "draft", entry.key);
   }
