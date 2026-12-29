@@ -63,3 +63,10 @@ test("the offline account name leaves a composing Enter to the IME", () => {
   assert.match(accounts, /void addOffline\(\);/);
   assert.doesNotMatch(accounts, /e\.key === "Enter" && void addOffline\(\)/);
 });
+
+test("Escape closes the open palette even after focus leaves the search input", () => {
+  assert.match(palette, /window\.addEventListener\("keydown", onKey\)/);
+  assert.match(palette, /if \(composing\(e\) \|\| e\.key !== "Escape"\) return;/);
+  assert.match(palette, /if \(inputRef\.current\?\.contains\(e\.target as Node\)\) return;/);
+  assert.match(palette, /window\.removeEventListener\("keydown", onKey\)/);
+});

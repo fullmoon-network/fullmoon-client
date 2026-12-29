@@ -1310,3 +1310,9 @@
 - 수정: `toast.noInstalled`를 ko/en에 추가하고 세 진입점 모두 `toast("error", t("toast.noInstalled"))`를 사용하도록 변경했다. `launch-overlay-contract.test.ts`에 세 화면과 양언어 사전 계약을 추가했다.
 - 검증(오프라인): 착수 시 `/proc/pressure/io` some avg10=13.14(검증 직전 16.02)이었으며 오프라인 소스/단위 검증으로 마감했다. 새 계약은 수정 전 **1 passed / 1 failed**(예상), 수정 후 **2 passed / 0 failed**; 전체 `npm test` **100 passed / 0 failed**, `tsc --noEmit` exit 0. 대형 빌드·cargo 없음. 증거는 레포 밖 `/mnt/ssd120/evidence/fullmoon-clips/launch-no-instance-i18n-offline.json`.
 - 한계(정직): 실제 브라우저/headless에서 해당 토스트를 관찰하지 않았고 소스 계약으로만 확인했다. 실제 코어 실행 실패의 `errText(reason)` 표시 방식은 이번 범위 밖이다.
+
+## 후속 수정: 커맨드 팔레트에서 포커스가 검색창을 벗어나면 Escape가 닫지 못하던 경계 (2026-12-29 08:56 KST)
+- 대상/결함: `launcher/src/components/CommandPalette.tsx`는 Escape를 검색 input의 `onKeyDown`에서만 처리했다. Tab 등으로 포커스가 결과 항목이나 다른 요소로 이동하면 Escape가 팔레트를 닫지 못했다.
+- 수정: 팔레트가 열려 있을 때 `window` keydown 리스너를 등록해, 검색 input 밖에서 발생한 Escape를 IME 조합 여부 확인 후 닫도록 했다. input 내부 Escape는 기존 `paletteKey` 처리와 중복되지 않게 건너뛴다. `palette-keys.test.ts`에 계약을 추가했다.
+- 검증(오프라인): 착수 시 `/proc/pressure/io` some avg10=9.18(검증 직전 15.47)이었으며 오프라인 소스/단위 검증으로 마감했다. 신규 계약은 수정 전 **4 passed / 1 failed**(예상), 수정 후 **5 passed / 0 failed**; 전체 `npm test` **101 passed / 0 failed**, `tsc --noEmit` exit 0. 대형 빌드·cargo 없음. 증거는 레포 밖 `/mnt/ssd120/evidence/fullmoon-clips/palette-escape-outside-input-offline.json`.
+- 한계(정직): 실제 브라우저/headless에서 포커스 이동 후 Escape를 관찰하지 않았고 스크린리더·포커스 트랩/복원은 검증하지 않았다. 이번 수정은 Escape 닫기만 다루며 Tab 포커스 트랩은 추가하지 않았다.

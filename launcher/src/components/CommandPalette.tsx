@@ -3,6 +3,7 @@ import { Icon, type IconName } from "./Icon";
 import { useStore, type Screen } from "../state/store";
 import { useT } from "../i18n";
 import { paletteKey } from "../core/paletteKeys";
+import { composing } from "../core/keys";
 
 type Action = {
   id: string;
@@ -90,6 +91,18 @@ export function CommandPalette({ open, onClose }: { open: boolean; onClose: () =
       requestAnimationFrame(() => inputRef.current?.focus());
     }
   }, [open]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (composing(e) || e.key !== "Escape") return;
+      // While the search box owns focus, its paletteKey handler closes it.
+      if (inputRef.current?.contains(e.target as Node)) return;
+      onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [open, onClose]);
 
   useEffect(() => setCursor(0), [q]);
 
