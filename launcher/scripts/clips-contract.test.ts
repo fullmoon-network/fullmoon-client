@@ -459,3 +459,72 @@ test("the clip editor's external-open fallback reports a failure instead of drop
   );
   assert.doesNotMatch(editor, /onClick=\{\(\) => void core\.clips_open\(clip\.id\)\}/);
 });
+
+/* The user-facing clip doc and README are part of the feature: they must not
+   keep claiming that uploads/sharing do not exist, and every clip command the
+   Rust core actually registers has to be documented. */
+const repoFile = (path: string) =>
+  readFileSync(new URL(`../../${path}`, import.meta.url), "utf8");
+
+test("the clip docs describe the shipped capture, upload and Discord surface", () => {
+  const doc = repoFile("docs/CLIPS.md");
+  const readme = repoFile("README.md");
+  const main = source("src-tauri/src/main.rs");
+
+  const registered = [
+    ...new Set(
+      [...main.matchAll(/(?:commands|social|editor)::(clips_[a-z_]+)/g)].map(
+        (m) => m[1],
+      ),
+    ),
+  ].sort();
+  assert.equal(
+    registered.length,
+    16,
+    `expected 16 registered clip commands, found ${registered.join(", ")}`,
+  );
+  for (const name of registered) {
+    assert.match(doc, new RegExp(`\`${name}`), `docs/CLIPS.md does not document ${name}`);
+  }
+
+  for (const needle of [
+    "clips://saved",
+    "clips://error",
+    "clips.uploads.v2",
+    "dev.fullmoon.launcher.clips",
+    "https://fullmoon.ink/api/clips",
+    "https://fullmoon.ink/clips/",
+    "Discord",
+    "H.264",
+    "413",
+    "503",
+    "OS credential vault",
+  ]) {
+    assert.ok(doc.includes(needle), `docs/CLIPS.md is missing "${needle}"`);
+  }
+
+  assert.doesNotMatch(
+    doc,
+    /there is no upload, cloud, social sharing/i,
+    "docs/CLIPS.md still claims the clip surface cannot upload or share",
+  );
+  assert.doesNotMatch(
+    doc,
+    /Next slice \(planned, not implemented\)/i,
+    "docs/CLIPS.md still carries the pre-implementation next-slice plan",
+  );
+  assert.doesNotMatch(
+    doc,
+    /This slice attaches to the user's existing OBS WebSocket/i,
+    "docs/CLIPS.md still requires the player to configure OBS by hand",
+  );
+
+  assert.match(readme, /\[docs\/CLIPS\.md\]\(\.\/docs\/CLIPS\.md\)/);
+  assert.match(readme, /clip SNS/);
+  assert.match(readme, /Discord/);
+  assert.doesNotMatch(
+    readme,
+    /OBS replay-buffer prerequisites/,
+    "README still advertises manual OBS prerequisites",
+  );
+});

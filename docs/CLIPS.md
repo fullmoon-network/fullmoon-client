@@ -1,99 +1,198 @@
-# Clips (launcher UI)
+# Clips (capture, library, editor, clip SNS, Discord)
 
-The **클립 / Clips** screen is the visible half of the clip feature. It lets a player save the current OBS replay buffer with one button (or the configured hotkey), inspect OBS / buffer / hotkey status, configure the OBS connection, and browse saved clips with a thumbnail (or a generated cover), duration, local timestamp and size. Each clip can be opened, shown in its folder, or deleted.
+The **클립 / Clips** screen is the visible surface of the clip feature: it shows capture
+status, saves the replay buffer on a button or hotkey, browses the local library, trims and
+exports copies, and publishes a clip to the Fullmoon clip SNS with a share link that can be
+handed to Discord. Capture, testing, and editing happen on the machine; a clip leaves the
+machine only when the player explicitly publishes it.
 
-Everything stays on the machine: there is no upload, cloud, social sharing or editing anywhere in this surface.
+## What the player does
 
-## OBS prerequisites
+1. **Play.** The capture engine starts with the game session and stops after it ends. The
+   player configures nothing and never sees OBS, WebSocket, or ffmpeg terms in the UI.
+2. **Save.** **지금 클립 저장** (or the global hotkey, `F8` by default) writes a clip and a
+   thumbnail into the library. The hotkey works from any screen; the mod side shows a toast
+   acknowledgement in-game, and the launcher toasts when the save came from another screen.
+3. **Browse.** Cards show the stored thumbnail (or a generated cover), duration, local
+   timestamp, size, and the first event kind. Actions are edit/trim, reveal in the folder,
+   and delete. Delete is held while an upload for that clip is still in the queue.
+4. **Trim & copy.** The editor previews the clip, draws server-marked events on the
+   timeline (clicking a marker seeks there), and trims between 0.25 s and 600 s. The **copy**
+   action encodes a new file at the chosen target size (8/10/25/300 MB) and codec
+   (H.264/HEVC/AV1, H.264 High CRF 20 preset medium, HEVC fast, AV1 cpu-used 7, AAC 112 kbps
+   stereo, `+faststart`) and registers it in the library. The master is never modified.
+5. **Publish to the clip SNS.** **클립 SNS에 공유** opens the publish form (title ≤ 80, server
+   1–40, world 1–60; empty title becomes the site's automatic title) and requires a
+   connected upload token. A background queue encodes the trimmed range from the master,
+   uploads it, and shows progress. Publishing always produces an H.264 copy with the 300 MB
+   budget (the editor's size/codec selectors apply to the local copy), re-encoding after a
+   413 with a smaller budget instead of touching the master.
+6. **Share.** Once the upload is confirmed the queue shows the public link with **링크 복사**,
+   **Discord**, and **게시물 열기**. **Discord** copies the link and opens Discord's direct
+   messages so the player pastes it into the chat; the launcher does not post through a bot.
+   If the clipboard is refused, the link field is focused and fully selected so the manual
+   copy instruction can be followed immediately.
 
-The launcher talks to OBS over OBS WebSocket (v5). Before saving:
+## Capture engine (zero setup)
 
-1. Start OBS.
-2. Enable OBS's WebSocket server (Tools → WebSocket Server Settings) and enter the same password in the launcher's **OBS connection setup** panel.
-3. Set OBS's replay buffer length to roughly **30 seconds** and start the replay buffer. The screen's **Start replay buffer** button can do the last step; the gap between a hotkey press and the save is otherwise limited by the buffer length.
-4. Clear OBS's own **save replay** hotkey. If OBS and the launcher both save on the same key, one press writes two files.
-
-The default connection is `ws://127.0.0.1:4455` with hotkey `F8`.
+- The launcher provisions its own capture runtime under `<data root>/obs`: a portable OBS
+  (Windows `studio-32.0.4`, archive SHA-256 pinned in `portable.rs`), a generated WebSocket
+  password and a non-default port (starting at 4466, 20 attempts) stored in
+  `<data root>/obs/runtime.json`, its own `fullmoon` profile and scene collection, and a
+  child-only config-root environment variable. OBS runs with `--multi`, so an installed
+  OBS, Dor, or Outplayed session is untouched. The credentials are never logged, printed by
+  `Debug`, or sent over IPC.
+- Encoder selection prefers hardware encoders (NVENC/AMF/QSV/VideoToolbox/VA-API) when the
+  engine is present, and limits background encoding to 2 threads while the game is active.
+- On Linux without an `obs` engine (or with no hardware encoder), the built-in `xreplay`
+  path captures only the launched game window: closed 1-second GOPs in RAM via X11, or an
+  `xdg-desktop-portal` ScreenCast (PipeWire) on Wayland-only sessions. Game audio is captured
+  from the PulseAudio/PipeWire monitor source (or ALSA `default`) when one is available and
+  falls back to video-only, never to a microphone or desktop audio source.
+- A cancelled Wayland screen-share prompt is treated as a decision: the launcher stops
+  retrying, explains what happened, and waits for the next game start or an explicit
+  **캡처 시작** press. A Wayland-only session without a portal points at the portal prompt or
+  an X11 session instead of blaming the network.
+- The Clips screen polls `clips_status` every 2.5 s and updates the engine/buffer/hotkey
+  badges and the status message (`idle`, `preparing`, `wayland`, `wayland-cancelled`,
+  `retry`).
 
 ## Where things live
 
-- Clips: the launcher's own clip folder under its data root (absolute path in each `Clip.path`; optional generated thumbnail in `Clip.thumbnailPath`).
-- Clip settings: `<data root>/clips/settings.json`, deliberately separate from the main launcher settings file so clip work never rewrites it.
-- The OBS password is stored **locally, in plain text**, inside that settings file. It is entered through a password field and is not printed elsewhere in the UI or in logs. Restrict access to the data folder accordingly.
+- **Clips:** `<data root>/clips/` — master video files (mp4, webm, mkv, mov, m4v, flv, avi,
+  ts), `index.json` (newest first), and `thumbs/` (JPEG/PNG/WebP covers).
+- **Clip settings:** `<data root>/clips/settings.json` — `enabled`, `automatic`, `hotkey`,
+  kept separate from the main launcher settings so clip work never rewrites that file. The
+  model still carries `obsUrl`, `obsPassword`, and `ffmpegPath` for compatibility; the UI
+  does not expose them because the capture runtime owns those details.
+- **Capture runtime:** `<data root>/obs/` — `runtime.json` (port + generated password), the
+  isolated OBS config root, and the `xreplay` inbox for one-second segments. Temporary
+  encode scratch directories live under `<data root>/clips/.encode-*` and are removed on
+  drop.
+- **Upload token:** the OS credential vault (`dev.fullmoon.launcher.clips` / `upload`), not
+  the clip settings file. Token shape (`fmc_` + 43 base64url characters) is validated before
+  the blocking keyring call and again on the Rust side; the token is never returned to the
+  webview, put in a toast, or written to logs. Disconnecting clears the vault entry for this
+  device and does not revoke the site token.
+- **Upload queue:** webview `localStorage` key `clips.uploads.v2` (jobs, states, errors,
+  confirmed share URLs). No file path in it is read from disk by the UI; the core resolves
+  clips by index id.
+- The webview has no filesystem access: thumbnails are read over IPC as `data:` URLs,
+  previews come from the asset protocol after the core allows exactly that file, and every
+  other operation takes a clip id or a bounded `Edit` — never a file path, codec name, or
+  raw ffmpeg flag.
 
-## IPC surface
+## Upload contract (clip SNS v2)
 
-The UI calls only the frozen contract in `launcher/src/core/bindings.ts`:
+- **Endpoint:** `POST https://fullmoon.ink/api/clips` with `Authorization: Bearer fmc_…`.
+  Redirects are refused; connect timeout is 10 s and the request timeout is 600 s.
+- **Multipart order:** `meta` (JSON text) → `file` (`clip.mp4`, `video/mp4`) → optional
+  `thumbnail` (`cover.jpg`, `image/jpeg`, skipped when larger than 5 MiB).
+- **`meta` JSON:** `{"game":"minecraft","server","world","title","durationS","events":[{"kind","offsetS"}]}`.
+  Events inside the trim range are rebased to the trim start and capped at 50. Bounds match
+  the server: `server` trimmed 1–40, `world` trimmed 1–60, `title` trimmed ≤ 80 (empty means
+  automatic title), `0 < durationS ≤ 600`, `events ≤ 50`, event `kind` non-blank, event
+  offset within `0 … durationS + 0.5`. Lengths are counted in UTF-16 code units on both
+  sides. `zone`, `gameMode`, `clipStartUtc`, and event `label` are optional for Minecraft
+  and are not sent by the launcher.
+- **Video:** always re-encoded from the master into a temporary file with the H.264 path
+  described above, at most 1920 wide and at most 1080 high, 300 MB budget (2-pass when the
+  bitrate is below 6000 kbps). The upload is refused locally above 300 MiB. The master is
+  only read; a failed or cancelled attempt deletes only the derived file. A thumbnail for
+  the post is captured from the trimmed output at half its duration — never the master's
+  thumbnail, which could show a trimmed-out frame.
+- **Response:** `201 {"clip":{"id":"clp_<16 hex>"}}` becomes
+  `https://fullmoon.ink/clips/clp_<16 hex>`. Status mapping: 401 → `token`, 413 → `limit`,
+  400/415 → `metadata`, 503 → `unavailable`, anything else (or a transport failure) →
+  `network`. Response bodies and server error text are never shown to the player.
+- **Concurrency & cancellation:** the core allows one transfer at a time and rejects a
+  second with `busy`; cancellation targets the attempt id, so a late cancel cannot stop the
+  next job. The token is re-read from the vault after encoding and the upload aborts with
+  `token` if it changed mid-flight. Dropping the transfer kills the encoder child and
+  removes derived files.
+- **Queue rules:** only an explicit action starts an attempt. After a crash or app restart
+  an in-flight job comes back as `failed`/`interrupted` and is never automatically re-posted;
+  a deliberate cancellation stays `cancelled`. A job becomes `done` only with a URL matching
+  `https://fullmoon.ink/clips/clp_<16 hex>`. Retrying a `limit` failure shrinks the cap
+  (300 → 25 → 10 → 8 MB) and re-encodes from the master; retrying `token`/`vault` first asks
+  the player to reconnect. A pending job cannot be dismissed, and a failed/cancelled job
+  keeps its clip's delete button held until it is dismissed so the queue never points at a
+  deleted master.
 
-| Command | Purpose |
-| --- | --- |
-| `clips_list()` | list saved clips |
-| `clips_status()` | OBS state, replay buffer, hotkey registration, status message |
-| `clips_save()` | save the replay buffer now; rejects with the core's reason |
-| `clips_replay_start()` / `clips_replay_stop()` | control the buffer |
-| `clips_open(id)` / `clips_reveal(id)` | open a clip or reveal it in the file manager |
-| `clips_delete(id)` | remove a clip |
-| `clips_settings_get()` / `clips_settings_set(patch)` | read and write connection settings |
-| `clips_thumbnail(id)` | the stored thumbnail as a `data:` URL, or `null`; the webview cannot read files itself |
+## Discord
 
-Events: `clips://saved` (reload the gallery; global toast when the save came from another screen) and `clips://error` (show the core's message). The same commands are implemented by `MockCore` for the browser build, where clips are in-memory only and no file is written.
+- There is no webhook or bot token in the launcher. After the clip SNS returns a share URL,
+  **Discord** copies that URL to the clipboard and opens `https://discord.com/channels/@me`;
+  the player chooses the chat and pastes. If opening Discord fails, the link is already on
+  the clipboard and the toast says so. **링크 복사** copies without opening anything, and
+  **게시물 열기** opens the public post in the default browser (with a localized error toast
+  if the browser cannot be opened).
 
 ## Privacy
 
-Nothing leaves the machine. OBS WebSocket is a local connection; clip files, thumbnails and the password live in the launcher data folder. Telemetry is unrelated to clips and off by default.
+- Local capture, thumbnails, exports, queue state, and settings never leave the machine.
+- Only pressing **공개 게시** uploads: the trimmed H.264 MP4, one JPEG thumbnail, the metadata
+  above, and the upload token to the fixed endpoint `https://fullmoon.ink/api/clips`. The
+  publish form repeats that the chosen video, audio, place, and events become public and may
+  be posted to Discord.
+- Telemetry is unrelated to clips and off by default.
 
-## Timestamps and clock skew
+## IPC surface
 
-The clip is the replay buffer itself: no external event time is mapped onto the recording, so a
-wrong local clock cannot move a cut. `createdAt` is local wall time and is display metadata only.
-If a later slice clips on a server-sent event (kill, death, objective), that timestamp and the
-recording must be aligned against a shared clock, and the offset has to be measured rather than
-assumed.
+`launcher/src/core/bindings.ts` is the frozen interface contract for the eleven read/control
+commands (implemented by the Rust core and by `MockCore` for browser builds):
 
-## OBS coexistence
+| Command | Purpose |
+| --- | --- |
+| `clips_list()` | list saved clips, newest first |
+| `clips_status()` | capture engine state, replay buffer, hotkey registration, status message |
+| `clips_save()` | save the replay buffer now; rejects with the core's reason |
+| `clips_replay_start()` / `clips_replay_stop()` | start or pause the capture buffer |
+| `clips_open(id)` / `clips_reveal(id)` | open a clip or reveal it in the file manager |
+| `clips_delete(id)` | remove a clip, its thumbnail, and its index entry (busy while a transfer holds the master) |
+| `clips_settings_get()` / `clips_settings_set(patch)` | read and write clip settings |
+| `clips_thumbnail(id)` | the stored thumbnail as a `data:` URL, or `null` |
 
-This slice attaches to the user's existing OBS WebSocket (`ws://127.0.0.1:4455`) and only reads
-state and asks for a save; it never rewrites OBS configuration. That already avoids the worst
-conflicts with other OBS-backed tools, but it still requires the user to enable the WebSocket
-server, and the UI names OBS. The next slice should run a dedicated portable OBS profile/instance
-on its own port and config directory (so Dor/Outplayed and the user's own OBS are untouched), and
-treat OBS as an implementation detail the player never has to configure. That is not implemented
-here.
+Five desktop-only commands are invoked through `launcher/src/core/video.ts` rather than the
+mock contract, so a browser build never fakes an encode or an upload:
 
-## Current limits
+| Command | Purpose |
+| --- | --- |
+| `clips_preview(id)` | allow exactly this master in the asset protocol and return its URL |
+| `clips_export(edit)` | encode a trimmed copy, register it in the library, return the new `Clip` |
+| `clips_connection(token?)` | read, replace, or clear the vault token; returns whether one is stored |
+| `clips_publish(job, publication, progress)` | encode and upload one job; streams 0–99 progress over a Tauri channel and resolves with the share URL |
+| `clips_cancel(job)` | ask the matching active transfer to stop; a stale id is ignored |
 
-- No upload, cloud sync, trimming, editing or sharing. The next slice adds the upload API and the
-  website/Discord surfaces.
-- No transcoding yet; the saved file is whatever OBS wrote. A share/upload path needs a
-  quality-preserving encode (H.264 CRF for universal playback, HEVC/AV1 for size) and must keep the
-  original until the upload is confirmed.
-- OBS must already be running; the launcher does not start it.
-- The password is plain text in the local settings file (see above).
-- In the browser/mock build, OBS is simulated and saves do not produce real files.
+Events: `clips://saved` (payload: `Clip`) refreshes the gallery and toasts when the save came
+from another screen; `clips://error` (`{ message }`) maps to a localized error toast and a
+status refresh. The screen never prints raw core errors.
 
-## Next slice (planned, not implemented)
+## Verification status
 
-- **Invisible OBS**: provision a portable OBS instance under `<data root>/obs`, with its own
-  profile and scene collection, a generated WebSocket password and a non-default port, launched
-  with `--multi` so an already-running OBS or Dor session is untouched. The clip UI then never
-  says OBS, and a failure reads as "녹화 엔진을 준비하지 못했어요", not as an OBS configuration
-  lesson.
-- **Share encode**: keep the replay file as the master and produce an upload copy with ffmpeg —
-  H.264 High, CRF 20, preset medium, at most 1080p60, AAC 160 kbps, `+faststart` — for universal
-  playback. HEVC/AV1 are only worth their compatibility and encode-time cost when measured against
-  that baseline. The master is deleted only after a confirmed upload.
-- **Upload**: per-user token, retryable POST to the clip API, then a Discord post on success. The
-  PUBG contract is [`web/docs/clips-api.md`](../../web/docs/clips-api.md); Minecraft clips need a
-  `game` discriminator there (or a separate endpoint) before the launcher can use it.
+Recorded in `STATUS.md` (evidence under `/mnt/ssd120/evidence/fullmoon-clips/`, outside git):
 
-## Verification (2026-11-23)
+- Unit and build gates: `cargo test` 111 passed / 0 failed / 16 ignored (latest full Rust
+  run; the ignored ones need an unlocked OS vault, a local v2 validation server, a real
+  game client, or hardware that this host does not have), `npm test` 110 passed,
+  `tsc --noEmit`, and the Vite build.
+- End-to-end upload: a real v2 validation server and the real core pipeline (multipart,
+  thumbnail sniff, H.264 sniff) with 16 uploads across 401 → 413 → 503 → 201, 413 cap
+  shrinking, retry, and no auto-repost on restart (`m5-post.log`, `m5-contract.log`,
+  `m6.log`); the master was byte-identical after every attempt.
+- Transcodes: real 29 s clip exported by the production `clips_export` path for H.264,
+  HEVC (`hvc1`), and AV1 (`av01`) at 8/25/300 MB, each `+faststart` with a thumbnail and an
+  untouched master (`codec-real.log`, `codec-measure.log`).
+- UI: 68 headless Chromium renders (17 states × ko/en × dark/light, including the publish
+  form, queue, 401/413/503 states, done link, and Discord state) with automated checks and
+  visual review (`m6.log`, `m6/`).
+- Linux OS vault: isolated gnome-keyring roundtrip (store → read → reject bad shape →
+  replace → clear → none), token absent from plaintext on disk, keyring files `0600`
+  (`keyring.log`).
+- Not verified on this host: Windows/macOS runtime capture, packaging, and OS vault; real
+  hardware encoders (NVENC/AMF/QSV/VideoToolbox); a live upload with a real account token to
+  production `fullmoon.ink`; a real Discord client send. Those runs used the local v2
+  validation server and a user-side copy/paste by design.
 
-- `cargo test --bin fullmoon --offline` — 63 passed, 0 failed, 1 ignored.
-- `obs::tests::authenticates_and_saves_against_a_fake_obs` runs the real client against a fake
-  obs-websocket v5 server: Hello, auth, Identify, status request, and a save whose
-  `ReplayBufferSaved` event arrives before its own response.
-- `npm run build` and `npm test` — 45 tests passed.
-- Headless Chromium screenshots of the empty library, a saved clip, and the setup panel were taken
-  against the mock core.
-- Unverified: a real OBS handshake (no OBS on the build host), the Windows/macOS file-manager
-  branches (compiled everywhere now, but not executed), and a packaged Windows build.
+The clip SNS server contract (v2) lives in the Fullmoon SNS repository
+(`web/docs/clips-api.md`, `web/server/clipsCore.ts`); this repository does not carry a copy.
