@@ -13,6 +13,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { core } from "../core/client";
 import type { HudConfig, HudElementState } from "../core/bindings";
+import { createHudSaveQueue, type HudSaveQueue } from "../core/hudSave";
 import { Icon } from "../components/Icon";
 import { Button, Empty, Segmented, Toggle } from "../components/ui";
 import { useT } from "../i18n";
@@ -143,6 +144,15 @@ export function HudEditor({ instanceId }: { instanceId: string }) {
 
   const stageRef = useRef<HTMLDivElement>(null);
   const nodes = useRef(new Map<string, HTMLDivElement>());
+  const saverRef = useRef<{ instanceId: string; queue: HudSaveQueue<HudConfig> } | null>(null);
+  let saver = saverRef.current;
+  if (!saver || saver.instanceId !== instanceId) {
+    saver = {
+      instanceId,
+      queue: createHudSaveQueue<HudConfig>((next) => core.hud_set(instanceId, next)),
+    };
+    saverRef.current = saver;
+  }
   const held = useRef<{
     id: string;
     x: number;
@@ -154,12 +164,15 @@ export function HudEditor({ instanceId }: { instanceId: string }) {
 
   useEffect(() => {
     let active = true;
+    const queue = saver.queue;
     setCfg(null);
     setSel(null);
     setLoadFailed(false);
     void core.hud_get(instanceId)
       .then((next) => {
-        if (active) setCfg(next);
+        if (!active) return;
+        queue.confirm(next);
+        setCfg(next);
       })
       .catch(() => {
         if (!active) return;
@@ -227,7 +240,11 @@ export function HudEditor({ instanceId }: { instanceId: string }) {
 
   const write = (next: HudConfig) => {
     setCfg(next);
-    void core.hud_set(instanceId, next).catch(() => toast("error", t("settings.hudWriteFailed")));
+    void saver.queue.write(next).then((result) => {
+      if (result.status !== "failed") return;
+      if (result.lastSaved) setCfg(result.lastSaved);
+      toast("error", t("settings.hudWriteFailed"));
+    });
   };
 
   const patch = (id: string, p: Partial<HudElementState>, persist: boolean): HudConfig | null => {
@@ -315,7 +332,10 @@ export function HudEditor({ instanceId }: { instanceId: string }) {
 
   const reset = async () => {
     try {
-      setCfg(await core.hud_reset(instanceId));
+      await saver.queue.idle();
+      const restored = await core.hud_reset(instanceId);
+      saver.queue.confirm(restored);
+      setCfg(restored);
       setSel(null);
     } catch {
       toast("error", t("settings.hudResetFailed"));

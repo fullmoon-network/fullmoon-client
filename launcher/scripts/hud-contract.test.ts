@@ -32,6 +32,7 @@ import {
   u,
   v,
 } from "../src/core/hud.ts";
+import { createHudSaveQueue } from "../src/core/hudSave.ts";
 import en from "../src/i18n/en.ts";
 import ko from "../src/i18n/ko.ts";
 
@@ -278,4 +279,73 @@ test("the HUD editor stacks before its stage becomes too small to read", () => {
     screens,
     /@media\s*\(max-width:\s*1180px\)[\s\S]*?\.hud-editor\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)/,
   );
+});
+
+/* The save queue is behaviour, not a source pattern: it runs real async ordering and rollback
+   decisions with an injected sink. The editor contract below only pins that the screen uses it. */
+test("a failed HUD save reports the last layout known to be on disk", async () => {
+  const initial = { gridSnap: 4 };
+  const changed = { gridSnap: 8 };
+  const queue = createHudSaveQueue<{ gridSnap: number }>(async () => {
+    throw new Error("disk full");
+  });
+  queue.confirm(initial);
+  assert.deepEqual(await queue.write(changed), { status: "failed", lastSaved: initial });
+});
+
+test("an older rejected save is superseded by the newer full snapshot", async () => {
+  const first = { gridSnap: 8 };
+  const second = { gridSnap: 16 };
+  const seen: number[] = [];
+  let calls = 0;
+  const queue = createHudSaveQueue<{ gridSnap: number }>(async (value) => {
+    seen.push(value.gridSnap);
+    calls += 1;
+    if (calls === 1) throw new Error("disk full");
+  });
+  queue.confirm({ gridSnap: 4 });
+  const a = queue.write(first);
+  const b = queue.write(second);
+  assert.deepEqual(await a, { status: "superseded" });
+  assert.deepEqual(await b, { status: "saved" });
+  assert.deepEqual(seen, [8, 16]);
+});
+
+test("a later failure rolls back to the preceding successful save, not the initial layout", async () => {
+  const initial = { gridSnap: 4 };
+  const first = { gridSnap: 8 };
+  const second = { gridSnap: 16 };
+  let calls = 0;
+  const queue = createHudSaveQueue<{ gridSnap: number }>(async () => {
+    calls += 1;
+    if (calls === 2) throw new Error("disk full");
+  });
+  queue.confirm(initial);
+  assert.deepEqual(await queue.write(first), { status: "saved" });
+  assert.deepEqual(await queue.write(second), { status: "failed", lastSaved: first });
+});
+
+test("a reload or reset baseline cancels queued saves from the previous epoch", async () => {
+  const queued = { gridSnap: 8 };
+  let saved = 0;
+  const queue = createHudSaveQueue<{ gridSnap: number }>(async () => {
+    saved += 1;
+  });
+  queue.confirm({ gridSnap: 4 });
+  const pending = queue.write(queued);
+  queue.confirm({ gridSnap: 16 });
+  assert.deepEqual(await pending, { status: "superseded" });
+  assert.equal(saved, 0);
+  await queue.idle();
+});
+
+test("the HUD editor serializes writes and rolls back only the newest failure", () => {
+  assert.match(editor, /createHudSaveQueue<HudConfig>/);
+  assert.match(editor, /queue\.confirm\(next\)/);
+  assert.match(editor, /void saver\.queue\.write\(next\)\.then\(\(result\) => \{/);
+  assert.match(editor, /if \(result\.status !== "failed"\) return;/);
+  assert.match(editor, /if \(result\.lastSaved\) setCfg\(result\.lastSaved\);/);
+  assert.match(editor, /toast\("error", t\("settings\.hudWriteFailed"\)\)/);
+  assert.match(editor, /await saver\.queue\.idle\(\);/);
+  assert.match(editor, /saver\.queue\.confirm\(restored\);/);
 });

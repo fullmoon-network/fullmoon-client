@@ -1316,3 +1316,9 @@
 - 수정: 팔레트가 열려 있을 때 `window` keydown 리스너를 등록해, 검색 input 밖에서 발생한 Escape를 IME 조합 여부 확인 후 닫도록 했다. input 내부 Escape는 기존 `paletteKey` 처리와 중복되지 않게 건너뛴다. `palette-keys.test.ts`에 계약을 추가했다.
 - 검증(오프라인): 착수 시 `/proc/pressure/io` some avg10=9.18(검증 직전 15.47)이었으며 오프라인 소스/단위 검증으로 마감했다. 신규 계약은 수정 전 **4 passed / 1 failed**(예상), 수정 후 **5 passed / 0 failed**; 전체 `npm test` **101 passed / 0 failed**, `tsc --noEmit` exit 0. 대형 빌드·cargo 없음. 증거는 레포 밖 `/mnt/ssd120/evidence/fullmoon-clips/palette-escape-outside-input-offline.json`.
 - 한계(정직): 실제 브라우저/headless에서 포커스 이동 후 Escape를 관찰하지 않았고 스크린리더·포커스 트랩/복원은 검증하지 않았다. 이번 수정은 Escape 닫기만 다루며 Tab 포커스 트랩은 추가하지 않았다.
+
+## 후속 수정: HUD 배치 저장 실패 시 낙관적 배치가 남던 경계 (2026-12-29 09:01 KST)
+- 대상/결함: `launcher/src/widgets/HudEditor.tsx`의 `write`가 `setCfg(next)`로 화면을 먼저 바꾼 뒤 `core.hud_set` 거부 시 토스트만 띄우고 롤백하지 않았다. 저장되지 않은 배치가 편집 화면에 남았고, 빠른 연속 쓰기는 완료 순서도 보장되지 않았다.
+- 수정: `launcher/src/core/hudSave.ts`에 저장 큐를 추가했다. 로드·리셋으로 확인한 마지막 저장 배치를 기준으로 유지하고, 쓰기를 발행 순서대로 직렬화하며, 최신 쓰기가 실패했을 때만 그 기준으로 롤백한다. 이전 쓰기 실패는 더 늦은 전체 스냅샷 쓰기로 대체된다. `HudEditor`는 로드/리셋 시 기준을 확정하고, 리셋 전에 대기 중인 저장을 기다리며, 최신 저장 실패 시 `hudWriteFailed` 토스트와 함께 화면을 되돌린다.
+- 검증(오프라인): 착수 시 `/proc/pressure/io` some avg10=27.27(검증 직전 15.60)으로 높아 부하 게이트에 따라 브라우저 실측·대형 빌드는 시작하지 않았다. `hud-contract.test.ts`는 수정 전 **30 passed / 1 failed**(새 편집기 배선 계약만 실패, 주입 싱크 기반 큐 동작 테스트는 통과), 수정 후 **31 passed / 0 failed**; 전체 `npm test` **106 passed / 0 failed**, `tsc --noEmit` exit 0. 대형 빌드·cargo 없음. 증거는 레포 밖 `/mnt/ssd120/evidence/fullmoon-clips/hud-write-rollback-offline.json`.
+- 한계(정직): 실제 브라우저/headless에서 합성 `hud_set` 거부와 화면 롤백을 관찰하지 않았고 실제 Rust 파일 쓰기 오류(권한·디스크)도 재현하지 않았다. 드래그 중 이전 저장이 실패하면 포인터 업 전까지 저장 기준 위치로 잠깐 돌아갈 수 있으며, 리셋은 대기 중인 저장 뒤에 실행되지만 리셋 RPC 도중 새로 시작한 쓰기와의 경합은 별도로 막지 않는다.
