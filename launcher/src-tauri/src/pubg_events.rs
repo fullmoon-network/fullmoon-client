@@ -476,6 +476,13 @@ impl Vision {
         if content.is_some_and(|content| map_roi(roi, content).is_none()) {
             return Features::default();
         }
+        // Every canonical cell is sampled on a 2x2 sub-grid. A single sample
+        // per cell aliases thin HUD glyph strokes whenever the capture scale
+        // is not an integer multiple of the canonical grid (21:9/32:9 windows
+        // squashed into 640x360, fractional UI scales): a stroke narrower
+        // than a cell is hit or missed depending on its phase.
+        const SUB: usize = 2;
+        const SUB_SQ: usize = SUB * SUB;
         let mut sampled = 0usize;
         let mut min_col = roi.w;
         let mut max_col = 0usize;
@@ -493,60 +500,87 @@ impl Vision {
         // canonical window pixel that `ContentMap::point` maps into the
         // captured frame, so mask/rows/span_x stay in the window's upright
         // canonical axes for 90/180/270-degree and flipped outputs.
-        let mut mask = [false; CANON_W * CANON_H];
+        let mut mask = [0u8; CANON_W * CANON_H];
         for yy in 0..roi.h {
             for xx in 0..roi.w {
-                let (sx, sy, ci) = match content {
-                    Some(content) => {
-                        let (x, y) = content.point(
-                            (roi.x + xx) as f64 + 0.5,
-                            (roi.y + yy) as f64 + 0.5,
-                        );
-                        if x < 0.0
-                            || y < 0.0
-                            || x >= CANON_W as f64
-                            || y >= CANON_H as f64
-                        {
-                            continue;
+                let mut cell_samples = 0usize;
+                let mut cell_fg = 0usize;
+                let mut cell_white = 0usize;
+                let mut cell_gold = 0usize;
+                let mut cell_red = 0usize;
+                let mut cell_cyan = 0usize;
+                let mut cell_changed = 0usize;
+                for sub_y in 0..SUB {
+                    for sub_x in 0..SUB {
+                        let u = (roi.x + xx) as f64 + (sub_x as f64 + 0.5) / SUB as f64;
+                        let v = (roi.y + yy) as f64 + (sub_y as f64 + 0.5) / SUB as f64;
+                        let (sx, sy, ci) = match content {
+                            Some(content) => {
+                                let (x, y) = content.point(u, v);
+                                if x < 0.0
+                                    || y < 0.0
+                                    || x >= CANON_W as f64
+                                    || y >= CANON_H as f64
+                                {
+                                    continue;
+                                }
+                                let sx =
+                                    (x * frame.width as f64 / CANON_W as f64).floor() as usize;
+                                let sy =
+                                    (y * frame.height as f64 / CANON_H as f64).floor() as usize;
+                                if sx >= frame.width || sy >= frame.height {
+                                    continue;
+                                }
+                                let cx = x.floor() as usize;
+                                let cy = y.floor() as usize;
+                                (sx, sy, cy * CANON_W + cx)
+                            }
+                            None => {
+                                let sx =
+                                    (u * frame.width as f64 / CANON_W as f64).floor() as usize;
+                                let sy =
+                                    (v * frame.height as f64 / CANON_H as f64).floor() as usize;
+                                if sx >= frame.width || sy >= frame.height {
+                                    continue;
+                                }
+                                let cx = u.floor() as usize;
+                                let cy = v.floor() as usize;
+                                (sx, sy, cy * CANON_W + cx)
+                            }
+                        };
+                        cell_samples += 1;
+                        let src = (sy * frame.width + sx) * 3;
+                        let (r, g, b) = (frame.rgb[src], frame.rgb[src + 1], frame.rgb[src + 2]);
+                        let (f, w, go, re, cya) = classify(r, g, b);
+                        cell_fg += f as usize;
+                        cell_white += w as usize;
+                        cell_gold += go as usize;
+                        cell_red += re as usize;
+                        cell_cyan += cya as usize;
+                        if previous_same && self.luma[ci].abs_diff(self.previous[ci]) >= 18 {
+                            cell_changed += 1;
                         }
-                        let sx = (x * frame.width as f64 / CANON_W as f64).floor() as usize;
-                        let sy = (y * frame.height as f64 / CANON_H as f64).floor() as usize;
-                        if sx >= frame.width || sy >= frame.height {
-                            continue;
-                        }
-                        let cx = x.floor() as usize;
-                        let cy = y.floor() as usize;
-                        (sx, sy, cy * CANON_W + cx)
                     }
-                    None => {
-                        let cx = roi.x + xx;
-                        let cy = roi.y + yy;
-                        let sx = cx * frame.width / CANON_W;
-                        let sy = cy * frame.height / CANON_H;
-                        (sx, sy, cy * CANON_W + cx)
-                    }
-                };
-                sampled += 1;
+                }
+                if cell_samples == 0 {
+                    continue;
+                }
+                sampled += cell_samples;
                 min_col = min_col.min(xx);
                 max_col = max_col.max(xx);
-                let src = (sy * frame.width + sx) * 3;
-                let (r, g, b) = (frame.rgb[src], frame.rgb[src + 1], frame.rgb[src + 2]);
-                let (f, w, go, re, cya) = classify(r, g, b);
                 let idx = yy * roi.w + xx;
-                mask[idx] = f;
-                if f {
-                    fg += 1;
+                mask[idx] = cell_fg as u8;
+                if cell_fg > 0 {
+                    fg += cell_fg;
                     min_x = min_x.min(xx);
                     max_x = max_x.max(xx);
-                    rows[yy] = rows[yy].saturating_add(1);
+                    rows[yy] = rows[yy].saturating_add(cell_fg as u16);
                 }
-                white += w as usize;
-                gold += go as usize;
-                red += re as usize;
-                cyan += cya as usize;
-                if previous_same && self.luma[ci].abs_diff(self.previous[ci]) >= 18 {
-                    changed += 1;
-                }
+                white += cell_white;
+                gold += cell_gold;
+                red += cell_red;
+                cyan += cell_cyan;
+                changed += cell_changed;
             }
         }
         if sampled == 0 {
@@ -560,20 +594,20 @@ impl Vision {
         for yy in 0..roi.h {
             for xx in 0..roi.w {
                 let idx = yy * roi.w + xx;
-                if !mask[idx] {
+                if mask[idx] == 0 {
                     continue;
                 }
-                if xx + 1 < roi.w && mask[idx + 1] {
-                    edges += 1;
+                if xx + 1 < roi.w && mask[idx + 1] > 0 {
+                    edges += mask[idx].min(mask[idx + 1]) as usize;
                 }
-                if yy + 1 < roi.h && mask[idx + roi.w] {
-                    edges += 1;
+                if yy + 1 < roi.h && mask[idx + roi.w] > 0 {
+                    edges += mask[idx].min(mask[idx + roi.w]) as usize;
                 }
             }
         }
         // Text creates both bright pixels and transitions. Counting occupied
         // rows gives a cheap horizontal-band check without OCR.
-        let row_min = (visible_w / 32).max(2) as u16;
+        let row_min = ((visible_w / 32).max(2) * SUB_SQ) as u16;
         let mut bands = 0u8;
         let mut in_band = false;
         for yy in 0..roi.h {
@@ -603,7 +637,7 @@ impl Vision {
             span_x: normalise(span_x),
             bands,
             changed: normalise(changed as f32 / count),
-            coverage: count / (roi.w * roi.h) as f32,
+            coverage: (sampled as f32 / SUB_SQ as f32) / (roi.w * roi.h) as f32,
         }
     }
 
@@ -3013,6 +3047,53 @@ mod tests {
         assert!(
             !kinds.contains(&EventKind::Kill),
             "long held death overlay was reclassified as Kill: {kinds:?}"
+        );
+    }
+
+    #[test]
+    fn vision_detects_32_9_hud_events_with_subcell_sampling() {
+        // A 32:9 window halves the horizontal HUD extent. Squashed into the
+        // 640x360 capture frame its glyph strokes are 1px wide, so a single
+        // sample per canonical cell either hits or misses a whole stroke and
+        // the knock and chicken-dinner banners were dropped.
+        let (ww, wh, fw, fh) = (5120u32, 1440u32, 640usize, 360usize);
+        let q = hud_squeeze_for_size(ww, wh);
+        let warm: Vec<Vec<u8>> = (0..4).map(|i| neutral(fw, fh, i as u8)).collect();
+        let kill = ui_banner(fw, fh, q, "YOU KILLED ENEMY", [240, 72, 62], 150.0);
+        assert!(
+            analyze_window_frame((ww, wh), fw, fh, &warm, Some(&kill)).contains(&EventKind::Kill),
+            "32:9 kill banner missed"
+        );
+        let knock = ui_banner(fw, fh, q, "ENEMY KNOCKED OUT", [238, 242, 246], 160.0);
+        assert!(
+            analyze_window_frame((ww, wh), fw, fh, &warm, Some(&knock)).contains(&EventKind::Knock),
+            "32:9 knock banner missed"
+        );
+        let hs = ui_feed(fw, fh, q, true, false);
+        let got = analyze_window_frame((ww, wh), fw, fh, &warm, Some(&hs));
+        assert!(
+            got.contains(&EventKind::Headshot) && got.contains(&EventKind::Kill),
+            "32:9 headshot feed missed: {got:?}"
+        );
+        let kn = ui_feed(fw, fh, q, false, true);
+        assert!(
+            analyze_window_frame((ww, wh), fw, fh, &warm, Some(&kn)).contains(&EventKind::Knock),
+            "32:9 knock feed missed"
+        );
+        let win = ui_chicken(fw, fh, q);
+        assert!(
+            analyze_window_frame((ww, wh), fw, fh, &warm, Some(&win))
+                .contains(&EventKind::ChickenDinner),
+            "32:9 chicken dinner missed"
+        );
+        let dead = ui_death(fw, fh, q);
+        assert!(
+            analyze_window_frame((ww, wh), fw, fh, &warm, Some(&dead)).contains(&EventKind::Death),
+            "32:9 death overlay missed"
+        );
+        assert!(
+            analyze_window_frame((ww, wh), fw, fh, &warm, None).is_empty(),
+            "32:9 quiet scene must stay quiet"
         );
     }
 
