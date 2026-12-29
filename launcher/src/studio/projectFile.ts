@@ -278,21 +278,41 @@ function isRecoverableSnapshot(
   return true;
 }
 
+/** A snapshot that is not newer than the saved project would roll a newer
+ *  store revision back if restored (e.g. the save completed but its recovery
+ *  clear was interrupted); it must never be offered. */
+function isSupersededBySaved(
+  project: StudioProject,
+  savedStamps: Readonly<Record<string, string>>,
+): boolean {
+  const savedAt = savedStamps[project.id];
+  if (!savedAt) return false;
+  const savedMs = new Date(savedAt).getTime();
+  const snapshotMs = new Date(project.updatedAt).getTime();
+  return Number.isFinite(savedMs) && Number.isFinite(snapshotMs) && savedMs >= snapshotMs;
+}
+
 /** Split local `.fmproj` drafts into still-offerable snapshots and keys that
- *  can never be recovered again (undecodable, empty, or past the recovery
- *  window). Callers delete `deadKeys` so storage quota is not slowly eaten by
- *  drafts the recovery probe would ignore forever. */
+ *  can never be recovered again (undecodable, empty, past the recovery window,
+ *  or superseded by a saved project when `savedStamps` is supplied). Callers
+ *  delete `deadKeys` so storage quota is not slowly eaten by drafts the
+ *  recovery probe would ignore forever. */
 export function pruneDeadDrafts(
   draftEntries: ReadonlyArray<{ key: string; raw: string }>,
   nowMs = Date.now(),
   maxAgeMs = RECOVERY_MAX_AGE_MS,
+  savedStamps: Readonly<Record<string, string>> = {},
 ): { live: Array<{ key: string; raw: string }>; deadKeys: string[] } {
   const live: Array<{ key: string; raw: string }> = [];
   const deadKeys: string[] = [];
   for (const entry of draftEntries) {
     if (!entry.key.startsWith(STUDIO_DRAFT_KEY_PREFIX)) continue;
     const decoded = decodeProjectFile(entry.raw);
-    if (decoded.ok && isRecoverableSnapshot(decoded.project, nowMs, maxAgeMs)) {
+    if (
+      decoded.ok &&
+      isRecoverableSnapshot(decoded.project, nowMs, maxAgeMs) &&
+      !isSupersededBySaved(decoded.project, savedStamps)
+    ) {
       live.push(entry);
     } else {
       deadKeys.push(entry.key);
@@ -335,15 +355,7 @@ export function pickRecoveryCandidate(
   const candidates: RecoveryCandidate[] = [];
   const consider = (project: StudioProject, source: "core" | "draft", draftKey?: string) => {
     if (!isRecoverableSnapshot(project, nowMs, maxAgeMs)) return;
-    // A snapshot that is not newer than the saved project would roll a newer
-    // store revision back if restored (e.g. the save completed but its
-    // recovery clear was interrupted); never offer it.
-    const savedAt = savedStamps[project.id];
-    if (savedAt) {
-      const savedMs = new Date(savedAt).getTime();
-      const snapshotMs = new Date(project.updatedAt).getTime();
-      if (Number.isFinite(savedMs) && Number.isFinite(snapshotMs) && savedMs >= snapshotMs) return;
-    }
+    if (isSupersededBySaved(project, savedStamps)) return;
     candidates.push({ project, source, draftKey });
   };
 

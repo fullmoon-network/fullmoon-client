@@ -889,7 +889,20 @@ export function ClipStudio({
           if (!live) return;
           const stamps: Record<string, string> = {};
           for (const summary of summaries) stamps[summary.id] = summary.updatedAt;
-          const fresh = pickRecoveryCandidate(saved, drafts, Date.now(), RECOVERY_MAX_AGE_MS, stamps);
+          const { live: freshDrafts, deadKeys: supersededKeys } = pruneDeadDrafts(
+            drafts,
+            Date.now(),
+            RECOVERY_MAX_AGE_MS,
+            stamps,
+          );
+          for (const key of supersededKeys) {
+            try {
+              localStorage.removeItem(key);
+            } catch {
+              /* storage denied: the superseded draft simply stays put */
+            }
+          }
+          const fresh = pickRecoveryCandidate(saved, freshDrafts, Date.now(), RECOVERY_MAX_AGE_MS, stamps);
           if (fresh) setRecovery(fresh);
         })
         .catch(() => {

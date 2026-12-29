@@ -1054,10 +1054,12 @@ test("E1: recovery never offers a snapshot older than the saved project", () => 
   assert.match(clipStudio, /const stamps: Record<string, string> = \{\};/);
   assert.match(
     clipStudio,
-    /pickRecoveryCandidate\(saved, drafts, Date\.now\(\), RECOVERY_MAX_AGE_MS, stamps\)/,
+    /pickRecoveryCandidate\(saved, freshDrafts, Date\.now\(\), RECOVERY_MAX_AGE_MS, stamps\)/,
   );
   const listIndex = clipStudio.indexOf("studio_project_list()");
-  assert.ok(listIndex > 0 && listIndex < clipStudio.indexOf("pickRecoveryCandidate(saved, drafts, Date.now()"));
+  assert.ok(
+    listIndex > 0 && listIndex < clipStudio.indexOf("pickRecoveryCandidate(saved, freshDrafts, Date.now()"),
+  );
 });
 
 test("E1: modal dialogs block editing shortcuts so Cmd+S cannot clear a pending recovery", () => {
@@ -1069,6 +1071,43 @@ test("E1: modal dialogs block editing shortcuts so Cmd+S cannot clear a pending 
   assert.ok(gate >= 0, "shortcuts must early-return while a modal dialog is open");
   assert.ok(saveShortcut > gate, "the modal gate must run before the Cmd+S save shortcut");
   assert.match(clipStudio, /\}, \[exportOpen, projectsOpen, recovery\]\);/);
+});
+
+test("E1: superseded drafts are pruned once the saved project is newer", () => {
+  const project = model.createProjectFromClip({
+    id: "supersede-source",
+    path: "/media/supersede.mp4",
+    durationSec: 5,
+    sizeBytes: 700,
+  });
+  const nowMs = Date.parse("2026-12-29T10:00:00.000Z");
+  const snapshot = projectFile.snapshotProjectForRecovery(project, "2026-12-28T10:00:00.000Z");
+  const entry = {
+    key: `pinion.studio.draft.${project.id}`,
+    raw: projectFile.encodeProjectFile(snapshot),
+  };
+
+  const withoutStamps = projectFile.pruneDeadDrafts([entry], nowMs);
+  assert.equal(withoutStamps.live.length, 1, "a fresh draft stays live without saved stamps");
+  assert.deepEqual(withoutStamps.deadKeys, []);
+
+  const superseded = projectFile.pruneDeadDrafts([entry], nowMs, undefined, {
+    [project.id]: "2026-12-28T10:05:00.000Z",
+  });
+  assert.equal(superseded.live.length, 0);
+  assert.deepEqual(superseded.deadKeys, [entry.key]);
+
+  const newer = projectFile.pruneDeadDrafts([entry], nowMs, undefined, {
+    [project.id]: "2026-12-28T09:55:00.000Z",
+  });
+  assert.equal(newer.live.length, 1, "a draft newer than the saved project must survive");
+
+  // The probe re-prunes with saved stamps and removes superseded keys.
+  assert.match(
+    clipStudio,
+    /pruneDeadDrafts\(\s*drafts,\s*Date\.now\(\),\s*RECOVERY_MAX_AGE_MS,\s*stamps,?\s*\)/,
+  );
+  assert.match(clipStudio, /for \(const key of supersededKeys\)/);
 });
 
 test("E1: persisted asset metadata is normalized and transient preview URLs are dropped", () => {

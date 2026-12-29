@@ -809,3 +809,9 @@ E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 �
 - 복구·프로젝트·내보내기 모달이 떠 있어도 전역 키 핸들러가 계속 동작해, 복구 다이얼로그 앞에서 `Cmd/Ctrl+S`를 누르면 자리표시자 프로젝트가 저장되면서 `recoveryQueue.clear()`가 결정 중이던 복구 슬롯을 지워버리던 경계를 수정했다. `Space`/`J`/`K`/`L`/`S`/`Delete`/`Cmd+Z`도 모달 뒤 문서를 바꿀 수 있었다.
 - 이제 전역 단축키 핸들러가 `recovery || projectsOpen || exportOpen`일 때 즉시 반환해 모달이 키보드를 소유한다. 복구 수락/폐기, 프로젝트 열기/삭제, 저장 버튼은 기존 경로 그대로 동작한다.
 - 단위 검증: `node --experimental-strip-types --test scripts/studio-contract.test.ts` **90/90 pass**(신규 `E1: modal dialogs block editing shortcuts so Cmd+S cannot clear a pending recovery` 포함), `tsc --noEmit` 통과. 로그: `/mnt/ssd120/evidence/fullmoon-studio/modal-shortcut-gate-unit.log`, `modal-shortcut-gate-tsc.log`.
+
+### 경계 수정: 저장본보다 오래된 슈퍼시드 드래프트도 프로브에서 정리 (2026-12-29)
+
+- 직전 수정으로 저장본보다 오래된 스냅샷은 제안하지 않게 됐지만, 그런 `.fmproj` 드래프트는 7일 동안 저장소에 남아 매 실행마다 `studio_project_list()` 조회를 유발하고 할당량을 차지하던 경계를 수정했다.
+- `isSupersededBySaved`를 공유 술어로 분리해 `pickRecoveryCandidate`와 `pruneDeadDrafts(entries, nowMs, maxAgeMs, savedStamps)`가 같은 기준을 쓰도록 했다. 프로브는 저장본 시각을 얻은 뒤 슈퍼시드된 드래프트 키만 추가로 삭제하고, 그 뒤 후보를 다시 고른다. 저장본보다 새로운 드래프트와 다른 프로젝트의 유효 드래프트는 유지된다.
+- 단위 검증: `node --experimental-strip-types --test scripts/studio-contract.test.ts` **91/91 pass**(신규 `E1: superseded drafts are pruned once the saved project is newer` 포함), `tsc --noEmit` 통과. 로그: `/mnt/ssd120/evidence/fullmoon-studio/prune-superseded-drafts-unit.log`, `prune-superseded-drafts-tsc.log`.
