@@ -951,20 +951,27 @@ export function ClipStudio({
     }
   }, [notify, t]);
 
+  const preserveDirtyProject = useCallback(() => {
+    if (!dirtyRef.current) return;
+    const snapshot = writeRecoveryDraft(projectRef.current);
+    if (snapshot) void core.studio_recovery_save(snapshot).catch(() => {});
+  }, []);
+
   const newBlankProject = useCallback(() => {
-    if (dirtyRef.current) void core.studio_recovery_save(projectRef.current).catch(() => {});
+    preserveDirtyProject();
     const blank = createBlankProject(lang === "ko" ? "새 프로젝트" : "Untitled project");
     replaceProject(blank, false);
     setProjectsOpen(false);
     notify(t("studio.toastProjectCreated"), "success");
-  }, [lang, notify, replaceProject]);
+  }, [lang, notify, preserveDirtyProject, replaceProject]);
 
   const loadProject = useCallback(
     (loaded: StudioProject) => {
+      preserveDirtyProject();
       replaceProject(normalizeProject(loaded), false);
       setProjectsOpen(false);
     },
-    [replaceProject],
+    [preserveDirtyProject, replaceProject],
   );
 
   const recoverDraft = useCallback(() => {

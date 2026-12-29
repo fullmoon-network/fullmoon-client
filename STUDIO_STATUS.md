@@ -737,3 +737,9 @@ E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 �
 - 자동저장이 `pinion.studio.draft.<id>`에 원본 JSON을 쓰고도 복구 프로브는 core recovery 슬롯만 읽어, core 슬롯이 없거나 손상되면 로컬 드래프트가 복구되지 않던 경계를 수정했다. 이제 드래프트도 `.fmproj` 봉투로 저장하고, `pickRecoveryCandidate`가 core와 로컬 드래프트 중 7일 이내·클립 보유·유효 버전의 최신 스냅샷을 선택한다(손상/빈/미래 버전 후보는 무시).
 - 자동저장·언마운트 스냅샷은 저장 시각으로 `updatedAt`을 찍어 Rust `save_recovery_in`과 동일하게 7일 복구 창이 마지막 수동 저장이 아니라 자동저장 시각을 기준으로 삼는다. MockCore 복구 저장도 같은 스냅샷을 사용하며, 복구 적용 시 해당 드래프트 키를 삭제한다.
 - 단위 검증: `node --experimental-strip-types --test scripts/studio-contract.test.ts` **79/79 pass**(신규 `E1: recovery picks the newest valid .fmproj draft when core recovery is absent or corrupt` 포함), `tsc --noEmit` 통과. 로그: `/mnt/ssd120/evidence/fullmoon-studio/recovery-draft-unit.log`, `recovery-draft-tsc.log`.
+
+### 경계 수정: 프로젝트 전환·새 프로젝트 시 미저장 작업 복구 스냅샷 보존 (2026-12-29)
+
+- 편집 중인 프로젝트가 dirty인 상태에서 프로젝트 목록에서 다른 프로젝트를 열거나 새 프로젝트를 만들면 기존 변경이 저장·복구 스냅샷 없이 사라지던 경계를 수정했다. `newBlankProject`는 core 복구 슬롯만 저장하고 로컬 `.fmproj` 드래프트를 남기지 않았고, `loadProject`는 dirty 여부를 확인하지 않았다.
+- 이제 두 경로 모두 `preserveDirtyProject()`로 현재 프로젝트를 `.fmproj` 드래프트와 core 복구 슬롯에 먼저 스냅샷한 뒤 `replaceProject`를 수행한다. 기존 `writeRecoveryDraft`를 공유해 저장 시각(`updatedAt`)과 손상/버전 검증 규칙이 자동저장·언마운트 경로와 동일하다.
+- 단위 검증: `node --experimental-strip-types --test scripts/studio-contract.test.ts` **80/80 pass**(신규 `E1: switching or creating a project preserves a dirty recovery snapshot first` 포함), `tsc --noEmit` 통과. 로그: `/mnt/ssd120/evidence/fullmoon-studio/project-switch-recovery-unit.log`, `project-switch-recovery-tsc.log`.

@@ -782,6 +782,24 @@ test("E1: recovery picks the newest valid .fmproj draft when core recovery is ab
   assert.match(mock, /snapshotProjectForRecovery\(project\)/);
 });
 
+test("E1: switching or creating a project preserves a dirty recovery snapshot first", () => {
+  const preserveStart = clipStudio.indexOf("const preserveDirtyProject = useCallback");
+  const newStart = clipStudio.indexOf("const newBlankProject = useCallback");
+  const loadStart = clipStudio.indexOf("const loadProject = useCallback");
+  const recoverStart = clipStudio.indexOf("const recoverDraft = useCallback");
+  assert.ok(
+    preserveStart >= 0 && newStart > preserveStart && loadStart > newStart && recoverStart > loadStart,
+    "project actions must define preserveDirtyProject before switching/loading",
+  );
+  const newSection = clipStudio.slice(newStart, loadStart);
+  const loadSection = clipStudio.slice(loadStart, recoverStart);
+  assert.match(newSection, /preserveDirtyProject\(\);/);
+  assert.match(loadSection, /preserveDirtyProject\(\);/);
+  assert.match(newSection, /replaceProject\(blank, false\)/);
+  assert.match(loadSection, /replaceProject\(normalizeProject\(loaded\), false\)/);
+  assert.match(clipStudio, /const snapshot = writeRecoveryDraft\(projectRef\.current\);/);
+});
+
 test("E1: missing or non-finite imported clip durations fall back to safe asset metadata", () => {
   let index = 0;
   for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, null]) {
