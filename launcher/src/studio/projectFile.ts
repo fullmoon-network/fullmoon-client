@@ -17,6 +17,7 @@ export type ProjectFileErrorCode =
   | "malformed-json"
   | "unsupported-format"
   | "future-version"
+  | "checksum-mismatch"
   | "partial"
   | "invalid-project";
 
@@ -32,6 +33,30 @@ const fail = (code: ProjectFileErrorCode, message: string): ProjectFileDecodeRes
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+/** Stable JSON used for the envelope checksum: object key order never
+ *  changes the digest, while value/array changes always do. */
+function canonicalJson(value: unknown): string {
+  if (value === null || typeof value !== "object") return JSON.stringify(value) ?? "null";
+  if (Array.isArray(value)) return `[${value.map((item) => canonicalJson(item)).join(",")}]`;
+  const record = value as Record<string, unknown>;
+  const entries = Object.keys(record)
+    .filter((key) => record[key] !== undefined)
+    .sort()
+    .map((key) => `${JSON.stringify(key)}:${canonicalJson(record[key])}`);
+  return `{${entries.join(",")}}`;
+}
+
+/** FNV-1a 32-bit integrity check over the canonical project payload. */
+function projectChecksum(project: unknown): string {
+  const text = canonicalJson(project);
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < text.length; i++) {
+    hash ^= text.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return `fnv1a32:${(hash >>> 0).toString(16).padStart(8, "0")}`;
 }
 
 function positiveInteger(value: unknown, fallback: number): number {
@@ -127,6 +152,16 @@ export function decodeProjectValue(
     if (!("project" in value) || !isRecord(value.project)) {
       return fail("partial", "project file envelope is missing its project payload");
     }
+    // Older v1 envelopes had no checksum; verify it when present so a
+    // truncated-but-parseable or bit-flipped payload cannot load silently.
+    if (value.checksum !== undefined) {
+      if (typeof value.checksum !== "string" || !/^fnv1a32:[0-9a-f]{8}$/i.test(value.checksum)) {
+        return fail("invalid-project", "project file checksum is malformed");
+      }
+      if (projectChecksum(value.project) !== value.checksum.toLowerCase()) {
+        return fail("checksum-mismatch", "project file checksum does not match its payload");
+      }
+    }
     rawProject = value.project;
     legacy = false;
   } else if ("project" in value && !("tracks" in value) && !("id" in value)) {
@@ -217,6 +252,7 @@ export function encodeProjectFile(project: StudioProject): string {
     {
       format: PROJECT_FILE_FORMAT,
       version: PROJECT_FILE_VERSION,
+      checksum: projectChecksum(decoded.project),
       project: decoded.project,
     },
     null,

@@ -749,3 +749,9 @@ E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 �
 - 저장된 프로젝트의 `assets[]`에 `name:null`, 잘못된 `kind`, 비유한 `durationSec`/`width`/`height`/`fps`, 음수 `sizeBytes`가 들어오면 `normalizeProject`가 이를 방치해 미디어 빈·타임라인 추가 시 `asset.name.replace()`와 크기/길이 계산이 오염되던 경계를 수정했다. 이제 자산 `id`/`name`/`kind`/`path`/`sourceClipId`/`durationSec`/`width`/`height`/`fps`/`hasAudio`/`sizeBytes`/`channels`/`missing`을 유한·허용 범위로 정규화하고 유효한 값은 그대로 보존한다.
 - `StudioAsset.url`은 현재 세션의 blob/asset 프리뷰 핸들이므로 라이브 정규화에서는 유지하되, `.fmproj` 인코딩·디코딩 시 제거해 재시작 후 죽은 blob URL을 재사용하지 않고 코어에서 다시 해석하게 했다. 자산 정규화는 멱등적이다.
 - 단위 검증: `node --experimental-strip-types --test scripts/studio-contract.test.ts` **81/81 pass**(신규 `E1: persisted asset metadata is normalized and transient preview URLs are dropped` 포함), `tsc --noEmit` 통과. 로그: `/mnt/ssd120/evidence/fullmoon-studio/asset-normalize-unit.log`, `asset-normalize-tsc.log`.
+
+### 경계 수정: `.fmproj` 봉투 무결성 체크섬과 이전 봉투 호환 (2026-12-29)
+
+- `.fmproj` 봉투에 정규화된 프로젝트 페이로드의 FNV-1a 32-bit 체크섬(`fnv1a32:xxxxxxxx`)을 기록하고, 디코드 시 키 순서에 무관한 canonical JSON으로 재계산해 값 변조·부분 손상이면 `checksum-mismatch`로 거부하도록 했다. 잘린 JSON은 기존 `malformed-json`, 필수 필드 누락은 `partial`로 계속 구분한다.
+- 체크섬이 없는 직전 v1 봉투와 legacy bare JSON은 계속 읽고 v0→v1 마이그레이션도 유지한다. 키 순서만 다른 봉투는 canonical 정렬 덕분에 정상 통과하며, 더 새 버전은 체크섬 검증보다 먼저 `future-version`으로 거부한다.
+- 단위 검증: `node --experimental-strip-types --test scripts/studio-contract.test.ts` **81/81 pass**(기존 `.fmproj codec` 계약 테스트에 체크섬 변조·무체크섬 호환·키 재정렬 단언 추가), `tsc --noEmit` 통과. 로그: `/mnt/ssd120/evidence/fullmoon-studio/fmproj-checksum-unit.log`, `fmproj-checksum-tsc.log`.

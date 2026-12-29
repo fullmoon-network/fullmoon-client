@@ -621,11 +621,13 @@ test("E1: .fmproj codec rejects corrupt/partial/future files and migrates legacy
   const envelope = JSON.parse(encoded) as {
     format: string;
     version: number;
+    checksum: string;
     project: Record<string, unknown>;
   };
   assert.equal(projectFile.PROJECT_FILE_EXTENSION, ".fmproj");
   assert.equal(envelope.format, projectFile.PROJECT_FILE_FORMAT);
   assert.equal(envelope.version, projectFile.PROJECT_FILE_VERSION);
+  assert.match(envelope.checksum, /^fnv1a32:[0-9a-f]{8}$/);
 
   const roundtrip = projectFile.decodeProjectFile(encoded);
   if (!roundtrip.ok) assert.fail(`roundtrip failed: ${roundtrip.code}: ${roundtrip.message}`);
@@ -659,11 +661,35 @@ test("E1: .fmproj codec rejects corrupt/partial/future files and migrates legacy
   });
   assert.equal(partialProject.ok, false);
   if (!partialProject.ok) assert.equal(partialProject.code, "partial");
-  const badClip = JSON.parse(JSON.stringify(envelope)) as typeof envelope;
-  (badClip.project.tracks as Array<{ clips: Array<{ id: string }> }>)[0].clips[0].id = "";
-  const badClipResult = projectFile.decodeProjectValue(badClip);
-  assert.equal(badClipResult.ok, false);
-  if (!badClipResult.ok) assert.equal(badClipResult.code, "invalid-project");
+  // A parseable payload edit must fail the envelope checksum.
+  const tampered = JSON.parse(JSON.stringify(envelope)) as typeof envelope;
+  (tampered.project.tracks as Array<{ clips: Array<{ id: string }> }>)[0].clips[0].id = "";
+  const tamperedResult = projectFile.decodeProjectValue(tampered);
+  assert.equal(tamperedResult.ok, false);
+  if (!tamperedResult.ok) assert.equal(tamperedResult.code, "checksum-mismatch");
+
+  // Checksum-less earlier v1 envelopes and reordered keys stay compatible.
+  const noChecksum = JSON.parse(encoded) as Record<string, unknown>;
+  delete noChecksum.checksum;
+  const noChecksumResult = projectFile.decodeProjectValue(noChecksum);
+  assert.ok(noChecksumResult.ok, "checksum-less v1 envelopes must remain readable");
+  const reordered = {
+    ...envelope,
+    project: Object.fromEntries(Object.entries(envelope.project).reverse()),
+  };
+  const reorderedResult = projectFile.decodeProjectValue(reordered);
+  assert.ok(reorderedResult.ok, "checksum canonicalizes object key order");
+
+  // With the checksum removed, corrupt shape is still rejected explicitly.
+  const shapeEnvelope = JSON.parse(encoded) as Record<string, unknown>;
+  delete shapeEnvelope.checksum;
+  const shapeProject = shapeEnvelope.project as {
+    tracks: Array<{ clips: Array<{ id: string }> }>;
+  };
+  shapeProject.tracks[0].clips[0].id = "";
+  const shapeResult = projectFile.decodeProjectValue(shapeEnvelope);
+  assert.equal(shapeResult.ok, false);
+  if (!shapeResult.ok) assert.equal(shapeResult.code, "invalid-project");
 
   // Legacy bare project JSON (v0, missing optional blocks) migrates forward.
   const legacyRaw = JSON.parse(JSON.stringify(project)) as Record<string, unknown>;
