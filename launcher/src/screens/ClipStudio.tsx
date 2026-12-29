@@ -1492,6 +1492,10 @@ export function ClipStudio({
         seek: (t: number) => void;
         selectedClipId: string | null;
       };
+      /* Modal dialogs own the keyboard. A shortcut fired behind the recovery
+       * dialog would edit the placeholder project — Cmd+S there would even
+       * save it and clear the recovery slot the user is still deciding on. */
+      if (recovery || projectsOpen || exportOpen) return;
       if (mod && e.key.toLowerCase() === "s") {
         e.preventDefault();
         void actions.saveProject();

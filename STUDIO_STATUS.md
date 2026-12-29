@@ -803,3 +803,9 @@ E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 �
 - 수동 저장이 프로젝트 파일 쓰기를 마친 직후 복구 슬롯 정리·로컬 드래프트 삭제가 끊기면(앱 종료·IPC 오류), 다음 실행의 복구 프로브가 방금 저장한 것보다 오래된 스냅샷을 제안해 복원 시 더 새로운 저장본을 조용히 되돌릴 수 있던 경계를 수정했다.
 - `pickRecoveryCandidate`가 선택적 `savedStamps`(id → 저장본 `updatedAt`)를 받아, 저장본 시각이 스냅샷과 같거나 더 새로우면 후보에서 제외하도록 했다. ClipStudio 프로브는 후보가 있을 때만 `studio_project_list()`로 저장본 시각을 조회해 전달하고, 조회 실패 시 기존 후보로 안전하게 폴백한다. 탈락한 상위 후보 때문에 다른 프로젝트의 유효 드래프트가 가려지지 않는다.
 - 단위 검증: `node --experimental-strip-types --test scripts/studio-contract.test.ts` **89/89 pass**(신규 `E1: recovery never offers a snapshot older than the saved project` 포함), `tsc --noEmit` 통과. 로그: `/mnt/ssd120/evidence/fullmoon-studio/recovery-saved-stamp-unit.log`, `recovery-saved-stamp-tsc.log`.
+
+### 경계 수정: 모달 다이얼로그가 열려 있으면 편집 단축키 차단 (2026-12-29)
+
+- 복구·프로젝트·내보내기 모달이 떠 있어도 전역 키 핸들러가 계속 동작해, 복구 다이얼로그 앞에서 `Cmd/Ctrl+S`를 누르면 자리표시자 프로젝트가 저장되면서 `recoveryQueue.clear()`가 결정 중이던 복구 슬롯을 지워버리던 경계를 수정했다. `Space`/`J`/`K`/`L`/`S`/`Delete`/`Cmd+Z`도 모달 뒤 문서를 바꿀 수 있었다.
+- 이제 전역 단축키 핸들러가 `recovery || projectsOpen || exportOpen`일 때 즉시 반환해 모달이 키보드를 소유한다. 복구 수락/폐기, 프로젝트 열기/삭제, 저장 버튼은 기존 경로 그대로 동작한다.
+- 단위 검증: `node --experimental-strip-types --test scripts/studio-contract.test.ts` **90/90 pass**(신규 `E1: modal dialogs block editing shortcuts so Cmd+S cannot clear a pending recovery` 포함), `tsc --noEmit` 통과. 로그: `/mnt/ssd120/evidence/fullmoon-studio/modal-shortcut-gate-unit.log`, `modal-shortcut-gate-tsc.log`.

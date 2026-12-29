@@ -1060,6 +1060,17 @@ test("E1: recovery never offers a snapshot older than the saved project", () => 
   assert.ok(listIndex > 0 && listIndex < clipStudio.indexOf("pickRecoveryCandidate(saved, drafts, Date.now()"));
 });
 
+test("E1: modal dialogs block editing shortcuts so Cmd+S cannot clear a pending recovery", () => {
+  const keyStart = clipStudio.indexOf("const onKey = (e: KeyboardEvent) => {");
+  assert.ok(keyStart >= 0, "global shortcut handler must exist");
+  const keySection = clipStudio.slice(keyStart, keyStart + 1600);
+  const gate = keySection.indexOf("if (recovery || projectsOpen || exportOpen) return;");
+  const saveShortcut = keySection.indexOf('if (mod && e.key.toLowerCase() === "s") {');
+  assert.ok(gate >= 0, "shortcuts must early-return while a modal dialog is open");
+  assert.ok(saveShortcut > gate, "the modal gate must run before the Cmd+S save shortcut");
+  assert.match(clipStudio, /\}, \[exportOpen, projectsOpen, recovery\]\);/);
+});
+
 test("E1: persisted asset metadata is normalized and transient preview URLs are dropped", () => {
   const raw = model.createBlankProject("asset-normalize");
   raw.assets = [
