@@ -26,6 +26,10 @@ const key = "clips.uploads.v2";
 const shareUrl = /^https:\/\/fullmoon\.ink\/clips\/clp_[0-9a-f]{16}$/i;
 export const pending = (job: Job) =>
   ["queued", "working", "stopping"].includes(job.state);
+/* A 413 at the smallest cap means another retry would encode and post the
+   same size again; only a shorter trim can get under the server cap. */
+export const limitExhausted = (job: Job) =>
+  job.error === "limit" && job.publication.edit.cap <= 8;
 const errors = [
   "token",
   "vault",
@@ -152,6 +156,7 @@ export function createQueue(
     },
     retry(j: Job) {
       if (!jobs.includes(j) || pending(j) || j.state === "done") return;
+      if (limitExhausted(j)) return;
       const { edit } = j.publication;
       const cap =
         j.error !== "limit"

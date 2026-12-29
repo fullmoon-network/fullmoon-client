@@ -166,7 +166,7 @@ test("neither dictionary misses a leaf key", () => {
   assert.ok(koKeys.includes("clips.setupTitle"));
 });
 
-import { createQueue } from "../src/core/uploads.ts";
+import { createQueue, limitExhausted } from "../src/core/uploads.ts";
 const post = {
   edit: { id: "master", start: 1, end: 4, codec: "h264" as const, cap: 300 },
   server: "S",
@@ -597,4 +597,50 @@ test("switching the clip SNS account inside the publish form can be cancelled wi
     flatten(ko)["common.cancel"] && flatten(en)["common.cancel"],
     "both dictionaries keep the shared cancel copy",
   );
+});
+
+test("a 413 at the smallest cap stops offering a retry that would repost the same size", async () => {
+  const caps: number[] = [];
+  const queue = createQueue({
+    async publish(_, publication) {
+      caps.push(publication.edit.cap);
+      throw "limit";
+    },
+    async cancel() {},
+  });
+  queue.add({ ...post, edit: { ...post.edit, cap: 300 } });
+  const job = () => queue.snapshot()[0];
+  await flush();
+  for (let i = 0; i < 3; i++) {
+    queue.retry(job());
+    await flush();
+  }
+  assert.deepEqual(caps, [300, 25, 10, 8]);
+  const exhausted = job();
+  assert.equal(exhausted.error, "limit");
+  assert.equal(limitExhausted(exhausted), true);
+  queue.retry(exhausted);
+  queue.retry(job());
+  await flush();
+  assert.deepEqual(caps, [300, 25, 10, 8], "an exhausted 413 must not repost at 8 MB again");
+  assert.equal(job().state, "failed");
+  assert.equal(job().error, "limit");
+
+  const netCaps: number[] = [];
+  const netQueue = createQueue({
+    async publish(_, publication) {
+      netCaps.push(publication.edit.cap);
+      throw "network";
+    },
+    async cancel() {},
+  });
+  netQueue.add({ ...post, edit: { ...post.edit, cap: 8 } });
+  await flush();
+  netQueue.retry(netQueue.snapshot()[0]);
+  await flush();
+  assert.deepEqual(netCaps, [8, 8], "a non-413 failure at the smallest cap still retries");
+
+  assert.match(social, /import \{ limitExhausted, pending, type Job \} from "\.\.\/core\/uploads";/);
+  assert.match(social, /const exhausted = limitExhausted\(j\);/);
+  assert.match(social, /\) : exhausted \? null : \(\n\s+<Button/);
 });

@@ -8,7 +8,7 @@ import {
 import { Button, IconButton, Modal } from "../components/ui";
 import { openExternal } from "../core/client";
 import { connection, uploads, type Edit } from "../core/video";
-import { pending, type Job } from "../core/uploads";
+import { limitExhausted, pending, type Job } from "../core/uploads";
 import { composing } from "../core/keys";
 import { useStore } from "../state/store";
 import { useT } from "../i18n";
@@ -309,6 +309,7 @@ export function UploadQueue({ jobs }: { jobs: Job[] }) {
           active && !j.percent && ["starting", "running"].includes(game.state);
         const reconnect = j.error === "token" || j.error === "vault";
         const retrySmall = j.error === "limit" && edit.cap > 8;
+        const exhausted = limitExhausted(j);
         return (
           <div className="clip-job" key={j.id} data-state={j.state}>
             <div className="clip-job-info">
@@ -340,7 +341,7 @@ export function UploadQueue({ jobs }: { jobs: Job[] }) {
               <>
                 {j.url ? (
                   <ShareLink url={j.url} />
-                ) : (
+                ) : exhausted ? null : (
                   <Button
                     size="sm"
                     onClick={() => (reconnect ? setRetry(j) : uploads.retry(j))}
