@@ -138,7 +138,9 @@ function ClipCard({
           <IconButton
             icon="trash"
             danger
-            disabled={locked}
+            /* aria-disabled, not disabled: the button must stay reachable so
+               pressing it can explain why the upload history still holds it */
+            aria-disabled={locked || undefined}
             label={t(locked ? "clips.keep" : "clips.delete")}
             onClick={() => onDelete(clip.id)}
           />
@@ -308,6 +310,11 @@ export function ClipsScreen() {
       setDeleting(false);
     }
   };
+
+  /* a clip cannot be deleted while any unfinished upload row points at it;
+     the share history has to release it first */
+  const uploadHoldsClip = (id: string) =>
+    jobs.some((j) => j.publication.edit.id === id && j.state !== "done");
 
   const obs = status?.obs ?? "disconnected";
   const obsTone = obs === "connected" ? "ok" : obs === "error" ? "err" : "dim";
@@ -545,10 +552,14 @@ export function ClipsScreen() {
               lang={lang}
               onOpen={() => setEditing(clip)}
               onReveal={(id) => void openOrReveal(id, true)}
-              locked={jobs.some(
-                (j) => j.publication.edit.id === clip.id && j.state !== "done",
-              )}
-              onDelete={setConfirmId}
+              locked={uploadHoldsClip(clip.id)}
+              onDelete={(id) => {
+                if (uploadHoldsClip(id)) {
+                  toast("info", t("clips.keep"));
+                  return;
+                }
+                setConfirmId(id);
+              }}
             />
           ))}
         </div>

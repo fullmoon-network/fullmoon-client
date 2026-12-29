@@ -56,6 +56,9 @@
 }
 .iconbtn:hover { background: var(--sunken); color: var(--text); }
 .iconbtn-danger:hover { background: var(--danger-soft); color: var(--danger); }
+/* kept focusable on purpose: the click explains why the action is held */
+.iconbtn[aria-disabled="true"] { opacity: 0.55; cursor: not-allowed; }
+.iconbtn[aria-disabled="true"]:hover { background: transparent; color: var(--text-3); }
 
 /* ── Toggle — the one rounded control: a mechanism, not a surface ── */
 .toggle {

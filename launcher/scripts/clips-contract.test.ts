@@ -528,3 +528,39 @@ test("the clip docs describe the shipped capture, upload and Discord surface", (
     "README still advertises manual OBS prerequisites",
   );
 });
+
+test("a clip held by an unfinished upload explains the block instead of a dead disabled delete button", () => {
+  const cardStart = screen.indexOf("function ClipCard(");
+  assert.ok(cardStart > 0, "ClipCard is missing");
+  const card = screen.slice(cardStart, screen.indexOf("export function ClipsScreen(", cardStart));
+  assert.doesNotMatch(
+    card,
+    /disabled=\{locked\}/,
+    "a native disabled icon cannot be focused or clicked to explain why delete is held",
+  );
+  assert.match(card, /aria-disabled=\{locked \|\| undefined\}/);
+  assert.match(card, /label=\{t\(locked \? "clips\.keep" : "clips\.delete"\)\}/);
+
+  assert.match(
+    screen,
+    /const uploadHoldsClip = \(id: string\) =>\n\s+jobs\.some\(\(j\) => j\.publication\.edit\.id === id && j\.state !== "done"\);/,
+  );
+  assert.match(screen, /locked=\{uploadHoldsClip\(clip\.id\)\}/);
+  assert.match(
+    screen,
+    /onDelete=\{\(id\) => \{\n\s+if \(uploadHoldsClip\(id\)\) \{\n\s+toast\("info", t\("clips\.keep"\)\);\n\s+return;\n\s+\}\n\s+setConfirmId\(id\);/,
+  );
+
+  const korean = flatten(ko.clips, "clips");
+  const english = flatten(en.clips, "clips");
+  assert.ok(korean["clips.keep"], "ko needs the keep copy for the click explanation");
+  assert.ok(english["clips.keep"], "en needs the keep copy for the click explanation");
+
+  const uiCss = source("src/styles/ui.css");
+  assert.match(
+    uiCss,
+    /\.iconbtn\[aria-disabled="true"\]\s*\{[^}]*opacity[^}]*cursor:\s*not-allowed/,
+    "aria-disabled icon buttons must still look held",
+  );
+  assert.match(uiCss, /\.iconbtn\[aria-disabled="true"\]:hover\s*\{[^}]*background:\s*transparent/);
+});
