@@ -1026,3 +1026,31 @@ E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 �
 - **한계(정직)**:
   - 실측은 MockCore stress fixture + headless Chromium 159이며, Tauri WebKitGTK·실제 FFmpeg 썸네일 디코드 부하는 별도다. 실제 Tauri에서는 `core.studio_frame` 비용이 더 크므로 스크롤 중 thumbnail 요청 지연 같은 후속 최적화 여지가 있다.
   - 2× 스로틀 수치는 CPU 부하를 모사한 상대 비교이며 실제 저사양 기기 벤치가 아니다.
+
+### 성능 수정: 타임라인 스크롤·스크럽 중 썸네일 디코드 폭주 억제 (2026-12-30)
+
+- **원인**:
+  - 64트랙 타임라인은 수직 스크롤 중 가상 행이 160px/프레임(≈3.3행)씩 교체되며 `TrackRow`/`ClipCard`가 연속 마운트된다. 각 새 `ClipCard`의 `useFrameThumb` effect가 캐시 미스일 때 즉시 `studioFrameCache.getOrLoad(... core.studio_frame)`를 호출해, 스크롤 제스처 중간에 디코드 요청이 몰렸다. 실제 Tauri의 `studio_frame`은 캐시 미스마다 FFmpeg 프레임 추출 명령을 실행하므로 4코어 저사양 호스트에서 CPU 경합을 키운다(Rust 무변경).
+  - 룰러 스크럽은 `onSeek`만 호출하고 스크롤과 공유하는 요청 게이트가 없었다. 행이 언마운트되거나 가로 뷰포트 밖으로 밀려도 이미 큐잉된 로더를 취소할 수단이 없었고, 스크롤과 스크럽이 겹치면 두 상호작용 중에도 신규 요청이 시작될 수 있었다.
+  - 기본 `?studio=stress` fixture는 모든 트랙이 `base.sourceStart = n * 4.2`를 공유해 `FrameCache` 키가 대부분 겹치고, 실제 캐시 미스 폭주를 숨긴다. 재현 시에만 브라우저 전송 중인 `/src/studio/model.ts`를 `base.sourceStart = n * 4.2 + index * 0.37`로 치환해 트랙별 썸네일 타임스탬프를 고유하게 만들었다(레포 소스 무변경).
+- **수정(TS/UI 한정, Rust 무변경)**:
+  - `launcher/src/studio/cache.ts`: `FrameRequestScheduler` 추가. 동시 디코드 상한 `concurrency`, 디코더 시작 간격 `gapMs`, 제스처 종료 후 유휴 대기 `idleMs`를 관리한다. `hold("scroll", idleMs)`는 연속 스크롤 이벤트마다 유휴 창을 연장하고, `hold("scrub")`/`release("scrub")`는 포인터 드래그를 명시적으로 묶는다. 두 홀드가 겹치면 모두 해제되고 유휴 시간이 지나야 큐를 배출한다. 취소 함수는 아직 시작하지 않은 요청을 `queue`/`deferred`에서 제거하고, 로더 직전 `gate`를 다시 평가하며, `clear()`는 언마운트 시 타이머·대기열을 모두 폐기한다. `wake()`는 줌·리사이즈 뒤 게이트 대기 작업을 재평가한다.
+  - `launcher/src/screens/StudioTimeline.tsx`: `useFrameThumb`은 캐시된 프레임은 `studioFrameCache.peek()`로 즉시 그리고, 캐시 미스만 스케줄러에 등록한다. 실행 직전 `thumbViewportRef`의 라이브 `scrollTop`/`scrollLeft`/`pps`로 행과 클립이 실제 뷰포트 안인지 확인해 오버스캔 행·이탈 클립은 디코드하지 않는다. 언마운트 시 `cancel()`과 `live=false`로 stale 결과 반영을 막는다. 타임라인은 `THUMB_IDLE_MS=140`, `THUMB_DECODE_CONCURRENCY=2`, `THUMB_DECODE_GAP_MS=16`으로 하나의 스케줄러를 공유한다.
+  - `onScroll`은 rAF 커밋 전에 라이브 뷰포트를 갱신하고 스크롤 홀드를 연장한다. 룰러 `onPointerDown`에서 `hold("scrub")`, `onPointerUp`/`onPointerCancel`/`onLostPointerCapture`에서 `release("scrub")`를 호출한다. `pps`·뷰포트 크기 변경과 언마운트에서 각각 `wake()`·`clear()`를 실행한다. 스크롤 프레임마다 행을 다시 렌더하는 `thumbVisible` 류 렌더 prop은 두지 않았다.
+  - `launcher/scripts/studio-contract.test.ts`: `E2d`(스크롤/스크럽 디바운스·동시성/간격·취소·언마운트 정리·게이트·`wake`), `E2e`(타임라인 배선·실행 직전 뷰포트 게이트·stale 결과 무시·렌더 prop 부재) 계약 단언 추가.
+- **실측 전/후** (`timeline-thumb-scheduler-summary.json`, `timeline-thumb-scheduler.log`, `timeline-thumb-scheduler-compare.mjs`):
+  - 환경: Intel i5-4460 4코어, Linux, Node v22.23.5, headless Chrome 160.0.8195.19, 1600×1000, 2× CDP CPU 스로틀, 64트랙×4클립 `?studio=stress`, 2.5초 수직 스크롤(160px/rAF), 1.2초 정착 대기, 전/후 교대 순서 3쌍 평균. 호스트 공동 부하(loadavg ≈9.7)가 있었음.
+  - `core.studio_frame` 호출: 수정 전 **105회/스크롤**(전 run 105회) → 수정 후 **0회/스크롤**, 정착 후 **15회**(마지막 가시 클립만 디코드, 첫 호출까지 평균 **169ms**). 6ms 합성 디코더 비용 조건도 **104.7→0회**, 정착 후 **13회**(첫 호출 평균 **191ms**).
+  - 원 MockCore(합성 비용 없음) 2× 스로틀: fps **21.03→26.03**, 프레임 평균 **47.13→39.37ms**, p95 **83.33→66.63ms**, >33ms 프레임 비율 **67.0%→41.6%**. 최대 프레임은 **111.17→111.13ms**로 유의차 없음(수정 후 1회 183.4ms 이상치).
+  - 6ms 합성 디코더 비용(2× 스로틀): fps **18.9→25.53**, 프레임 평균 **53.10→38.77ms**, p95 **105.53→61.13ms**, >33ms 비율 **62.2%→45.8%**, Scroll `ScriptDuration` **1608.1→1173.1ms(-27%)**. 정착 후 작업량은 **74.0→279.2ms**로 늘었는데, 이는 스크롤 중 디코드를 제거해 유휴 후로 의도적으로 이동한 비용이다.
+  - 스크럽+겹침 스크롤(6ms 합성, 2쌍 평균): 수정 전 **102회** → 수정 후 **스크럽·스크롤 중 0회**, 스크롤 종료 후에도 포인터를 누르고 있는 동안 **0회**, 포인터 해제 후 **12회**. 정착 후 가시 비오디오 클립(12~15개)의 썸네일 노드 준비율은 전/후 모두 **100%**였고, 페이지/콘솔 오류는 0이었다.
+- **검증**:
+  - `npm test` → **164 passed / 0 failed** (`timeline-thumb-scheduler-npm-test.log`).
+  - `npx tsc --noEmit` → 통과, 출력 0 (`timeline-thumb-scheduler-tsc.log`).
+  - `npm run build` → 통과, index **496.78 kB / gzip 157.37 kB** (`timeline-thumb-scheduler-build.log`).
+  - `git diff --check` → 통과. Rust 파일은 변경하지 않았다.
+- **한계(정직)**:
+  - 실측은 MockCore + headless Chromium이며 Tauri WebKitGTK·실제 FFmpeg 썸네일 디코드를 구동한 수치가 아니다. 6ms 동기 busy-wait은 디코더 CPU 경합을 드러내기 위한 합성 비용 모델이고, 2× CDP 스로틀도 저사양 체감을 모사한 상대 비교다.
+  - 호스트의 공동 부하(loadavg ≈9.7)로 절대 프레임 타임은 흔들렸다. 전/후 순서를 교대한 3쌍 평균과 p95를 사용했으며, 수정 후에도 간헐적 100ms대 프레임이 남았다.
+  - `core.studio_frame` 계약에는 요청 취소 핸들이 없어 이미 시작된 IPC/FFmpeg 1건은 중단하지 못한다. 이번 수정은 **아직 시작하지 않은 요청의 폐기**, 동시 2개 상한, 결과 무시(`live`), 뷰포트 게이트로 폭주를 막는다.
+  - 가시 썸네일 준비율은 `useFrameThumb`가 URL을 확보해 `.studio-clip-thumb` 노드를 렌더한 비율로 측정했다. MockCore의 SVG data URL을 CSS 픽셀로 검증하지는 않았다.

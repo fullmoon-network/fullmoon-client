@@ -137,6 +137,196 @@ export class FrameCache {
   }
 }
 
+export interface FrameRequestSchedulerOptions {
+  /** Maximum number of archive/thumbnail decodes allowed to run together. */
+  concurrency?: number;
+  /** Minimum spacing between consecutive decoder starts, in milliseconds. */
+  gapMs?: number;
+  /** Quiet period after a scroll or scrub before queued work may start. */
+  idleMs?: number;
+}
+
+interface QueuedFrameRequest {
+  run: () => Promise<unknown> | unknown;
+  gate?: () => boolean;
+  cancelled: boolean;
+}
+
+/** Bounded, interaction-aware queue for timeline thumbnail decodes.
+ *
+ *  Virtual scrolling mounts rows in bursts, and a ruler scrub can overlap the
+ *  tail of a scroll. `hold("scroll", idleMs)` keeps extending the quiet window,
+ *  while `hold("scrub")`/`release("scrub")` brackets a pointer drag. Requests
+ *  queued during either interaction stay dormant until every hold clears and
+ *  the idle debounce elapses. The returned cancel function removes work before
+ *  it reaches `core.studio_frame`, so unmounted rows and clips that left the
+ *  viewport cannot leave stale decodes behind. Draining is capped at
+ *  `concurrency` active requests and spaced by `gapMs` to keep low-core hosts
+ *  from receiving a decode burst on a single animation frame. An optional
+ *  `gate` is evaluated immediately before a loader starts; false parks the
+ *  request until the next idle cycle so overscan rows never decode after a
+ *  gesture ends, while a clip that later enters the viewport is re-evaluated
+ *  without forcing a React render on every scroll frame. */
+export class FrameRequestScheduler {
+  readonly concurrency: number;
+  readonly gapMs: number;
+  readonly idleMs: number;
+
+  private readonly queue: QueuedFrameRequest[] = [];
+  private readonly deferred: QueuedFrameRequest[] = [];
+  private readonly holds = new Set<string>();
+  private readonly autoTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private active = 0;
+  private lastStart = 0;
+  private blocked = false;
+  private resumeTimer: ReturnType<typeof setTimeout> | null = null;
+  private gapTimer: ReturnType<typeof setTimeout> | null = null;
+
+  constructor(options: FrameRequestSchedulerOptions = {}) {
+    const concurrency = Number.isFinite(options.concurrency) ? Math.floor(options.concurrency ?? 2) : 2;
+    const gapMs = Number.isFinite(options.gapMs) ? Math.max(0, options.gapMs ?? 16) : 16;
+    const idleMs = Number.isFinite(options.idleMs) ? Math.max(0, options.idleMs ?? 140) : 140;
+    this.concurrency = Math.max(1, concurrency);
+    this.gapMs = gapMs;
+    this.idleMs = idleMs;
+  }
+
+  /** Pause new decodes for `reason`. Passing `autoReleaseMs` makes repeated
+   *  calls (a scroll stream) extend one quiet window; omitting it keeps the
+   *  hold until `release(reason)` (a ruler scrub ending on pointer-up). */
+  hold(reason: string, autoReleaseMs?: number): void {
+    this.holds.add(reason);
+    this.blocked = true;
+    this.clearResumeTimer();
+    if (autoReleaseMs === undefined) return;
+    const previous = this.autoTimers.get(reason);
+    if (previous !== undefined) clearTimeout(previous);
+    const wait = Number.isFinite(autoReleaseMs) ? Math.max(0, autoReleaseMs) : this.idleMs;
+    const timer = setTimeout(() => {
+      this.autoTimers.delete(reason);
+      this.holds.delete(reason);
+      if (this.holds.size === 0 && this.resumeTimer === null) this.unblock();
+    }, wait);
+    this.autoTimers.set(reason, timer);
+  }
+
+  /** Release an explicit hold and wait `delayMs` before draining queued work.
+   *  Other active holds (for example a scroll overlapping a scrub) keep the
+   *  queue paused until they clear through their own timer or release. */
+  release(reason: string, delayMs = this.idleMs): void {
+    this.holds.delete(reason);
+    const auto = this.autoTimers.get(reason);
+    if (auto !== undefined) {
+      clearTimeout(auto);
+      this.autoTimers.delete(reason);
+    }
+    if (this.holds.size > 0) return;
+    this.clearResumeTimer();
+    const wait = Number.isFinite(delayMs) ? Math.max(0, delayMs) : this.idleMs;
+    this.resumeTimer = setTimeout(() => {
+      this.resumeTimer = null;
+      if (this.holds.size === 0) this.unblock();
+    }, wait);
+  }
+
+  /** Queue a frame loader and return its cancellation handle. Cancellation
+   *  removes work that has not started; an already-running native request can
+   *  still populate the bounded cache, but its owner ignores the stale result. */
+  schedule(run: () => Promise<unknown> | unknown, gate?: () => boolean): () => void {
+    const task: QueuedFrameRequest = { run, gate, cancelled: false };
+    this.queue.push(task);
+    this.pump();
+    return () => {
+      task.cancelled = true;
+      let index = this.queue.indexOf(task);
+      if (index >= 0) this.queue.splice(index, 1);
+      index = this.deferred.indexOf(task);
+      if (index >= 0) this.deferred.splice(index, 1);
+    };
+  }
+
+  /** Drop queued work and all scroll/scrub holds. Called when the timeline
+   *  unmounts; in-flight requests are already bounded by `concurrency` and the
+   *  hook-level live flag discards their result. */
+  clear(): void {
+    this.holds.clear();
+    for (const timer of this.autoTimers.values()) clearTimeout(timer);
+    this.autoTimers.clear();
+    this.clearResumeTimer();
+    this.clearGapTimer();
+    this.blocked = false;
+    for (const task of this.queue) task.cancelled = true;
+    for (const task of this.deferred) task.cancelled = true;
+    this.queue.length = 0;
+    this.deferred.length = 0;
+  }
+
+  /** Re-check gate-parked work after a non-scroll layout change (zoom or
+   *  panel resize). Nothing happens while a scroll/scrub hold is active; the
+   *  next idle cycle will re-evaluate then. */
+  wake(): void {
+    if (this.blocked) return;
+    if (this.deferred.length > 0) this.queue.unshift(...this.deferred.splice(0));
+    this.pump();
+  }
+
+  private unblock(): void {
+    this.blocked = false;
+    this.wake();
+  }
+
+  private pump(): void {
+    if (this.blocked || this.gapTimer !== null) return;
+    while (this.queue.length > 0) {
+      if (this.active >= this.concurrency) return;
+      const task = this.queue.shift() as QueuedFrameRequest;
+      if (task.cancelled) continue;
+      if (task.gate && !task.gate()) {
+        this.deferred.push(task);
+        continue;
+      }
+      const now = Date.now();
+      const wait = this.lastStart > 0 ? this.gapMs - (now - this.lastStart) : 0;
+      if (wait > 0) {
+        this.queue.unshift(task);
+        this.gapTimer = setTimeout(() => {
+          this.gapTimer = null;
+          this.pump();
+        }, wait);
+        return;
+      }
+      this.active++;
+      this.lastStart = now;
+      let result: Promise<unknown>;
+      try {
+        result = Promise.resolve(task.run());
+      } catch {
+        result = Promise.resolve();
+      }
+      void result
+        .catch(() => {})
+        .finally(() => {
+          this.active--;
+          this.pump();
+        });
+      this.pump();
+      return;
+    }
+  }
+
+  private clearResumeTimer(): void {
+    if (this.resumeTimer === null) return;
+    clearTimeout(this.resumeTimer);
+    this.resumeTimer = null;
+  }
+
+  private clearGapTimer(): void {
+    if (this.gapTimer === null) return;
+    clearTimeout(this.gapTimer);
+    this.gapTimer = null;
+  }
+}
+
 export class PeakCache {
   readonly lru = new LruCache<string, number[]>(24);
   private readonly pending = new Map<string, Promise<number[]>>();

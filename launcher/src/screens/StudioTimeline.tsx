@@ -13,6 +13,7 @@ import { core } from "../core/client";
 import { useT } from "../i18n";
 import { usePlayhead, type PlayheadClock } from "../studio/playhead.ts";
 import {
+  FrameRequestScheduler,
   studioFrameCache,
   studioPeakCache,
   virtualClipWindow,
@@ -36,6 +37,17 @@ import type {
 
 const HEADER_W = 248;
 const ROW_H = 48;
+const THUMB_IDLE_MS = 140;
+const THUMB_DECODE_CONCURRENCY = 2;
+const THUMB_DECODE_GAP_MS = 16;
+
+interface ThumbViewport {
+  top: number;
+  left: number;
+  width: number;
+  height: number;
+  pps: number;
+}
 
 const TRACK_ICON: Record<StudioTrackKind, IconName> = {
   video: "film",
@@ -76,6 +88,8 @@ interface RowProps {
   pps: number;
   viewStart: number;
   viewEnd: number;
+  thumbViewport: { current: ThumbViewport };
+  thumbScheduler: FrameRequestScheduler;
   selectedClipId: string | null;
   selectedTrackId: string | null;
   drag: ClipDragState | null;
@@ -95,7 +109,14 @@ function thumbTime(clip: StudioClip): number {
   return Math.max(0, clip.kind === "image" ? 0.5 : clip.sourceStart + Math.min(clip.sourceSpan * 0.5, clip.sourceSpan - 0.05));
 }
 
-function useFrameThumb(asset: StudioAsset | undefined, clip: StudioClip, width: number): string | null {
+function useFrameThumb(
+  asset: StudioAsset | undefined,
+  clip: StudioClip,
+  width: number,
+  rowIndex: number,
+  viewport: { current: ThumbViewport },
+  scheduler: FrameRequestScheduler,
+): string | null {
   const thumbable = !!asset && (clip.kind === "media" || clip.kind === "image");
   const at = thumbable ? thumbTime(clip) : 0;
   // Fast-scrolling rows remount constantly; start from the cache so a cached
@@ -114,15 +135,34 @@ function useFrameThumb(asset: StudioAsset | undefined, clip: StudioClip, width: 
       setUrl(cached);
       return;
     }
-    void studioFrameCache
-      .getOrLoad(asset, at, width, 1, (a, sec, w) => core.studio_frame(a, sec, w))
-      .then((next) => {
-        if (live) setUrl(next);
-      });
+    // The gate reads the live scroll position when the scheduler finally runs
+    // this task (after a scroll/scrub idle window), so an overscan row never
+    // decodes and a clip that left the viewport is deferred without forcing a
+    // React render on every scroll frame.
+    const inViewport = () => {
+      const liveViewport = viewport.current;
+      const rowTop = rowIndex * ROW_H;
+      if (rowTop + ROW_H <= liveViewport.top || rowTop >= liveViewport.top + liveViewport.height) return false;
+      const livePps = Math.max(1, liveViewport.pps);
+      const start = Math.max(0, (liveViewport.left - HEADER_W) / livePps);
+      const end = Math.max(start, (liveViewport.left + liveViewport.width - HEADER_W) / livePps);
+      return clip.start + clip.duration >= start && clip.start <= end;
+    };
+    const cancel = scheduler.schedule(
+      () =>
+        studioFrameCache
+          .getOrLoad(asset, at, width, 1, (a, sec, w) => core.studio_frame(a, sec, w))
+          .then((next) => {
+            if (live) setUrl(next);
+            return next;
+          }),
+      inViewport,
+    );
     return () => {
       live = false;
+      cancel();
     };
-  }, [asset, at, thumbable, width]);
+  }, [asset, at, clip.duration, clip.start, rowIndex, scheduler, thumbable, viewport, width]);
   return url;
 }
 
@@ -178,6 +218,9 @@ const ClipCard = memo(function ClipCard({
   pps,
   selected,
   dragging,
+  thumbRowIndex,
+  thumbViewport,
+  thumbScheduler,
   onBeginDrag,
   onSelect,
 }: {
@@ -187,6 +230,9 @@ const ClipCard = memo(function ClipCard({
   pps: number;
   selected: boolean;
   dragging: ClipDragState | null;
+  thumbRowIndex: number;
+  thumbViewport: { current: ThumbViewport };
+  thumbScheduler: FrameRequestScheduler;
   onBeginDrag: RowProps["onBeginDrag"];
   onSelect: (clipId: string, trackId: string) => void;
 }) {
@@ -195,7 +241,7 @@ const ClipCard = memo(function ClipCard({
   const start = override ? override.desiredStart : clip.start;
   const duration = override ? override.desiredDuration : clip.duration;
   const asset = clip.assetId ? project.assets.find((a) => a.id === clip.assetId) : undefined;
-  const thumb = useFrameThumb(asset, clip, 180);
+  const thumb = useFrameThumb(asset, clip, 180, thumbRowIndex, thumbViewport, thumbScheduler);
   const left = start * pps;
   const width = Math.max(18, duration * pps);
   const hasFadeIn = clip.fadeIn > 0 || (clip.crossfade > 0 && override == null);
@@ -290,6 +336,8 @@ const TrackRow = memo(function TrackRow({
   pps,
   viewStart,
   viewEnd,
+  thumbViewport,
+  thumbScheduler,
   selectedClipId,
   selectedTrackId,
   drag,
@@ -427,6 +475,9 @@ const TrackRow = memo(function TrackRow({
             pps={pps}
             selected={selectedClipId === clip.id}
             dragging={drag}
+            thumbRowIndex={index}
+            thumbViewport={thumbViewport}
+            thumbScheduler={thumbScheduler}
             onBeginDrag={onBeginDrag}
             onSelect={onSelectClip}
           />
@@ -497,7 +548,21 @@ export function StudioTimeline(props: StudioTimelineProps) {
   const { t } = useT();
   const scrollRef = useRef<HTMLDivElement>(null);
   const scrollFrame = useRef(0);
+  const scrubActiveRef = useRef(false);
+  const thumbSchedulerRef = useRef<FrameRequestScheduler | null>(null);
+  if (!thumbSchedulerRef.current) {
+    thumbSchedulerRef.current = new FrameRequestScheduler({
+      concurrency: THUMB_DECODE_CONCURRENCY,
+      gapMs: THUMB_DECODE_GAP_MS,
+      idleMs: THUMB_IDLE_MS,
+    });
+  }
+  const thumbScheduler = thumbSchedulerRef.current;
   const [viewport, setViewport] = useState({ width: 1000, height: 320, top: 0, left: 0 });
+  const thumbViewportRef = useRef<ThumbViewport>({ top: 0, left: 0, width: 1000, height: 320, pps });
+  thumbViewportRef.current.width = viewport.width;
+  thumbViewportRef.current.height = viewport.height;
+  thumbViewportRef.current.pps = pps;
   const [addOpen, setAddOpen] = useState(false);
   const [drag, setDrag] = useState<ClipDragState | null>(null);
   const dragRef = useRef<ClipDragState | null>(null);
@@ -519,6 +584,10 @@ export function StudioTimeline(props: StudioTimelineProps) {
     const el = scrollRef.current;
     if (!el) return;
     const measure = () => {
+      thumbViewportRef.current.top = el.scrollTop;
+      thumbViewportRef.current.left = el.scrollLeft;
+      thumbViewportRef.current.width = el.clientWidth;
+      thumbViewportRef.current.height = el.clientHeight;
       setViewport((old) => ({ ...old, width: el.clientWidth, height: el.clientHeight }));
     };
     measure();
@@ -527,8 +596,21 @@ export function StudioTimeline(props: StudioTimelineProps) {
     return () => observer.disconnect();
   }, []);
 
+  useEffect(() => () => thumbScheduler.clear(), [thumbScheduler]);
+  useEffect(() => {
+    thumbScheduler.wake();
+  }, [pps, thumbScheduler, viewport.height, viewport.width]);
+
   const onScroll = useCallback(() => {
+    // Extend the quiet window on every scroll event (vertical or horizontal)
+    // before the rAF commit, so rows mounted by this gesture queue frames
+    // instead of starting a decode burst.
     const el = scrollRef.current;
+    if (el) {
+      thumbViewportRef.current.top = el.scrollTop;
+      thumbViewportRef.current.left = el.scrollLeft;
+    }
+    thumbScheduler.hold("scroll", THUMB_IDLE_MS);
     if (!el || scrollFrame.current) return;
     scrollFrame.current = window.requestAnimationFrame(() => {
       scrollFrame.current = 0;
@@ -550,7 +632,19 @@ export function StudioTimeline(props: StudioTimelineProps) {
       });
       setAddOpen(false);
     });
-  }, []);
+  }, [thumbScheduler]);
+
+  const beginScrub = useCallback(() => {
+    if (scrubActiveRef.current) return;
+    scrubActiveRef.current = true;
+    thumbScheduler.hold("scrub");
+  }, [thumbScheduler]);
+
+  const endScrub = useCallback(() => {
+    if (!scrubActiveRef.current) return;
+    scrubActiveRef.current = false;
+    thumbScheduler.release("scrub");
+  }, [thumbScheduler]);
 
   const seekFromClientX = useCallback((clientX: number) => {
     const el = scrollRef.current;
@@ -806,12 +900,21 @@ export function StudioTimeline(props: StudioTimelineProps) {
           className="studio-ruler"
           onPointerDown={(e) => {
             if (e.button !== 0) return;
+            beginScrub();
             e.currentTarget.setPointerCapture(e.pointerId);
             seekFromClientX(e.clientX);
           }}
           onPointerMove={(e) => {
             if (e.buttons === 1) seekFromClientX(e.clientX);
           }}
+          onPointerUp={(e) => {
+            endScrub();
+            if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+              e.currentTarget.releasePointerCapture(e.pointerId);
+            }
+          }}
+          onPointerCancel={endScrub}
+          onLostPointerCapture={endScrub}
         >
           <div className="studio-ruler-ticks" style={{ width: laneW, transform: `translateX(${-viewport.left}px)` }}>
             {ticks.map((tick) => (
@@ -873,6 +976,8 @@ export function StudioTimeline(props: StudioTimelineProps) {
                     pps={pps}
                     viewStart={viewStart}
                     viewEnd={viewEnd}
+                    thumbViewport={thumbViewportRef}
+                    thumbScheduler={thumbScheduler}
                     selectedClipId={selectedClipId}
                     selectedTrackId={selectedTrackId}
                     drag={drag}

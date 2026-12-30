@@ -3740,6 +3740,129 @@ test("E2c: timeline vertical scroll reuses frame/peak caches and keeps row DOM s
   assert.ok(!studioCss.includes(".studio-wave i"), "removed waveform bar nodes must not keep dead CSS");
 });
 
+test("E2d: frame scheduler debounces scroll/scrub and drops cancelled decodes", async () => {
+  const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+  const starts: number[] = [];
+  let active = 0;
+  let peak = 0;
+  const makeTask = (scheduler: InstanceType<typeof cache.FrameRequestScheduler>) =>
+    scheduler.schedule(async () => {
+      starts.push(Date.now());
+      active++;
+      peak = Math.max(peak, active);
+      await sleep(12);
+      active--;
+    });
+
+  // A scroll stream extends one quiet window; a request cancelled while held
+  // (row unmounted or clip left the viewport) must never reach the decoder.
+  const scrollQueue = new cache.FrameRequestScheduler({ concurrency: 2, gapMs: 8, idleMs: 25 });
+  scrollQueue.hold("scroll", 25);
+  const cancelStale = makeTask(scrollQueue);
+  const liveTasks = [makeTask(scrollQueue), makeTask(scrollQueue), makeTask(scrollQueue)];
+  cancelStale();
+  await sleep(15);
+  scrollQueue.hold("scroll", 25);
+  await sleep(15);
+  assert.equal(starts.length, 0, "continued scroll must keep extending the idle debounce");
+  await sleep(120);
+  assert.equal(starts.length, 3, "only live visible requests may run after the scroll settles");
+  assert.equal(liveTasks.length, 3);
+  assert.ok(peak <= 2, `frame decode concurrency cap exceeded: ${peak}`);
+  for (let i = 1; i < starts.length; i++) {
+    assert.ok(starts[i] - starts[i - 1] >= 4, "frame decodes must be spaced by the configured gap");
+  }
+
+  // Ruler scrubbing holds an explicit lock and only resumes after the idle
+  // debounce following pointer-up. An overlapping scroll hold stays independent.
+  const scrubQueue = new cache.FrameRequestScheduler({ concurrency: 1, gapMs: 0, idleMs: 25 });
+  let scrubRuns = 0;
+  scrubQueue.hold("scrub");
+  scrubQueue.hold("scroll", 15);
+  scrubQueue.schedule(() => {
+    scrubRuns++;
+  });
+  await sleep(35);
+  assert.equal(scrubRuns, 0, "the active scrub hold must outlast the overlapping scroll timer");
+  scrubQueue.release("scrub");
+  await sleep(10);
+  assert.equal(scrubRuns, 0, "scrub release must debounce before starting queued frames");
+  await sleep(60);
+  assert.equal(scrubRuns, 1);
+
+  // Timeline unmount clears queued work before an in-flight scroll/scrub timer
+  // could start it.
+  const unmountQueue = new cache.FrameRequestScheduler({ concurrency: 1, gapMs: 0, idleMs: 10 });
+  let staleRuns = 0;
+  unmountQueue.hold("scrub");
+  unmountQueue.schedule(() => {
+    staleRuns++;
+  });
+  unmountQueue.clear();
+  unmountQueue.release("scrub");
+  await sleep(35);
+  assert.equal(staleRuns, 0, "clear() must discard queued stale decodes on unmount");
+
+  // A gate keeps overscan requests dormant without React churn. Once the clip
+  // enters the viewport, the next idle cycle re-evaluates and runs it; a
+  // cancelled deferred task is discarded from both queues.
+  const gateQueue = new cache.FrameRequestScheduler({ concurrency: 1, gapMs: 0, idleMs: 10 });
+  let visible = false;
+  let gateRuns = 0;
+  const cancelDeferred = gateQueue.schedule(() => {
+    gateRuns += 100;
+  }, () => visible);
+  gateQueue.schedule(() => {
+    gateRuns++;
+  }, () => visible);
+  await sleep(15);
+  assert.equal(gateRuns, 0, "a false gate must park the request instead of decoding");
+  cancelDeferred();
+  visible = true;
+  gateQueue.wake();
+  await sleep(20);
+  assert.equal(gateRuns, 1, "wake() must re-evaluate parked gates after a zoom/resize");
+  let laterVisible = false;
+  gateQueue.schedule(() => {
+    gateRuns += 10;
+  }, () => laterVisible);
+  await sleep(15);
+  laterVisible = true;
+  gateQueue.hold("scroll", 10);
+  await sleep(40);
+  assert.equal(gateRuns, 11, "the next scroll idle cycle must re-evaluate deferred gates");
+});
+
+test("E2e: timeline defers frame decodes during scroll/scrub and cancels off-screen work", () => {
+  const hook = timeline.slice(timeline.indexOf("function useFrameThumb"), timeline.indexOf("function Waveform"));
+  assert.ok(hook.includes("rowIndex: number"));
+  assert.ok(hook.includes("viewport: { current: ThumbViewport }"));
+  assert.ok(hook.includes("scheduler: FrameRequestScheduler"));
+  assert.ok(hook.includes("const inViewport = () => {"), "visibility must be gated at execution, not via a render prop");
+  assert.ok(hook.includes("const cancel = scheduler.schedule("));
+  assert.ok(hook.includes("inViewport,"));
+  assert.ok(hook.includes("live = false;"));
+  assert.ok(hook.includes("cancel();"));
+  assert.ok(hook.includes("if (live) setUrl(next);"));
+  assert.ok(!/void studioFrameCache\s*\.getOrLoad/.test(hook), "useFrameThumb must not bypass the scheduler");
+
+  assert.ok(timeline.includes("new FrameRequestScheduler({"));
+  assert.ok(timeline.includes("concurrency: THUMB_DECODE_CONCURRENCY"));
+  assert.ok(timeline.includes("gapMs: THUMB_DECODE_GAP_MS"));
+  assert.ok(timeline.includes("idleMs: THUMB_IDLE_MS"));
+  assert.ok(timeline.includes('thumbScheduler.hold("scroll", THUMB_IDLE_MS)'));
+  assert.ok(timeline.includes('thumbScheduler.hold("scrub")'));
+  assert.ok(timeline.includes('thumbScheduler.release("scrub")'));
+  assert.ok(timeline.includes("thumbScheduler.clear()"));
+  assert.ok(timeline.includes("thumbScheduler.wake();"));
+  assert.ok(timeline.includes("thumbViewportRef.current.top = el.scrollTop;"));
+  assert.ok(timeline.includes("thumbViewportRef.current.left = el.scrollLeft;"));
+  assert.ok(timeline.includes("thumbViewport={thumbViewportRef}"));
+  assert.ok(timeline.includes("thumbRowIndex={index}"));
+  assert.ok(!timeline.includes("thumbVisible"), "scroll frames must not re-render rows for thumbnail visibility");
+  assert.ok(timeline.includes("onLostPointerCapture={endScrub}"));
+});
+
 /* ───────────────────────── E4: export presets ───────────────────────── */
 
 test("E4: universal export presets — YouTube 1080p/4K60, Shorts 9:16, Discord 8/25MB, Clip SNS", () => {
