@@ -11,12 +11,16 @@ through native interfaces. Target: Minecraft `26.1.2` with Paper 26.1.2 and Velo
 - Coordinates, FPS, ping, clock, keystrokes, server tick, armor, and effects HUD elements with a
   drag editor; in-game settings, key bindings, and a terrain map; launcher edits are adopted by the
   running client
+- One-key replay-buffer clips with an invisible capture engine, a local library with thumbnails,
+  trim/export (H.264, HEVC, AV1), and a configurable global hotkey; publish to the clip SNS, copy the
+  share link, or hand it to Discord — see [docs/CLIPS.md](./docs/CLIPS.md)
 - Server: `play.fullmoon.ink` · Website: [fullmoon.ink](https://fullmoon.ink)
 
 ## Repository guide
 
 | Document | Purpose |
 |---|---|
+| [docs/CLIPS.md](./docs/CLIPS.md) | Clip capture, library, trim/export, clip SNS upload, Discord sharing, and the clip IPC surface |
 | [docs/BRIDGE.md](./docs/BRIDGE.md) | Public `fullmoon:v1` server-to-client protocol contract |
 | [docs/MICROSOFT-AUTH.md](./docs/MICROSOFT-AUTH.md) | Microsoft application registration and local test-account setup |
 | [THIRD-PARTY-NOTICES.md](./THIRD-PARTY-NOTICES.md) | Bundled and runtime third-party components and licenses |

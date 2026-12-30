@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Icon } from "./Icon";
 import { Key, SkinFace } from "./ui";
 import { useStore } from "../state/store";
+import { openExternal } from "../core/client";
 import { play as cue } from "../core/uiSounds";
 import { useT } from "../i18n";
 
@@ -63,7 +64,7 @@ function TopMenu({
 /** The screen's name on a hairline, with search, notifications and the account. The play
  *  screen has none: its hero is the heading. */
 export function TopBar({ onPalette }: { onPalette: () => void }) {
-  const { screen, setScreen, news, accounts, activeAccount, selectAccount, importOfficial } =
+  const { screen, setScreen, news, accounts, activeAccount, selectAccount, importOfficial, toast } =
     useStore();
   const { t } = useT();
   const [bellOpen, setBellOpen] = useState(false);
@@ -113,7 +114,11 @@ export function TopBar({ onPalette }: { onPalette: () => void }) {
                   className="topmenu-item"
                   onClick={() => {
                     setBellOpen(false);
-                    setScreen("dashboard");
+                    if (n.url) {
+                      void openExternal(n.url).catch(() =>
+                        toast("error", t("common.linkError")),
+                      );
+                    } else setScreen("dashboard");
                   }}
                 >
                   <span className="topmenu-item-text">

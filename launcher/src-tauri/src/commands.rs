@@ -11,7 +11,7 @@ use crate::{
     error::{Error, Result},
     hud, install, java, meta,
     model::*,
-    mods, offline, packs, paths, ping, spec,
+    mods, offline, packs, paths, ping, shaders, spec,
     state::AppState,
     store,
 };

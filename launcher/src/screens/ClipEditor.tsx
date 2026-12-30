@@ -1,0 +1,227 @@
+import { useEffect, useRef, useState } from "react";
+import { PublishForm } from "./ClipSocial";
+import { clipKindLabel } from "./clipLabels";
+import { Modal, Button } from "../components/ui";
+import { useT } from "../i18n";
+import { core, isRealCore } from "../core/client";
+import type { Clip } from "../core/bindings";
+import { exportCopy, preview, type Edit } from "../core/video";
+import { useStore } from "../state/store";
+import BRAND from "../brand";
+
+export function ClipEditor({
+  clip,
+  close,
+  refresh,
+}: {
+  clip: Clip;
+  close: () => void;
+  refresh: () => void;
+}) {
+  const { t } = useT();
+  const { game, toast } = useStore();
+  const video = useRef<HTMLVideoElement>(null);
+  const [src, setSrc] = useState("");
+  const [failed, setFailed] = useState(false);
+  const [length, setLength] = useState(clip.durationSec ?? 0);
+  const [start, setStart] = useState(0);
+  const [end, setEnd] = useState(length);
+  const [cap, setCap] = useState(10);
+  const [codec, setCodec] = useState<Edit["codec"]>("h264");
+  const [publish, setPublish] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const playing = ["starting", "running"].includes(game.state);
+  const edit = { id: clip.id, start, end, cap, codec };
+  /* Both local copy and SNS publish share the core's 0.25..600 s edit bound. */
+  const validRange = length > 0 && end - start >= 0.25 && end - start <= 600;
+  useEffect(() => {
+    if (!isRealCore) return;
+    void preview(clip.id)
+      .then(setSrc)
+      .catch(() => setFailed(true));
+  }, [clip.id]);
+  useEffect(
+    () => () => {
+      if (src.startsWith("blob:")) URL.revokeObjectURL(src);
+    },
+    [src],
+  );
+  function seek(value: number) {
+    if (video.current) video.current.currentTime = value;
+  }
+  async function save() {
+    setBusy(true);
+    try {
+      await exportCopy(edit);
+      toast("success", t("clips.exported"));
+      refresh();
+    } catch {
+      toast("error", t("clips.exportError"));
+    } finally {
+      setBusy(false);
+    }
+  }
+  if (publish)
+    return (
+      <Modal open onClose={close} title={t("clips.share")} width={520}>
+        <PublishForm edit={edit} back={() => setPublish(false)} close={close} />
+      </Modal>
+    );
+  return (
+    <Modal open onClose={close} title={t("clips.edit")} width={720}>
+      <div className="clip-editor">
+        {!isRealCore && (
+          <input
+            aria-label={t("clips.open")}
+            type="file"
+            accept="video/*"
+            onChange={(e) => {
+              const file = e.target.files?.[0];
+              if (file) {
+                setFailed(false);
+                setSrc(URL.createObjectURL(file));
+              }
+            }}
+          />
+        )}
+        {failed ? (
+          <Button
+            onClick={() =>
+              void core
+                .clips_open(clip.id)
+                .catch(() => toast("error", t("clips.openError")))
+            }
+          >
+            {t("clips.external")}
+          </Button>
+        ) : (
+          <video
+            ref={video}
+            src={src || undefined}
+            controls
+            playsInline
+            preload="metadata"
+            onError={() => setFailed(true)}
+            onLoadedMetadata={({ currentTarget: v }) => {
+              if (Number.isFinite(v.duration)) {
+                setLength(v.duration);
+                setEnd((old) => (old ? Math.min(old, v.duration) : v.duration));
+                v.currentTime = start;
+              }
+            }}
+            onPlay={({ currentTarget: v }) => {
+              if (v.currentTime < start || v.currentTime >= end)
+                v.currentTime = start;
+            }}
+            onTimeUpdate={({ currentTarget: v }) => {
+              if (!v.paused && v.currentTime >= end) {
+                v.pause();
+                v.currentTime = start;
+              }
+            }}
+          />
+        )}
+        <div className="clip-edit-line">
+          <strong>{t("clips.trim")}</strong>
+          <span className="num">
+            {start.toFixed(2)} – {end.toFixed(2)} · {(end - start).toFixed(2)} s
+          </span>
+        </div>
+        <div className="clip-track">
+          <div
+            style={{
+              left: `${(start / (length || 1)) * 100}%`,
+              width: `${((end - start) / (length || 1)) * 100}%`,
+            }}
+          />
+          {clip.events?.map((m, i) => (
+            <button
+              key={i}
+              title={clipKindLabel(t, m.kind)}
+              aria-label={`${clipKindLabel(t, m.kind)} ${m.offsetS.toFixed(1)}`}
+              style={{
+                left: `${Math.min(100, (m.offsetS / (length || 1)) * 100)}%`,
+              }}
+              onClick={() => seek(m.offsetS)}
+            />
+          ))}
+        </div>
+        <label>
+          {t("clips.from")}
+          <input
+            type="range"
+            min={0}
+            max={length}
+            step={0.05}
+            value={start}
+            onChange={(e) => {
+              const at = Math.max(0, Math.min(+e.target.value, end - 0.25));
+              setStart(at);
+              seek(at);
+            }}
+          />
+        </label>
+        <label>
+          {t("clips.to")}
+          <input
+            type="range"
+            min={0}
+            max={length}
+            step={0.05}
+            value={end}
+            onChange={(e) => {
+              const at = Math.min(
+                length,
+                Math.max(+e.target.value, start + 0.25),
+              );
+              setEnd(at);
+              seek(at);
+            }}
+          />
+        </label>
+        <div className="clip-edit-line">
+          <select
+            className="input"
+            value={cap}
+            aria-label={t("clips.limit")}
+            onChange={(e) => setCap(+e.target.value)}
+          >
+            {[8, 10, 25, 300].map((n) => (
+              <option key={n} value={n}>
+                {n === 300 ? BRAND.name : "Discord"} · {n} MB
+              </option>
+            ))}
+          </select>
+          <select
+            className="input"
+            aria-label={t("clips.format")}
+            value={codec}
+            onChange={(e) => setCodec(e.target.value as Edit["codec"])}
+          >
+            <option value="h264">{t("clips.codecs.h264")}</option>
+            <option value="hevc">{t("clips.codecs.hevc")}</option>
+            <option value="av1">{t("clips.codecs.av1")}</option>
+          </select>
+          <Button
+            variant="soft"
+            loading={busy}
+            disabled={!isRealCore || !validRange}
+            onClick={() => void save()}
+          >
+            {t("clips.copy")}
+          </Button>
+          <Button
+            variant="primary"
+            disabled={busy || !isRealCore || !validRange}
+            onClick={() => setPublish(true)}
+          >
+            {t("clips.share")}
+          </Button>
+        </div>
+        <p className="clip-sub" role="status">
+          {t(playing ? "clips.deferred" : "clips.preserve")}
+        </p>
+      </div>
+    </Modal>
+  );
+}

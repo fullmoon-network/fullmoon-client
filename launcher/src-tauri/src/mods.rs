@@ -45,14 +45,48 @@ pub struct InstanceModState {
     /// switched on once; after that the game's pack list is the player's.
     #[serde(default)]
     pub packs: Vec<String>,
+    /// default-off catalogue entries (Iris) have been copied into `disabled`.
+    /// Without this, every `state()` read would put Iris back after the user
+    /// turned it on but before the jar landed in `managed`.
+    #[serde(default)]
+    pub defaults_seeded: bool,
 }
 
 pub async fn state(instance_id: &str) -> InstanceModState {
-    store::read_or(
+    let mut st = store::read_or(
         &paths::instance_state_file(instance_id),
         InstanceModState::default,
     )
-    .await
+    .await;
+    if !st.defaults_seeded {
+        seed_default_off(&mut st);
+        st.defaults_seeded = true;
+        let _ = update_state_at(&paths::instance_state_file(instance_id), |mut fresh| {
+            if !fresh.defaults_seeded {
+                seed_default_off(&mut fresh);
+                fresh.defaults_seeded = true;
+            }
+            fresh
+        })
+        .await;
+    }
+    st
+}
+
+/// Mods that default off (Iris) must sit in `disabled` until the user turns
+/// them on. Otherwise `apply` would treat an empty list as "install everything".
+fn seed_default_off(st: &mut InstanceModState) {
+    for m in &catalog::get().mods {
+        if m.default_enabled {
+            continue;
+        }
+        if st.managed.contains_key(&m.id) {
+            continue;
+        }
+        if !st.disabled.contains(&m.id) {
+            st.disabled.push(m.id.clone());
+        }
+    }
 }
 
 /// One lock per state file, for the lifetime of the process. Two tasks
@@ -319,10 +353,29 @@ struct MrHashes {
     sha1: Option<String>,
 }
 
+fn modrinth_loaders_query(loaders: &[&str]) -> String {
+    let inner = loaders
+        .iter()
+        .map(|l| format!("%22{l}%22"))
+        .collect::<Vec<_>>()
+        .join("%2C");
+    format!("%5B{inner}%5D")
+}
+
 async fn modrinth(client: &reqwest::Client, project: &str, game: &str) -> Result<Option<Resolved>> {
+    modrinth_with(client, project, game, &["fabric"]).await
+}
+
+pub(crate) async fn modrinth_with(
+    client: &reqwest::Client,
+    project: &str,
+    game: &str,
+    loaders: &[&str],
+) -> Result<Option<Resolved>> {
     let url = format!(
         "https://api.modrinth.com/v2/project/{project}/version\
-         ?game_versions=%5B%22{game}%22%5D&loaders=%5B%22fabric%22%5D"
+         ?game_versions=%5B%22{game}%22%5D&loaders={}",
+        modrinth_loaders_query(loaders)
     );
     let res = client.get(&url).send().await?;
     if !res.status().is_success() {
@@ -381,12 +434,16 @@ pub async fn apply(
     /* The state is read fail-closed here: a corrupt state file must fail the
     sync before any jar is touched, with a named recovery error, instead of
     syncing from defaults and then refusing to save. */
-    let st = store::read_bounded::<InstanceModState>(
+    let mut st = store::read_bounded::<InstanceModState>(
         &paths::instance_state_file(instance_id),
         MAX_STATE_BYTES,
     )
     .await?
     .unwrap_or_default();
+    if !st.defaults_seeded {
+        seed_default_off(&mut st);
+        st.defaults_seeded = true;
+    }
     let enabled: Vec<String> = catalog::get()
         .mods
         .iter()
@@ -415,7 +472,12 @@ pub async fn apply(
     computed must be merged into the freshest state, not written back from this
     snapshot over a pack selection or a toggle that happened meanwhile. */
     update_state_at(&paths::instance_state_file(instance_id), move |fresh| {
-        InstanceModState { managed, ..fresh }
+        let mut next = InstanceModState { managed, ..fresh };
+        if !next.defaults_seeded {
+            seed_default_off(&mut next);
+            next.defaults_seeded = true;
+        }
+        next
     })
     .await
 }

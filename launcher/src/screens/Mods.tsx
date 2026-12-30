@@ -2,8 +2,8 @@ import { useEffect, useMemo, useState } from "react";
 import { Icon } from "../components/Icon";
 import { Badge, Button, Empty, Toggle } from "../components/ui";
 import { MoonGlyph } from "../components/TitleBar";
-import { core } from "../core/client";
-import type { InstalledMod } from "../core/bindings";
+import { core, errText } from "../core/client";
+import type { InstalledMod, ShaderStatus } from "../core/bindings";
 import { useStore } from "../state/store";
 import { useT } from "../i18n";
 
@@ -15,34 +15,172 @@ const KIND_BADGE: Record<string, { tone: "accent" | "ok" | "warn" | "dim"; label
 
 type Filter = "all" | "fav" | "hud" | "perf" | "lib";
 
+function ShaderEasy({
+  instanceId,
+  vanilla,
+  onChanged,
+}: {
+  instanceId: string;
+  vanilla: boolean;
+  onChanged: () => void;
+}) {
+  const { toast } = useStore();
+  const { t } = useT();
+  const [status, setStatus] = useState<ShaderStatus | null>(null);
+  const [loadFailed, setLoadFailed] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    let live = true;
+    setStatus(null);
+    setLoadFailed(false);
+    setBusy(false);
+    void core
+      .shaders_status(instanceId)
+      .then((s) => {
+        if (live) setStatus(s);
+      })
+      .catch((e) => {
+        if (!live) return;
+        setLoadFailed(true);
+        toast("error", errText(e));
+      });
+    return () => {
+      live = false;
+    };
+  }, [attempt, instanceId, toast]);
+
+  const run = async (action: "install" | "on" | "off") => {
+    setBusy(true);
+    try {
+      const next =
+        action === "install"
+          ? await core.shaders_install(instanceId)
+          : await core.shaders_set_enabled(instanceId, action === "on");
+      setStatus(next);
+      onChanged();
+      toast(
+        "success",
+        t(action === "install" ? "mods.shaderInstalled" : action === "on" ? "mods.shaderEnabled" : "mods.shaderDisabled"),
+      );
+    } catch (e) {
+      toast("error", errText(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const titleId = "shader-easy-title";
+
+  return (
+    <section className="shader-easy" aria-labelledby={titleId}>
+      <span className="shader-easy-icon" aria-hidden="true">
+        <Icon name="sun" size={20} />
+      </span>
+      <div className="shader-easy-copy">
+        <span className="shader-easy-kicker">{t("mods.shaderKicker")}</span>
+        <h2 id={titleId}>{t("mods.shaderTitle")}</h2>
+        <p>{t("mods.shaderDesc")}</p>
+        {status?.ready && status.packName && (
+          <span className="shader-easy-ready">{t("mods.shaderReady", { name: status.packName })}</span>
+        )}
+      </div>
+      <div className="shader-easy-actions">
+        {vanilla ? (
+          <p className="shader-easy-hint">{t("mods.shaderNeedFabric")}</p>
+        ) : loadFailed ? (
+          <Button
+            variant="outline"
+            icon="refresh"
+            onClick={() => setAttempt((n) => n + 1)}
+          >
+            {t("mods.shaderRetry")}
+          </Button>
+        ) : !status ? (
+          <Button variant="primary" loading disabled>
+            {t("mods.shaderInstall")}
+          </Button>
+        ) : status.ready ? (
+          <Button
+            variant={status.enabled ? "outline" : "primary"}
+            loading={busy}
+            aria-pressed={status.enabled}
+            onClick={() => void run(status.enabled ? "off" : "on")}
+          >
+            {status.enabled ? t("mods.shaderOff") : t("mods.shaderOn")}
+          </Button>
+        ) : (
+          <Button variant="primary" icon="download" loading={busy} onClick={() => void run("install")}>
+            {t("mods.shaderInstall")}
+          </Button>
+        )}
+      </div>
+    </section>
+  );
+}
+
+
 export function ModsScreen() {
   const { instances, selectedInstanceId, selectedInstance, selectInstance, toast, setScreen } = useStore();
   const { t } = useT();
   const [mods, setMods] = useState<InstalledMod[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadFailed, setLoadFailed] = useState(false);
+  const [attempt, setAttempt] = useState(0);
   const [filter, setFilter] = useState<Filter>("all");
   const [query, setQuery] = useState("");
+  const [shaderTick, setShaderTick] = useState(0);
 
   useEffect(() => {
     if (!selectedInstanceId) return;
+    let live = true;
     setLoading(true);
+    setLoadFailed(false);
+    setMods([]);
     core
       .mods_list(selectedInstanceId)
-      .then(setMods)
-      .finally(() => setLoading(false));
-  }, [selectedInstanceId]);
+      .then((list) => {
+        if (live) setMods(list);
+      })
+      .catch(() => {
+        if (!live) return;
+        setLoadFailed(true);
+        toast("error", t("mods.loadError"));
+      })
+      .finally(() => {
+        if (live) setLoading(false);
+      });
+    return () => {
+      live = false;
+    };
+  }, [attempt, selectedInstanceId, shaderTick, t, toast]);
 
   const toggle = async (modId: string, enabled: boolean, name: string) => {
     if (!selectedInstanceId) return;
     setMods((m) => m.map((x) => (x.id === modId ? { ...x, enabled } : x)));
-    await core.mod_toggle(selectedInstanceId, modId, enabled);
-    toast("info", t(enabled ? "mods.toggleOn" : "mods.toggleOff", { name }));
+    try {
+      await core.mod_toggle(selectedInstanceId, modId, enabled);
+      toast("info", t(enabled ? "mods.toggleOn" : "mods.toggleOff", { name }));
+    } catch {
+      setMods((m) =>
+        m.map((x) => (x.id === modId ? { ...x, enabled: !enabled } : x)),
+      );
+      toast("error", t("mods.saveError"));
+    }
   };
 
   const star = async (modId: string, favorite: boolean) => {
     if (!selectedInstanceId) return;
     setMods((m) => m.map((x) => (x.id === modId ? { ...x, favorite } : x)));
-    await core.mod_favorite(selectedInstanceId, modId, favorite);
+    try {
+      await core.mod_favorite(selectedInstanceId, modId, favorite);
+    } catch {
+      setMods((m) =>
+        m.map((x) => (x.id === modId ? { ...x, favorite: !favorite } : x)),
+      );
+      toast("error", t("mods.saveError"));
+    }
   };
 
   const vanilla = selectedInstance?.loader === "vanilla";
@@ -99,6 +237,15 @@ export function ModsScreen() {
             </div>
           )}
 
+          {selectedInstanceId && (
+            <ShaderEasy
+              key={selectedInstanceId}
+              instanceId={selectedInstanceId}
+              vanilla={vanilla}
+              onChanged={() => setShaderTick((n) => n + 1)}
+            />
+          )}
+
           <div className="mod-bar">
             <div className="tabrail" role="tablist" aria-label={t("mods.filterLabel")}>
               {tabs.map((x) => (
@@ -134,7 +281,22 @@ export function ModsScreen() {
 
           <div className="mod-layout">
             <div className="mod-main">
-              {shown.length === 0 && !loading ? (
+              {loadFailed ? (
+                <Empty
+                  icon="refresh"
+                  title={t("mods.loadError")}
+                  hint={t("mods.loadHint")}
+                  action={
+                    <Button
+                      variant="outline"
+                      icon="refresh"
+                      onClick={() => setAttempt((n) => n + 1)}
+                    >
+                      {t("mods.reload")}
+                    </Button>
+                  }
+                />
+              ) : shown.length === 0 && !loading ? (
                 <Empty icon="search" title={t("mods.noMatch")} hint={t("mods.noMatchHint")} />
               ) : (
                 <div className="mod-grid stagger">

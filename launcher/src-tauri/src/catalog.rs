@@ -7,7 +7,7 @@ use std::{collections::BTreeMap, sync::OnceLock};
 use serde::Deserialize;
 
 use crate::{
-    model::{Cosmetic, HudConfig, Mod, NewsItem, ServerEntry},
+    model::{Cosmetic, HudConfig, Mod, NewsItem, ServerEntry, ShaderPack},
     mods::ModSource,
     packs::PackSource,
     paths,
@@ -24,6 +24,8 @@ pub struct Catalog {
     /// them, so a new pack needs no new launcher.
     #[serde(default)]
     pub packs: Vec<PackSource>,
+    #[serde(default)]
+    pub shader_packs: Vec<ShaderPack>,
     pub cosmetics: Vec<Cosmetic>,
     pub news: Vec<NewsItem>,
     pub servers: Vec<ServerEntry>,

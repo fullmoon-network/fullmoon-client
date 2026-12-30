@@ -10,6 +10,12 @@ const GLYPH: Record<string, ReactNode> = {
   play: <path d="M4 2l10 6-10 6z" />,
   dashboard: <path d="M2 2h5v5H2zM9 2h5v5H9zM2 9h5v5H2zM9 9h5v5H9z" />,
   mods: <path d="M6 2h4v2h4v4h-2v4h2v2H2v-4h2V8H2V4h4z" />,
+  clips: (
+    <>
+      <rect x="2" y="4" width="12" height="8" rx="1" />
+      <path d="M5 4v8M11 4v8" />
+    </>
+  ),
   cosmetics: <path d="M13 3c-4 0-8 3-9 8l-2 2 2-1 1-2c5-1 8-4 8-7z" />,
   accounts: (
     <>
@@ -36,7 +42,7 @@ function RailGlyph({ id }: { id: string }) {
 /* The first group has no label; the mock names only 꾸미기 and 기타. */
 const GROUPS: Array<{ labelKey: string | null; items: Screen[] }> = [
   { labelKey: null, items: ["play", "dashboard", "mods"] },
-  { labelKey: "nav.group2", items: ["cosmetics", "accounts"] },
+  { labelKey: "nav.group2", items: ["cosmetics", "clips", "accounts"] },
   { labelKey: "nav.group3", items: ["settings"] },
 ];
 
@@ -78,7 +84,7 @@ export function Sidebar() {
         ))}
       </GlideList>
 
-      <button className="rail-account" onClick={() => go("accounts")}>
+      <button type="button" className="rail-account" aria-label={t("nav.accounts")} onClick={() => go("accounts")}>
         {activeAccount ? (
           <>
             <SkinFace hue={activeAccount.skinHue} skin={activeAccount.skinUrl} size={32} />

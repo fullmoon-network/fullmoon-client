@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Icon } from "./Icon";
 import { useStore } from "../state/store";
 import { isRealCore } from "../core/client";
@@ -36,10 +36,21 @@ async function win() {
   return getCurrentWindow();
 }
 
+function fmtUptime(ms: number): string {
+  const total = Math.max(0, Math.floor(ms / 1000));
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${pad(m)}:${pad(s)}`;
+}
+
 export function TitleBar() {
-  const { toast } = useStore();
+  const { game, setOverlayHidden, toast } = useStore();
   const { t } = useT();
   const [maximized, setMaximized] = useState(false);
+  const [tick, setTick] = useState(() => Date.now());
+  const live = game.state === "starting" || game.state === "running";
 
   useEffect(() => {
     if (!isRealCore) return;
@@ -51,6 +62,17 @@ export function TitleBar() {
     })();
     return () => off?.();
   }, []);
+
+  useEffect(() => {
+    if (!live) return;
+    const id = window.setInterval(() => setTick(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [live]);
+
+  const uptime = useMemo(() => {
+    if (!live || game.startedAt === null) return null;
+    return fmtUptime(tick - game.startedAt);
+  }, [live, tick, game.startedAt]);
 
   const minimize = () => {
     if (!isRealCore) return toast("info", t("titlebar.desktopOnly"));
@@ -76,6 +98,22 @@ export function TitleBar() {
       <Seal />
       <span className="titlebar-name" data-tauri-drag-region>{BRAND.name}</span>
       <span className="titlebar-tag num" data-tauri-drag-region>{APP_VERSION}</span>
+      {live && (
+        <button
+          type="button"
+          className="titlebar-session"
+          onClick={() => setOverlayHidden(null)}
+          aria-label={t("launchov.console")}
+          title={t("launchov.console")}
+        >
+          <span className={`titlebar-session-dot ${game.state === "starting" ? "is-pending" : ""}`} />
+          <span className="titlebar-session-state">
+            {game.state === "running" ? t("dock.running") : t("dock.launching")}
+          </span>
+          {uptime && <span className="titlebar-session-uptime num">{uptime}</span>}
+          <Icon name="terminal" size={13} />
+        </button>
+      )}
       <div className="titlebar-controls">
         <button className="winbtn" aria-label={t("titlebar.minimize")} onClick={minimize}>
           <Icon name="minus" size={12} strokeWidth={1.4} />
@@ -83,7 +121,7 @@ export function TitleBar() {
         <button className="winbtn" aria-label={t(maximized ? "titlebar.restore" : "titlebar.maximize")} onClick={toggleMax}>
           <Icon name={maximized ? "restore" : "maximize"} size={11} strokeWidth={1.4} />
         </button>
-        <button className="winbtn winbtn-close" aria-label={t("titlebar.close")} onClick={close}>
+        <button className="winbtn winbtn-close" aria-label={t("common.close")} onClick={close}>
           <Icon name="x" size={12} strokeWidth={1.4} />
         </button>
       </div>

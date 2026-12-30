@@ -13,8 +13,9 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { core } from "../core/client";
 import type { HudConfig, HudElementState } from "../core/bindings";
+import { createHudSaveQueue, type HudSaveQueue } from "../core/hudSave";
 import { Icon } from "../components/Icon";
-import { Button, Segmented, Toggle } from "../components/ui";
+import { Button, Empty, Segmented, Toggle } from "../components/ui";
 import { MoonDisc } from "../components/Moon";
 import { moonAt } from "../core/moonPhase";
 import { useT } from "../i18n";
@@ -145,6 +146,8 @@ export function HudEditor({ instanceId }: { instanceId: string }) {
   const { t } = useT();
   const { toast } = useStore();
   const [cfg, setCfg] = useState<HudConfig | null>(null);
+  const [loadFailed, setLoadFailed] = useState(false);
+  const [attempt, setAttempt] = useState(0);
   const [sel, setSel] = useState<string | null>(null);
   const [zoom, setZoom] = useState(1);
   const [sizes, setSizes] = useState<Record<string, { w: number; h: number }>>({});
@@ -153,6 +156,15 @@ export function HudEditor({ instanceId }: { instanceId: string }) {
 
   const stageRef = useRef<HTMLDivElement>(null);
   const nodes = useRef(new Map<string, HTMLDivElement>());
+  const saverRef = useRef<{ instanceId: string; queue: HudSaveQueue<HudConfig> } | null>(null);
+  let saver = saverRef.current;
+  if (!saver || saver.instanceId !== instanceId) {
+    saver = {
+      instanceId,
+      queue: createHudSaveQueue<HudConfig>((next) => core.hud_set(instanceId, next)),
+    };
+    saverRef.current = saver;
+  }
   const held = useRef<{
     id: string;
     x: number;
@@ -164,19 +176,25 @@ export function HudEditor({ instanceId }: { instanceId: string }) {
 
   useEffect(() => {
     let active = true;
+    const queue = saver.queue;
     setCfg(null);
     setSel(null);
+    setLoadFailed(false);
     void core.hud_get(instanceId)
       .then((next) => {
-        if (active) setCfg(next);
+        if (!active) return;
+        queue.confirm(next);
+        setCfg(next);
       })
       .catch(() => {
-        if (active) toast("error", t("settings.hudReadFailed"));
+        if (!active) return;
+        setLoadFailed(true);
+        toast("error", t("settings.hudReadFailed"));
       });
     return () => {
       active = false;
     };
-  }, [instanceId, t, toast]);
+  }, [attempt, instanceId, t, toast]);
 
   useEffect(() => {
     const stage = stageRef.current;
@@ -209,9 +227,36 @@ export function HudEditor({ instanceId }: { instanceId: string }) {
     if (changed) setSizes(next);
   });
 
+  if (loadFailed) {
+    return (
+      <Empty
+        icon="refresh"
+        title={t("settings.hudReadFailed")}
+        hint={t("settings.hudReadHint")}
+        action={
+          <Button
+            variant="primary"
+            icon="refresh"
+            onClick={() => setAttempt((n) => n + 1)}
+          >
+            {t("settings.hudReload")}
+          </Button>
+        }
+      />
+    );
+  }
+
+  if (!cfg) {
+    return <Empty icon="refresh" title={t("settings.hudLoading")} />;
+  }
+
   const write = (next: HudConfig) => {
     setCfg(next);
-    void core.hud_set(instanceId, next).catch(() => toast("error", t("settings.hudWriteFailed")));
+    void saver.queue.write(next).then((result) => {
+      if (result.status !== "failed") return;
+      if (result.lastSaved) setCfg(result.lastSaved);
+      toast("error", t("settings.hudWriteFailed"));
+    });
   };
 
   const patch = (id: string, p: Partial<HudElementState>, persist: boolean): HudConfig | null => {
@@ -299,7 +344,10 @@ export function HudEditor({ instanceId }: { instanceId: string }) {
 
   const reset = async () => {
     try {
-      setCfg(await core.hud_reset(instanceId));
+      await saver.queue.idle();
+      const restored = await core.hud_reset(instanceId);
+      saver.queue.confirm(restored);
+      setCfg(restored);
       setSel(null);
     } catch {
       toast("error", t("settings.hudResetFailed"));
@@ -412,6 +460,7 @@ export function HudEditor({ instanceId }: { instanceId: string }) {
             <Segmented<string>
               options={SNAP_STEPS.map((s) => ({ value: s as string, label: `${s}px` }))}
               value={String(step)}
+              label={t("settings.hudSnap")}
               onChange={(v) => cfg && write({ ...cfg, gridSnap: Number(v) })}
             />
           </span>

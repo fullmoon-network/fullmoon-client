@@ -57,6 +57,30 @@ pub fn cosmetics_file() -> PathBuf {
     root().join("cosmetics.json")
 }
 
+/// Saved replay-buffer clips, kept apart from the game tree — a clip is not an
+/// instance's data and survives every instance being deleted.
+pub fn clips_dir() -> PathBuf {
+    root().join("clips")
+}
+
+#[allow(dead_code)]
+pub fn obs_dir() -> PathBuf {
+    root().join("obs")
+}
+
+#[allow(dead_code)]
+pub fn obs_runtime_file() -> PathBuf {
+    obs_dir().join("runtime.json")
+}
+
+pub fn clips_settings_file() -> PathBuf {
+    clips_dir().join("settings.json")
+}
+
+pub fn clips_thumbs_dir() -> PathBuf {
+    clips_dir().join("thumbs")
+}
+
 /// Shared across instances: version metadata, libraries, assets, JREs.
 pub fn shared() -> PathBuf {
     root().join("shared")
@@ -89,6 +113,14 @@ pub fn instance_minecraft_dir(id: &str) -> PathBuf {
 
 pub fn instance_mods_dir(id: &str) -> PathBuf {
     instance_minecraft_dir(id).join("mods")
+}
+
+pub fn instance_shaderpacks_dir(id: &str) -> PathBuf {
+    instance_minecraft_dir(id).join("shaderpacks")
+}
+
+pub fn instance_iris_properties(id: &str) -> PathBuf {
+    instance_minecraft_dir(id).join("config").join("iris.properties")
 }
 
 /// The mod's own namespace (`fabric.mod.json` id), which is what FabricLoader puts under

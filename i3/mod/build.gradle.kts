@@ -100,6 +100,7 @@ fun verifiedCoreClasses() = files(sourceSets.main.get().output.asFileTree.matchi
         "dev/fullmoon/client/hud/HudWatch*",
         "dev/fullmoon/client/settings/SettingSearch*",
         "dev/fullmoon/client/network/BackendSession*",
+        "dev/fullmoon/client/ClipEventRules*",
         "dev/fullmoon/client/network/BridgeProtocol*",
         "dev/fullmoon/client/network/BridgeState*",
         "dev/fullmoon/client/warp/WarpRoutes*",

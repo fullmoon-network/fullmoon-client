@@ -392,6 +392,7 @@ pub async fn login_authcode(client: &reqwest::Client) -> Result<Account> {
                     .get("error_description")
                     .cloned()
                     .unwrap_or_else(|| err.clone());
+                eprintln!("[auth] sign-in error from browser: {msg}");
                 let _ = sock
                     .write_all(done_page("Sign-in failed", &msg).as_bytes())
                     .await;

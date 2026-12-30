@@ -92,6 +92,16 @@ export interface Mod {
   ours: boolean;
   compatible: boolean;
   note: string | null;
+  defaultEnabled?: boolean;
+}
+
+export interface ShaderStatus {
+  ready: boolean;
+  enabled: boolean;
+  packFile: string | null;
+  packName: string | null;
+  iris: boolean;
+  sodium: boolean;
 }
 
 export interface ModCatalog {
@@ -193,6 +203,9 @@ export interface NewsItem {
   date: string;
   hue: number;
   featured: boolean;
+  /** the source post (Discord message) when this came off the feed —
+      null on bundled items, which read as plain text */
+  url: string | null;
 }
 
 /** The server wallet, as the economy backend reports it. Auth is the
@@ -239,10 +252,54 @@ export interface ServerStatus {
   error?: string;
 }
 
+// ── clips ─────────────────────────────────────────────────────
+/* One saved replay-buffer clip. `path` is absolute; `thumbnailPath` is null
+   when ffmpeg is absent or the frame grab failed, and the UI falls back to a
+   generated cover. `createdAt` is RFC 3339 UTC. */
+
+export interface Clip {
+  events?: {kind:string; offsetS:number}[];
+  id: string;
+  path: string;
+  thumbnailPath: string | null;
+  createdAt: string;
+  durationSec: number | null;
+  sizeBytes: number;
+}
+
+/** Clip settings as the webview is allowed to see them. The native core also
+ *  stores its capture wiring (OBS endpoint/password, ffmpeg path) beside these,
+ *  but those stay in the core process and never cross the IPC boundary. */
+export interface ClipSettings {
+  automatic: boolean;
+  enabled: boolean;
+  hotkey: string;
+}
+
+/** The core's full settings record, used only by the IPC adapter that strips
+ *  the private capture fields before returning the UI-facing `ClipSettings`. */
+export interface CoreClipSettings extends ClipSettings {
+  obsUrl: string;
+  obsPassword: string;
+  ffmpegPath: string | null;
+}
+
+export type ClipObsState = "connected" | "disconnected" | "error";
+
+export interface ClipStatus {
+  obs: ClipObsState;
+  replayBufferActive: boolean;
+  hotkeyRegistered: boolean;
+  message: string | null;
+}
+
 // ── events ────────────────────────────────────────────────────
 
 export interface CoreEvents {
   "auth://device": { userCode: string; verificationUri: string; expiresIn: number };
+  "clips://saved": Clip;
+  /** stable code only — the core's raw OBS/transport error stays native */
+  "clips://error": { message: "failed" };
   "download://progress": {
     taskId: string;
     file: string;
@@ -293,6 +350,9 @@ export interface PinionCore {
   mods_list(instanceId: string): Promise<InstalledMod[]>;
   mod_toggle(instanceId: string, modId: string, enabled: boolean): Promise<void>;
   mod_favorite(instanceId: string, modId: string, favorite: boolean): Promise<void>;
+  shaders_status(instanceId: string): Promise<ShaderStatus>;
+  shaders_install(instanceId: string): Promise<ShaderStatus>;
+  shaders_set_enabled(instanceId: string, enabled: boolean): Promise<ShaderStatus>;
 
   // launch
   launch(instanceId: string, opts?: LaunchOpts): Promise<string>; // -> sessionId
@@ -327,6 +387,22 @@ export interface PinionCore {
   // economy — fullmoon; live only while the bridge session token is fresh
   economy_wallet(): Promise<WalletInfo>;
   economy_transactions(): Promise<WalletTx[]>;
+
+  // clips — OBS replay buffer, saved into the launcher's own clip folder
+  clips_list(): Promise<Clip[]>;
+  clips_status(): Promise<ClipStatus>;
+  /** save the replay buffer now; rejects with a stable code when it cannot */
+  clips_save(): Promise<Clip>;
+  clips_replay_start(): Promise<ClipStatus>;
+  clips_replay_stop(): Promise<ClipStatus>;
+  clips_delete(id: string): Promise<void>;
+  clips_reveal(id: string): Promise<void>;
+  clips_open(id: string): Promise<void>;
+  clips_settings_get(): Promise<ClipSettings>;
+  clips_settings_set(patch: Partial<ClipSettings>): Promise<ClipSettings>;
+  /** the stored thumbnail as a `data:` URL, or null when the core made none —
+   *  the webview has no filesystem access, so this is how the cover is shown */
+  clips_thumbnail(id: string): Promise<string | null>;
 
   // event subscription — returns an unsubscribe fn
   on<E extends CoreEventName>(event: E, cb: (payload: CoreEvents[E]) => void): () => void;

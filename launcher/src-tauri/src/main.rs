@@ -4,13 +4,17 @@
 mod atomic;
 mod auth;
 mod catalog;
+mod clips;
 mod commands;
 mod cosmetics;
 mod download;
+mod economy;
+mod editor;
 mod error;
 mod fabric;
 mod filelock;
 mod hud;
+mod highlights;
 mod install;
 mod java;
 mod launch;
@@ -19,10 +23,19 @@ mod meta;
 mod model;
 mod modlock;
 mod mods;
+mod news;
+mod obs;
+mod obs_runtime;
 mod offline;
 mod packs;
 mod paths;
+mod performance;
+mod portable;
+mod recorder;
 mod ping;
+mod shaders;
+mod share;
+mod social;
 mod spec;
 mod state;
 mod store;
@@ -36,12 +49,14 @@ fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .setup(|app| {
             let handle = app.handle().clone();
             tauri::async_runtime::block_on(async move {
                 paths::ensure_dir(&paths::root()).await?;
                 paths::ensure_dir(&paths::shared()).await?;
                 paths::ensure_dir(&paths::instances_dir()).await?;
+                paths::ensure_dir(&paths::clips_dir()).await?;
                 handle.manage(state::AppState::load().await?);
                 Ok::<(), error::Error>(())
             })?;
@@ -63,6 +78,9 @@ fn main() {
             commands::mods_list,
             commands::mod_toggle,
             commands::mod_favorite,
+            commands::shaders_status,
+            commands::shaders_install,
+            commands::shaders_set_enabled,
             commands::cosmetics_catalog,
             commands::cosmetics_equipped,
             commands::cosmetics_equip,
@@ -70,6 +88,8 @@ fn main() {
             commands::hud_set,
             commands::hud_reset,
             commands::news_feed,
+            commands::economy_wallet,
+            commands::economy_transactions,
             commands::servers_list,
             commands::servers_save,
             commands::servers_ping,
@@ -88,7 +108,26 @@ fn main() {
             commands::game_kill,
             commands::game_status,
             commands::game_log,
+            social::clips_connection,
+            social::clips_publish,
+            social::clips_cancel,
+            editor::clips_preview,
+            editor::clips_export,
+            commands::clips_list,
+            commands::clips_status,
+            commands::clips_save,
+            commands::clips_replay_start,
+            commands::clips_replay_stop,
+            commands::clips_delete,
+            commands::clips_reveal,
+            commands::clips_open,
+            commands::clips_settings_get,
+            commands::clips_settings_set,
+            commands::clips_thumbnail,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Pinion");
+        .build(tauri::generate_context!())
+        .expect("error while building Fullmoon")
+        .run(|_,event| if matches!(event, tauri::RunEvent::Exit) {
+            tauri::async_runtime::block_on(recorder::finished());
+        });
 }

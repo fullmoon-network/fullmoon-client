@@ -259,6 +259,7 @@ async fn a_failed_transaction_keeps_every_existing_field() {
         favorites: vec!["iris".to_string()],
         managed: BTreeMap::from([("fullmoon-client".to_string(), "fullmoon.jar".to_string())]),
         packs: vec!["fullmoon-gui".to_string()],
+        ..InstanceModState::default()
     };
     store::write(&file, &full).await.unwrap();
     // corrupt the file in place, past the JSON header the store wrote
@@ -440,4 +441,26 @@ async fn release_subprocess(child: &mut tokio::process::Child, output: Subproces
         "the subprocess must exit cleanly: {status}"
     );
     drop(output);
+}
+
+
+#[test]
+fn fabric_and_iris_loader_queries_match_modrinth() {
+    assert_eq!(modrinth_loaders_query(&["fabric"]), "%5B%22fabric%22%5D");
+    assert_eq!(modrinth_loaders_query(&["iris"]), "%5B%22iris%22%5D");
+}
+
+#[test]
+fn iris_stays_off_until_it_is_managed() {
+    let mut st = InstanceModState::default();
+    seed_default_off(&mut st);
+    st.defaults_seeded = true;
+    assert!(st.disabled.iter().any(|id| id == "iris"));
+    assert!(!st.disabled.iter().any(|id| id == "sodium"));
+    st.disabled.retain(|id| id != "iris");
+    // a later read must not put Iris back after the user turned it on
+    if !st.defaults_seeded {
+        seed_default_off(&mut st);
+    }
+    assert!(!st.disabled.iter().any(|id| id == "iris"));
 }

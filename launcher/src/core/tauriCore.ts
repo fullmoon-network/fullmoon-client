@@ -9,6 +9,10 @@
 import type {
   Account,
   AuthStatus,
+  Clip,
+  ClipSettings,
+  ClipStatus,
+  CoreClipSettings,
   Cosmetic,
   CosmeticSlot,
   DeviceCodePrompt,
@@ -22,6 +26,7 @@ import type {
   Loadout,
   ModCatalog,
   NewsItem,
+  ShaderStatus,
   WalletInfo,
   WalletTx,
   PinionCore,
@@ -34,6 +39,7 @@ import type {
   LaunchOpts,
   LogLevel,
 } from "./bindings";
+import { clipCommandError, clipEventPayload, clipSettingsView } from "./clipView";
 
 type Invoke = <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
 
@@ -54,6 +60,14 @@ export class TauriCore implements PinionCore {
 
   private call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
     return this.api.invoke<T>(cmd, args ?? {});
+  }
+
+  /* Clip rejections cross IPC as raw core text (OBS endpoints, ports, file
+     paths). Normalize them to the stable codes the clip UI maps. */
+  private clipCall<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+    return this.call<T>(cmd, args).catch((e) => {
+      throw clipCommandError(e);
+    });
   }
 
   // auth
@@ -100,6 +114,12 @@ export class TauriCore implements PinionCore {
     this.call<void>("mod_toggle", { instanceId, modId, enabled });
   mod_favorite = (instanceId: string, modId: string, favorite: boolean) =>
     this.call<void>("mod_favorite", { instanceId, modId, favorite });
+  shaders_status = (instanceId: string) =>
+    this.call<ShaderStatus>("shaders_status", { instanceId });
+  shaders_install = (instanceId: string) =>
+    this.call<ShaderStatus>("shaders_install", { instanceId });
+  shaders_set_enabled = (instanceId: string, enabled: boolean) =>
+    this.call<ShaderStatus>("shaders_set_enabled", { instanceId, enabled });
 
   // launch
   launch = (instanceId: string, opts?: LaunchOpts) =>
@@ -134,6 +154,21 @@ export class TauriCore implements PinionCore {
   servers_ping = (addresses: string[]) =>
     this.call<Record<string, ServerStatus>>("servers_ping", { addresses });
 
+  // clips
+  clips_list = () => this.clipCall<Clip[]>("clips_list");
+  clips_status = () => this.clipCall<ClipStatus>("clips_status");
+  clips_save = () => this.clipCall<Clip>("clips_save");
+  clips_replay_start = () => this.clipCall<ClipStatus>("clips_replay_start");
+  clips_replay_stop = () => this.clipCall<ClipStatus>("clips_replay_stop");
+  clips_delete = (id: string) => this.clipCall<void>("clips_delete", { id });
+  clips_reveal = (id: string) => this.clipCall<void>("clips_reveal", { id });
+  clips_open = (id: string) => this.clipCall<void>("clips_open", { id });
+  clips_settings_get = async (): Promise<ClipSettings> =>
+    clipSettingsView(await this.clipCall<CoreClipSettings>("clips_settings_get"));
+  clips_settings_set = async (patch: Partial<ClipSettings>): Promise<ClipSettings> =>
+    clipSettingsView(await this.clipCall<CoreClipSettings>("clips_settings_set", { patch }));
+  clips_thumbnail = (id: string) => this.clipCall<string | null>("clips_thumbnail", { id });
+
   /* Events go through the event plugin, not the raw internals object — the
      internals only carry `invoke`. Registration is async while the store's
      subscribe API is not, so unsubscribing before it lands must still take. */
@@ -141,7 +176,11 @@ export class TauriCore implements PinionCore {
     let stop: (() => void) | null = null;
     let cancelled = false;
     void import("@tauri-apps/api/event")
-      .then(({ listen }) => listen<CoreEvents[E]>(event, (e) => cb(e.payload)))
+      .then(({ listen }) =>
+        listen<CoreEvents[E]>(event, (e) =>
+          cb(clipEventPayload(event, e.payload) as CoreEvents[E]),
+        ),
+      )
       .then((un) => {
         if (cancelled) un();
         else stop = un;

@@ -293,7 +293,13 @@ pub fn spawn(
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
 
+    let channel = crate::highlights::bind(&mut cmd).ok();
     let mut child = cmd.spawn()?;
+    crate::highlights::reset();
+    let bridge = channel.map(|socket| tokio::spawn(crate::highlights::listen(app.clone(), socket)));
+    let handle = app.clone();
+    crate::recorder::started(child.id().unwrap_or_default());
+    tokio::spawn(async move { crate::clips::install_hotkey(&handle).await; });
 
     if let Some(out) = child.stdout.take() {
         pump(
@@ -317,7 +323,7 @@ pub fn spawn(
     }
 
     let (kill_tx, kill_rx) = tokio::sync::oneshot::channel::<()>();
-    watch(app.clone(), game, session_id, child, kill_rx, reservation);
+    watch(app.clone(), game, session_id, child, kill_rx, reservation, bridge);
     Ok(kill_tx)
 }
 
@@ -398,6 +404,7 @@ fn watch(
     mut child: tokio::process::Child,
     kill: tokio::sync::oneshot::Receiver<()>,
     reservation: crate::launchguard::Reservation,
+    bridge: Option<tokio::task::JoinHandle<()>>,
 ) {
     tokio::spawn(async move {
         let _reservation = reservation;
@@ -410,6 +417,13 @@ fn watch(
                 child.wait().await
             }
         };
+        if let Some(task) = bridge {
+            task.abort();
+            let _ = task.await;
+        }
+        crate::highlights::reset();
+        crate::recorder::finished().await;
+        crate::clips::install_hotkey(&app).await;
         // a killed process exits non-zero; that is the kill working, not a crash
         let (state, code) = match status {
             Ok(s) if s.success() || asked_to_stop => (GameStateValue::Closed, s.code()),

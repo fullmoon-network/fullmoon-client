@@ -12,6 +12,8 @@ import {
 import type { Account, AuthStatus, DeviceCodePrompt } from "../core/bindings";
 import { useStore } from "../state/store";
 import { useT } from "../i18n";
+import { composing } from "../core/keys";
+import { copyText } from "../core/clipboard";
 
 /* ── device-code flow ── */
 
@@ -19,6 +21,10 @@ function DeviceCodeModal({ open, onClose }: { open: boolean; onClose: () => void
   const { syncAccounts, toast } = useStore();
   const { t } = useT();
   const [prompt, setPrompt] = useState<DeviceCodePrompt | null>(null);
+  const copy = async (value: string) => {
+    if (await copyText(value)) toast("info", t("common.copied"));
+    else toast("error", t("accounts.copyError"));
+  };
   const [dots, setDots] = useState(1);
   const alive = useRef(false);
 
@@ -61,7 +67,13 @@ function DeviceCodeModal({ open, onClose }: { open: boolean; onClose: () => void
         } else if (status.state === "done") {
           clearInterval(timer);
           clearInterval(dotTimer);
-          await syncAccounts();
+          try {
+            await syncAccounts();
+          } catch (e) {
+            if (alive.current) fail(e);
+            return;
+          }
+          if (!alive.current) return;
           toast("success", t("accounts.loggedIn", { name: status.account.username }));
           onClose();
         }
@@ -86,7 +98,9 @@ function DeviceCodeModal({ open, onClose }: { open: boolean; onClose: () => void
               href={prompt.verificationUri}
               onClick={(e) => {
                 e.preventDefault();
-                void openExternal(prompt.verificationUri);
+                void openExternal(prompt.verificationUri).catch(() =>
+                  toast("error", t("common.linkError")),
+                );
               }}
             >
               {prompt.verificationUri}
@@ -104,10 +118,7 @@ function DeviceCodeModal({ open, onClose }: { open: boolean; onClose: () => void
             variant="outline"
             icon="copy"
             size="sm"
-            onClick={() => {
-              void navigator.clipboard?.writeText(prompt.userCode);
-              toast("info", t("common.copied"));
-            }}
+            onClick={() => void copy(prompt.userCode)}
           >
             {t("common.copy")}
           </Button>
@@ -209,7 +220,11 @@ function AddAccountModal({ open, onClose }: { open: boolean; onClose: () => void
               onChange={(e) => setOfflineName(e.target.value)}
               placeholder={t("accounts.offlinePlaceholder")}
               maxLength={16}
-              onKeyDown={(e) => e.key === "Enter" && void addOffline()}
+              onKeyDown={(e) => {
+                // Hangul IME composition owns Enter until the syllable is committed.
+                if (composing(e) || e.key !== "Enter") return;
+                void addOffline();
+              }}
             />
             <Button
               variant="outline"
@@ -235,6 +250,10 @@ function ActiveHero({ account, onAdd }: { account: Account; onAdd: () => void })
   const { cosmetics, loadout, refreshAccount, setScreen, toast } = useStore();
   const { t } = useT();
   const [busy, setBusy] = useState(false);
+  const copy = async (value: string) => {
+    if (await copyText(value)) toast("info", t("common.copied"));
+    else toast("error", t("accounts.copyError"));
+  };
 
   const cape = useMemo(() => cosmetics.find((c) => c.id === loadout?.cape) ?? null, [cosmetics, loadout]);
 
@@ -288,10 +307,7 @@ function ActiveHero({ account, onAdd }: { account: Account; onAdd: () => void })
               <IconButton
                 icon="copy"
                 label={t("common.copy")}
-                onClick={() => {
-                  void navigator.clipboard?.writeText(account.uuid);
-                  toast("info", t("common.copied"));
-                }}
+                onClick={() => void copy(account.uuid)}
               />
             </dd>
           </div>

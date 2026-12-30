@@ -9,6 +9,10 @@
 import type {
   Account,
   AuthStatus,
+  Clip,
+  ClipSettings,
+  ClipStatus,
+  CoreClipSettings,
   Cosmetic,
   CosmeticSlot,
   CoreEventName,
@@ -27,6 +31,7 @@ import type {
   LogLevel,
   ModCatalog,
   NewsItem,
+  ShaderStatus,
   WalletInfo,
   WalletTx,
   PinionCore,
@@ -35,6 +40,7 @@ import type {
   Settings,
   VersionSummary,
 } from "./bindings";
+import { clipSettingsView } from "./clipView";
 import { isAnchor } from "./hud";
 import { levelOf } from "./logLevel";
 import { loadState, saveState } from "./persistence";
@@ -146,6 +152,17 @@ const MOD_CATALOG: ModCatalog = {
       note: null,
     },
     {
+      id: "iris",
+      name: "Iris",
+      version: "1.11.3",
+      description: "Fabric용 쉐이더 로더. Sodium 위에서 동작한다.",
+      kind: "perf",
+      ours: false,
+      compatible: true,
+      note: null,
+      defaultEnabled: false,
+    },
+    {
       id: "lithium",
       name: "Lithium",
       version: "0.15.1",
@@ -192,6 +209,7 @@ const NEWS: NewsItem[] = [
     date: "2026-07-20",
     hue: 45,
     featured: true,
+    url: null,
   },
   {
     id: "n2",
@@ -201,6 +219,7 @@ const NEWS: NewsItem[] = [
     date: "2026-07-17",
     hue: 258,
     featured: false,
+    url: null,
   },
   {
     id: "n3",
@@ -210,6 +229,7 @@ const NEWS: NewsItem[] = [
     date: "2026-07-14",
     hue: 170,
     featured: false,
+    url: "https://discord.gg/C5CnftJhcs",
   },
   {
     id: "n4",
@@ -219,6 +239,7 @@ const NEWS: NewsItem[] = [
     date: "2026-07-10",
     hue: 45,
     featured: false,
+    url: null,
   },
   {
     id: "n5",
@@ -228,6 +249,7 @@ const NEWS: NewsItem[] = [
     date: "2026-07-06",
     hue: 22,
     featured: false,
+    url: null,
   },
 ];
 
@@ -451,6 +473,16 @@ export class MockCore implements PinionCore {
   private loadouts: Record<string, Loadout>;
   private hudConfigs: Record<string, HudConfig>;
   private servers: ServerEntry[];
+  private clips: Clip[] = [];
+  private capturing=true;
+  private clipSettings: CoreClipSettings = {
+    automatic:true,
+    enabled: true,
+    obsUrl: "ws://127.0.0.1:4455",
+    obsPassword: "",
+    hotkey: "F8",
+    ffmpegPath: null,
+  };
   private game: GameState = { state: "idle", sessionId: null, instanceId: null, server: null, startedAt: null, exitCode: null };
 
   private handlers = new Map<CoreEventName, Set<Handler<CoreEventName>>>();
@@ -744,7 +776,9 @@ export class MockCore implements PinionCore {
         current.installed = true;
         current.installing = null;
         // freshly installed instances get the full bundle enabled
-        this.modEnabled[id] = Object.fromEntries(MOD_CATALOG.mods.map((m) => [m.id, true]));
+        this.modEnabled[id] = Object.fromEntries(
+          MOD_CATALOG.mods.map((m) => [m.id, m.defaultEnabled !== false]),
+        );
         this.emit("install://stage", { instanceId: id, stage: "done", pct: 100 });
         this.persist();
       }
@@ -765,14 +799,17 @@ export class MockCore implements PinionCore {
     const enabledMap = this.modEnabled[instanceId] ?? {};
     const favMap = this.modFavorite[instanceId] ?? {};
     const modded = this.instances.find((i) => i.id === instanceId)?.loader === "fabric";
-    return MOD_CATALOG.mods.map((m) => ({
-      ...m,
-      compatible: m.compatible && modded,
-      enabled: modded && (enabledMap[m.id] ?? true),
-      favorite: favMap[m.id] ?? false,
-      installed: modded && (enabledMap[m.id] ?? true),
-      file: modded ? `${m.id}-${m.version}.jar` : undefined,
-    }));
+    return MOD_CATALOG.mods.map((m) => {
+      const on = enabledMap[m.id] ?? m.defaultEnabled !== false;
+      return {
+        ...m,
+        compatible: m.compatible && modded,
+        enabled: modded && on,
+        favorite: favMap[m.id] ?? false,
+        installed: modded && on,
+        file: modded && on ? `${m.id}-${m.version}.jar` : undefined,
+      };
+    });
   }
 
   async mod_toggle(instanceId: string, modId: string, enabled: boolean): Promise<void> {
@@ -787,6 +824,53 @@ export class MockCore implements PinionCore {
     if (!this.modFavorite[instanceId]) this.modFavorite[instanceId] = {};
     this.modFavorite[instanceId][modId] = favorite;
     this.persist();
+  }
+
+  private shaderReady: Record<string, boolean> = {};
+  private shaderOn: Record<string, boolean> = {};
+
+  private shaderStatusOf(instanceId: string): ShaderStatus {
+    const enabledMap = this.modEnabled[instanceId] ?? {};
+    const irisOn = enabledMap.iris === true;
+    const sodiumOn = enabledMap.sodium !== false;
+    const pack = this.shaderReady[instanceId] ?? false;
+    const ready = irisOn && sodiumOn && pack;
+    const enabled = ready && (this.shaderOn[instanceId] ?? false);
+    return {
+      ready,
+      enabled,
+      packFile: pack ? "ComplementaryReimagined_r5.8.1.zip" : null,
+      packName: pack ? "Complementary Reimagined" : null,
+      iris: irisOn,
+      sodium: sodiumOn,
+    };
+  }
+
+  async shaders_status(instanceId: string): Promise<ShaderStatus> {
+    await sleep(40);
+    return this.shaderStatusOf(instanceId);
+  }
+
+  async shaders_install(instanceId: string): Promise<ShaderStatus> {
+    await sleep(180);
+    const inst = this.instances.find((i) => i.id === instanceId);
+    if (!inst) throw new Error(`instance ${instanceId} not found`);
+    if (inst.loader !== "fabric") throw new Error("shaders need a Fabric instance — pick or create one first");
+    this.shaderReady[instanceId] = true;
+    this.shaderOn[instanceId] = true;
+    if (!this.modEnabled[instanceId]) this.modEnabled[instanceId] = {};
+    this.modEnabled[instanceId].iris = true;
+    this.modEnabled[instanceId].sodium = true;
+    this.persist();
+    return this.shaderStatusOf(instanceId);
+  }
+
+  async shaders_set_enabled(instanceId: string, enabled: boolean): Promise<ShaderStatus> {
+    await sleep(60);
+    if (!this.shaderReady[instanceId]) throw new Error("no shader pack is installed — install shaders first");
+    this.shaderOn[instanceId] = enabled;
+    this.persist();
+    return this.shaderStatusOf(instanceId);
   }
 
   /* ── launch ── */
@@ -976,5 +1060,83 @@ export class MockCore implements PinionCore {
     await sleep(70);
     this.servers = list.map((s) => ({ ...s }));
     this.persist();
+  }
+
+  /* ── clips: a browser cannot drive OBS, so this mock keeps the shape and
+     says the buffer is running; it never writes a file ── */
+
+  async clips_list(): Promise<Clip[]> {
+    await sleep(60);
+    return this.clips.map((c) => ({ ...c }));
+  }
+
+  async clips_status(): Promise<ClipStatus> {
+    await sleep(40);
+    return {
+      obs: "connected",
+      replayBufferActive: this.capturing && this.clipSettings.enabled,
+      hotkeyRegistered: this.clipSettings.enabled,
+      message: null,
+    };
+  }
+
+  async clips_save(): Promise<Clip> {
+    await sleep(320);
+    const clip: Clip = {
+      id: uid(),
+      path: `/mock/clips/${Date.now()}.mp4`,
+      thumbnailPath: null,
+      createdAt: new Date().toISOString(),
+      durationSec: 30,
+      sizeBytes: 42_000_000,
+    };
+    this.clips = [clip, ...this.clips];
+    this.emit("clips://saved", clip);
+    return { ...clip };
+  }
+
+  async clips_replay_start(): Promise<ClipStatus> {
+    this.capturing=true;
+    await sleep(80);
+    return this.clips_status();
+  }
+
+  async clips_replay_stop(): Promise<ClipStatus> {
+    this.capturing=false;
+    await sleep(80);
+    return this.clips_status();
+  }
+
+  async clips_delete(id: string): Promise<void> {
+    await sleep(60);
+    this.clips = this.clips.filter((c) => c.id !== id);
+  }
+
+  async clips_reveal(id: string): Promise<void> {
+    void id;
+    await sleep(30);
+  }
+
+  async clips_open(id: string): Promise<void> {
+    void id;
+    await sleep(30);
+  }
+
+  async clips_settings_get(): Promise<ClipSettings> {
+    await sleep(30);
+    return clipSettingsView(this.clipSettings);
+  }
+
+  async clips_settings_set(patch: Partial<ClipSettings>): Promise<ClipSettings> {
+    await sleep(40);
+    this.clipSettings = { ...this.clipSettings, ...patch };
+    return clipSettingsView(this.clipSettings);
+  }
+
+  /* no filesystem in the browser build, so the mock never invents a thumbnail */
+  async clips_thumbnail(id: string): Promise<string | null> {
+    void id;
+    await sleep(20);
+    return null;
   }
 }
