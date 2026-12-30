@@ -1152,3 +1152,26 @@ E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 �
   - 픽셀 실측은 640×360@30·0.5초·linear opacity 0→1 한 조합의 중심 픽셀이다. ease-in-out은 같은 `keyframe_value_at()`·`sendcmd` 경로를 타지만 별도 픽셀 렌더로 반복하지 않았다.
   - 60초를 넘는 클립의 의도적 stride 샘플링(최대 1800개 명령)은 그대로이며, 이번 수정은 각 샘플 명령의 프레임 정렬만 바로잡는다.
   - 통합 검증 중 공유 호스트 IO pressure가 높아 기존 `cancelled_render_kills_ffmpeg_and_removes_scratch_outputs`가 첫 실행에서 27.9초(제한 20초)로 1회 시간초과했다. 코드 무변경 상태에서 단독 재실행 8.97초·전체 studio 재실행 21.67초에 통과했다(`opacity-keyframe-cancel-rerun.log`).
+
+### 실결함 수정: 오디오 자동 크로스페이드가 프리뷰·FFmpeg에서 무시되던 문제 (2026-12-31)
+
+- **원인**:
+  - `normalizeProject()`와 Rust `normalize_project()`는 오디오 트랙을 포함한 모든 트랙에 겹침 기반 `crossfade`를 계산하고, `StudioTimeline`도 오디오 클립에 크로스페이드 오버레이를 그렸다.
+  - 그러나 프리뷰 `clipAudioGain()`은 명시적 `fadeIn`/`fadeOut`만 적용했고, Rust `build_audio_node()`도 `clip.fade_in`/`clip.fade_out`만 `afade`로 변환했다. 따라서 `autoCrossfade`가 켜진 겹치는 오디오 클립은 타임라인 표시와 달리 프리뷰·내보내기에서 양쪽 모두 풀 게인으로 합산됐다.
+- **수정**:
+  - `launcher/src/studio/model.ts`: `clipAudioGain()`이 시각 레이어와 동일한 `transitionAlpha(clip, siblings, localTime)` 엔벨로프를 곱하도록 통일했다. `audioMixAt()`은 각 활성 클립의 같은 트랙 `item.siblings`를 전달한다. 명시적 페이드, 자동 크로스페이드, 원클릭 전환의 `max`·클립 길이 클램프 의미는 기존 `clip_fades()`와 동일하다.
+  - `launcher/src-tauri/src/studio.rs`: `build_audio_node()`가 소유 트랙의 `siblings`를 받아 `clip_fades(clip, siblings)`를 사용하고, 그 결과를 기존 `afade=t=in/out` 체인에 적용한다. 네 개 호출 지점 모두 `&track.clips`를 전달한다.
+  - 크로스페이드와 무관한 더킹·노멀라이즈 계약 테스트 3건은 `autoCrossfade: false`로 격리해 기존 수학을 그대로 검증하게 했다.
+  - 회귀 테스트: TS `E3: overlapping audio clips ramp the preview gain like the FFmpeg audio crossfade`, Rust `overlapping_audio_clips_use_preview_auto_crossfade`. 실제 FFmpeg 증거 테스트 `audio_crossfade_render_evidence`(ignored)는 2초 겹침·자동 크로스페이드 2초인 440/880Hz 오디오 클립 2개를 `build_render_plan_with_audio()` 그래프로 48kHz stereo 렌더하고, 단독 구간으로 보정한 뒤 겹침 구간의 두 톤 진폭을 코히런트 측정한다.
+- **수정 전/후 실측** (`audio-crossfade-{before,after}.json`, `outputs/audio-crossfade-{before,after}.{wav,filter.txt}`, `audio-crossfade-ffmpeg-{before,after}.log`):
+  - 수정 전: TS 회귀 테스트가 `fading-out audio clip should be at 75%`로 실패(실제 1.0), Rust 회귀 테스트가 `afade=` 0개 vs 기대 2개로 실패. 실제 FFmpeg 7.1.5 그래프도 `afadeCount=0`, `usesPreviewCrossfade=false`였고, 단독 구간 기준 진폭 0.176738 대비 겹침 2.1초에서 A 0.176737·B 0.176739(기대 0.167901·0.008837)로 **최대 진폭 오차 0.167902**(허용 0.012)였다.
+  - 수정 후: 그래프에 `afade=t=out:st=2.0000:d=2.0000`(A)와 `afade=t=in:st=0:d=2.0000`(B)가 정확히 2개 들어갔고, 2.1초 A 0.167900·B 0.008837, 3.5초 A 0.044184·B 0.132554로 기대 램프와 일치했다. **최대 진폭 오차 5.344e-7**로 허용치 통과.
+- **검증**:
+  - `PATH=/opt/node22/bin:$PATH npm test` → **168 passed / 0 failed** (`audio-crossfade-npm-test.log`; 수정 전 실패 로그는 `audio-crossfade-npm-test-before.log`).
+  - `npx tsc --noEmit` → 통과, 출력 0바이트 (`audio-crossfade-tsc.log`).
+  - `PATH=/opt/node22/bin:$PATH npm run build` → 통과, `index-B4Pz3UIt.js` **497.02 kB / gzip 157.51 kB** (`audio-crossfade-build.log`).
+  - `CARGO_TARGET_DIR=/mnt/ssd120/build/fullmoon-studio/cargo-target FULLMOON_STUDIO_SCRATCH=/mnt/ssd120/build/fullmoon-studio/test-tmp cargo test --offline -j 2 studio` → **32 passed / 0 failed / 16 ignored** (`audio-crossfade-cargo-studio.log`; 수정 전 단위 실패 로그는 `audio-crossfade-rust-unit-before.log`).
+  - `git diff --check` 통과. 이번 회차에는 Vite/Chromium을 띄우지 않았고 테스트용 FFmpeg 프로세스도 종료됐다.
+- **한계(정직)**:
+  - FFmpeg 실측은 AAC 인코딩 전 `[aout]` WAV(48kHz stereo f32)와 `audio_only=true` 프로덕션 플래너 경로다. 합성 톤 합이 리미터 knee(0.88) 아래라 리미터 비선형 구간은 포함하지 않는다.
+  - 2초 상한과 `max(명시적 fade, 겹침/전환)` 의미는 기존 프리뷰·영상 계약을 그대로 따랐으며, 2초를 넘는 겹침에서 페이드 창을 재설계하지는 않았다.

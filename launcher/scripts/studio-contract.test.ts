@@ -2964,8 +2964,52 @@ test("E3: preview audio mounts active clips with fades, ducking and shuttle rate
   assert.ok(clipStudio.includes("onPresetChange={setExportPresetId}"));
 });
 
+test("E3: overlapping audio clips ramp the preview gain like the FFmpeg audio crossfade", () => {
+  let project = model.createBlankProject("audio-crossfade-preview");
+  project = { ...project, autoCrossfade: true };
+  const audioTrack = project.tracks.find((track) => track.kind === "audio")!;
+  project = model.addClip(project, audioTrack.id, {
+    ...model.blankClip({ id: "audio-a", start: 0, duration: 4 }),
+    kind: "audio",
+    assetId: "asset-a",
+    sourceSpan: 4,
+    volume: 1,
+  });
+  project = model.addClip(project, audioTrack.id, {
+    ...model.blankClip({ id: "audio-b", start: 2, duration: 4 }),
+    kind: "audio",
+    assetId: "asset-b",
+    sourceSpan: 4,
+    volume: 1,
+  });
+  const clips = project.tracks.find((track) => track.id === audioTrack.id)!.clips;
+  assert.equal(clips[0].crossfade, 2, "audio overlap must compute the same 2s crossfade as video");
+  assert.equal(clips[1].crossfade, 0);
+  const gainAt = (time: number) =>
+    Object.fromEntries(model.audioMixAt(project, time).map((item) => [item.clip.id, item.gain]));
+  const start = gainAt(2.5);
+  assert.ok(Math.abs(start["audio-a"] - 0.75) < 1e-6, "fading-out audio clip should be at 75%");
+  assert.ok(Math.abs(start["audio-b"] - 0.25) < 1e-6, "fading-in audio clip should be at 25%");
+  const middle = gainAt(3);
+  assert.ok(Math.abs(middle["audio-a"] - 0.5) < 1e-6);
+  assert.ok(Math.abs(middle["audio-b"] - 0.5) < 1e-6);
+  const end = gainAt(3.5);
+  assert.ok(Math.abs(end["audio-a"] - 0.25) < 1e-6);
+  assert.ok(Math.abs(end["audio-b"] - 0.75) < 1e-6);
+  assert.ok(Math.abs(gainAt(1.5)["audio-a"] - 1) < 1e-6, "no fade before the overlap begins");
+  assert.ok(Math.abs(gainAt(4.5)["audio-b"] - 1) < 1e-6, "no fade after the overlap ends");
+  const buildAudioStart = studioRs.indexOf("fn build_audio_node(");
+  const buildAudioEnd = studioRs.indexOf("fn overlay_layer(", buildAudioStart);
+  assert.ok(buildAudioStart >= 0 && buildAudioEnd > buildAudioStart);
+  assert.ok(
+    studioRs.slice(buildAudioStart, buildAudioEnd).includes("clip_fades(clip, siblings)"),
+    "Rust build_audio_node must consume the same clip_fades() envelope as preview audioMixAt()",
+  );
+});
+
 test("E3: preview ducking ignores muted and audio-less clips like the Rust mixer", () => {
   let project = model.createBlankProject("audio-duck-filter");
+  project = { ...project, autoCrossfade: false };
   const audioTrack = project.tracks.find((track) => track.kind === "audio")!;
   const videoTrack = project.tracks.find((track) => track.kind === "video")!;
   const asset = (id: string, hasAudio: boolean, kind: StudioAsset["kind"] = "audio"): StudioAsset => ({
@@ -3169,6 +3213,7 @@ test("E3: audio mix parity contract is shared by the preview and the Rust render
   assert.ok(studioRs.includes("fn audio_duck_enable("));
 
   let project = model.createBlankProject("audio-contract-parity");
+  project = { ...project, autoCrossfade: false };
   const audioTrack = project.tracks.find((track) => track.kind === "audio")!;
   project = model.addClip(project, audioTrack.id, {
     ...model.blankClip({ id: "bed", start: 0, duration: 4 }),
@@ -3361,6 +3406,7 @@ test("E3: one-click effects cover speed/freeze/PiP/chroma/blend/blur/color/audio
 
   // ducking: isolate music (ducking) + voice (not ducking) so the gain math is exact.
   let mix = model.createBlankProject("duck");
+  mix = { ...mix, autoCrossfade: false };
   const musicTrack = mix.tracks[1].id;
   mix = model.addClip(mix, musicTrack, {
     ...model.blankClip({ id: "bed", start: 0, duration: 5 }),

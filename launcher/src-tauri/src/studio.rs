@@ -3058,6 +3058,7 @@ fn atempo_chain(speed: f64) -> String {
         .collect::<String>()
 }
 
+/// Clip-local fade envelope shared by visual layers and the audio chain.
 fn clip_fades(clip: &StudioClip, siblings: &[StudioClip]) -> (f64, f64) {
     let overlap_prev = siblings
         .iter()
@@ -3385,6 +3386,7 @@ impl<'a> RenderGraph<'a> {
         input_index: usize,
         clip: &StudioClip,
         asset: &ResolvedMedia,
+        siblings: &[StudioClip],
     ) -> bool {
         if !asset.has_audio || clip.volume <= 0.0001 {
             return false;
@@ -3406,8 +3408,12 @@ impl<'a> RenderGraph<'a> {
             gain *= normalize_gain_for_peak(asset.peak);
         }
         chain.push_str(&format!(",volume={gain:.4}"));
-        let fade_in = clip.fade_in.min(clip_duration);
-        let fade_out = clip.fade_out.min(clip_duration);
+        // Preview `clipAudioGain()` consumes the same clip envelope as
+        // visuals, so auto-crossfade and one-click transitions ramp the
+        // preview and FFmpeg audio chains together.
+        let (fade_in, fade_out) = clip_fades(clip, siblings);
+        let fade_in = fade_in.min(clip_duration);
+        let fade_out = fade_out.min(clip_duration);
         if fade_in > 0.002 {
             chain.push_str(&format!(",afade=t=in:st=0:d={fade_in:.4}"));
         }
@@ -4169,7 +4175,7 @@ fn build_render_plan_with_audio(
                         start_sec: Some(start),
                         image_duration: clip.duration + 0.5,
                     });
-                    graph.build_audio_node(input_index, clip, asset);
+                    graph.build_audio_node(input_index, clip, asset, &track.clips);
                 }
                 StudioClipKind::Media | StudioClipKind::Image => {
                     let Some(asset_id) = clip.asset_id.as_deref() else {
@@ -4198,7 +4204,7 @@ fn build_render_plan_with_audio(
                             start_sec: Some(source_start),
                             image_duration: clip.duration + 0.5,
                         });
-                        graph.build_audio_node(input_index, clip, asset);
+                        graph.build_audio_node(input_index, clip, asset, &track.clips);
                         continue;
                     }
                     let (source_start, _) = effective_source_range(clip, asset);
@@ -4212,7 +4218,7 @@ fn build_render_plan_with_audio(
                         graph.build_media_layer(input_index, clip, asset, &track.clips)?;
                     }
                     if has_clip_audio {
-                        graph.build_audio_node(input_index, clip, asset);
+                        graph.build_audio_node(input_index, clip, asset, &track.clips);
                     }
                 }
             }
@@ -4244,7 +4250,7 @@ fn build_render_plan_with_audio(
                 start_sec: Some(start),
                 image_duration: clip.duration + 0.5,
             });
-            graph.build_audio_node(input_index, clip, asset);
+            graph.build_audio_node(input_index, clip, asset, &track.clips);
         }
     }
 
@@ -6858,6 +6864,55 @@ mod tests {
         assert!(!audio_only.script.contains("color=c=0x070B1A"));
         assert!(audio_only.script.contains("[aout]"));
         assert!(audio_only.script.contains("volume=0.840000"));
+        let _ = std::fs::remove_dir_all(&job);
+    }
+
+    #[test]
+    fn overlapping_audio_clips_use_preview_auto_crossfade() {
+        let job = scratch_dir("audio-crossfade-unit");
+        let mut audio_a = audio_clip("audio-a", "aud", 0.0, 4.0);
+        audio_a.volume = 1.0;
+        let mut audio_b = audio_clip("audio-b", "aud", 2.0, 4.0);
+        audio_b.volume = 1.0;
+        let mut project = base_project("audio-crossfade", 640, 360, 30);
+        project.auto_crossfade = true;
+        project.tracks = vec![StudioTrack {
+            id: "audio".into(),
+            kind: StudioTrackKind::Audio,
+            name: "Audio".into(),
+            clips: vec![audio_a, audio_b],
+            ..StudioTrack::default()
+        }];
+        normalize_project(&mut project);
+        assert_eq!(project.tracks[0].clips[0].crossfade, 2.0);
+        assert_eq!(project.tracks[0].clips[1].crossfade, 0.0);
+
+        let mut resolved = HashMap::new();
+        resolved.insert(
+            "aud".into(),
+            ResolvedMedia {
+                path: PathBuf::from("/tmp/aud.wav"),
+                kind: StudioAssetKind::Audio,
+                duration_sec: 8.0,
+                has_audio: true,
+                peak: 0.5,
+            },
+        );
+        let plan = build_render_plan(&project, &resolved, &job, 640, 360, 30, 6.0).unwrap();
+        let script = &plan.script;
+        assert_eq!(
+            script.matches("afade=").count(),
+            2,
+            "both sides of the 2s audio auto-crossfade need fades:\n{script}"
+        );
+        assert!(
+            script.contains("afade=t=out:st=2.0000:d=2.0000"),
+            "the outgoing audio clip must fade over its 2s overlap:\n{script}"
+        );
+        assert!(
+            script.contains("afade=t=in:st=0:d=2.0000"),
+            "the incoming audio clip must fade in over the same 2s overlap:\n{script}"
+        );
         let _ = std::fs::remove_dir_all(&job);
     }
 
@@ -9738,6 +9793,296 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "runs a real FFmpeg audio-crossfade render and writes evidence"]
+    async fn audio_crossfade_render_evidence() {
+        let phase = std::env::var("FULLMOON_AUDIO_CROSSFADE_PHASE")
+            .unwrap_or_else(|_| "latest".into());
+        assert!(
+            phase
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_'),
+            "invalid evidence phase: {phase}"
+        );
+        let evidence = evidence_dir();
+        let fixtures = evidence.join("fixtures");
+        let outputs = evidence.join("outputs");
+        std::fs::create_dir_all(&fixtures).unwrap();
+        std::fs::create_dir_all(&outputs).unwrap();
+        let root = scratch_dir("audio-crossfade-evidence");
+        let job = root.join("job");
+        std::fs::create_dir_all(&job).unwrap();
+
+        fn read_f32_wav(path: &Path) -> Vec<f32> {
+            let bytes = std::fs::read(path).unwrap();
+            assert!(
+                bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE",
+                "expected a RIFF/WAVE file at {}",
+                path.display()
+            );
+            let mut offset = 12_usize;
+            let mut data: Option<&[u8]> = None;
+            while offset + 8 <= bytes.len() {
+                let id = &bytes[offset..offset + 4];
+                let len = u32::from_le_bytes(
+                    bytes[offset + 4..offset + 8].try_into().unwrap(),
+                ) as usize;
+                let start = offset + 8;
+                let end = start.checked_add(len).expect("wav chunk length overflow");
+                assert!(end <= bytes.len(), "truncated wav chunk");
+                if id == b"data" {
+                    data = Some(&bytes[start..end]);
+                    break;
+                }
+                offset = end + (len & 1);
+            }
+            let data = data.expect("wav data chunk missing");
+            assert_eq!(data.len() % 4, 0, "pcm_f32le samples must be 4 bytes");
+            data.chunks_exact(4)
+                .map(|chunk| f32::from_le_bytes(chunk.try_into().unwrap()))
+                .collect()
+        }
+
+        fn tone_amplitude(
+            samples: &[f32],
+            rate: usize,
+            start_sec: f64,
+            duration_sec: f64,
+            hz: f64,
+        ) -> f64 {
+            let start = (start_sec * rate as f64).round() as usize;
+            let count = (duration_sec * rate as f64).round() as usize;
+            let mut sin_sum = 0.0_f64;
+            let mut cos_sum = 0.0_f64;
+            for index in 0..count {
+                let Some(sample) = samples.get((start + index) * 2) else {
+                    break;
+                };
+                let phase = 2.0
+                    * std::f64::consts::PI
+                    * hz
+                    * (start + index) as f64
+                    / rate as f64;
+                sin_sum += *sample as f64 * phase.sin();
+                cos_sum += *sample as f64 * phase.cos();
+            }
+            let amplitude = 2.0 * (sin_sum * sin_sum + cos_sum * cos_sum).sqrt() / count as f64;
+            if amplitude < 1e-6 { 0.0 } else { amplitude }
+        }
+
+        let tone_a = fixtures.join("audio-crossfade-440.wav");
+        let tone_b = fixtures.join("audio-crossfade-880.wav");
+        for (path, hz) in [(&tone_a, 440_u32), (&tone_b, 880_u32)] {
+            let source = format!("sine=frequency={hz}:sample_rate=48000:duration=8");
+            let output = std::process::Command::new("ffmpeg")
+                .args([
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-nostdin",
+                    "-y",
+                    "-threads",
+                    "1",
+                    "-filter_threads",
+                    "1",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    source.as_str(),
+                    "-af",
+                    "volume=2",
+                    "-ac",
+                    "2",
+                    "-c:a",
+                    "pcm_f32le",
+                ])
+                .arg(path)
+                .output()
+                .expect("ffmpeg tone fixture failed to start");
+            assert!(
+                output.status.success(),
+                "ffmpeg tone fixture failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+
+        let mut audio_a = audio_clip("audio-a", "tone-a", 0.0, 4.0);
+        audio_a.volume = 1.0;
+        audio_a.ducking = false;
+        let mut audio_b = audio_clip("audio-b", "tone-b", 2.0, 4.0);
+        audio_b.volume = 1.0;
+        audio_b.ducking = false;
+        let mut project = base_project("audio-crossfade-evidence", 640, 360, 30);
+        project.auto_crossfade = true;
+        project.tracks = vec![StudioTrack {
+            id: "audio".into(),
+            kind: StudioTrackKind::Audio,
+            name: "Audio".into(),
+            clips: vec![audio_a, audio_b],
+            ..StudioTrack::default()
+        }];
+        normalize_project(&mut project);
+        assert_eq!(project.tracks[0].clips[0].crossfade, 2.0);
+        assert_eq!(project.tracks[0].clips[1].crossfade, 0.0);
+
+        let mut resolved = HashMap::new();
+        resolved.insert(
+            "tone-a".into(),
+            ResolvedMedia {
+                path: tone_a.clone(),
+                kind: StudioAssetKind::Audio,
+                duration_sec: 8.0,
+                has_audio: true,
+                peak: 0.25,
+            },
+        );
+        resolved.insert(
+            "tone-b".into(),
+            ResolvedMedia {
+                path: tone_b.clone(),
+                kind: StudioAssetKind::Audio,
+                duration_sec: 8.0,
+                has_audio: true,
+                peak: 0.25,
+            },
+        );
+        let plan = build_render_plan_with_audio(
+            &project, &resolved, &job, 640, 360, 30, 6.0, true, 1.0,
+        )
+        .unwrap();
+        let filter_path = job.join("filter.txt");
+        std::fs::write(&filter_path, &plan.script).unwrap();
+        let evidence_filter = outputs.join(format!("audio-crossfade-{phase}.filter.txt"));
+        std::fs::write(&evidence_filter, &plan.script).unwrap();
+        let afade_count = plan.script.matches("afade=").count();
+        let graph_uses_preview_crossfade = afade_count == 2
+            && plan
+                .script
+                .contains("afade=t=out:st=2.0000:d=2.0000")
+            && plan.script.contains("afade=t=in:st=0:d=2.0000");
+
+        let wav_path = outputs.join(format!("audio-crossfade-{phase}.wav"));
+        let render = std::process::Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-nostdin",
+                "-y",
+                "-threads",
+                "1",
+                "-filter_threads",
+                "1",
+            ])
+            .args(input_args(&plan.inputs, 30))
+            .arg("-filter_complex_script")
+            .arg(&filter_path)
+            .args([
+                "-map",
+                "[aout]",
+                "-vn",
+                "-c:a",
+                "pcm_f32le",
+                "-ar",
+                "48000",
+                "-ac",
+                "2",
+                "-t",
+                "6.0000",
+            ])
+            .arg(&wav_path)
+            .current_dir(&job)
+            .output()
+            .expect("ffmpeg audio-crossfade render failed to start");
+        assert!(
+            render.status.success(),
+            "ffmpeg audio-crossfade render failed: {}",
+            String::from_utf8_lossy(&render.stderr)
+        );
+
+        let samples = read_f32_wav(&wav_path);
+        let rate = 48_000_usize;
+        assert_eq!(samples.len() % 2, 0);
+        let frames = samples.len() / 2;
+        assert_eq!(frames, rate * 6, "expected a 6s stereo render, got {frames} frames");
+
+        let window = 0.1_f64;
+        let base_a = tone_amplitude(&samples, rate, 0.45, window, 440.0);
+        let base_b = tone_amplitude(&samples, rate, 4.95, window, 880.0);
+        assert!(base_a > 0.1 && base_b > 0.1, "tone calibration failed: {base_a}, {base_b}");
+        let tolerance = 0.012_f64;
+        let mut max_delta = 0.0_f64;
+        let mut measured_samples = Vec::new();
+        for step in 0..10 {
+            let time = 2.1 + step as f64 * 0.2;
+            let measured_a = tone_amplitude(
+                &samples,
+                rate,
+                time - window / 2.0,
+                window,
+                440.0,
+            );
+            let measured_b = tone_amplitude(
+                &samples,
+                rate,
+                time - window / 2.0,
+                window,
+                880.0,
+            );
+            let expected_a = base_a * ((4.0 - time) / 2.0).clamp(0.0, 1.0);
+            let expected_b = base_b * ((time - 2.0) / 2.0).clamp(0.0, 1.0);
+            let delta = (measured_a - expected_a)
+                .abs()
+                .max((measured_b - expected_b).abs());
+            max_delta = max_delta.max(delta);
+            measured_samples.push(serde_json::json!({
+                "time": time,
+                "measuredA": measured_a,
+                "expectedA": expected_a,
+                "measuredB": measured_b,
+                "expectedB": expected_b,
+                "maxDelta": delta,
+            }));
+        }
+
+        let pass = graph_uses_preview_crossfade && max_delta <= tolerance;
+        let summary = serde_json::json!({
+            "at": now_iso(),
+            "phase": phase,
+            "renderer": "ffmpeg 7.1.5 build_render_plan_with_audio(audio_only=true) graph",
+            "sampleRate": rate,
+            "timelineSeconds": 6.0,
+            "overlapSeconds": 2.0,
+            "clips": {
+                "audioA": { "start": 0.0, "duration": 4.0, "toneHz": 440, "crossfade": 2.0 },
+                "audioB": { "start": 2.0, "duration": 4.0, "toneHz": 880, "crossfade": 0.0 }
+            },
+            "expectedEnvelope": "gainA=(4-t)/2, gainB=(t-2)/2 for t in [2,4]",
+            "calibration": { "toneAAt0.45s": base_a, "toneBAt4.95s": base_b },
+            "graph": {
+                "filterPath": evidence_filter.to_string_lossy(),
+                "outputWav": wav_path.to_string_lossy(),
+                "afadeCount": afade_count,
+                "usesPreviewCrossfade": graph_uses_preview_crossfade,
+            },
+            "tolerance": tolerance,
+            "maxAmplitudeDelta": max_delta,
+            "pass": pass,
+            "samples": measured_samples,
+        });
+        std::fs::write(
+            evidence.join(format!("audio-crossfade-{phase}.json")),
+            serde_json::to_vec_pretty(&summary).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            pass,
+            "audio crossfade graph/render diverged from preview: graph={graph_uses_preview_crossfade}, max amplitude delta {max_delta:.4} > tolerance {tolerance:.4}\n{}",
+            plan.script
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test]

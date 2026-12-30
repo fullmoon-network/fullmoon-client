@@ -1419,7 +1419,8 @@ export function easingValue(t: number, easing: StudioEasing): number {
   return easing === "ease-in-out" ? x * x * (3 - 2 * x) : x;
 }
 
-/** Symmetric alpha ramp for explicit fades, auto-crossfades and one-click transitions. */
+/** Clip-local fade envelope for explicit fades, auto-crossfades and one-click
+ *  transitions. Drives visual opacity and audio gain identically. */
 export function transitionAlpha(clip: StudioClip, siblings: StudioClip[], localTime: number): number {
   const overlapPrev = siblings.reduce((best, other) => {
     if (other.id === clip.id || other.crossfade <= 0) return best;
@@ -1700,12 +1701,12 @@ export function clipAudioGain(
   localTime: number,
   hasVoice: boolean,
   assetPeak = 0,
+  siblings: StudioClip[] = [],
 ): number {
-  let g = clip.volume;
-  const fadeIn = Math.min(clip.duration, clip.fadeIn);
-  const fadeOut = Math.min(clip.duration, clip.fadeOut);
-  if (fadeIn > 0) g *= clamp(localTime / fadeIn, 0, 1);
-  if (fadeOut > 0) g *= clamp((clip.duration - localTime) / fadeOut, 0, 1);
+  // Share the visual fade envelope with Rust `clip_fades()` so explicit
+  // fades, one-click transitions and overlap-derived auto-crossfades ramp
+  // the preview audio and the FFmpeg audio chain identically.
+  let g = clip.volume * transitionAlpha(clip, siblings, localTime);
   if (clip.ducking && hasVoice) g *= STUDIO_DUCKING_GAIN;
   return g * (clip.normalize ? normalizeGainForPeak(assetPeak) : 1);
 }
@@ -1735,6 +1736,7 @@ export function audioMixAt(
       item.localTime,
       hasVoice,
       item.clip.assetId ? assetPeaks[item.clip.assetId] ?? 0 : 0,
+      item.siblings,
     ),
   }));
 }
