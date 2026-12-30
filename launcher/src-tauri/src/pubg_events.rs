@@ -35,6 +35,11 @@ const CANON_H: usize = 180;
 /// Canonical height of one HUD text line at the default 16:9 1.0 HUD scale.
 /// A smaller in-game HUD scale shrinks the measured band proportionally.
 const HUD_TEXT_ROWS: f32 = 7.0;
+/// Maximum fraction of foreground cells whose four cardinal neighbours are
+/// also foreground for a ROI to count as HUD text. Glyph strokes are thin and
+/// stay well below this; a grey smoke bank can match white-text brightness and
+/// edge fractions while having a solid interior above it.
+const HUD_SOLID_MAX: f32 = 0.65;
 /// Frames re-learned after a mid-session ROI re-anchor before emitting again.
 const RESEAT_WARMUP_FRAMES: u8 = 2;
 /// Kill-attribution hold once the death overlay is seen. Killcam and
@@ -137,6 +142,10 @@ struct Features {
     red: f32,
     cyan: f32,
     edge: f32,
+    /// Fraction of foreground cells whose four cardinal neighbours are all
+    /// foreground. Thin HUD glyphs are low; opaque/translucent smoke banks
+    /// have solid interiors and are high.
+    solid: f32,
     span_x: f32,
     bands: u8,
     changed: f32,
@@ -770,11 +779,25 @@ impl Vision {
         // does not dilute fg/edge/red or shrink the text span.
         let count = sampled as f32;
         let visible_w = max_col.saturating_sub(min_col) + 1;
+        let mut fg_cells = 0usize;
+        let mut solid_cells = 0usize;
         for yy in 0..roi.h {
             for xx in 0..roi.w {
                 let idx = yy * roi.w + xx;
                 if mask[idx] == 0 {
                     continue;
+                }
+                fg_cells += 1;
+                if xx > 0
+                    && xx + 1 < roi.w
+                    && yy > 0
+                    && yy + 1 < roi.h
+                    && mask[idx - 1] > 0
+                    && mask[idx + 1] > 0
+                    && mask[idx - roi.w] > 0
+                    && mask[idx + roi.w] > 0
+                {
+                    solid_cells += 1;
                 }
                 if xx + 1 < roi.w && mask[idx + 1] > 0 {
                     edges += mask[idx].min(mask[idx + 1]) as usize;
@@ -784,6 +807,11 @@ impl Vision {
                 }
             }
         }
+        let solid = if fg_cells == 0 {
+            0.0
+        } else {
+            solid_cells as f32 / fg_cells as f32
+        };
         // Text creates both bright pixels and transitions. Counting occupied
         // rows gives a cheap horizontal-band check without OCR.
         let row_min = ((visible_w / 32).max(2) * SUB_SQ) as u16;
@@ -834,6 +862,7 @@ impl Vision {
             red: normalise_area(red as f32 / count),
             cyan: normalise_area(cyan as f32 / count),
             edge: normalise_line(edges as f32 / count),
+            solid,
             span_x: normalise_line(span_x),
             bands,
             changed: normalise_area(changed as f32 / count),
@@ -1048,6 +1077,7 @@ impl Vision {
         let center_present = baseline_ready
             && center.bands >= 1
             && center.bands <= 4
+            && center.solid < HUD_SOLID_MAX
             && (0.014..=0.55).contains(&center.fg)
             && center.edge >= 0.012
             && center.span_x >= 0.20
@@ -1140,6 +1170,7 @@ impl Vision {
         let feed_candidate = baseline_ready
             && feed.bands >= 1
             && feed.bands <= 6
+            && feed.solid < HUD_SOLID_MAX
             && (0.020..=0.55).contains(&feed.fg)
             && feed.edge >= 0.020
             && feed.span_x >= 0.24
@@ -4416,6 +4447,143 @@ mod tests {
         assert!(
             !vision.non_gameplay,
             "a still in-match frame with a changing kill feed latched the lobby state"
+        );
+    }
+
+    /// Draw a deterministic translucent grey smoke puff in canonical HUD
+    /// coordinates. A cloud is a broad region of light grey pixels: it can
+    /// satisfy the brightness/edge/span tests for white HUD text even though
+    /// it has no glyph strokes.
+    fn draw_smoke_cloud(
+        frame: &mut [u8],
+        w: usize,
+        cx: f32,
+        cy: f32,
+        rx: f32,
+        ry: f32,
+        alpha: f32,
+    ) {
+        let s = (w / CANON_W).max(1);
+        let h = frame.len() / (w * 3);
+        for y in 0..h {
+            let v = (y as f32 + 0.5) / s as f32;
+            for x in 0..w {
+                let u = (x as f32 + 0.5) / s as f32;
+                let dx = (u - cx) / rx;
+                let dy = (v - cy) / ry;
+                if dx * dx + dy * dy > 1.0 {
+                    continue;
+                }
+                let noise = (((x * 13 + y * 29) % 19) as i16 - 9) as f32;
+                let grey = 205.0 + noise * 0.5;
+                let i = (y * w + x) * 3;
+                for c in 0..3 {
+                    frame[i + c] = (frame[i + c] as f32 * (1.0 - alpha) + grey * alpha)
+                        .round()
+                        .clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn smoke_clouds_do_not_emit_hud_banners() {
+        let (w, h) = (1920, 1080);
+        let start = Instant::now();
+
+        let centre_smoke = {
+            let clock = std::cell::Cell::new(0u64);
+            let mut vision = Vision::new();
+            for phase in 100..106 {
+                let frame = world(w, h, phase);
+                assert!(sample_vision(&mut vision, &clock, start, w, h, &frame).is_empty());
+            }
+            assert!(vision.frames >= 2, "quiet baseline was not learned");
+            let mut frame = world(w, h, 140);
+            draw_smoke_cloud(&mut frame, w, 160.0, 78.0, 55.0, 13.0, 0.85);
+            let mut events = Vec::new();
+            for _ in 0..3 {
+                events.extend(sample_vision(&mut vision, &clock, start, w, h, &frame));
+            }
+            assert!(
+                !vision.non_gameplay,
+                "centre smoke was latched as a lobby/loading screen"
+            );
+            events
+        };
+
+        let feed_smoke = {
+            let clock = std::cell::Cell::new(0u64);
+            let mut vision = Vision::new();
+            for phase in 100..106 {
+                let frame = world(w, h, phase);
+                assert!(sample_vision(&mut vision, &clock, start, w, h, &frame).is_empty());
+            }
+            assert!(vision.frames >= 2, "quiet baseline was not learned");
+            let mut frame = world(w, h, 140);
+            draw_smoke_cloud(&mut frame, w, 240.0, 24.0, 20.0, 12.0, 0.85);
+            let mut events = Vec::new();
+            for _ in 0..3 {
+                events.extend(sample_vision(&mut vision, &clock, start, w, h, &frame));
+            }
+            assert!(
+                !vision.non_gameplay,
+                "kill-feed smoke was latched as a lobby/loading screen"
+            );
+            events
+        };
+
+        assert!(
+            centre_smoke.is_empty() && feed_smoke.is_empty(),
+            "smoke clouds emitted false HUD banners: centre={centre_smoke:?}, feed={feed_smoke:?}"
+        );
+
+        // The solidity gate must not suppress genuine white kill/knock HUD.
+        let mut banner_vision = Vision::new();
+        let banner_clock = std::cell::Cell::new(0u64);
+        for phase in 100..104 {
+            let frame = world(w, h, phase);
+            assert!(sample_vision(&mut banner_vision, &banner_clock, start, w, h, &frame).is_empty());
+        }
+        let banner = world_banner(w, h, 140, "ENEMY KNOCKED OUT", [238, 242, 246], 160);
+        let mut banner_events = Vec::new();
+        for _ in 0..3 {
+            banner_events.extend(sample_vision(
+                &mut banner_vision,
+                &banner_clock,
+                start,
+                w,
+                h,
+                &banner,
+            ));
+        }
+        assert!(
+            banner_events.contains(&EventKind::Knock),
+            "a real white knock banner was suppressed: {banner_events:?}"
+        );
+
+        let mut feed_vision = Vision::new();
+        let feed_clock = std::cell::Cell::new(0u64);
+        for phase in 100..104 {
+            let frame = world(w, h, phase);
+            assert!(sample_vision(&mut feed_vision, &feed_clock, start, w, h, &frame).is_empty());
+        }
+        let feed = world_feed(w, h, 140, "ALPHA/BETA/GAMMA/DELTA", true, false);
+        let mut feed_events = Vec::new();
+        for _ in 0..3 {
+            feed_events.extend(sample_vision(
+                &mut feed_vision,
+                &feed_clock,
+                start,
+                w,
+                h,
+                &feed,
+            ));
+        }
+        assert!(
+            feed_events.contains(&EventKind::Headshot)
+                && feed_events.contains(&EventKind::Kill),
+            "a real kill-feed row was suppressed: {feed_events:?}"
         );
     }
 
