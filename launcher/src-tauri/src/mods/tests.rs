@@ -528,13 +528,19 @@ async fn a_failed_resolve_cannot_reuse_a_managed_path_outside_mods() {
     )]);
     let result = sync(
         &reqwest::Client::new(),
-        &root.join("missing-resources"),
-        instance_id,
-        "26.1.2",
-        "fabric",
-        &["fullmoon-client".to_string()],
-        &managed,
-        1,
+        SyncInput {
+            resources: &root.join("missing-resources"),
+            instance_id,
+            loader: "fabric",
+            enabled: &["fullmoon-client".to_string()],
+            managed: &managed,
+            concurrency: 1,
+            policy: Policy::Reuse,
+        },
+        modlock::ModLock {
+            game: "26.1.2".into(),
+            ..modlock::ModLock::default()
+        },
     )
     .await;
     match previous {

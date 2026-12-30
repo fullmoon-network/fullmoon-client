@@ -97,7 +97,7 @@ function ToggleRow({
         <strong>{label}</strong>
         {hint && <em>{hint}</em>}
       </span>
-      <Toggle checked={checked} onChange={onChange} disabled={disabled} />
+      <Toggle checked={checked} onChange={onChange} disabled={disabled} label={label} />
     </div>
   );
 }

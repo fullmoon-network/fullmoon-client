@@ -5492,7 +5492,18 @@ where
                 offset_s: marker.time,
             })
             .collect();
-        let clip = clips::register(&settings, library_id, final_path.clone(), None, events).await?;
+        /* A Studio render is an edit of library media, not a live capture: name
+        the game outright so register() never reads the running recorder or a
+        PUBG replay for it. */
+        let source = clips::ClipSource {
+            game: "minecraft".into(),
+            ended_utc: None,
+            clip_start_utc: None,
+            replay: None,
+        };
+        let clip =
+            clips::register(&settings, library_id, final_path.clone(), None, events, Some(source))
+                .await?;
         (Some(clip), final_path)
     };
     let size_bytes = tokio::fs::metadata(&final_path).await?.len();

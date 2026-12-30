@@ -17,7 +17,6 @@ import type {
   CosmeticSlot,
   CoreEventName,
   CoreEvents,
-  CoreClipSettings,
   DeviceCodePrompt,
   GameState,
   HudConfig,
@@ -1473,6 +1472,7 @@ export class MockCore implements PinionCore {
         const id = `studio-${uid()}`;
         clip = {
           id,
+          game: "minecraft",
           path: `/mock/studio/${id}.mp4`,
           thumbnailPath: null,
           createdAt: new Date().toISOString(),

@@ -152,6 +152,7 @@ mod tests {
                 "armor",
                 "clock",
                 "coords",
+                "darkzone",
                 "effects",
                 "fps",
                 "keystrokes",
@@ -192,6 +193,16 @@ mod tests {
             ),
             (true, "TOP_LEFT", 8, 48)
         );
+        let darkzone = &cfg.elements["darkzone"];
+        assert_eq!(
+            (
+                darkzone.enabled,
+                darkzone.anchor.as_str(),
+                darkzone.offset_x,
+                darkzone.offset_y
+            ),
+            (true, "BOTTOM_CENTER", 0, 86)
+        );
         for (id, state) in &cfg.elements {
             assert!(ANCHORS.contains(&state.anchor.as_str()), "{id}");
             assert_eq!(state.scale, 1.0, "{id}");
@@ -225,7 +236,7 @@ mod tests {
         assert_eq!(fps["offsetY"], 28);
         assert_eq!(fps["enabled"], true);
         assert_eq!(fps["scale"], 1.0);
-        assert_eq!(json["elements"].as_object().unwrap().len(), 9);
+        assert_eq!(json["elements"].as_object().unwrap().len(), 10);
         assert!(
             json["modules"].is_null(),
             "the percent contract is gone, not renamed"
@@ -278,7 +289,7 @@ mod tests {
             br#"{"elements":{"fps":{"enabled":true}}}"#,
         ] {
             let cfg = merge(defaults(), bytes);
-            assert_eq!(cfg.elements.len(), 9);
+            assert_eq!(cfg.elements.len(), 10);
             assert_eq!(cfg.elements["fps"].offset_y, 28);
         }
         // a snap of zero would divide the editor's grid by nothing

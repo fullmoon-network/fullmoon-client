@@ -234,6 +234,18 @@ export interface StudioRenderRequest {
 
 export interface StudioRenderedClip {
   events?: { kind: string; offsetS: number }[];
+  /** which game the library row names — a Studio render is filed under Minecraft */
+  game: "minecraft" | "pubg";
+  clipStartUtc?: string | null;
+  replay?: {
+    map: string | null;
+    gameMode: string | null;
+    kills: number | null;
+    rank: number | null;
+    totalPlayers: number | null;
+    matchId: string | null;
+    startedAtUtc: string | null;
+  } | null;
   id: string;
   path: string;
   thumbnailPath: string | null;

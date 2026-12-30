@@ -940,6 +940,12 @@ fn parse_segment_end(line: &str, now: SystemTime) -> Option<SystemTime> {
     (behind >= -5.0 && behind <= 300.0).then_some(end)
 }
 
+/// Kill a child and reap it, so a stopped capture leaves no zombie behind.
+async fn stop(child: &mut Child) {
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+}
+
 async fn collect_segments(child: &mut Child, dir: &Path) -> Result<usize> {
     let stdout = child
         .stdout

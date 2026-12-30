@@ -600,6 +600,7 @@ mod tests {
             accent: "#F5D06E".into(),
             language: "ko".into(),
             telemetry: false,
+            heap_tuned: true,
         };
         let account = Account {
             uuid: "00000000-0000-0000-0000-000000000000".into(),

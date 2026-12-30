@@ -1835,7 +1835,7 @@ export function ClipStudio({
     (rendered: StudioRenderResult["clip"]) => {
       if (!rendered || !onShare) return;
       refresh();
-      onShare(rendered as Clip);
+      onShare(rendered);
     },
     [onShare, refresh],
   );

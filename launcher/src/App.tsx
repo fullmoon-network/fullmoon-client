@@ -100,6 +100,7 @@ export default function App() {
     const demoClip: Clip = {
       id: "studio-stress-demo",
       path: "/mock/studio-stress-demo.mp4",
+      game: "minecraft",
       thumbnailPath: null,
       createdAt: new Date().toISOString(),
       durationSec: 12,
