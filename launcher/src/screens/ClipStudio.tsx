@@ -96,6 +96,9 @@ import type {
   StudioTrackKind,
 } from "../studio/types.ts";
 import { StudioTimeline } from "./StudioTimeline";
+import { StudioTutorial } from "./StudioTutorial";
+import { StudioLibraryPanel, LIBRARY_CAPTION_PRESETS, type LibraryCaptionPreset, type StudioBinTab, type StudioTemplateId } from "./StudioLibrary";
+import { BUILTIN_AUDIO_ITEMS, buildBuiltinAudioAsset, type BuiltinAudioSpec } from "../studio/builtinAudio";
 import { StudioPreview, formatPreciseTime } from "./StudioPreview";
 import { StudioInspector } from "./StudioInspector";
 
@@ -602,6 +605,7 @@ function ExportDialog({
           </div>
         ) : (
           <>
+            <div className="studio-export-split">
             <div className="studio-export-presets" role="radiogroup" aria-label={t("studio.exportTitle")}>
               {EXPORT_PRESETS.map((item) => (
                 <button
@@ -646,6 +650,7 @@ function ExportDialog({
                 {cap && <span><Icon name="refresh" size={12} /> {t("studio.twoPass")} · {cap} MB</span>}
                 <span><Icon name="clips" size={12} /> {t("studio.projectStats", { tracks: project.tracks.length, clips: clipCount, duration: `${duration.toFixed(1)}s` })}</span>
               </div>
+            </div>
             </div>
 
             {running ? (
@@ -733,6 +738,8 @@ export function ClipStudio({
   const [dropActive, setDropActive] = useState(false);
   const [importing, setImporting] = useState(false);
   const [projectsOpen, setProjectsOpen] = useState(false);
+  const [tutorialOpen, setTutorialOpen] = useState(false);
+  const [binTab, setBinTab] = useState<StudioBinTab>("media");
   const [exportOpen, setExportOpen] = useState(false);
   const [exportPresetId, setExportPresetId] = useState<StudioExportPresetId>("youtube-1080p60");
   const [recovery, setRecovery] = useState<RecoveryCandidate | null>(null);
@@ -1184,11 +1191,11 @@ export function ClipStudio({
 
   const newBlankProject = useCallback(() => {
     preserveDirtyProject();
-    const blank = createBlankProject(lang === "ko" ? "새 프로젝트" : "Untitled project");
+    const blank = createBlankProject(t("studio.untitledProject"));
     replaceProject(blank, false);
     setProjectsOpen(false);
     notify(t("studio.toastProjectCreated"), "success");
-  }, [lang, notify, preserveDirtyProject, replaceProject]);
+  }, [t, notify, preserveDirtyProject, replaceProject]);
 
   const loadProject = useCallback(
     (loaded: StudioProject) => {
@@ -1235,7 +1242,7 @@ export function ClipStudio({
       }
       setRecovery((current) => (current && current.project.id === id ? null : current));
       if (projectRef.current.id === id) {
-        const blank = createBlankProject(lang === "ko" ? "새 프로젝트" : "Untitled project");
+        const blank = createBlankProject(t("studio.untitledProject"));
         /* Keep the refs in sync before the next render: unmount, pagehide and
          * Save handlers can run in between and must not see the deleted id. */
         projectRef.current = blank;
@@ -1254,7 +1261,7 @@ export function ClipStudio({
         })
         .catch(() => {});
     },
-    [lang, recoveryQueue, replaceProject],
+    [t, recoveryQueue, replaceProject],
   );
 
   const discardRecovery = useCallback(() => {
@@ -1597,6 +1604,167 @@ export function ClipStudio({
     [mutate],
   );
 
+  const handleAddCaptionPreset = useCallback(
+    (preset: LibraryCaptionPreset) => {
+      const current = projectRef.current;
+      let working = cloneProject(current);
+      let target = working.tracks.find((tr) => tr.kind === "text" && !tr.locked);
+      if (!target) {
+        working = addTrack(working, "text");
+        target = working.tracks.find((tr) => tr.kind === "text" && !tr.locked);
+      }
+      if (!target) return;
+      const clip = makeTextClip(Math.max(0, playheadRef.current), t(preset.sampleKey), 0);
+      clip.name = t(preset.labelKey);
+      clip.posY = preset.posY;
+      clip.text = { content: t(preset.sampleKey), ...preset.text };
+      mutate(addClip(working, target.id, clip));
+      setSelectedClipId(clip.id);
+      setSelectedTrackId(target.id);
+      notify(t("studio.lib.toastApplied", { name: t(preset.labelKey) }), "success");
+    },
+    [mutate, notify, t],
+  );
+
+  const handleApplyLibraryEffect = useCallback(
+    (effect: Parameters<typeof applyOneClickEffect>[2]) => {
+      const current = projectRef.current;
+      const targetId =
+        selectedClipId ??
+        current.tracks
+          .filter((tr) => tr.kind === "video" || tr.kind === "overlay")
+          .flatMap((tr) => tr.clips)[0]?.id ??
+        null;
+      if (!targetId) {
+        notify(t("studio.lib.noTargetClip"), "info");
+        return;
+      }
+      mutate(applyOneClickEffect(current, targetId, effect));
+      notify(t("studio.lib.toastFxApplied"), "success");
+    },
+    [mutate, notify, selectedClipId, t],
+  );
+
+  const handleAddBuiltinAudio = useCallback(
+    (spec: BuiltinAudioSpec) => {
+      const current = projectRef.current;
+      let working = cloneProject(current);
+      const displayName = t(spec.titleKey);
+      const built = buildBuiltinAudioAsset(spec, displayName);
+      if (!working.assets.some((a) => a.id === built.id)) {
+        working = { ...working, assets: [...working.assets, built], updatedAt: nowIso() };
+      }
+      let target = working.tracks.find((tr) => tr.kind === "audio" && !tr.locked);
+      if (!target) {
+        working = addTrack(working, "audio");
+        target = working.tracks.find((tr) => tr.kind === "audio" && !tr.locked);
+      }
+      if (!target) return;
+      const created = mediaClipFromAsset(built, "audio", Math.max(0, playheadRef.current));
+      created.name = displayName;
+      mutate(addClip(working, target.id, created));
+      setSelectedClipId(created.id);
+      setSelectedTrackId(target.id);
+      notify(t("studio.lib.toastApplied", { name: displayName }), "success");
+    },
+    [mutate, notify, t],
+  );
+
+  const handleApplyTemplate = useCallback(
+    (templateId: StudioTemplateId) => {
+      const current = projectRef.current;
+      let working = cloneProject(current);
+      const primaryClip =
+        working.tracks
+          .filter((tr) => tr.kind === "video" || tr.kind === "overlay")
+          .flatMap((tr) => tr.clips)[0] ?? null;
+
+      if (templateId === "shorts-highlight") {
+        working.aspect = "9:16";
+        working.width = 1080;
+        working.height = 1920;
+        if (primaryClip) {
+          working = applyOneClickEffect(working, primaryClip.id, { type: "shorts-blur", enabled: true });
+          working = applyOneClickEffect(working, primaryClip.id, { type: "color", preset: "vivid" });
+        }
+      } else if (templateId === "youtube-montage") {
+        working.aspect = "16:9";
+        working.width = 1920;
+        working.height = 1080;
+        if (primaryClip) {
+          working = applyOneClickEffect(working, primaryClip.id, { type: "color", preset: "vivid" });
+          working = applyOneClickEffect(working, primaryClip.id, { type: "transition", preset: "dissolve" });
+        }
+      } else if (templateId === "cinematic-vlog") {
+        working.aspect = "16:9";
+        working.width = 1920;
+        working.height = 1080;
+        if (primaryClip) {
+          working = applyOneClickEffect(working, primaryClip.id, { type: "color", preset: "cinematic" });
+          working = applyOneClickEffect(working, primaryClip.id, { type: "transition", preset: "fade" });
+        }
+      } else {
+        working.aspect = "16:9";
+        working.width = 1920;
+        working.height = 1080;
+        if (primaryClip) {
+          working = applyOneClickEffect(working, primaryClip.id, { type: "normalize", enabled: true });
+        }
+      }
+
+      const capId =
+        templateId === "shorts-highlight"
+          ? "cap-shorts"
+          : templateId === "cinematic-vlog"
+            ? "cap-cinema"
+            : "cap-kill";
+      const capPreset = LIBRARY_CAPTION_PRESETS.find((c) => c.id === capId) ?? LIBRARY_CAPTION_PRESETS[0];
+      let textTrack = working.tracks.find((tr) => tr.kind === "text" && !tr.locked);
+      if (!textTrack) {
+        working = addTrack(working, "text");
+        textTrack = working.tracks.find((tr) => tr.kind === "text" && !tr.locked);
+      }
+      if (textTrack) {
+        const cap = makeTextClip(0.2, t(capPreset.sampleKey), 0);
+        cap.name = t(capPreset.labelKey);
+        cap.posY = capPreset.posY;
+        cap.text = { content: t(capPreset.sampleKey), ...capPreset.text };
+        working = addClip(working, textTrack.id, cap);
+      }
+
+      const audioId =
+        templateId === "cinematic-vlog"
+          ? "bgm-cinematic"
+          : templateId === "discord-quick"
+            ? "sfx-kill"
+            : "bgm-gaming";
+      const audioSpec = BUILTIN_AUDIO_ITEMS.find((a) => a.id === audioId);
+      if (audioSpec) {
+        const audioName = t(audioSpec.titleKey);
+        const built = buildBuiltinAudioAsset(audioSpec, audioName);
+        if (!working.assets.some((a) => a.id === built.id)) {
+          working.assets = [...working.assets, built];
+        }
+        let audioTrack = working.tracks.find((tr) => tr.kind === "audio" && !tr.locked);
+        if (!audioTrack) {
+          working = addTrack(working, "audio");
+          audioTrack = working.tracks.find((tr) => tr.kind === "audio" && !tr.locked);
+        }
+        if (audioTrack) {
+          const ac = mediaClipFromAsset(built, "audio", 0);
+          ac.name = audioName;
+          ac.volume = audioSpec.category === "bgm" ? 0.45 : 0.85;
+          working = addClip(working, audioTrack.id, ac);
+        }
+      }
+
+      working.updatedAt = nowIso();
+      mutate(working);
+      notify(t("studio.lib.toastTemplateApplied"), "success");
+    },
+    [mutate, notify, t],
+  );
+
   const handleEffect = useCallback(
     (clipId: string, effect: Parameters<typeof applyOneClickEffect>[2]) => {
       mutate(applyOneClickEffect(projectRef.current, clipId, effect));
@@ -1829,7 +1997,8 @@ export function ClipStudio({
             <Icon name="cpu" size={14} /><span>{t("studio.lowSpec")}</span>
           </button>
           <span className="studio-tool-sep" />
-          <Button size="sm" variant="ghost" icon="folder" onClick={() => setProjectsOpen(true)} data-studio-projects>{t("studio.projects")}</Button>
+          <button className={`studio-icon-btn studio-tutorial-btn ${tutorialOpen ? "is-active" : ""}`} title={t("studio.tutorial")} aria-label={t("studio.tutorial")} aria-pressed={tutorialOpen} onClick={() => setTutorialOpen((v) => !v)} data-studio-tutorial><Icon name="info" size={14} /></button>
+                    <Button size="sm" variant="ghost" icon="folder" onClick={() => setProjectsOpen(true)} data-studio-projects>{t("studio.projects")}</Button>
           <Button size="sm" variant="soft" icon="save" loading={saving} onClick={() => void saveProject()} data-studio-save>{t("studio.save")}</Button>
           <Button size="sm" variant="primary" icon="upload" onClick={() => setExportOpen(true)} data-studio-export>{t("studio.export")}</Button>
           <button className="studio-icon-btn studio-close-btn" title={t("studio.close")} aria-label={t("studio.close")} onClick={close}><Icon name="x" size={18} /></button>
@@ -1840,12 +2009,49 @@ export function ClipStudio({
         <aside className="studio-panel studio-media-panel" aria-label={t("studio.mediaBin")}>
           <div className="studio-panel-head">
             <div className="studio-panel-title">
-              <Icon name="folder" size={15} />
-              <strong>{t("studio.mediaBin")}</strong>
-              <span className="studio-count num">{project.assets.length}</span>
+              <Icon name="folder" size={14} />
+              <strong>{t(binTab === "media" ? "studio.mediaBin" : `studio.lib.tab.${binTab}`)}</strong>
+              {binTab === "media" && <span className="studio-count num">{project.assets.length}</span>}
             </div>
-            <Button size="sm" variant="soft" icon="plus" loading={importing} onClick={() => void importMedia()} data-studio-import>{t("studio.import")}</Button>
+            {binTab === "media" && (
+              <Button size="sm" variant="soft" icon="plus" loading={importing} onClick={() => void importMedia()} data-studio-import>{t("studio.import")}</Button>
+            )}
           </div>
+          <nav className="studio-bin-tabs" role="tablist" aria-label={t("studio.lib.tabsLabel")}>
+            {([
+              ["media", "folder"],
+              ["captions", "text"],
+              ["effects", "palette"],
+              ["transitions", "zap"],
+              ["music", "music"],
+              ["templates", "layers"],
+            ] as Array<[StudioBinTab, IconName]>).map(([id, icon]) => (
+              <button
+                key={id}
+                type="button"
+                role="tab"
+                aria-selected={binTab === id}
+                className={`studio-bin-tab ${binTab === id ? "is-active" : ""}`}
+                onClick={() => setBinTab(id)}
+                data-studio-bin-tab={id}
+              >
+                <Icon name={icon} size={12} />
+                <span>{t(`studio.lib.tab.${id}`)}</span>
+              </button>
+            ))}
+          </nav>
+          {binTab !== "media" ? (
+            <StudioLibraryPanel
+              tab={binTab}
+              activeColor={selected?.clip?.colorPreset}
+              activeTransition={selected?.clip?.transition}
+              hasSelectedClip={Boolean(selected)}
+              onAddCaptionPreset={handleAddCaptionPreset}
+              onApplyEffect={handleApplyLibraryEffect}
+              onAddBuiltinAudio={handleAddBuiltinAudio}
+              onApplyTemplate={handleApplyTemplate}
+            />
+          ) : (<>
           <div
             className={`studio-dropzone ${dropActive ? "is-active" : ""} ${project.assets.length === 0 ? "is-empty" : ""}`}
             onDragOver={(e) => {
@@ -1921,6 +2127,7 @@ export function ClipStudio({
               ))
             )}
           </div>
+          </>)}
           <div className="studio-media-foot">
             <span><Icon name="info" size={12} /> {t("studio.livePreview")}</span>
             <span className="num">LRU {studioFrameCache.lru.stats().size}/{studioFrameCache.lru.stats().capacity}</span>
@@ -1947,6 +2154,9 @@ export function ClipStudio({
           onToggleCrossfade={handleToggleCrossfade}
           onAddCaption={addTextAt}
           onAddSticker={addStickerAt}
+          selectedClipId={selected.clip?.id ?? null}
+          onSelectClip={(clipId) => setSelectedClipId(clipId)}
+          onUpdateClip={handleUpdateClip}
         />
 
         <StudioInspector
@@ -2054,6 +2264,7 @@ export function ClipStudio({
         <strong>{t("studio.dropActive")}</strong>
         <span>{t("studio.dropHint")}</span>
       </div>
+      <StudioTutorial open={tutorialOpen} onClose={() => setTutorialOpen(false)} />
     </div>
   );
 }

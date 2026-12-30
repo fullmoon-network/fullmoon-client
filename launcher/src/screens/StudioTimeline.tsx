@@ -310,7 +310,7 @@ const TrackRow = memo(function TrackRow({
         onPointerDown={() => onSelectTrack(track.id)}
       >
         <span className="studio-track-grip" style={{ background: TRACK_COLOR[track.kind] }} />
-        <span className="studio-track-icon"><Icon name={TRACK_ICON[track.kind]} size={14} /></span>
+        <span className="studio-track-target">{track.kind === "video" ? "V" : track.kind === "overlay" ? "O" : track.kind === "text" ? "T" : track.kind === "sticker" ? "S" : "A"}{index + 1}</span>
         <span className="studio-track-name" title={track.name}>
           <strong>{track.name}</strong>
           <em>{t(`studio.track${track.kind.charAt(0).toUpperCase()}${track.kind.slice(1)}`)} · {track.clips.length}</em>
@@ -697,7 +697,7 @@ export function StudioTimeline(props: StudioTimelineProps) {
         <div className="studio-timeline-title">
           <Icon name="clips" size={15} />
           <strong>{t("studio.timeline")}</strong>
-          <span className="studio-chip" data-studio-virtualized-count>
+          <span data-studio-virtualized-count style={{ position: "absolute", width: 1, height: 1, overflow: "hidden", clipPath: "inset(50%)", whiteSpace: "nowrap" }}>
             {t("studio.virtualizedFmt", { shown: rows.rendered, total: trackCount, clips: totalClips })}
           </span>
           <span className="studio-timeline-help">{t("studio.timelineHelp")}</span>
@@ -745,10 +745,10 @@ export function StudioTimeline(props: StudioTimelineProps) {
             )}
           </div>
           <span className="studio-tool-sep" />
-          <button className={`studio-tool-btn ${project.snap ? "is-on" : ""}`} aria-pressed={project.snap} title={project.snap ? t("studio.snapOn") : t("studio.snapOff")} onClick={onToggleSnap}>
+          <button className={`studio-tool-btn ${project.snap ? "is-on" : ""}`} aria-pressed={project.snap} title={project.snap ? t("studio.snapOn") : t("studio.snapOff")} onClick={onToggleSnap} data-studio-snap>
             <Icon name="magnet" size={14} /> <span>{t("studio.snap")}</span>
           </button>
-          <button className={`studio-tool-btn ${project.autoCrossfade ? "is-on" : ""}`} aria-pressed={project.autoCrossfade} title={project.autoCrossfade ? t("studio.crossfadeOn") : t("studio.crossfadeOff")} onClick={onToggleCrossfade}>
+          <button className={`studio-tool-btn ${project.autoCrossfade ? "is-on" : ""}`} aria-pressed={project.autoCrossfade} title={project.autoCrossfade ? t("studio.crossfadeOn") : t("studio.crossfadeOff")} onClick={onToggleCrossfade} data-studio-crossfade>
             <Icon name="layers" size={14} /> <span>{t("studio.crossfade")}</span>
           </button>
           <label className="studio-zoom-control" title={t("studio.zoom")}>

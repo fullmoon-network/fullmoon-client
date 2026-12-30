@@ -222,7 +222,7 @@ const MOD_CATALOG: ModCatalog = {
       id: "iris",
       name: "Iris",
       version: "1.11.3",
-      description: "Fabric용 쉐이더 로더. Sodium 위에서 동작한다.",
+      description: "Fabric용 쉐이더 로더. Sodium 위에서 동작해요.",
       kind: "perf",
       ours: false,
       compatible: true,
