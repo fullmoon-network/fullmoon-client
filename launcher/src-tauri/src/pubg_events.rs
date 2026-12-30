@@ -183,6 +183,10 @@ pub struct Vision {
     feed_active: bool,
     feed_quiet: u8,
     feed_last_emit: Option<Instant>,
+    /// A new feed row arrived while the 650 ms spacing guard was closed and
+    /// is still on screen. Keep it so the row can be emitted once the guard
+    /// opens instead of being lost when later frames show no pixel change.
+    feed_pending: bool,
     center_state: Option<EventKind>,
     center_quiet: u8,
     /// Kill attribution is held after the death overlay (killcam / spectator
@@ -477,6 +481,7 @@ impl Vision {
             feed_active: false,
             feed_quiet: 0,
             feed_last_emit: None,
+            feed_pending: false,
             center_state: None,
             center_quiet: 0,
             dead_until: None,
@@ -525,6 +530,7 @@ impl Vision {
         self.feed_active = false;
         self.feed_quiet = 0;
         self.feed_last_emit = None;
+        self.feed_pending = false;
         self.center_state = None;
         self.center_quiet = 0;
         self.static_frames = 0;
@@ -1243,7 +1249,27 @@ impl Vision {
                 .feed_last_emit
                 .is_none_or(|last| now.duration_since(last) >= Duration::from_millis(650));
             // Rows shown while dead belong to the killer / spectated player.
-            if new_row && spacing_ok && !dead_hold && !self.non_gameplay && !menu_ui_active {
+            let eligible = !dead_hold && !self.non_gameplay && !menu_ui_active;
+            if !eligible {
+                self.feed_pending = false;
+            }
+            let emit_row = if !eligible {
+                false
+            } else if new_row && spacing_ok {
+                self.feed_pending = false;
+                true
+            } else if new_row {
+                // A distinct row landed inside the 650 ms spacing guard. Hold
+                // it so a still-visible row is emitted once the guard opens.
+                self.feed_pending = true;
+                false
+            } else if self.feed_pending && spacing_ok {
+                self.feed_pending = false;
+                true
+            } else {
+                false
+            };
+            if emit_row {
                 let (kind, confidence) = if feed.gold > 0.0016 {
                     (EventKind::Headshot, (0.55 + feed.gold * 80.0).min(0.98))
                 } else if feed.cyan > 0.0016 {
@@ -1272,6 +1298,7 @@ impl Vision {
             self.feed_quiet = self.feed_quiet.saturating_add(1);
             if self.feed_quiet >= 3 {
                 self.feed_active = false;
+                self.feed_pending = false;
             }
         }
 
@@ -4537,6 +4564,79 @@ mod tests {
         assert!(
             !vision.non_gameplay,
             "a still in-match frame with a changing kill feed latched the lobby state"
+        );
+    }
+
+    #[test]
+    fn rapid_consecutive_feed_rows_are_not_dropped_by_spacing() {
+        // Two kills can land inside one 3 Hz sample interval. The 650 ms feed
+        // spacing must hold back the immediate second frame, then emit the
+        // still-visible second row once the spacing has elapsed. Dropping that
+        // row forever because its pixels no longer change on later frames is a
+        // missed Knock/Kill/Headshot in exactly the multi-kill sequence the
+        // detector is meant to catch.
+        let (w, h) = (1920, 1080);
+        let start = Instant::now();
+        let at_ms = std::cell::Cell::new(0u64);
+        let mut vision = Vision::new();
+        let step = |vision: &mut Vision, bytes: &[u8]| -> Vec<EventKind> {
+            let now = at_ms.get() + 333;
+            at_ms.set(now);
+            vision
+                .analyze(
+                    &Frame {
+                        width: w,
+                        height: h,
+                        rgb: bytes,
+                    },
+                    start + Duration::from_millis(now),
+                )
+                .into_iter()
+                .map(|d| d.kind)
+                .collect()
+        };
+        for phase in 100..106 {
+            assert!(
+                step(&mut vision, &world(w, h, phase)).is_empty(),
+                "quiet pre-feed baseline must not emit"
+            );
+        }
+        let first = world_feed(w, h, 140, "ALPHA/BETA/GAMMA/DELTA", false, false);
+        let first_events = step(&mut vision, &first);
+        assert!(
+            first_events.contains(&EventKind::Kill),
+            "first kill-feed row was missed: {first_events:?}"
+        );
+
+        // The second row (a knock with its cyan marker) lands 333 ms later,
+        // inside the 650 ms feed spacing.
+        let second = world_feed_shifted(
+            w,
+            h,
+            140,
+            "OMEGA/SIGMA/THETA/PHI/CHI/PSI",
+            false,
+            true,
+        );
+        assert!(
+            step(&mut vision, &second).is_empty(),
+            "a row inside the 650 ms spacing must not emit immediately"
+        );
+
+        // The same row is still on screen on the following sample, now past
+        // the spacing guard. It must be emitted once instead of being lost.
+        let delayed = step(&mut vision, &second);
+        assert!(
+            delayed.contains(&EventKind::Knock),
+            "rapid second feed row was dropped after the spacing cleared: {delayed:?}"
+        );
+        assert!(
+            step(&mut vision, &second).is_empty(),
+            "a pending feed row was emitted more than once"
+        );
+        assert!(
+            !vision.non_gameplay,
+            "a changing kill-feed row was latched as a menu"
         );
     }
 
