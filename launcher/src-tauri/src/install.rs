@@ -60,7 +60,9 @@ pub async fn version_json(client: &reqwest::Client, id: &str) -> Result<VersionJ
     let entry = meta::find(&manifest, id)
         .ok_or_else(|| Error::NotFound(format!("version {id} in the Mojang manifest")))?;
 
-    let file = version::json_file(id);
+    let file = version::json_file(id).ok_or_else(|| {
+        Error::Invalid(format!("version id {id:?} is not a plain folder name"))
+    })?;
     let item = Item {
         url: entry.url.clone(),
         path: file.clone(),
@@ -104,7 +106,7 @@ fn client_item(v: &VersionJson) -> Option<Item> {
     let a: &Artifact = v.client_jar()?;
     Some(Item {
         url: a.url.clone(),
-        path: version::client_jar_file(&v.id),
+        path: version::client_jar_file(&v.id)?,
         sha1: Some(a.sha1.clone()),
         size: a.size,
     })
@@ -114,6 +116,14 @@ async fn asset_items(client: &reqwest::Client, v: &VersionJson) -> Result<Vec<It
     let Some(idx) = v.asset_index.as_ref() else {
         return Ok(Vec::new());
     };
+    // the index id comes from the version JSON and becomes a file name under
+    // `assets/indexes/`; a path there would let it read/write outside assets/
+    if !crate::version::safe_version_id(&idx.id) {
+        return Err(Error::Invalid(format!(
+            "asset index id {:?} is not a plain file name",
+            idx.id
+        )));
+    }
     let index_file = paths::assets_dir()
         .join("indexes")
         .join(format!("{}.json", idx.id));
@@ -130,17 +140,34 @@ async fn asset_items(client: &reqwest::Client, v: &VersionJson) -> Result<Vec<It
     let bytes = tokio::fs::read(&index_file).await?;
     let index: AssetIndex = serde_json::from_slice(&bytes)?;
     let objects = paths::assets_dir().join("objects");
+    asset_items_from_index(&index, &objects)
+}
 
-    Ok(index
-        .objects
-        .values()
-        .map(|o| Item {
-            url: format!("{RESOURCES}/{}/{}", &o.hash[..2], o.hash),
-            path: objects.join(&o.hash[..2]).join(&o.hash),
+fn valid_asset_hash(hash: &str) -> bool {
+    hash.len() == 40
+        && hash
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn asset_items_from_index(index: &AssetIndex, objects: &Path) -> Result<Vec<Item>> {
+    let mut items = Vec::with_capacity(index.objects.len());
+    for o in index.objects.values() {
+        if !valid_asset_hash(&o.hash) {
+            return Err(Error::Invalid(format!(
+                "asset index contains an invalid hash: {:?}",
+                o.hash
+            )));
+        }
+        let prefix = &o.hash[..2];
+        items.push(Item {
+            url: format!("{RESOURCES}/{prefix}/{}", o.hash),
+            path: objects.join(prefix).join(&o.hash),
             sha1: Some(o.hash.clone()),
             size: o.size,
-        })
-        .collect())
+        });
+    }
+    Ok(items)
 }
 
 /// Native jars hold the DLLs the game dlopen()s; they have to exist as loose
@@ -327,4 +354,95 @@ async fn pump(
     let fetched = out?;
     emit(app, instance_id, stage, 1.0);
     Ok(fetched)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[tokio::test]
+    async fn an_asset_index_id_cannot_escape_the_assets_folder() {
+        let root = std::env::temp_dir().join(format!(
+            "fullmoon-assets-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(root.join("shared/assets/indexes")).expect("assets dirs");
+
+        // `shared/assets/indexes/../../../escape.json` resolves to `<root>/escape.json`
+        let escaped = root.join("escape.json");
+        let body = br#"{"objects":{}}"#;
+        std::fs::write(&escaped, body).expect("escaped index");
+        let sha1 = crate::download::sha1_of(&escaped).await.expect("sha1");
+
+        let v = VersionJson {
+            id: "26.1.2".into(),
+            main_class: None,
+            inherits_from: None,
+            asset_index: Some(crate::version::AssetIndexRef {
+                id: "../../../escape".into(),
+                sha1,
+                size: body.len() as u64,
+                url: "https://example.invalid/asset-index.json".into(),
+                total_size: None,
+            }),
+            assets: None,
+            downloads: BTreeMap::new(),
+            libraries: vec![],
+            arguments: None,
+            minecraft_arguments: None,
+            java_version: None,
+        };
+
+        let previous = std::env::var_os("FULLMOON_DATA_ROOT");
+        std::env::set_var("FULLMOON_DATA_ROOT", &root);
+        let client = reqwest::Client::new();
+        let out = asset_items(&client, &v).await;
+        match previous {
+            Some(value) => std::env::set_var("FULLMOON_DATA_ROOT", value),
+            None => std::env::remove_var("FULLMOON_DATA_ROOT"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert!(
+            out.is_err(),
+            "an asset index id that is a path must not be read from outside assets/"
+        );
+    }
+
+    #[test]
+    fn asset_index_rejects_a_hash_that_is_not_40_lower_hex() {
+        for hash in [
+            "a".to_string(),
+            "../escape".to_string(),
+            "A".repeat(40),
+            "g".repeat(40),
+        ] {
+            let index = AssetIndex {
+                objects: BTreeMap::from([(
+                    "bad".into(),
+                    AssetObject { hash: hash.clone(), size: 1 },
+                )]),
+            };
+            assert!(
+                asset_items_from_index(&index, Path::new("assets/objects")).is_err(),
+                "hash {hash:?} must be rejected"
+            );
+        }
+
+        let good = "0123456789abcdef0123456789abcdef01234567";
+        let index = AssetIndex {
+            objects: BTreeMap::from([(
+                "ok".into(),
+                AssetObject { hash: good.into(), size: 7 },
+            )]),
+        };
+        let items = asset_items_from_index(&index, Path::new("assets/objects")).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].path, Path::new("assets/objects/01").join(good));
+        assert_eq!(items[0].url, format!("{RESOURCES}/01/{good}"));
+        assert_eq!(items[0].sha1.as_deref(), Some(good));
+        assert_eq!(items[0].size, 7);
+    }
 }

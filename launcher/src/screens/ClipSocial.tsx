@@ -5,13 +5,11 @@ import {
   useSyncExternalStore,
   type KeyboardEvent as ReactKeyboardEvent,
 } from "react";
-import { Button, IconButton, Modal } from "../components/ui";
+import { Badge, Button, IconButton, Modal } from "../components/ui";
+import { Icon } from "../components/Icon";
 import { openExternal } from "../core/client";
+import type { Clip } from "../core/bindings";
 import { connection, uploads, type Edit } from "../core/video";
-import {
-  clipConnectionErrorLabel,
-  clipJobStatusKey,
-} from "./clipLabels";
 import {
   cooldownRemaining,
   limitExhausted,
@@ -23,6 +21,11 @@ import {
 import { composing } from "../core/keys";
 import { useStore } from "../state/store";
 import { useT } from "../i18n";
+import {
+  clipConnectionErrorLabel,
+  clipGameLabel,
+  clipJobStatusKey,
+} from "./clipLabels";
 
 const feed = "https://fullmoon.ink/clips";
 export function useUploads() {
@@ -115,22 +118,38 @@ function Connect({
   );
 }
 
+/** PUBG's clipStartUtc for the trimmed selection: the master's first frame
+ *  plus the trim offset. Falls back to createdAt - duration when an older clip
+ *  has no stamped start. */
+function pubgClipStart(clip: Clip, edit: Edit): string {
+  const stamped = clip.clipStartUtc ? Date.parse(clip.clipStartUtc) : NaN;
+  const derived = Date.parse(clip.createdAt) - (clip.durationSec ?? 0) * 1000;
+  const started = Number.isFinite(stamped) ? stamped : derived;
+  if (!Number.isFinite(started)) return new Date().toISOString();
+  return new Date(started + edit.start * 1000).toISOString();
+}
+
 export function PublishForm({
+  clip,
   edit,
   back,
   close,
 }: {
+  clip: Clip;
   edit: Edit;
   back: () => void;
   close: () => void;
 }) {
   const { t } = useT();
+  const pubg = clip.game === "pubg";
   const [connected, setConnected] = useState<boolean>();
   /* "switch account" swaps the form for the token panel; the switch must be
      cancellable so the typed title/server/world are not lost */
   const [changing, setChanging] = useState(false);
   const [server, setServer] = useState("");
   const [world, setWorld] = useState("");
+  const [map, setMap] = useState(clip.replay?.map ?? "");
+  const [gameMode, setGameMode] = useState(clip.replay?.gameMode ?? "");
   const [title, setTitle] = useState("");
   useEffect(() => {
     void connection()
@@ -140,15 +159,46 @@ export function PublishForm({
   const duplicate = useUploads().some(
     (j) => pending(j) && j.publication.edit.id === edit.id,
   );
-  const ready = !duplicate && Boolean(server.trim() && world.trim());
+  const replay = clip.replay;
+  const replayBits = replay
+    ? [
+        replay.kills !== null ? t("clips.replayKills", { n: replay.kills }) : "",
+        replay.rank !== null ? t("clips.replayRank", { n: replay.rank }) : "",
+        replay.totalPlayers !== null
+          ? t("clips.replayPlayers", { n: replay.totalPlayers })
+          : "",
+      ].filter(Boolean)
+    : [];
+  const ready =
+    !duplicate &&
+    (pubg
+      ? map.trim().length > 0 && gameMode.trim().length > 0
+      : server.trim().length > 0 && world.trim().length > 0);
   function submit() {
     if (!ready) return;
-    uploads.add({
-      edit: { ...edit, cap: 300, codec: "h264" },
-      server: server.trim(),
-      world: world.trim(),
+    const common = {
+      edit: { ...edit, cap: 300, codec: "h264" as const },
       title: title.trim(),
-    });
+    };
+    if (pubg) {
+      uploads.add({
+        ...common,
+        game: "pubg",
+        server: "",
+        world: "",
+        map: map.trim(),
+        gameMode: gameMode.trim(),
+        clipStartUtc: pubgClipStart(clip, edit),
+        matchId: replay?.matchId ?? undefined,
+      });
+    } else {
+      uploads.add({
+        ...common,
+        game: "minecraft",
+        server: server.trim(),
+        world: world.trim(),
+      });
+    }
     close();
     requestAnimationFrame(() =>
       document
@@ -169,7 +219,9 @@ export function PublishForm({
         <Button variant="ghost" onClick={back}>
           ‹ {t("clips.back")}
         </Button>
-        <strong>Minecraft · {(edit.end - edit.start).toFixed(2)} s</strong>
+        <strong>
+          {clipGameLabel(t, clip.game)} · {(edit.end - edit.start).toFixed(2)} s
+        </strong>
       </div>
       {connected === undefined ? (
         <span className="spinner" />
@@ -194,32 +246,69 @@ export function PublishForm({
               onKeyDown={onEnter}
             />
           </label>
-          <div className="clip-places">
-            <label>
-              {t("clips.server")}
-              <input
-                className="input"
-                value={server}
-                maxLength={40}
-                required
-                placeholder={t("clips.serverExample")}
-                onChange={(e) => setServer(e.target.value)}
-                onKeyDown={onEnter}
-              />
-            </label>
-            <label>
-              {t("clips.world")}
-              <input
-                className="input"
-                value={world}
-                maxLength={60}
-                required
-                placeholder={t("clips.worldExample")}
-                onChange={(e) => setWorld(e.target.value)}
-                onKeyDown={onEnter}
-              />
-            </label>
-          </div>
+          {pubg ? (
+            <div className="clip-places">
+              <label>
+                {t("clips.map")}
+                <input
+                  className="input"
+                  value={map}
+                  maxLength={60}
+                  required
+                  placeholder={t("clips.mapExample")}
+                  onChange={(e) => setMap(e.target.value)}
+                  onKeyDown={onEnter}
+                />
+              </label>
+              <label>
+                {t("clips.gameMode")}
+                <input
+                  className="input"
+                  value={gameMode}
+                  maxLength={40}
+                  required
+                  placeholder={t("clips.modeExample")}
+                  onChange={(e) => setGameMode(e.target.value)}
+                  onKeyDown={onEnter}
+                />
+              </label>
+            </div>
+          ) : (
+            <div className="clip-places">
+              <label>
+                {t("clips.server")}
+                <input
+                  className="input"
+                  value={server}
+                  maxLength={40}
+                  required
+                  placeholder={t("clips.serverExample")}
+                  onChange={(e) => setServer(e.target.value)}
+                  onKeyDown={onEnter}
+                />
+              </label>
+              <label>
+                {t("clips.world")}
+                <input
+                  className="input"
+                  value={world}
+                  maxLength={60}
+                  required
+                  placeholder={t("clips.worldExample")}
+                  onChange={(e) => setWorld(e.target.value)}
+                  onKeyDown={onEnter}
+                />
+              </label>
+            </div>
+          )}
+          {pubg && replayBits.length > 0 && (
+            <p className="clip-sub clip-replay-meta" role="note">
+              <Icon name="info" size={13} />{" "}
+              {t("clips.replayMeta", {
+                details: replayBits.join(" · "),
+              })}
+            </p>
+          )}
           <p className="clip-sub">{t("clips.public")}</p>
           <div className="clip-edit-line">
             <Button variant="ghost" onClick={() => setChanging(true)}>
@@ -227,7 +316,7 @@ export function PublishForm({
             </Button>
             <Button
               variant="primary"
-              disabled={!ready}
+              disabled={duplicate || !ready}
               onClick={submit}
             >
               {t(duplicate ? "clips.queued" : "clips.publish")}
@@ -309,24 +398,33 @@ function ShareLink({ url }: { url: string }) {
    lets the player fix the editable metadata instead of dismissing it. */
 function EditUpload({ job, cancel }: { job: Job; cancel: () => void }) {
   const { t } = useT();
+  const pubg = job.publication.game === "pubg";
   const [title, setTitle] = useState(job.publication.title);
   const [server, setServer] = useState(job.publication.server);
   const [world, setWorld] = useState(job.publication.world);
+  const [map, setMap] = useState(job.publication.map ?? "");
+  const [gameMode, setGameMode] = useState(job.publication.gameMode ?? "");
   const fields = {
     server: server.trim(),
     world: world.trim(),
     title: title.trim(),
+    map: map.trim(),
+    gameMode: gameMode.trim(),
   };
   const before = {
     server: job.publication.server.trim(),
     world: job.publication.world.trim(),
+    map: (job.publication.map ?? "").trim(),
+    gameMode: (job.publication.gameMode ?? "").trim(),
     title: job.publication.title.trim(),
   };
   const changed =
     fields.server !== before.server ||
     fields.world !== before.world ||
+    fields.map !== before.map ||
+    fields.gameMode !== before.gameMode ||
     fields.title !== before.title;
-  const ready = changed && validFields(fields);
+  const ready = changed && validFields(fields, pubg ? "pubg" : "minecraft");
   function submit() {
     if (!ready) return;
     if (uploads.retry(job, fields)) cancel();
@@ -352,30 +450,59 @@ function EditUpload({ job, cancel }: { job: Job; cancel: () => void }) {
           onKeyDown={onEnter}
         />
       </label>
-      <div className="clip-places">
-        <label>
-          {t("clips.server")}
-          <input
-            className="input"
-            value={server}
-            maxLength={40}
-            required
-            onChange={(e) => setServer(e.target.value)}
-            onKeyDown={onEnter}
-          />
-        </label>
-        <label>
-          {t("clips.world")}
-          <input
-            className="input"
-            value={world}
-            maxLength={60}
-            required
-            onChange={(e) => setWorld(e.target.value)}
-            onKeyDown={onEnter}
-          />
-        </label>
-      </div>
+      {pubg ? (
+        <div className="clip-places">
+          <label>
+            {t("clips.map")}
+            <input
+              className="input"
+              value={map}
+              maxLength={60}
+              required
+              placeholder={t("clips.mapExample")}
+              onChange={(e) => setMap(e.target.value)}
+              onKeyDown={onEnter}
+            />
+          </label>
+          <label>
+            {t("clips.gameMode")}
+            <input
+              className="input"
+              value={gameMode}
+              maxLength={40}
+              required
+              placeholder={t("clips.modeExample")}
+              onChange={(e) => setGameMode(e.target.value)}
+              onKeyDown={onEnter}
+            />
+          </label>
+        </div>
+      ) : (
+        <div className="clip-places">
+          <label>
+            {t("clips.server")}
+            <input
+              className="input"
+              value={server}
+              maxLength={40}
+              required
+              onChange={(e) => setServer(e.target.value)}
+              onKeyDown={onEnter}
+            />
+          </label>
+          <label>
+            {t("clips.world")}
+            <input
+              className="input"
+              value={world}
+              maxLength={60}
+              required
+              onChange={(e) => setWorld(e.target.value)}
+              onKeyDown={onEnter}
+            />
+          </label>
+        </div>
+      )}
       <div className="clip-edit-line">
         <Button size="sm" variant="ghost" onClick={cancel}>
           {t("common.cancel")}
@@ -411,7 +538,12 @@ export function UploadQueue({ jobs }: { jobs: Job[] }) {
     <section className="clip-queue card">
       <h2>{t("clips.posts")}</h2>
       {jobs.map((j) => {
-        const { server, world, title, edit } = j.publication;
+        const { server, world, map, gameMode, title, edit } = j.publication;
+        const jobGame = j.publication.game ?? "minecraft";
+        const place =
+          jobGame === "pubg"
+            ? `${map ?? ""} · ${gameMode ?? ""}`
+            : `${server} · ${world}`;
         const active = j.state === "working";
         const waiting =
           active && !j.percent && ["starting", "running"].includes(game.state);
@@ -426,7 +558,12 @@ export function UploadQueue({ jobs }: { jobs: Job[] }) {
         return (
           <div className="clip-job" key={j.id} data-state={j.state}>
             <div className="clip-job-info">
-              <strong>{title || `${server} · ${world}`}</strong>
+              <strong>
+                <Badge tone={jobGame === "pubg" ? "info" : "accent"}>
+                  {clipGameLabel(t, jobGame)}
+                </Badge>{" "}
+                {title || place}
+              </strong>
               <span role="status">
                 {t(
                   statusKey,

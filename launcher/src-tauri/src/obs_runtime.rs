@@ -125,6 +125,12 @@ async fn write_private_json(path: &Path, value: &serde_json::Value) -> Result<()
     {
         use tokio::io::AsyncWriteExt;
         let mut file = opts.open(&tmp).await?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .await?;
+        }
         file.write_all(&bytes).await?;
         file.sync_all().await?;
     }
@@ -345,6 +351,25 @@ mod tests {
             assert_private(&runtime_path);
             assert_private(&ws_path);
         }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn private_json_repairs_a_preexisting_world_readable_temp_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = scratch("stale-tmp");
+        let path = root.join("runtime.json");
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, b"stale").expect("stale tmp");
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644)).expect("wide tmp");
+
+        let value = json!({"password": "unit-secret"});
+        write_private_json(&path, &value).await.expect("write");
+        assert_eq!(read_json(&path), value);
+        assert_private(&path);
+        assert!(!tmp.exists());
 
         let _ = std::fs::remove_dir_all(&root);
     }

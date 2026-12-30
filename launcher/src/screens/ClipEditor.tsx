@@ -5,9 +5,11 @@ import { Modal, Button } from "../components/ui";
 import { useT } from "../i18n";
 import { core, isRealCore } from "../core/client";
 import type { Clip } from "../core/bindings";
-import { exportCopy, preview, type Edit } from "../core/video";
+import { exportCopy, preview, previewProxy, type Edit } from "../core/video";
 import { useStore } from "../state/store";
 import BRAND from "../brand";
+
+type PreviewPhase = "native" | "proxy" | "failed";
 
 export function ClipEditor({
   clip,
@@ -22,7 +24,9 @@ export function ClipEditor({
   const { game, toast } = useStore();
   const video = useRef<HTMLVideoElement>(null);
   const [src, setSrc] = useState("");
-  const [failed, setFailed] = useState(false);
+  const [phase, setPhase] = useState<PreviewPhase>("native");
+  const proxyTried = useRef(false);
+  const proxySrc = useRef(false);
   const [length, setLength] = useState(clip.durationSec ?? 0);
   const [start, setStart] = useState(0);
   const [end, setEnd] = useState(length);
@@ -35,11 +39,23 @@ export function ClipEditor({
   /* Both local copy and SNS publish share the core's 0.25..600 s edit bound. */
   const validRange = length > 0 && end - start >= 0.25 && end - start <= 600;
   useEffect(() => {
-    if (!isRealCore) return;
-    void preview(clip.id)
-      .then(setSrc)
-      .catch(() => setFailed(true));
-  }, [clip.id]);
+    if (!isRealCore || phase === "failed") return;
+    let live = true;
+    if (phase === "proxy") setSrc("");
+    void (phase === "proxy" ? previewProxy(clip.id) : preview(clip.id))
+      .then((url) => {
+        if (live) {
+          if (phase === "proxy") proxySrc.current = true;
+          setSrc(url);
+        }
+      })
+      .catch(() => {
+        if (live) setPhase(phase === "native" ? "proxy" : "failed");
+      });
+    return () => {
+      live = false;
+    };
+  }, [clip.id, phase]);
   useEffect(
     () => () => {
       if (src.startsWith("blob:")) URL.revokeObjectURL(src);
@@ -61,10 +77,28 @@ export function ClipEditor({
       setBusy(false);
     }
   }
+  const kindLabel = (kind: string) => clipKindLabel(t, kind);
+  const replayBits = clip.replay
+    ? [
+        clip.replay.map,
+        clip.replay.gameMode,
+        clip.replay.kills !== null
+          ? t("clips.replayKills", { n: clip.replay.kills })
+          : "",
+        clip.replay.rank !== null
+          ? t("clips.replayRank", { n: clip.replay.rank })
+          : "",
+      ].filter(Boolean)
+    : [];
   if (publish)
     return (
       <Modal open onClose={close} title={t("clips.share")} width={520}>
-        <PublishForm edit={edit} back={() => setPublish(false)} close={close} />
+        <PublishForm
+          clip={clip}
+          edit={edit}
+          back={() => setPublish(false)}
+          close={close}
+        />
       </Modal>
     );
   return (
@@ -78,48 +112,82 @@ export function ClipEditor({
             onChange={(e) => {
               const file = e.target.files?.[0];
               if (file) {
-                setFailed(false);
+                setPhase("native");
                 setSrc(URL.createObjectURL(file));
               }
             }}
           />
         )}
-        {failed ? (
-          <Button
-            onClick={() =>
-              void core
-                .clips_open(clip.id)
-                .catch(() => toast("error", t("clips.openError")))
-            }
-          >
-            {t("clips.external")}
-          </Button>
-        ) : (
-          <video
-            ref={video}
-            src={src || undefined}
-            controls
-            playsInline
-            preload="metadata"
-            onError={() => setFailed(true)}
-            onLoadedMetadata={({ currentTarget: v }) => {
-              if (Number.isFinite(v.duration)) {
-                setLength(v.duration);
-                setEnd((old) => (old ? Math.min(old, v.duration) : v.duration));
-                v.currentTime = start;
-              }
-            }}
-            onPlay={({ currentTarget: v }) => {
-              if (v.currentTime < start || v.currentTime >= end)
-                v.currentTime = start;
-            }}
-            onTimeUpdate={({ currentTarget: v }) => {
-              if (!v.paused && v.currentTime >= end) {
-                v.pause();
-                v.currentTime = start;
-              }
-            }}
-          />
+        <div className="clip-video-frame">
+          {phase === "failed" ? (
+            <div className="clip-preview-failed" role="alert">
+              <p>{t("clips.previewError")}</p>
+              <Button
+                icon="external"
+                onClick={() => {
+                  void core.clips_open(clip.id).catch(() => {
+                    toast("error", t("clips.openError"));
+                  });
+                }}
+              >
+                {t("clips.external")}
+              </Button>
+            </div>
+          ) : (
+            <>
+              <video
+                ref={video}
+                src={src || undefined}
+                controls
+                playsInline
+                preload="metadata"
+                aria-busy={phase === "proxy" && !src}
+                onError={() => {
+                  if (!src) return;
+                  if (phase === "native") {
+                    if (isRealCore && !proxyTried.current) {
+                      proxyTried.current = true;
+                      proxySrc.current = false;
+                      setSrc("");
+                      setPhase("proxy");
+                    } else if (!isRealCore) {
+                      setPhase("failed");
+                    }
+                  } else if (phase === "proxy" && proxySrc.current) {
+                    setPhase("failed");
+                  }
+                }}
+                onLoadedMetadata={({ currentTarget: v }) => {
+                  if (Number.isFinite(v.duration)) {
+                    setLength(v.duration);
+                    setEnd((old) => (old ? Math.min(old, v.duration) : v.duration));
+                    v.currentTime = start;
+                  }
+                }}
+                onPlay={({ currentTarget: v }) => {
+                  if (v.currentTime < start || v.currentTime >= end)
+                    v.currentTime = start;
+                }}
+                onTimeUpdate={({ currentTarget: v }) => {
+                  if (!v.paused && v.currentTime >= end) {
+                    v.pause();
+                    v.currentTime = start;
+                  }
+                }}
+              />
+              {phase === "proxy" && !src && (
+                <span className="clip-preview-loading" role="status">
+                  <span className="spinner" />
+                  <span>{t("clips.preparingPreview")}</span>
+                </span>
+              )}
+            </>
+          )}
+        </div>
+        {clip.game === "pubg" && replayBits.length > 0 && (
+          <p className="clip-sub clip-replay-meta" role="note">
+            {t("clips.replayMeta", { details: replayBits.join(" · ") })}
+          </p>
         )}
         <div className="clip-edit-line">
           <strong>{t("clips.trim")}</strong>
@@ -137,8 +205,8 @@ export function ClipEditor({
           {clip.events?.map((m, i) => (
             <button
               key={i}
-              title={clipKindLabel(t, m.kind)}
-              aria-label={`${clipKindLabel(t, m.kind)} ${m.offsetS.toFixed(1)}`}
+              title={kindLabel(m.kind)}
+              aria-label={`${kindLabel(m.kind)} ${m.offsetS.toFixed(1)}`}
               style={{
                 left: `${Math.min(100, (m.offsetS / (length || 1)) * 100)}%`,
               }}

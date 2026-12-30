@@ -296,11 +296,24 @@ pub struct SettingsPatch {
 #[serde(rename_all = "camelCase")]
 pub struct Marker {pub kind:String,pub offset_s:f64}
 
+fn clip_game_default() -> String {
+    "minecraft".into()
+}
+
 #[derive(Debug,Clone,Serialize,Deserialize)]
 #[serde(rename_all="camelCase")]
 pub struct Clip {
     #[serde(default)]
     pub events:Vec<Marker>,
+    /// `"minecraft"` or `"pubg"`. Rows written before PUBG support were Minecraft.
+    #[serde(default = "clip_game_default")]
+    pub game: String,
+    /// UTC instant of the clip's first captured frame, when the core knows it.
+    #[serde(default)]
+    pub clip_start_utc: Option<String>,
+    /// Local PUBG replay metadata (map / mode / kills / rank) when one matched.
+    #[serde(default)]
+    pub replay: Option<crate::pubg_replay::ReplayMeta>,
     pub id: String,
     pub path: String,
     pub thumbnail_path: Option<String>,

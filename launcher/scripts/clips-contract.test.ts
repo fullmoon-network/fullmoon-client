@@ -17,6 +17,7 @@ import {
 } from "../src/core/clipView.ts";
 import {
   clipConnectionErrorLabel,
+  clipGameLabel,
   clipJobStatusKey,
   clipKindLabel,
   clipObsLabel,
@@ -226,6 +227,10 @@ test("the clip webview contract carries no OBS wiring or raw core errors", () =>
     clipEventPayload("clips://saved", { id: "clip" }),
     { id: "clip" },
   );
+  assert.deepEqual(
+    clipEventPayload("clips://pubg-event", { kind: "kill", confidence: 0.9 }),
+    { kind: "kill", confidence: 0.9 },
+  );
   assert.equal(
     clipCommandError("OBS rejected the password at ws://127.0.0.1:4455"),
     "failed",
@@ -268,6 +273,8 @@ test("unknown clip values fall back to localized copy instead of raw keys", () =
   assert.equal(clipObsLabel(tKo, "error"), ko.clips.obs.error);
   assert.equal(clipKindLabel(tKo, "airdrop"), ko.clips.kinds.highlight);
   assert.equal(clipKindLabel(tKo, "kill"), ko.clips.kinds.kill);
+  assert.equal(clipGameLabel(tKo, "valorant"), ko.clips.games.other);
+  assert.equal(clipGameLabel(tKo, "pubg"), ko.clips.games.pubg);
   assert.equal(clipConnectionErrorLabel(tKo, "raw"), ko.clips.linkError);
   assert.equal(clipConnectionErrorLabel(tKo, "badToken"), ko.clips.badToken);
   assert.equal(
@@ -295,6 +302,14 @@ test("unknown clip values fall back to localized copy instead of raw keys", () =
     clipJobStatusKey({ state: "failed", percent: 0, error: "limit" }, "idle"),
     "clips.tooLarge",
   );
+  for (const label of [
+    clipKindLabel(tKo, "airdrop"),
+    clipObsLabel(tKo, "connecting"),
+    clipGameLabel(tKo, "valorant"),
+  ]) {
+    assert.ok(!label.includes("clips."), `fallback leaked an i18n path: ${label}`);
+    assert.ok(label.length > 0, "fallback copy is empty");
+  }
 });
 
 test("neither dictionary misses a leaf key", () => {
@@ -859,7 +874,7 @@ test("a failed capture-status poll marks the last-known badges stale instead of 
   }
   assert.match(
     source("src/styles/screens.css"),
-    /\.clip-status\[data-stale="true"\]\s*\{\s*border-color:\s*var\(--warning-line\);\s*\}/,
+    /\.clip-status\[data-stale="true"\]\s*\{\s*box-shadow:\s*inset 0 0 0 1px var\(--color-status-warn\);\s*\}/,
   );
 });
 
@@ -1124,4 +1139,71 @@ test("a 429 upload cooldown blocks early retries and survives a restart", async 
   assert.ok(flatten(ko.clips, "clips")["clips.rateWait"]);
   assert.ok(flatten(en.clips, "clips")["clips.rate"]);
   assert.ok(flatten(en.clips, "clips")["clips.rateWait"]);
+});
+
+
+test("PUBG clips keep game labels, replay metadata and the WebKit-safe preview fallback", () => {
+  assert.match(bindings, /export type ClipGame = "minecraft" \| "pubg"/);
+  assert.match(bindings, /"clips:\/\/pubg-event": \{ kind: string; confidence: number \}/);
+  assert.match(bindings, /game: ClipGame/);
+  assert.match(bindings, /clipStartUtc\?: string \| null/);
+  assert.match(bindings, /replay\?: ClipReplayMeta \| null/);
+
+  const video = source("src/core/video.ts");
+  assert.match(video, /clips_preview_proxy/);
+  assert.match(video, /URL\.createObjectURL\(new Blob/);
+  assert.match(editor, /phase === "proxy" \? previewProxy\(clip\.id\) : preview\(clip\.id\)/);
+  assert.match(editor, /proxyTried\.current = true/);
+  assert.match(editor, /proxySrc\.current = true/);
+  assert.match(editor, /phase === "proxy" && proxySrc\.current/);
+  assert.match(editor, /className="clip-video-frame"/);
+  assert.match(editor, /clips\.preparingPreview/);
+  assert.match(
+    editor,
+    /phase === "failed" \? \([\s\S]*?role="alert"[\s\S]*?clips\.previewError[\s\S]*?clips\.external/,
+    "the failed preview state must announce why the clip cannot play and keep the external-player action",
+  );
+  assert.match(editor, /core\.clips_open\(clip\.id\)\.catch\(/);
+  assert.ok(en.clips.previewError, "en has clips.previewError");
+  assert.ok(ko.clips.previewError, "ko has clips.previewError");
+  assert.match(ko.clips.previewError, /(요\.|세요\.)$/);
+
+  const selects = [...editor.matchAll(/<select\b[\s\S]*?<\/select>/g)];
+  assert.ok(selects.length >= 2, "clip editor selects are missing");
+  for (const select of selects) assert.match(select[0], /className="input"/);
+});
+
+test("PUBG clips expose game filters, replay fields and game-aware upload rows", () => {
+  assert.match(screen, /const \[filter, setFilter\] = useState<"all" \| ClipGame>\("all"\)/);
+  assert.match(screen, /clipGameLabel\(t, clip\.game\)/);
+  assert.match(screen, /t\("clips\.games\.pubg"\)/);
+  assert.match(screen, /data-game=\{option\.value\}/);
+  assert.match(screen, /clipKindLabel\(t, clip\.events\[0\]\.kind\)/);
+  assert.match(screen, /clipObsLabel\(t, obs\)/);
+
+  assert.match(social, /const pubg = clip\.game === "pubg"/);
+  assert.match(social, /function pubgClipStart\(clip: Clip, edit: Edit\): string/);
+  assert.match(social, /t\("clips\.map"\)/);
+  assert.match(social, /t\("clips\.gameMode"\)/);
+  assert.match(social, /game: "pubg"/);
+  assert.match(social, /clipStartUtc: pubgClipStart\(clip, edit\)/);
+  assert.match(social, /clipGameLabel\(t, jobGame\)/);
+  assert.match(social, /clipGameLabel\(t, clip\.game\)/);
+  assert.match(social, /clipJobStatusKey\(j, game\.state, cooling\)/);
+  assert.match(social, /clipConnectionErrorLabel\(t, error\)/);
+  assert.match(social, /t\("clips\.map"\)[\s\S]*?t\("clips\.gameMode"\)/, "PUBG edit/upload forms render map and mode");
+  assert.match(social, /value=\{map\}/);
+  assert.match(social, /value=\{gameMode\}/);
+  for (const text of [screen, editor, social]) {
+    assert.doesNotMatch(text, /t\(`clips\.(obs|kinds|games)\.\$\{/);
+  }
+});
+
+test("PUBG metadata rejections can be corrected in place", () => {
+  assert.match(social, /validFields\(fields, pubg \? "pubg" : "minecraft"\)/);
+  assert.match(social, /uploads\.retry\(job, fields\)/);
+  assert.equal(validFields({ server: "", world: "", title: "", map: "Erangel", gameMode: "Squad" }, "pubg"), true);
+  assert.equal(validFields({ server: "", world: "", title: "", map: "", gameMode: "Squad" }, "pubg"), false);
+  assert.equal(validFields({ server: "", world: "", title: "", map: "Erangel", gameMode: "" }, "pubg"), false);
+  assert.equal(validFields({ server: "S", world: "W", title: "" }), true);
 });

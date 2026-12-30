@@ -1,18 +1,28 @@
 import type { Edit } from "./video";
+import type { ClipGame } from "./bindings";
 
 export interface Publication {
   edit: Edit;
+  /** absent on jobs queued before v2 (they were Minecraft) */
+  game?: ClipGame;
   server: string;
   world: string;
+  map?: string;
+  gameMode?: string;
+  clipStartUtc?: string;
+  matchId?: string;
   title: string;
 }
 /* The part of a publication the queue may amend after a metadata rejection.
-   The launcher never sends a description; these are the Minecraft meta fields
-   the server validates (title empty means the automatic title). */
+   The launcher never sends a description; these are the metadata fields the
+   server validates (title empty means the automatic title). PUBG carries map
+   and mode instead of a Minecraft server/world pair. */
 export interface Fields {
   server: string;
   world: string;
   title: string;
+  map?: string;
+  gameMode?: string;
 }
 export interface Job {
   id: string;
@@ -45,13 +55,24 @@ export const pending = (job: Job) =>
    same size again; only a shorter trim can get under the server cap. */
 export const limitExhausted = (job: Job) =>
   job.error === "limit" && job.publication.edit.cap <= 8;
-const fieldsOf = (publication: Publication): Fields => ({
-  server: publication.server.trim(),
-  world: publication.world.trim(),
-  title: publication.title.trim(),
-});
+const fieldsOf = (publication: Publication): Fields => {
+  const fields: Fields = {
+    server: publication.server.trim(),
+    world: publication.world.trim(),
+    title: publication.title.trim(),
+  };
+  if (publication.game === "pubg") {
+    fields.map = (publication.map ?? "").trim();
+    fields.gameMode = (publication.gameMode ?? "").trim();
+  }
+  return fields;
+};
 const sameFields = (a: Fields, b: Fields) =>
-  a.server === b.server && a.world === b.world && a.title === b.title;
+  a.server === b.server &&
+  a.world === b.world &&
+  a.title === b.title &&
+  (a.map ?? "") === (b.map ?? "") &&
+  (a.gameMode ?? "") === (b.gameMode ?? "");
 /* A 400/415 metadata rejection is deterministic until one of the editable
    fields changes; retrying the same fields would repeat the rejected post. */
 export const metadataRejected = (job: Job) =>
@@ -59,10 +80,24 @@ export const metadataRejected = (job: Job) =>
   sameFields(job.rejected ?? fieldsOf(job.publication), fieldsOf(job.publication));
 /* Mirror the Rust and server bounds, counted in UTF-16 code units after the
    same trim; an empty title is valid and asks for the automatic title. */
-export const validFields = (fields: Fields): boolean => {
+export const validFields = (
+  fields: Fields,
+  game: ClipGame = "minecraft",
+): boolean => {
+  const title = fields.title.trim();
+  if (game === "pubg") {
+    const map = (fields.map ?? "").trim();
+    const gameMode = (fields.gameMode ?? "").trim();
+    return (
+      map.length >= 1 &&
+      map.length <= 60 &&
+      gameMode.length >= 1 &&
+      gameMode.length <= 40 &&
+      title.length <= 80
+    );
+  }
   const server = fields.server.trim();
   const world = fields.world.trim();
-  const title = fields.title.trim();
   return (
     server.length >= 1 &&
     server.length <= 40 &&
@@ -238,12 +273,23 @@ export function createQueue(
     retry(j: Job, changes?: Partial<Fields>) {
       const current = jobs.find((x) => x.id === j.id);
       if (!current || pending(current) || current.state === "done") return false;
+      const game = current.publication.game ?? "minecraft";
       const fields: Fields = {
         server: (changes?.server ?? current.publication.server).trim(),
         world: (changes?.world ?? current.publication.world).trim(),
         title: (changes?.title ?? current.publication.title).trim(),
+        ...(game === "pubg"
+          ? {
+              map: (changes?.map ?? current.publication.map ?? "").trim(),
+              gameMode: (
+                changes?.gameMode ??
+                current.publication.gameMode ??
+                ""
+              ).trim(),
+            }
+          : {}),
       };
-      if (!validFields(fields)) return false;
+      if (!validFields(fields, game)) return false;
       const publication = { ...current.publication, ...fields };
       const candidate: Job = {
         ...current,

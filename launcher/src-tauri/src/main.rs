@@ -13,6 +13,7 @@ mod editor;
 mod error;
 mod fabric;
 mod filelock;
+mod game;
 mod hud;
 mod highlights;
 mod install;
@@ -23,6 +24,7 @@ mod meta;
 mod model;
 mod modlock;
 mod mods;
+mod native_theme;
 mod news;
 mod obs;
 mod obs_runtime;
@@ -31,6 +33,8 @@ mod packs;
 mod paths;
 mod performance;
 mod portable;
+mod pubg_events;
+mod pubg_replay;
 mod recorder;
 mod ping;
 mod shaders;
@@ -42,6 +46,8 @@ mod store;
 #[cfg(test)]
 mod test_support;
 mod version;
+#[cfg(target_os = "linux")]
+mod wayland_capture;
 
 use tauri::Manager;
 
@@ -57,7 +63,16 @@ fn main() {
                 paths::ensure_dir(&paths::shared()).await?;
                 paths::ensure_dir(&paths::instances_dir()).await?;
                 paths::ensure_dir(&paths::clips_dir()).await?;
-                handle.manage(state::AppState::load().await?);
+                let state = state::AppState::load().await?;
+                let theme = native_theme::theme_for(&state.settings.lock().await.theme);
+                if let Some(window) = handle.get_webview_window("main") {
+                    window
+                        .set_theme(Some(theme))
+                        .map_err(|err| error::Error::Invalid(err.to_string()))?;
+                }
+                handle.manage(state);
+                pubg_events::set_app(handle.clone());
+                recorder::watch(handle.clone()).await;
                 Ok::<(), error::Error>(())
             })?;
             Ok(())
@@ -112,6 +127,7 @@ fn main() {
             social::clips_publish,
             social::clips_cancel,
             editor::clips_preview,
+            editor::clips_preview_proxy,
             editor::clips_export,
             commands::clips_list,
             commands::clips_status,

@@ -147,11 +147,13 @@ pub fn allowed(rules: &Option<Vec<Rule>>) -> bool {
     let mut ok = false;
     for r in rules {
         let matches = match (&r.os, &r.features) {
-            (Some(os), _) => {
+            // Any feature gate is declined, even when the rule also names an
+            // OS: the launcher never fills demo/custom-resolution features.
+            (_, Some(_)) => false,
+            (Some(os), None) => {
                 os.name.as_deref().is_none_or(|n| n == os_name())
                     && os.arch.as_deref().is_none_or(|a| a == os_arch())
             }
-            (None, Some(_)) => false,
             (None, None) => true,
         };
         if matches {
@@ -159,6 +161,24 @@ pub fn allowed(rules: &Option<Vec<Rule>>) -> bool {
         }
     }
     ok
+}
+
+fn safe_library_path(path: String) -> Option<String> {
+    if path.is_empty() || path.contains('\\') {
+        return None;
+    }
+    let path_ref = std::path::Path::new(&path);
+    if path_ref.is_absolute() {
+        return None;
+    }
+    let mut has_normal = false;
+    for component in path_ref.components() {
+        match component {
+            std::path::Component::Normal(_) => has_normal = true,
+            _ => return None,
+        }
+    }
+    has_normal.then_some(path)
 }
 
 impl Library {
@@ -176,13 +196,16 @@ impl Library {
         Some(format!("{group}/{artifact}/{version}/{file}"))
     }
 
-    /// Where this library lands under `shared/libraries`.
+    /// Where this library lands under `shared/libraries`. A manifest path
+    /// that could climb out of that tree is not a usable library location.
     pub fn rel_path(&self) -> Option<String> {
-        self.downloads
+        let path = self
+            .downloads
             .artifact
             .as_ref()
             .and_then(|a| a.path.clone())
-            .or_else(|| self.maven_path())
+            .or_else(|| self.maven_path())?;
+        safe_library_path(path)
     }
 
     /// Fabric ships `url` (a maven root) instead of a downloads block.
@@ -292,12 +315,24 @@ impl VersionJson {
 
 /* ── on-disk cache ─────────────────────────────────────────────── */
 
-pub fn json_file(id: &str) -> std::path::PathBuf {
-    paths::versions_dir().join(id).join(format!("{id}.json"))
+/// A version id names one folder inside `versions/`. Remote manifests and saved
+/// instances supply it, so it must never be a path.
+pub fn safe_version_id(id: &str) -> bool {
+    !id.is_empty()
+        && id != "."
+        && id != ".."
+        && !id.contains('/')
+        && !id.contains('\\')
+        && !id.contains('\0')
+        && !id.chars().any(|c| c.is_control() || c == ':')
 }
 
-pub fn client_jar_file(id: &str) -> std::path::PathBuf {
-    paths::versions_dir().join(id).join(format!("{id}.jar"))
+pub fn json_file(id: &str) -> Option<std::path::PathBuf> {
+    safe_version_id(id).then(|| paths::versions_dir().join(id).join(format!("{id}.json")))
+}
+
+pub fn client_jar_file(id: &str) -> Option<std::path::PathBuf> {
+    safe_version_id(id).then(|| paths::versions_dir().join(id).join(format!("{id}.jar")))
 }
 
 #[cfg(test)]
@@ -349,6 +384,32 @@ mod tests {
         assert!(!allowed(&Some(vec![r])));
     }
 
+    #[test]
+    fn os_scoped_feature_rules_are_declined_too() {
+        // A rule naming both an OS and a feature gate used to be matched by
+        // the OS arm alone, so the feature gate was ignored and its arguments
+        // were allowed on a machine that cannot fill them in.
+        let r = Rule {
+            action: "allow".into(),
+            os: Some(OsRule {
+                name: Some(os_name().into()),
+                arch: None,
+            }),
+            features: Some(BTreeMap::from([("has_custom_resolution".to_string(), true)])),
+        };
+        assert!(!allowed(&Some(vec![r])));
+        // Plain OS-only allow rules still work.
+        let plain = Rule {
+            action: "allow".into(),
+            os: Some(OsRule {
+                name: Some(os_name().into()),
+                arch: None,
+            }),
+            features: None,
+        };
+        assert!(allowed(&Some(vec![plain])));
+    }
+
     fn native(classifier: &str) -> Library {
         Library {
             name: format!("org.lwjgl:lwjgl:3.4.1:{classifier}"),
@@ -382,6 +443,53 @@ mod tests {
     }
 
     #[test]
+    fn library_paths_cannot_escape_the_libraries_directory() {
+        let with_path = |path: &str| Library {
+            name: "com.example:good:1.0".into(),
+            downloads: LibDownloads {
+                artifact: Some(Artifact {
+                    path: Some(path.into()),
+                    sha1: String::new(),
+                    size: 0,
+                    url: String::new(),
+                }),
+                classifiers: BTreeMap::new(),
+            },
+            url: None,
+            sha1: None,
+            size: None,
+            rules: None,
+            natives: None,
+        };
+        for path in [
+            "../escape.jar",
+            "a/../../escape.jar",
+            "/etc/escape.jar",
+            "a\\..\\escape.jar",
+            "",
+        ] {
+            assert!(with_path(path).rel_path().is_none(), "accepted {path:?}");
+        }
+        assert_eq!(
+            with_path("com/example/good/1.0/good-1.0.jar")
+                .rel_path()
+                .as_deref(),
+            Some("com/example/good/1.0/good-1.0.jar")
+        );
+
+        let coordinate_escape = Library {
+            name: "com.example:..:1.0".into(),
+            downloads: LibDownloads::default(),
+            url: None,
+            sha1: None,
+            size: None,
+            rules: None,
+            natives: None,
+        };
+        assert!(coordinate_escape.rel_path().is_none());
+    }
+
+    #[test]
     fn maven_path_handles_classifiers() {
         let lib = Library {
             name: "com.mojang:jtracy:1.0.37:natives-windows".into(),
@@ -397,5 +505,18 @@ mod tests {
             "com/mojang/jtracy/1.0.37/jtracy-1.0.37-natives-windows.jar"
         );
         assert!(lib.is_native());
+    }
+
+    #[test]
+    fn version_ids_are_plain_folder_names() {
+        assert!(safe_version_id("26.1.2"));
+        assert!(safe_version_id("23w45a"));
+        assert!(safe_version_id("1.21.4-pre1"));
+        assert!(json_file("26.1.2").is_some());
+        for bad in ["", ".", "..", "../../evil", "a/b", r"a\b", "C:evil", "a\nb"] {
+            assert!(!safe_version_id(bad), "accepted {bad:?}");
+            assert!(json_file(bad).is_none(), "json_file accepted {bad:?}");
+            assert!(client_jar_file(bad).is_none(), "client_jar_file accepted {bad:?}");
+        }
     }
 }

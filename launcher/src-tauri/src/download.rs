@@ -294,6 +294,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn concurrent_downloads_to_one_target_never_share_a_temp_file() {
+        let dir = TempDir::new("download_temp_unique");
+        tokio::fs::create_dir_all(dir.path()).await.unwrap();
+        let first = TempFile::create(dir.path(), "artifact.jar").await.unwrap();
+        let second = TempFile::create(dir.path(), "artifact.jar").await.unwrap();
+        assert_ne!(first.path(), second.path());
+        assert_eq!(first.path().parent(), Some(dir.path()));
+        assert!(first
+            .path()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with(".artifact.jar."));
+        assert!(first.path().to_string_lossy().ends_with(".part"));
+    }
+
+    #[tokio::test]
     async fn sha1_of_calculates_correct_hash() {
         let temp_dir = std::env::temp_dir().join("fullmoon_test_sha1");
         let _ = tokio::fs::create_dir_all(&temp_dir).await;

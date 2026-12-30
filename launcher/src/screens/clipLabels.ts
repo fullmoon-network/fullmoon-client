@@ -1,10 +1,14 @@
-import type { ClipObsState } from "../core/bindings";
+import type { ClipGame, ClipObsState } from "../core/bindings";
 
 export type Translate = (path: string, vars?: Record<string, string | number>) => string;
 
 const OBS_STATES: readonly ClipObsState[] = ["connected", "disconnected", "error"];
+const GAMES: readonly ClipGame[] = ["minecraft", "pubg"];
 const KINDS = [
   "kill",
+  "knock",
+  "headshot",
+  "chicken_dinner",
   "death",
   "clutch",
   "advancement",
@@ -35,6 +39,14 @@ export function clipObsLabel(t: Translate, state: unknown): string {
     ? (state as ClipObsState)
     : "disconnected";
   return t(`clips.obs.${safe}`);
+}
+
+export function clipGameLabel(t: Translate, game: unknown): string {
+  return t(
+    GAMES.includes(game as ClipGame)
+      ? `clips.games.${game as ClipGame}`
+      : "clips.games.other",
+  );
 }
 
 export function clipKindLabel(t: Translate, kind: unknown): string {

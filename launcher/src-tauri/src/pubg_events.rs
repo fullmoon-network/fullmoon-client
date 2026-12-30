@@ -1,0 +1,6845 @@
+//! Non-invasive PUBG event detection.
+//!
+//! The detector reads OS-level screen frames at 2–4 Hz (3 Hz in production),
+//! normalises only three small ROIs and classifies visual cues from the kill
+//! feed and centre banner. It never opens the game process, reads its memory,
+//! injects a DLL, installs a graphics hook or touches network packets.
+use crate::{
+    clips,
+    error::{Error, Result},
+    game::GameKind,
+    performance,
+};
+use serde::Serialize;
+use std::{
+    collections::{HashMap, VecDeque},
+    path::Path,
+    process::Stdio,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, LazyLock, Mutex,
+    },
+    time::{Duration, Instant},
+};
+use tauri::{AppHandle, Emitter};
+use tokio::io::AsyncReadExt;
+
+pub const SAMPLE_HZ: u32 = 3;
+pub const POST_ROLL: Duration = Duration::from_secs(3);
+const AUTO_SAVE_COOLDOWN: Duration = Duration::from_secs(10);
+const FRAME_W: usize = 640;
+const FRAME_H: usize = 360;
+const FRAME_BYTES: usize = FRAME_W * FRAME_H * 3;
+const CANON_W: usize = 320;
+const CANON_H: usize = 180;
+/// Canonical height of one HUD text line at the default 16:9 1.0 HUD scale.
+/// A smaller in-game HUD scale shrinks the measured band proportionally.
+const HUD_TEXT_ROWS: f32 = 7.0;
+/// Frames re-learned after a mid-session ROI re-anchor before emitting again.
+const RESEAT_WARMUP_FRAMES: u8 = 2;
+/// Kill-attribution hold once the death overlay is seen. Killcam and
+/// spectator frames keep showing other players' kill-feed rows and centre
+/// banners; those must not be reported as the local player's Kill/Knock/
+/// Headshot. The hold is renewed while in-match frames keep arriving and
+/// only ends at a recognised lobby/loading screen (or once the capture
+/// stops), so spectating for minutes cannot resume kill attribution.
+const DEATH_KILL_HOLD: Duration = Duration::from_secs(30);
+/// Frames a lobby or loading screen must stay still (with UI text inside a
+/// sampled ROI) before it is treated as a non-gameplay screen. At 3 Hz this
+/// is two seconds.
+const STATIC_SCREEN_FRAMES: u8 = 6;
+/// Mean absolute luma difference (0-255) between consecutive visible samples
+/// below which the captured game window counts as still.
+const STATIC_MOTION_MAX: f32 = 1.0;
+/// Consecutive moving frames that end a non-gameplay screen before a fresh
+/// baseline is learned.
+const ALIVE_SCREEN_FRAMES: u8 = 3;
+/// A wholesale scene replacement (lobby, loading screen, map change): most
+/// visible samples change and the new frame keeps almost none of the previous
+/// scene's structure. The death overlay only darkens the same scene, so its
+/// correlation stays high and it is never mistaken for a scene cut.
+const SCENE_CUT_CHANGE_MIN: f32 = 0.65;
+const SCENE_CUT_CORR_MAX: f32 = 0.30;
+const SCENE_CUT_VAR_MIN: f32 = 40.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EventKind {
+    Kill,
+    Knock,
+    Headshot,
+    ChickenDinner,
+    Death,
+}
+
+impl EventKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Kill => "kill",
+            Self::Knock => "knock",
+            Self::Headshot => "headshot",
+            Self::ChickenDinner => "chicken_dinner",
+            Self::Death => "death",
+        }
+    }
+
+    fn cooldown(self) -> Duration {
+        match self {
+            Self::Headshot => Duration::from_millis(900),
+            Self::Kill | Self::Knock => Duration::from_millis(1400),
+            Self::Death => Duration::from_secs(5),
+            Self::ChickenDinner => Duration::from_secs(10),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Detection {
+    pub kind: EventKind,
+    pub confidence: f32,
+    pub roi: &'static str,
+}
+
+pub struct Frame<'a> {
+    pub width: usize,
+    pub height: usize,
+    pub rgb: &'a [u8],
+}
+
+impl Frame<'_> {
+    pub fn rows(&self) -> Option<usize> {
+        (self.width > 0
+            && self.height > 0
+            && self.rgb.len() == self.width.saturating_mul(self.height).saturating_mul(3))
+        .then_some(self.width)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct Features {
+    fg: f32,
+    white: f32,
+    gold: f32,
+    red: f32,
+    cyan: f32,
+    edge: f32,
+    span_x: f32,
+    bands: u8,
+    changed: f32,
+    /// Fraction of the ROI's samples that stayed inside the captured frame.
+    /// It drops below 1.0 when only part of a Wayland window is on-screen.
+    coverage: f32,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct Baseline {
+    feed_fg: f32,
+    feed_edge: f32,
+    center_fg: f32,
+    center_edge: f32,
+    center_gold: f32,
+    center_red: f32,
+    center_white: f32,
+    global_luma: f32,
+}
+
+pub struct Vision {
+    previous: Vec<u8>,
+    luma: Vec<u8>,
+    baseline: Baseline,
+    frames: usize,
+    feed_active: bool,
+    feed_quiet: u8,
+    feed_last_emit: Option<Instant>,
+    center_state: Option<EventKind>,
+    center_quiet: u8,
+    /// Kill attribution is held after the death overlay (killcam / spectator
+    /// flow) until a recognised lobby/loading screen clears it.
+    dead_until: Option<Instant>,
+    /// Placement of the game window inside the captured frame. `None` means
+    /// the frame is the window itself (X11) or the mapping is unknown.
+    content: Option<ContentMap>,
+    /// Horizontal squeeze of the window's HUD axes in the canonical grid
+    /// (see `hud_squeeze_for_size`). 1.0 for 16:9 and narrower windows.
+    hud_squeeze: f32,
+    /// Frames left to re-learn the background model after the ROI mapping was
+    /// re-anchored mid-session. Detections are held while this is non-zero.
+    reseat_warmup: u8,
+    /// Consecutive still frames whose sampled ROIs contain UI text.
+    static_frames: u8,
+    /// Consecutive frames of anchored white centre menu text with no survival
+    /// HUD; recognises a lobby/loading screen whose background keeps moving.
+    menu_frames: u8,
+    /// A wholesale cut landed on a multi-line white menu screen with no
+    /// survival HUD (lobby menu, loading title + tip). Treat it as menu UI
+    /// while it persists so rotating tips are not read as fresh banners.
+    cut_menu: bool,
+    /// Consecutive moving frames while a non-gameplay screen is leaving.
+    alive_frames: u8,
+    /// True while the captured window is a recognised lobby/loading screen.
+    non_gameplay: bool,
+    /// A scene cut was seen; classify the replacement screen once its short
+    /// warm-up ends.
+    cut_pending: bool,
+}
+
+impl Default for Vision {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Rect {
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+}
+
+// Coordinates are in the 320×180 canonical space, i.e. 16:9 PUBG HUD anchors.
+const FEED_ROI: Rect = Rect {
+    x: 212,
+    y: 2,
+    w: 106,
+    h: 50,
+};
+const CENTER_ROI: Rect = Rect {
+    x: 78,
+    y: 60,
+    w: 164,
+    h: 54,
+};
+/// Bottom-centre survival HUD anchor: the health bar PUBG draws for the
+/// player who is alive in the match (the local player, or the spectated
+/// player). A lobby or loading screen has no bar here, so the survival HUD
+/// separates an in-match frame from a menu even when the menu background is
+/// animated.
+const ALIVE_ROI: Rect = Rect {
+    x: 110,
+    y: 158,
+    w: 100,
+    h: 16,
+};
+/// Minimum foreground, light-bar and horizontal-span fractions of `ALIVE_ROI`
+/// for the health bar to count as present.
+const ALIVE_HUD_MIN_FG: f32 = 0.025;
+const ALIVE_HUD_MIN_WHITE: f32 = 0.015;
+const ALIVE_HUD_MIN_SPAN: f32 = 0.35;
+/// Consecutive frames of anchored white centre menu text (with no survival
+/// HUD) before an animated lobby/loading screen is treated as non-gameplay.
+/// At 3 Hz this is 3.3 s: well past a transient in-match kill/knock banner,
+/// far short of the minutes a lobby or loading screen stays on screen.
+const MENU_SCREEN_FRAMES: u8 = 10;
+/// Frames of persistent white centre menu text after which a screen is
+/// already confirmed as menu UI: rotating loading tips or a highlighted
+/// lobby item must stop reading as a fresh Knock banner while the full
+/// non-gameplay latch above is still being timed.
+const MENU_CONFIRM_FRAMES: u8 = 3;
+
+/// Placement of the game window inside the captured (buffer-oriented) frame,
+/// plus the rotation and flip state of the window's own 320x180 HUD axes in
+/// that frame. Coordinates are unclipped so a partially off-screen window keeps
+/// its HUD anchors aligned with the client surface.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ContentMap {
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    rotation: u16,
+    flipped: bool,
+}
+
+impl ContentMap {
+    /// Map a point in the window's own canonical 320x180 space into the
+    /// captured frame's canonical 320x180 space.
+    fn point(&self, u: f64, v: f64) -> (f64, f64) {
+        let fu = u / CANON_W as f64;
+        let fv = v / CANON_H as f64;
+        let (ux, vy) = if self.flipped {
+            match self.rotation {
+                90 => (1.0 - fv, 1.0 - fu),
+                180 => (fu, 1.0 - fv),
+                270 => (fv, fu),
+                _ => (1.0 - fu, fv),
+            }
+        } else {
+            match self.rotation {
+                90 => (1.0 - fv, fu),
+                180 => (1.0 - fu, 1.0 - fv),
+                270 => (fv, 1.0 - fu),
+                _ => (fu, fv),
+            }
+        };
+        (
+            self.x as f64 + ux * self.w as f64,
+            self.y as f64 + vy * self.h as f64,
+        )
+    }
+
+    /// Inverse of `point`: map a captured-frame point back into the window's
+    /// own canonical 320x180 space. An affine transform stays exact even when
+    /// the window is rotated/flipped and partly outside the output.
+    fn local_point(&self, x: f64, y: f64) -> Option<(f64, f64)> {
+        if self.w <= 0 || self.h <= 0 {
+            return None;
+        }
+        let ux = (x - self.x as f64) / self.w as f64;
+        let vy = (y - self.y as f64) / self.h as f64;
+        let (fu, fv) = if self.flipped {
+            match self.rotation {
+                90 => (1.0 - vy, 1.0 - ux),
+                180 => (ux, 1.0 - vy),
+                270 => (vy, ux),
+                _ => (1.0 - ux, vy),
+            }
+        } else {
+            match self.rotation {
+                90 => (vy, 1.0 - ux),
+                180 => (1.0 - ux, 1.0 - vy),
+                270 => (1.0 - vy, ux),
+                _ => (ux, vy),
+            }
+        };
+        Some((fu * CANON_W as f64, fv * CANON_H as f64))
+    }
+
+    /// Whether a captured-frame point lies inside the window's own canonical
+    /// content. Callers pass points inside the output frame; the result is
+    /// false for desktop pixels outside a partially offscreen window.
+    fn covers_output_point(&self, x: f64, y: f64) -> bool {
+        self.local_point(x, y).is_some_and(|(u, v)| {
+            (0.0..CANON_W as f64).contains(&u) && (0.0..CANON_H as f64).contains(&v)
+        })
+    }
+}
+
+/// Map a canonical 320x180 HUD ROI into the window area of the captured frame.
+/// Wayland captures the whole output, so a window on a differently sized,
+/// offset, scaled or transformed monitor does not line up with the PUBG HUD
+/// anchors unless the ROI follows the view's placement and orientation.
+fn map_roi(roi: Rect, content: ContentMap) -> Option<Rect> {
+    let corners = [
+        content.point(roi.x as f64, roi.y as f64),
+        content.point((roi.x + roi.w) as f64, roi.y as f64),
+        content.point(roi.x as f64, (roi.y + roi.h) as f64),
+        content.point((roi.x + roi.w) as f64, (roi.y + roi.h) as f64),
+    ];
+    let xs = corners.map(|p| p.0);
+    let ys = corners.map(|p| p.1);
+    let x0 = xs.iter().copied().fold(f64::INFINITY, f64::min).round() as i64;
+    let x1 = xs.iter().copied().fold(f64::NEG_INFINITY, f64::max).round() as i64;
+    let y0 = ys.iter().copied().fold(f64::INFINITY, f64::min).round() as i64;
+    let y1 = ys.iter().copied().fold(f64::NEG_INFINITY, f64::max).round() as i64;
+    let x0 = x0.clamp(0, CANON_W as i64);
+    let x1 = x1.clamp(0, CANON_W as i64);
+    let y0 = y0.clamp(0, CANON_H as i64);
+    let y1 = y1.clamp(0, CANON_H as i64);
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    Some(Rect {
+        x: x0 as usize,
+        y: y0 as usize,
+        w: (x1 - x0) as usize,
+        h: (y1 - y0) as usize,
+    })
+}
+
+/// Convert the buffer-oriented window fraction (see
+/// `wayland_capture::buffer_fraction`) into the detector's canonical 320x180
+/// frame. Keep the unclipped window geometry so ROI sampling follows the
+/// client surface even when part of the window is outside the output.
+fn canonical_content_rect(
+    fraction: (f64, f64, f64, f64),
+    rotation: u16,
+    flipped: bool,
+) -> Option<ContentMap> {
+    let x0 = (fraction.0 * CANON_W as f64).round() as i32;
+    let y0 = (fraction.1 * CANON_H as f64).round() as i32;
+    let x1 = ((fraction.0 + fraction.2) * CANON_W as f64).round() as i32;
+    let y1 = ((fraction.1 + fraction.3) * CANON_H as f64).round() as i32;
+    let intersects =
+        x1 > 0 && y1 > 0 && x0 < CANON_W as i32 && y0 < CANON_H as i32 && x1 > x0 && y1 > y0;
+    intersects.then(|| ContentMap {
+        x: x0,
+        y: y0,
+        w: x1.saturating_sub(x0),
+        h: y1.saturating_sub(y0),
+        rotation,
+        flipped,
+    })
+}
+
+/// Horizontal squeeze of a window's HUD axes in the 320x180 canonical grid.
+///
+/// PUBG scales its HUD with the window height (UE4 ShortestSide DPI), so a
+/// 21:9 window keeps the 16:9 text height while its kill feed and centre
+/// banners take up only ~75% of the horizontal room they get on 16:9. The
+/// capture path squashes the window into the 640x360 detector frame, which
+/// leaves those elements narrower in canonical cells; `feature` divides the
+/// horizontal densities by this factor so the 16:9 thresholds still apply.
+/// Windows narrower than 16:9 stay at 1.0 and very wide ones clamp to 32:9 so
+/// a bogus geometry cannot inflate feature values without bound.
+fn hud_squeeze_for_size(width: u32, height: u32) -> f32 {
+    if width == 0 || height == 0 {
+        return 1.0;
+    }
+    let aspect = width as f32 / height as f32;
+    ((16.0 / 9.0) / aspect).clamp(0.5, 1.0)
+}
+
+/// Upright physical size of the game window from its fraction of a Wayland
+/// output buffer. Rotation by 90/270 degrees swaps the buffer axes, matching
+/// `ContentMap::point`.
+fn window_size_from_fraction(
+    fraction: (f64, f64, f64, f64),
+    rotation: u16,
+    output: (u32, u32),
+) -> Option<(u32, u32)> {
+    let w = (fraction.2 * output.0 as f64).round();
+    let h = (fraction.3 * output.1 as f64).round();
+    if !(w > 0.0 && h > 0.0) {
+        return None;
+    }
+    let (w, h) = if rotation % 180 == 90 { (h, w) } else { (w, h) };
+    let (w, h) = (w as u32, h as u32);
+    (w > 0 && h > 0).then_some((w, h))
+}
+
+fn luma(r: u8, g: u8, b: u8) -> u8 {
+    ((77u32 * r as u32 + 150u32 * g as u32 + 29u32 * b as u32) >> 8) as u8
+}
+
+fn classify(r: u8, g: u8, b: u8) -> (bool, bool, bool, bool, bool) {
+    let mx = r.max(g).max(b);
+    let mn = r.min(g).min(b);
+    let ch = mx.saturating_sub(mn);
+    let y = luma(r, g, b);
+    let fg = mx >= 145 || (y >= 95 && ch >= 65);
+    let white = y >= 160 && ch <= 55;
+    let gold = r >= 160 && g >= 105 && b <= 115 && r.saturating_sub(b) >= 45 && g.saturating_sub(b) >= 20;
+    let red = r >= 130 && r.saturating_sub(g) >= 45 && r.saturating_sub(b) >= 45 && g <= 135;
+    let cyan = b >= 125 && g >= 95 && b.saturating_sub(r) >= 35 && g.saturating_sub(r) >= 15;
+    (fg, white, gold, red, cyan)
+}
+
+impl Vision {
+    pub fn new() -> Self {
+        Self::with_content(None)
+    }
+
+    fn with_content(content: Option<ContentMap>) -> Self {
+        Self {
+            previous: vec![0; CANON_W * CANON_H],
+            luma: vec![0; CANON_W * CANON_H],
+            baseline: Baseline::default(),
+            frames: 0,
+            feed_active: false,
+            feed_quiet: 0,
+            feed_last_emit: None,
+            center_state: None,
+            center_quiet: 0,
+            dead_until: None,
+            content,
+            hud_squeeze: 1.0,
+            reseat_warmup: 0,
+            static_frames: 0,
+            menu_frames: 0,
+            cut_menu: false,
+            alive_frames: 0,
+            non_gameplay: false,
+            cut_pending: false,
+        }
+    }
+
+    fn set_content(&mut self, content: Option<ContentMap>) -> bool {
+        if self.content == content {
+            return false;
+        }
+        self.content = content;
+        true
+    }
+
+    /// Re-anchor the HUD ROI mapping after the game window moved, resized or
+    /// went fullscreen mid-session. The same scene at a new scale has
+    /// different pixel-level foreground/edge ratios, so the quiet background
+    /// model is re-learned for the new geometry over a short warm-up instead
+    /// of reporting an in-flight feed as a fresh event.
+    fn reseat_content(&mut self, content: Option<ContentMap>) {
+        if self.set_content(content) {
+            self.reseat_warmup = RESEAT_WARMUP_FRAMES;
+            self.static_frames = 0;
+            self.menu_frames = 0;
+            self.cut_menu = false;
+            self.alive_frames = 0;
+        }
+    }
+
+    /// Drop in-flight HUD state when a different screen takes over (menu,
+    /// loading screen, map change). A geometric ROI re-seat deliberately
+    /// keeps this state; a scene replacement must not.
+    fn reset_hud_state(&mut self) {
+        self.feed_active = false;
+        self.feed_quiet = 0;
+        self.feed_last_emit = None;
+        self.center_state = None;
+        self.center_quiet = 0;
+        self.static_frames = 0;
+        self.menu_frames = 0;
+        self.cut_menu = false;
+        self.alive_frames = 0;
+    }
+
+    fn enter_non_gameplay(&mut self) {
+        self.non_gameplay = true;
+        self.dead_until = None;
+        self.reset_hud_state();
+    }
+
+    /// Whole-frame change statistics between the current and previous
+    /// canonical luma grids over the visible game content:
+    /// (fraction changed by >= 18, Pearson correlation, mean absolute
+    /// difference, current luma variance).
+    fn frame_delta(&self, content: Option<ContentMap>) -> Option<(f32, f32, f32, f32)> {
+        let (mut n, mut changed) = (0usize, 0usize);
+        let (mut sum_a, mut sum_b) = (0.0f64, 0.0f64);
+        let (mut sum_a2, mut sum_b2, mut sum_ab) = (0.0f64, 0.0f64, 0.0f64);
+        let mut abs_diff = 0.0f64;
+        for y in (0..CANON_H).step_by(2) {
+            for x in (0..CANON_W).step_by(2) {
+                if let Some(content) = content {
+                    if !content.covers_output_point(x as f64 + 0.5, y as f64 + 0.5) {
+                        continue;
+                    }
+                }
+                let i = y * CANON_W + x;
+                let a = self.previous[i] as f64;
+                let b = self.luma[i] as f64;
+                let d = (a - b).abs();
+                if d >= 18.0 {
+                    changed += 1;
+                }
+                abs_diff += d;
+                sum_a += a;
+                sum_b += b;
+                sum_a2 += a * a;
+                sum_b2 += b * b;
+                sum_ab += a * b;
+                n += 1;
+            }
+        }
+        if n == 0 {
+            return None;
+        }
+        let nf = n as f64;
+        let mean_a = sum_a / nf;
+        let mean_b = sum_b / nf;
+        let var_a = (sum_a2 / nf - mean_a * mean_a).max(0.0);
+        let var_b = (sum_b2 / nf - mean_b * mean_b).max(0.0);
+        let cov = sum_ab / nf - mean_a * mean_b;
+        let corr = if var_a > 1.0 && var_b > 1.0 {
+            (cov / (var_a.sqrt() * var_b.sqrt())) as f32
+        } else if mean_b < mean_a * 0.85 {
+            // A flat prior screen (solid background) darkened into an
+            // overlay keeps its (trivial) structure; it is not a new scene.
+            1.0
+        } else {
+            0.0
+        };
+        Some((
+            changed as f32 / n as f32,
+            corr,
+            (abs_diff / nf) as f32,
+            var_b as f32,
+        ))
+    }
+
+    /// Record the physical size of the captured game window so ultrawide HUD
+    /// geometry is normalised back to the 16:9 calibration.
+    fn set_window_size(&mut self, width: u32, height: u32) {
+        self.hud_squeeze = hud_squeeze_for_size(width, height);
+    }
+
+    fn sample_canonical(&mut self, frame: &Frame) -> Option<()> {
+        if frame.rows().is_none() {
+            return None;
+        }
+        for y in 0..CANON_H {
+            let sy = y * frame.height / CANON_H;
+            for x in 0..CANON_W {
+                let sx = x * frame.width / CANON_W;
+                let src = (sy * frame.width + sx) * 3;
+                self.luma[y * CANON_W + x] =
+                    luma(frame.rgb[src], frame.rgb[src + 1], frame.rgb[src + 2]);
+            }
+        }
+        Some(())
+    }
+
+    /// Mean luma of the game window's visible content. When a Wayland output
+    /// is captured, desktop pixels outside a partially offscreen window must
+    /// not dilute the darkening signal used to recognise the death overlay.
+    fn visible_luma(&self) -> f32 {
+        let whole_frame =
+            || self.luma.iter().map(|&v| v as u64).sum::<u64>() as f32 / (CANON_W * CANON_H) as f32;
+        let Some(content) = self.content else {
+            return whole_frame();
+        };
+        let mut sum = 0u64;
+        let mut count = 0usize;
+        for y in 0..CANON_H {
+            for x in 0..CANON_W {
+                if content.covers_output_point(x as f64 + 0.5, y as f64 + 0.5) {
+                    sum += self.luma[y * CANON_W + x] as u64;
+                    count += 1;
+                }
+            }
+        }
+        if count == 0 {
+            whole_frame()
+        } else {
+            sum as f32 / count as f32
+        }
+    }
+
+    fn feature(
+        &self,
+        frame: &Frame,
+        roi: Rect,
+        content: Option<ContentMap>,
+        previous_same: bool,
+    ) -> Features {
+        if content.is_some_and(|content| map_roi(roi, content).is_none()) {
+            return Features::default();
+        }
+        // Every canonical cell is sampled on a 2x2 sub-grid. A single sample
+        // per cell aliases thin HUD glyph strokes whenever the capture scale
+        // is not an integer multiple of the canonical grid (21:9/32:9 windows
+        // squashed into 640x360, fractional UI scales): a stroke narrower
+        // than a cell is hit or missed depending on its phase.
+        const SUB: usize = 2;
+        const SUB_SQ: usize = SUB * SUB;
+        let mut sampled = 0usize;
+        let mut min_col = roi.w;
+        let mut max_col = 0usize;
+        let mut fg = 0usize;
+        let mut white = 0usize;
+        let mut gold = 0usize;
+        let mut red = 0usize;
+        let mut cyan = 0usize;
+        let mut edges = 0usize;
+        let mut changed = 0usize;
+        let mut min_x = roi.w;
+        let mut max_x = 0usize;
+        let mut rows = [0u16; CANON_H];
+        // `roi` is the canonical HUD anchor and every (xx, yy) below is a
+        // canonical window pixel that `ContentMap::point` maps into the
+        // captured frame, so mask/rows/span_x stay in the window's upright
+        // canonical axes for 90/180/270-degree and flipped outputs.
+        let mut mask = [0u8; CANON_W * CANON_H];
+        for yy in 0..roi.h {
+            for xx in 0..roi.w {
+                let mut cell_samples = 0usize;
+                let mut cell_fg = 0usize;
+                let mut cell_white = 0usize;
+                let mut cell_gold = 0usize;
+                let mut cell_red = 0usize;
+                let mut cell_cyan = 0usize;
+                let mut cell_changed = 0usize;
+                for sub_y in 0..SUB {
+                    for sub_x in 0..SUB {
+                        let u = (roi.x + xx) as f64 + (sub_x as f64 + 0.5) / SUB as f64;
+                        let v = (roi.y + yy) as f64 + (sub_y as f64 + 0.5) / SUB as f64;
+                        let (sx, sy, ci) = match content {
+                            Some(content) => {
+                                let (x, y) = content.point(u, v);
+                                if x < 0.0
+                                    || y < 0.0
+                                    || x >= CANON_W as f64
+                                    || y >= CANON_H as f64
+                                {
+                                    continue;
+                                }
+                                let sx =
+                                    (x * frame.width as f64 / CANON_W as f64).floor() as usize;
+                                let sy =
+                                    (y * frame.height as f64 / CANON_H as f64).floor() as usize;
+                                if sx >= frame.width || sy >= frame.height {
+                                    continue;
+                                }
+                                let cx = x.floor() as usize;
+                                let cy = y.floor() as usize;
+                                (sx, sy, cy * CANON_W + cx)
+                            }
+                            None => {
+                                let sx =
+                                    (u * frame.width as f64 / CANON_W as f64).floor() as usize;
+                                let sy =
+                                    (v * frame.height as f64 / CANON_H as f64).floor() as usize;
+                                if sx >= frame.width || sy >= frame.height {
+                                    continue;
+                                }
+                                let cx = u.floor() as usize;
+                                let cy = v.floor() as usize;
+                                (sx, sy, cy * CANON_W + cx)
+                            }
+                        };
+                        cell_samples += 1;
+                        let src = (sy * frame.width + sx) * 3;
+                        let (r, g, b) = (frame.rgb[src], frame.rgb[src + 1], frame.rgb[src + 2]);
+                        let (f, w, go, re, cya) = classify(r, g, b);
+                        cell_fg += f as usize;
+                        cell_white += w as usize;
+                        cell_gold += go as usize;
+                        cell_red += re as usize;
+                        cell_cyan += cya as usize;
+                        if previous_same && self.luma[ci].abs_diff(self.previous[ci]) >= 18 {
+                            cell_changed += 1;
+                        }
+                    }
+                }
+                if cell_samples == 0 {
+                    continue;
+                }
+                sampled += cell_samples;
+                min_col = min_col.min(xx);
+                max_col = max_col.max(xx);
+                let idx = yy * roi.w + xx;
+                mask[idx] = cell_fg as u8;
+                if cell_fg > 0 {
+                    fg += cell_fg;
+                    min_x = min_x.min(xx);
+                    max_x = max_x.max(xx);
+                    rows[yy] = rows[yy].saturating_add(cell_fg as u16);
+                }
+                white += cell_white;
+                gold += cell_gold;
+                red += cell_red;
+                cyan += cell_cyan;
+                changed += cell_changed;
+            }
+        }
+        if sampled == 0 {
+            return Features::default();
+        }
+        // A window that spills past the output only exposes part of the ROI.
+        // Normalise by the sampled (visible) pixels so the off-screen rest
+        // does not dilute fg/edge/red or shrink the text span.
+        let count = sampled as f32;
+        let visible_w = max_col.saturating_sub(min_col) + 1;
+        for yy in 0..roi.h {
+            for xx in 0..roi.w {
+                let idx = yy * roi.w + xx;
+                if mask[idx] == 0 {
+                    continue;
+                }
+                if xx + 1 < roi.w && mask[idx + 1] > 0 {
+                    edges += mask[idx].min(mask[idx + 1]) as usize;
+                }
+                if yy + 1 < roi.h && mask[idx + roi.w] > 0 {
+                    edges += mask[idx].min(mask[idx + roi.w]) as usize;
+                }
+            }
+        }
+        // Text creates both bright pixels and transitions. Counting occupied
+        // rows gives a cheap horizontal-band check without OCR.
+        let row_min = ((visible_w / 32).max(2) * SUB_SQ) as u16;
+        let mut bands = 0u8;
+        let mut in_band = false;
+        let mut band_len = 0u8;
+        let mut tallest_band = 0u8;
+        for yy in 0..roi.h {
+            let on = rows[yy] >= row_min;
+            if on {
+                if !in_band {
+                    bands = bands.saturating_add(1);
+                }
+                band_len = band_len.saturating_add(1);
+            } else if in_band {
+                tallest_band = tallest_band.max(band_len);
+                band_len = 0;
+            }
+            in_band = on;
+        }
+        if in_band {
+            tallest_band = tallest_band.max(band_len);
+        }
+        let span_x = if fg > 0 {
+            (max_x.saturating_sub(min_x) + 1) as f32 / visible_w as f32
+        } else {
+            0.0
+        };
+        // Ultrawide windows keep the 16:9 HUD height but squeeze the
+        // horizontal extent; a smaller in-game HUD scale shrinks both axes.
+        // The 16:9 thresholds assume the default 7-row text, so normalise
+        // area-like fractions by qx*qy and edge/span by qx, where qx is the
+        // aspect squeeze times the text scale estimated from the tallest text
+        // band. Quiet frames and 1-2 row decorative bars keep the 1.0 scale.
+        let text_scale = if tallest_band < 3 {
+            1.0
+        } else {
+            (tallest_band as f32 / HUD_TEXT_ROWS).clamp(0.6, 1.0)
+        };
+        let line_scale = self.hud_squeeze * text_scale;
+        let area_scale = line_scale * text_scale;
+        let normalise_area = |value: f32| (value / area_scale).min(1.0);
+        let normalise_line = |value: f32| (value / line_scale).min(1.0);
+        Features {
+            fg: normalise_area(fg as f32 / count),
+            white: normalise_area(white as f32 / count),
+            gold: normalise_area(gold as f32 / count),
+            red: normalise_area(red as f32 / count),
+            cyan: normalise_area(cyan as f32 / count),
+            edge: normalise_line(edges as f32 / count),
+            span_x: normalise_line(span_x),
+            bands,
+            changed: normalise_area(changed as f32 / count),
+            coverage: (sampled as f32 / SUB_SQ as f32) / (roi.w * roi.h) as f32,
+        }
+    }
+
+    pub fn analyze(&mut self, frame: &Frame, now: Instant) -> Vec<Detection> {
+        if self.sample_canonical(frame).is_none() {
+            return Vec::new();
+        }
+        let first = self.frames == 0;
+        let reseating = self.reseat_warmup > 0;
+        let previous_same = !first && !reseating;
+        let (feed, center, alive) = match self.content {
+            Some(content) => (
+                self.feature(frame, FEED_ROI, Some(content), previous_same),
+                self.feature(frame, CENTER_ROI, Some(content), previous_same),
+                self.feature(frame, ALIVE_ROI, Some(content), previous_same),
+            ),
+            None => (
+                self.feature(frame, FEED_ROI, None, previous_same),
+                self.feature(frame, CENTER_ROI, None, previous_same),
+                self.feature(frame, ALIVE_ROI, None, previous_same),
+            ),
+        };
+        let cur_luma = self.visible_luma();
+        if first {
+            // Seed the quiet model from the first real frame so a lobby or
+            // loading screen already on screen at launch is its own baseline
+            // instead of a fixed guess.
+            self.baseline = Baseline {
+                feed_fg: feed.fg,
+                feed_edge: feed.edge,
+                center_fg: center.fg,
+                center_edge: center.edge,
+                center_gold: center.gold,
+                center_red: center.red,
+                center_white: center.white,
+                global_luma: cur_luma,
+            };
+            std::mem::swap(&mut self.previous, &mut self.luma);
+            self.frames += 1;
+            return Vec::new();
+        }
+        if reseating {
+            // The ROI mapping just moved: the rendered frame can still trail
+            // the new rect for a frame, and the HUD ratios differ from the old
+            // geometry. Snapshot the quiet model from the new mapping and hold
+            // detections until it settles, so an in-flight feed is not
+            // reported a second time while a fresh row still trips `changed`.
+            self.baseline = Baseline {
+                feed_fg: feed.fg,
+                feed_edge: feed.edge,
+                center_fg: center.fg,
+                center_edge: center.edge,
+                center_gold: center.gold,
+                center_red: center.red,
+                center_white: center.white,
+                global_luma: cur_luma,
+            };
+            self.reseat_warmup -= 1;
+            std::mem::swap(&mut self.previous, &mut self.luma);
+            self.frames += 1;
+            return Vec::new();
+        }
+        let global_delta = cur_luma - self.baseline.global_luma;
+        let baseline_ready = self.frames >= 2;
+        let darkened =
+            baseline_ready && cur_luma < self.baseline.global_luma * 0.76 && global_delta < -16.0;
+
+        // ── screen context: scene cuts and non-gameplay screens ─────────
+        // Survival HUD: the bottom-centre health bar only exists while a
+        // player is alive in a match. Its presence says the sampled screen is
+        // still in-match (the local player, or the spectated player); a lobby
+        // or loading screen has none.
+        let alive_hud = baseline_ready
+            && !darkened
+            && alive.bands >= 1
+            && alive.bands <= 3
+            && alive.fg >= ALIVE_HUD_MIN_FG
+            && alive.white >= ALIVE_HUD_MIN_WHITE
+            && alive.span_x >= ALIVE_HUD_MIN_SPAN;
+        // Anchored white centre UI text without kill/knock/chicken accent
+        // colours. A lobby or loading screen keeps this menu text on screen
+        // far longer than an in-match banner, even while its background
+        // animates and the whole-frame stillness latch never trips.
+        let menu_text = baseline_ready
+            && !darkened
+            && center.bands >= 1
+            && center.bands <= 4
+            && (0.014..=0.55).contains(&center.fg)
+            && center.edge >= 0.012
+            && center.span_x >= 0.20
+            && center.white > 0.010
+            && center.red < 0.002
+            && center.cyan < 0.0025
+            && center.gold < 0.010;
+        // A menu frame has no survival HUD; during spectating the survival
+        // HUD is still on screen (the spectated player's health bar), so a
+        // white knockout banner can never read as a menu.
+        let menu_frame = menu_text && !alive_hud;
+        // Two or more anchored white text rows without a survival HUD is the
+        // lobby menu (title + entries) or a loading title + tip, not a
+        // single-line in-match kill/knock banner.
+        let menu_headline = menu_frame && center.bands >= 2;
+        if let Some((changed, corr, motion, cur_var)) = self.frame_delta(self.content) {
+            if changed >= SCENE_CUT_CHANGE_MIN
+                && corr < SCENE_CUT_CORR_MAX
+                && cur_var >= SCENE_CUT_VAR_MIN
+            {
+                // A lobby, loading screen or map change replaced the screen.
+                // The old background model and in-flight HUD state describe a
+                // different scene, so re-learn before attributing anything.
+                // The death hold is kept: the killcam/spectator view begins
+                // with the same kind of cut. A still replacement with UI text
+                // and no survival HUD is classified immediately; an animated
+                // lobby/loading screen is caught by the persistent menu-text
+                // latch below.
+                self.reset_hud_state();
+                self.non_gameplay = false;
+                self.cut_pending = true;
+                self.reseat_warmup = RESEAT_WARMUP_FRAMES;
+                std::mem::swap(&mut self.previous, &mut self.luma);
+                self.frames += 1;
+                return Vec::new();
+            }
+            let still = motion < STATIC_MOTION_MAX;
+            let ui_text = feed.bands > 0 || center.bands > 0;
+            if self.cut_pending {
+                self.cut_pending = false;
+                if still && ui_text && !darkened && !alive_hud {
+                    self.enter_non_gameplay();
+                } else if menu_headline {
+                    self.cut_menu = true;
+                }
+            }
+            if !menu_frame {
+                self.cut_menu = false;
+            }
+            if !self.non_gameplay {
+                if !darkened && !alive_hud {
+                    // Static lobby/loading screen: still for 6 frames with UI
+                    // text. Never while the survival HUD says we are still in
+                    // a match: a still spectated camera with a lingering feed
+                    // row must not latch the lobby state and drop the hold.
+                    if still && ui_text {
+                        self.static_frames = self.static_frames.saturating_add(1);
+                        if self.static_frames >= STATIC_SCREEN_FRAMES {
+                            self.enter_non_gameplay();
+                        }
+                    } else {
+                        self.static_frames = 0;
+                    }
+                    // Animated lobby/loading screen: the background keeps
+                    // moving, so stillness never trips. Persistent white menu
+                    // text in the centre ROI without a survival HUD is the
+                    // menu signature; in-match banners are transient and the
+                    // survival HUD is on screen alongside them, and kill/
+                    // chicken banners carry red/gold accents.
+                    if menu_text {
+                        self.menu_frames = self.menu_frames.saturating_add(1);
+                        if self.menu_frames >= MENU_SCREEN_FRAMES {
+                            self.enter_non_gameplay();
+                        }
+                    } else {
+                        self.menu_frames = 0;
+                    }
+                } else {
+                    self.static_frames = 0;
+                    self.menu_frames = 0;
+                }
+            } else if still || menu_frame {
+                // Still a menu/loading frame: an animated lobby is not the
+                // survival HUD coming back.
+                self.alive_frames = 0;
+            } else {
+                // Moving frames without menu text: the new match and its
+                // survival HUD have returned after the lobby/loading screen.
+                self.alive_frames = self.alive_frames.saturating_add(1);
+                if self.alive_frames >= ALIVE_SCREEN_FRAMES {
+                    self.non_gameplay = false;
+                    self.alive_frames = 0;
+                    self.static_frames = 0;
+                    self.menu_frames = 0;
+                    self.cut_menu = false;
+                    self.dead_until = None;
+                    self.reseat_warmup = RESEAT_WARMUP_FRAMES;
+                    std::mem::swap(&mut self.previous, &mut self.luma);
+                    self.frames += 1;
+                    return Vec::new();
+                }
+            }
+        }
+        // Sustained menu text is already menu UI even before the full
+        // non-gameplay latch: a fresh in-match banner is read on its first
+        // frame (before this window), but rotating loading tips or lobby
+        // items are not new Knock banners.
+        let menu_ui_active = self.menu_frames >= MENU_CONFIRM_FRAMES || self.cut_menu;
+        let mut detections = Vec::new();
+
+        // ── centre banner: chicken / death / kill / knock ────────────────
+        let center_energy = center.fg * 2.0 + center.edge;
+        let center_bg = self.baseline.center_fg * 2.0 + self.baseline.center_edge;
+        let center_present = baseline_ready
+            && center.bands >= 1
+            && center.bands <= 4
+            && (0.014..=0.55).contains(&center.fg)
+            && center.edge >= 0.012
+            && center.span_x >= 0.20
+            && ((center_energy - center_bg) > 0.024 || center.changed > 0.018);
+        // A clipped center ROI can expose only a sliver of a death banner.
+        // Keep the full-ROI thresholds for normal/X11 captures, but accept the
+        // same darkening plus red/white text evidence at lower foreground and
+        // edge fractions once part of the ROI is outside the output.
+        let clipped_center = center.coverage < 0.98;
+        let center_fg_min = if clipped_center { 0.003 } else { 0.012 };
+        let center_edge_min = if clipped_center { 0.004 } else { 0.010 };
+        let death_visual = baseline_ready
+            && !self.non_gameplay
+            && darkened
+            && center.bands >= 1
+            && center.edge >= center_edge_min
+            && center.fg >= center_fg_min
+            && (center.white > 0.003 || center.red > 0.003)
+            && center.changed > 0.055;
+        if death_visual {
+            // The player is dead. Hold kill attribution across the killcam and
+            // spectator flow even after the dark overlay itself fades out.
+            self.dead_until = Some(now + DEATH_KILL_HOLD);
+        } else if self.dead_until.is_some() && !self.non_gameplay {
+            // Extend the hold while in-match killcam/spectator frames keep
+            // arriving. A menu frame (persistent white centre text with no
+            // survival HUD) is not in-match evidence and does not renew it,
+            // so an animated lobby that never goes still cannot hold
+            // attribution into the next match. A recognised lobby/loading
+            // screen (above) drops the hold outright so the next match is
+            // attributed again.
+            if !menu_frame {
+                self.dead_until = Some(now + DEATH_KILL_HOLD);
+            }
+        }
+        let dead_hold = self.dead_until.is_some_and(|until| now < until);
+        let center_kind = if self.non_gameplay || menu_ui_active {
+            None
+        } else if death_visual {
+            Some((EventKind::Death, (0.62 + (-global_delta / 100.0)).min(0.97), "visibility"))
+        } else if center_present && center.gold > 0.010 && center.fg > 0.045 && center.span_x > 0.42 {
+            Some((
+                EventKind::ChickenDinner,
+                (0.62 + center.gold * 10.0).min(0.99),
+                "banner",
+            ))
+        } else if center_present
+            && center.red > 0.0025
+            && center.span_x >= 0.24
+            && !darkened
+            && !dead_hold
+        {
+            // A held death overlay keeps red centre text on a darkened frame;
+            // only the darkening transition may report Death, so the red
+            // banner gate stays off while the frame still reads as darkened.
+            Some((EventKind::Kill, (0.56 + center.red * 18.0).min(0.96), "banner"))
+        } else if center_present
+            && (center.white > 0.010 || center.cyan > 0.0025)
+            && center.red < 0.002
+            && !dead_hold
+        {
+            Some((
+                EventKind::Knock,
+                (0.54 + (center.white + center.cyan) * 8.0).min(0.94),
+                "banner",
+            ))
+        } else {
+            None
+        };
+        if let Some((kind, confidence, roi)) = center_kind {
+            if self.center_state != Some(kind) {
+                detections.push(Detection {
+                    kind,
+                    confidence,
+                    roi,
+                });
+                self.center_state = Some(kind);
+            }
+            self.center_quiet = 0;
+        } else {
+            self.center_quiet = self.center_quiet.saturating_add(1);
+            if self.center_quiet >= 3 {
+                self.center_state = None;
+            }
+        }
+
+        // ── kill feed (top-right) ────────────────────────────────────────
+        let feed_energy = feed.fg * 2.0 + feed.edge * 1.2;
+        let feed_bg_energy = self.baseline.feed_fg * 2.0 + self.baseline.feed_edge * 1.2;
+        let feed_candidate = baseline_ready
+            && feed.bands >= 1
+            && feed.bands <= 6
+            && (0.020..=0.55).contains(&feed.fg)
+            && feed.edge >= 0.020
+            && feed.span_x >= 0.24
+            && ((feed_energy - feed_bg_energy) > 0.028 || feed.changed > 0.018);
+        if feed_candidate {
+            let quiet = self.feed_quiet;
+            let new_row = !self.feed_active || feed.changed > 0.075;
+            let spacing_ok = self
+                .feed_last_emit
+                .is_none_or(|last| now.duration_since(last) >= Duration::from_millis(650));
+            // Rows shown while dead belong to the killer / spectated player.
+            if new_row && spacing_ok && !dead_hold && !self.non_gameplay && !menu_ui_active {
+                let (kind, confidence) = if feed.gold > 0.0016 {
+                    (EventKind::Headshot, (0.55 + feed.gold * 80.0).min(0.98))
+                } else if feed.cyan > 0.0016 {
+                    (EventKind::Knock, (0.55 + feed.cyan * 70.0).min(0.95))
+                } else {
+                    (EventKind::Kill, (0.48 + (feed_energy - feed_bg_energy) * 2.0).min(0.94))
+                };
+                detections.push(Detection {
+                    kind,
+                    confidence,
+                    roi: "killfeed",
+                });
+                if kind == EventKind::Headshot {
+                    detections.push(Detection {
+                        kind: EventKind::Kill,
+                        confidence: (confidence * 0.9).min(0.9),
+                        roi: "killfeed",
+                    });
+                }
+                self.feed_last_emit = Some(now);
+            }
+            self.feed_active = true;
+            self.feed_quiet = 0;
+            let _ = quiet;
+        } else {
+            self.feed_quiet = self.feed_quiet.saturating_add(1);
+            if self.feed_quiet >= 3 {
+                self.feed_active = false;
+            }
+        }
+
+        // Update the moving background model only while a ROI is quiet.
+        if self.frames >= 2 {
+            if !feed_candidate {
+                self.baseline.feed_fg = self.baseline.feed_fg * 0.95 + feed.fg * 0.05;
+                self.baseline.feed_edge = self.baseline.feed_edge * 0.95 + feed.edge * 0.05;
+            }
+            if !center_present && !death_visual {
+                self.baseline.center_fg = self.baseline.center_fg * 0.95 + center.fg * 0.05;
+                self.baseline.center_edge = self.baseline.center_edge * 0.95 + center.edge * 0.05;
+                self.baseline.center_gold = self.baseline.center_gold * 0.95 + center.gold * 0.05;
+                self.baseline.center_red = self.baseline.center_red * 0.95 + center.red * 0.05;
+                self.baseline.center_white = self.baseline.center_white * 0.95 + center.white * 0.05;
+            }
+            // A centre banner on screen (notably the held death overlay) must
+            // not let the global luma baseline drift down to the darkened
+            // frame, or `darkened` would clear while the overlay is still
+            // shown and its red text could be read as a kill banner.
+            if !death_visual && !center_present {
+                self.baseline.global_luma =
+                    self.baseline.global_luma * 0.97 + cur_luma * 0.03;
+            }
+        }
+        // The current luma becomes the reference for the next frame.
+        std::mem::swap(&mut self.previous, &mut self.luma);
+        self.frames += 1;
+        detections
+    }
+}
+
+// ── timeline / post-roll / coalescing ─────────────────────────────
+
+#[derive(Debug, Clone, PartialEq)]
+struct TimedEvent {
+    at: Instant,
+    kind: EventKind,
+}
+
+#[derive(Default)]
+pub struct Tracker {
+    events: VecDeque<TimedEvent>,
+    last_kind: HashMap<EventKind, Instant>,
+    due: Option<Instant>,
+    first_due: Option<Instant>,
+    last_save: Option<Instant>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Push {
+    Added,
+    Duplicate,
+}
+
+impl Tracker {
+    pub fn push(&mut self, now: Instant, kind: EventKind) -> Push {
+        if let Some(last) = self.last_kind.get(&kind) {
+            if now.duration_since(*last) < kind.cooldown() {
+                return Push::Duplicate;
+            }
+        }
+        self.last_kind.insert(kind, now);
+        if self.events.len() >= 100 {
+            self.events.pop_front();
+        }
+        self.events.push_back(TimedEvent { at: now, kind });
+
+        let cooling = self
+            .last_save
+            .is_some_and(|saved| now.duration_since(saved) < AUTO_SAVE_COOLDOWN);
+        if !cooling {
+            let candidate = now + POST_ROLL;
+            let first = self.first_due.get_or_insert(candidate);
+            // Extend a coalesced burst up to three seconds past its first
+            // event, so post-roll stays three seconds even when a chicken
+            // banner follows a kill.
+            let latest = *first + Duration::from_secs(6);
+            let next = candidate.min(latest);
+            self.due = Some(self.due.map_or(candidate, |old| old.max(next)));
+        }
+        Push::Added
+    }
+
+    pub fn pending_due(&self) -> Option<Instant> {
+        self.due
+    }
+
+    #[cfg(test)]
+    pub fn take_due(&mut self, now: Instant) -> bool {
+        if self.due.is_some_and(|due| now >= due) {
+            self.due = None;
+            self.first_due = None;
+            self.last_save = Some(now);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn dismiss_due(&mut self) {
+        self.due = None;
+        self.first_due = None;
+    }
+
+    pub fn saved(&mut self, now: Instant) {
+        self.due = None;
+        self.first_due = None;
+        self.last_save = Some(now);
+    }
+
+    pub fn markers(&self, end: Instant, duration: f64) -> Vec<crate::model::Marker> {
+        if duration <= 0.0 {
+            return Vec::new();
+        }
+        // `events` is oldest-first, so walk it backwards: when a clip holds
+        // more than 50 events the cap must keep the newest ones (the burst
+        // nearest the clip end), not the first ones of the window.
+        let mut out: Vec<_> = self
+            .events
+            .iter()
+            .rev()
+            .filter_map(|event| {
+                let age = end.checked_duration_since(event.at)?.as_secs_f64();
+                (age <= duration).then(|| crate::model::Marker {
+                    kind: event.kind.as_str().to_owned(),
+                    offset_s: (duration - age).clamp(0.0, duration),
+                })
+            })
+            .take(50)
+            .collect();
+        out.sort_by(|a, b| a.offset_s.total_cmp(&b.offset_s));
+        out
+    }
+
+    pub fn reset_session(&mut self) {
+        self.events.clear();
+        self.last_kind.clear();
+        self.due = None;
+        self.first_due = None;
+        self.last_save = None;
+    }
+}
+
+static TRACK: LazyLock<Mutex<Tracker>> = LazyLock::new(|| Mutex::new(Tracker::default()));
+#[cfg(test)]
+static X11_READER_RESTARTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+#[cfg(all(test, target_os = "linux"))]
+static WAYLAND_READER_RESTARTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+#[cfg(all(test, target_os = "linux"))]
+static X11_WINDOW_REPLACEMENTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+#[cfg(all(test, target_os = "linux"))]
+static X11_LAST_WINDOW_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static APP: LazyLock<Mutex<Option<AppHandle>>> = LazyLock::new(|| Mutex::new(None));
+
+pub fn set_app(app: AppHandle) {
+    *APP.lock().unwrap() = Some(app);
+}
+
+fn emit_event(kind: &str, confidence: f32) {
+    if let Some(app) = APP.lock().unwrap().clone() {
+        let _ = app.emit(
+            "clips://pubg-event",
+            serde_json::json!({
+                "kind": kind,
+                "confidence": confidence,
+            }),
+        );
+    }
+}
+
+pub fn push_detection(now: Instant, detection: &Detection) -> Push {
+    let outcome = TRACK.lock().unwrap().push(now, detection.kind);
+    if outcome == Push::Added {
+        emit_event(detection.kind.as_str(), detection.confidence);
+    }
+    outcome
+}
+
+pub fn markers(end: Instant, duration: f64) -> Vec<crate::model::Marker> {
+    TRACK.lock().unwrap().markers(end, duration)
+}
+
+pub fn reset_session() {
+    TRACK.lock().unwrap().reset_session();
+}
+
+// ── OS-level capture loop ─────────────────────────────────────────
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CaptureTarget {
+    X11 {
+        display: String,
+        window_id: u32,
+    },
+    #[cfg(not(target_os = "linux"))]
+    Gdi {
+        title: Option<String>,
+    },
+    #[cfg(target_os = "linux")]
+    Wayland {
+        width: u32,
+        height: u32,
+        format: crate::wayland_capture::PixelFormat,
+    },
+}
+
+impl CaptureTarget {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::X11 { .. } => "x11grab",
+            #[cfg(not(target_os = "linux"))]
+            Self::Gdi { .. } => "gdigrab",
+            #[cfg(target_os = "linux")]
+            Self::Wayland { .. } => "wlr-screencopy",
+        }
+    }
+}
+
+/// ffmpeg is used strictly as a screen-frame reader. For PUBG we never use a
+/// game-capture hook or an API-injection path; Linux uses X11 screen capture
+/// and Windows uses GDI desktop/window capture.
+pub fn capture_args(target: &CaptureTarget) -> Vec<String> {
+    let mut args = vec![
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-nostdin".into(),
+        "-threads".into(),
+        "1".into(),
+        "-filter_threads".into(),
+        "1".into(),
+        "-f".into(),
+    ];
+    match target {
+        CaptureTarget::X11 { display, window_id } => {
+            args.extend([
+                "x11grab".into(),
+                "-framerate".into(),
+                SAMPLE_HZ.to_string(),
+                "-draw_mouse".into(),
+                "0".into(),
+                "-window_id".into(),
+                window_id.to_string(),
+                "-i".into(),
+                display.clone(),
+            ]);
+        }
+        #[cfg(not(target_os = "linux"))]
+        CaptureTarget::Gdi { title } => {
+            args.extend([
+                "gdigrab".into(),
+                "-framerate".into(),
+                SAMPLE_HZ.to_string(),
+                "-draw_mouse".into(),
+                "0".into(),
+                "-i".into(),
+                title
+                    .as_ref()
+                    .map(|t| format!("title={t}"))
+                    .unwrap_or_else(|| "desktop".into()),
+            ]);
+        }
+        #[cfg(target_os = "linux")]
+        CaptureTarget::Wayland { width, height, format } => {
+            args.extend([
+                "rawvideo".into(),
+                "-pix_fmt".into(),
+                format.ffmpeg_name().into(),
+                "-s".into(),
+                format!("{width}x{height}"),
+                "-framerate".into(),
+                SAMPLE_HZ.to_string(),
+                "-i".into(),
+                "pipe:0".into(),
+            ]);
+        }
+    }
+    args.extend([
+        "-an".into(),
+        "-vf".into(),
+        format!("scale={FRAME_W}:{FRAME_H}"),
+        "-f".into(),
+        "rawvideo".into(),
+        "-pix_fmt".into(),
+        "rgb24".into(),
+        "pipe:1".into(),
+    ]);
+    args
+}
+
+#[cfg(target_os = "linux")]
+async fn select_linux_target(
+    pid: u32,
+    kind: GameKind,
+) -> Result<(
+    CaptureTarget,
+    Option<(
+        crate::wayland_capture::WaylandCapture,
+        crate::wayland_capture::OwnedFrame,
+    )>,
+)> {
+    let display = std::env::var("DISPLAY").ok();
+    let wayland_env = std::env::var_os("WAYLAND_DISPLAY").is_some();
+    if display.is_none() && !wayland_env {
+        return Err(Error::Invalid(
+            "no supported Linux screen capture backend".into(),
+        ));
+    }
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let mut next_wayland_probe = Instant::now();
+    loop {
+        if let Some(display) = &display {
+            if let Some(window_id) = crate::recorder::xreplay_window(pid, kind) {
+                return Ok((
+                    CaptureTarget::X11 {
+                        display: display.clone(),
+                        window_id,
+                    },
+                    None,
+                ));
+            }
+        }
+        if wayland_env && Instant::now() >= next_wayland_probe {
+            let view =
+                tokio::task::spawn_blocking(move || crate::wayland_capture::sway_view_for_pid(pid))
+                    .await
+                    .unwrap_or(crate::wayland_capture::SwayView::Unavailable);
+            if let crate::wayland_capture::SwayView::Found {
+                native: false,
+                title,
+                class,
+                instance,
+                ..
+            } = &view
+            {
+                if let Some(window_id) = crate::recorder::xreplay_sway_window(pid).await {
+                    if let Some(display) = &display {
+                        return Ok((
+                            CaptureTarget::X11 {
+                                display: display.clone(),
+                                window_id,
+                            },
+                            None,
+                        ));
+                    }
+                }
+                if let (Some(display), Some(title)) = (&display, title) {
+                    if let Some(window_id) = crate::recorder::xreplay_window_by_match(
+                        title,
+                        class.as_deref(),
+                        instance.as_deref(),
+                    ) {
+                        return Ok((
+                            CaptureTarget::X11 {
+                                display: display.clone(),
+                                window_id,
+                            },
+                            None,
+                        ));
+                    }
+                }
+            }
+            if view.capture_ready(display.is_some())
+                && crate::wayland_capture::WaylandCapture::available()
+            {
+                if let Ok(mut capture) =
+                    crate::wayland_capture::WaylandCapture::connect_for_pid(pid)
+                {
+                    if let Ok(first) = capture.capture_owned() {
+                        let info = first.info;
+                        return Ok((
+                            CaptureTarget::Wayland {
+                                width: info.width,
+                                height: info.height,
+                                format: info.format,
+                            },
+                            Some((capture, first)),
+                        ));
+                    }
+                }
+            }
+            next_wayland_probe = Instant::now() + Duration::from_millis(500);
+        }
+        if Instant::now() >= deadline {
+            if wayland_env {
+                if let Ok(mut capture) =
+                    crate::wayland_capture::WaylandCapture::connect_for_pid(pid)
+                {
+                    if let Ok(first) = capture.capture_owned() {
+                        let info = first.info;
+                        return Ok((
+                            CaptureTarget::Wayland {
+                                width: info.width,
+                                height: info.height,
+                                format: info.format,
+                            },
+                            Some((capture, first)),
+                        ));
+                    }
+                }
+            }
+            return Err(Error::Invalid(
+                "no supported Linux screen capture backend".into(),
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+pub async fn run(pid: u32, kind: GameKind) -> Result<()> {
+    if kind != GameKind::Pubg {
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    let initial_wayland;
+    let target = loop {
+        if !crate::recorder::playing() || crate::recorder::game_kind() != Some(GameKind::Pubg) {
+            return Ok(());
+        }
+        if crate::recorder::state() == 2 {
+            #[cfg(target_os = "linux")]
+            {
+                let (target, first) = select_linux_target(pid, kind).await?;
+                initial_wayland = first;
+                break target;
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let title = crate::game::detect(kind).and_then(|game| game.title);
+                break CaptureTarget::Gdi { title };
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    };
+
+    let settings = clips::load_settings().await;
+    let ffmpeg = clips::tool_for(&settings, "ffmpeg");
+    eprintln!("[clips] pubg detector: {}", target.label());
+    #[cfg(target_os = "linux")]
+    {
+        run_target(&ffmpeg, &target, pid, initial_wayland).await
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        run_target(&ffmpeg, &target, pid).await
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn run_target(
+    exe: &Path,
+    target: &CaptureTarget,
+    pid: u32,
+    initial_wayland: Option<(
+        crate::wayland_capture::WaylandCapture,
+        crate::wayland_capture::OwnedFrame,
+    )>,
+) -> Result<()> {
+    if matches!(target, CaptureTarget::Wayland { .. }) {
+        return run_wayland_target(exe, target, pid, initial_wayland).await;
+    }
+    run_screen_target(exe, target, pid).await
+}
+
+#[cfg(not(target_os = "linux"))]
+async fn run_target(exe: &Path, target: &CaptureTarget, pid: u32) -> Result<()> {
+    run_screen_target(exe, target, pid).await
+}
+
+/// Window geometry shared between the capture reader and the analyser: how
+/// the game window sits inside a Wayland output capture, plus the upright
+/// physical size of the window in source pixels.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct CaptureGeometry {
+    content: Option<ContentMap>,
+    window: Option<(u32, u32)>,
+}
+
+async fn analyse_stream(
+    stdout: &mut tokio::process::ChildStdout,
+    geometry: Option<Arc<Mutex<CaptureGeometry>>>,
+) {
+    let mut vision = Vision::new();
+    let mut frame = vec![0u8; FRAME_BYTES];
+    loop {
+        let read = tokio::time::timeout(
+            Duration::from_secs(5),
+            stdout.read_exact(&mut frame),
+        )
+        .await;
+        if !matches!(read, Ok(Ok(_))) {
+            break;
+        }
+        if !crate::recorder::playing() || crate::recorder::state() != 2 {
+            break;
+        }
+        if let Some(shared) = &geometry {
+            let geometry = *shared.lock().unwrap();
+            vision.reseat_content(geometry.content);
+            if let Some((width, height)) = geometry.window {
+                vision.set_window_size(width, height);
+            }
+        }
+        let now = Instant::now();
+        let frame_ref = Frame {
+            width: FRAME_W,
+            height: FRAME_H,
+            rgb: &frame,
+        };
+        for detection in vision.analyze(&frame_ref, now) {
+            let _ = push_detection(now, &detection);
+        }
+        let settings = clips::load_settings().await;
+        let due = TRACK.lock().unwrap().pending_due();
+        if let Some(due) = due {
+            if due <= now {
+                if settings.automatic && settings.enabled {
+                    let saved_at = Instant::now();
+                    let result = clips::save_clip().await;
+                    match result {
+                        Ok(clip) => {
+                            TRACK.lock().unwrap().saved(saved_at);
+                            if let Some(app) = APP.lock().unwrap().clone() {
+                                let _ = app.emit("clips://saved", clip);
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!("[clips] pubg auto save: {e}");
+                            // A manual save or export is using the save
+                            // slot; try again on the next frame instead of
+                            // losing the burst.
+                            if !e.to_string().contains("busy") {
+                                TRACK.lock().unwrap().dismiss_due();
+                            }
+                        }
+                    }
+                } else {
+                    TRACK.lock().unwrap().dismiss_due();
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn x11_window_id(target: &CaptureTarget) -> Option<u32> {
+    match target {
+        CaptureTarget::X11 { window_id, .. } => Some(*window_id),
+        _ => None,
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn x11_window_id(_target: &CaptureTarget) -> Option<u32> {
+    None
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct X11WindowState {
+    size: (u16, u16),
+    viewable: bool,
+}
+
+#[cfg(target_os = "linux")]
+async fn x11_window_state(window: u32) -> Option<X11WindowState> {
+    tokio::task::spawn_blocking(move || crate::recorder::xreplay_window_state(window))
+        .await
+        .ok()
+        .flatten()
+        .map(|(width, height, viewable)| X11WindowState {
+            size: (width, height),
+            viewable,
+        })
+}
+
+/// ffmpeg's x11grab window capture keeps the geometry and XGetImage connection
+/// from startup. Reopen the frame reader when the window is resized, unmapped
+/// (minimised/hidden) or remapped so event detection continues without
+/// burning the failure budget.
+#[cfg(target_os = "linux")]
+async fn wait_x11_window_change(window: u32, initial: X11WindowState) -> Option<X11WindowState> {
+    loop {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let current = x11_window_state(window).await;
+        if current != Some(initial) {
+            return current;
+        }
+    }
+}
+
+async fn run_screen_target(exe: &Path, target: &CaptureTarget, pid: u32) -> Result<()> {
+    let mut target = target.clone();
+    let mut window = x11_window_id(&target);
+    let mut failures = 0u32;
+    loop {
+        // Wait for the replay buffer to be recording before reading screen
+        // frames; a paused capture must not keep a screen reader alive.
+        while crate::recorder::playing()
+            && crate::recorder::game_kind() == Some(GameKind::Pubg)
+            && crate::recorder::state() != 2
+        {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        if !crate::recorder::playing() || crate::recorder::game_kind() != Some(GameKind::Pubg) {
+            return Ok(());
+        }
+        let spawned_at = Instant::now();
+        #[cfg(target_os = "linux")]
+        let mut initial: Option<X11WindowState> = None;
+        #[cfg(target_os = "linux")]
+        loop {
+            if !crate::recorder::playing() || crate::recorder::game_kind() != Some(GameKind::Pubg) {
+                return Ok(());
+            }
+            let Some(current) = window else {
+                break;
+            };
+            if let Some(state) = x11_window_state(current).await {
+                if state.viewable {
+                    initial = Some(state);
+                    break;
+                }
+                eprintln!("[clips] X11 window is not viewable; waiting for event detector");
+                wait_x11_window_change(current, state).await;
+                continue;
+            }
+            eprintln!("[clips] X11 window disappeared; waiting for event detector replacement");
+            match crate::recorder::xreplay_resolve_window(pid, GameKind::Pubg).await {
+                Some(replacement) => {
+                    eprintln!("[clips] X11 window replacement: {replacement:#x}");
+                    #[cfg(test)]
+                    {
+                        X11_WINDOW_REPLACEMENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        X11_LAST_WINDOW_ID.store(replacement, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    if let CaptureTarget::X11 { window_id, .. } = &mut target {
+                        *window_id = replacement;
+                    }
+                    window = Some(replacement);
+                }
+                None => tokio::time::sleep(Duration::from_millis(250)).await,
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let initial: Option<(u16, u16)> = None;
+        let mut command = performance::background(exe);
+        command
+            .args(capture_args(&target))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut child = command
+            .spawn()
+            .map_err(|e| Error::Invalid(format!("screen capture could not start: {e}")))?;
+        let mut stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| Error::Invalid("capture pipe".into()))?;
+        #[cfg(target_os = "linux")]
+        let screen_geometry = initial.map(|state| {
+            Arc::new(Mutex::new(CaptureGeometry {
+                content: None,
+                window: Some((state.size.0 as u32, state.size.1 as u32)),
+            }))
+        });
+        #[cfg(not(target_os = "linux"))]
+        let screen_geometry: Option<Arc<Mutex<CaptureGeometry>>> = None;
+        #[cfg(target_os = "linux")]
+        let changed = match (window, initial) {
+            (Some(window), Some(state)) => tokio::select! {
+                _ = analyse_stream(&mut stdout, screen_geometry.clone()) => false,
+                _ = wait_x11_window_change(window, state) => true,
+            },
+            _ => {
+                analyse_stream(&mut stdout, screen_geometry).await;
+                false
+            }
+        };
+        #[cfg(not(target_os = "linux"))]
+        let changed = {
+            let _ = initial;
+            analyse_stream(&mut stdout, screen_geometry).await;
+            false
+        };
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        if !crate::recorder::playing() || crate::recorder::game_kind() != Some(GameKind::Pubg) {
+            return Ok(());
+        }
+        // Losing the capture state (a manual pause) is not a failure.
+        if crate::recorder::state() != 2 {
+            continue;
+        }
+        #[cfg(target_os = "linux")]
+        let after = match window {
+            Some(window) => x11_window_state(window).await,
+            None => None,
+        };
+        #[cfg(target_os = "linux")]
+        let window_changed = changed
+            || match (window, initial) {
+                (Some(_), Some(before)) => after != Some(before),
+                _ => false,
+            };
+        #[cfg(not(target_os = "linux"))]
+        let window_changed = changed;
+        if window_changed {
+            #[cfg(test)]
+            X11_READER_RESTARTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            #[cfg(target_os = "linux")]
+            if after.is_some_and(|state| !state.viewable) {
+                eprintln!("[clips] X11 window is not viewable; waiting for detector to resume");
+                continue;
+            }
+            #[cfg(target_os = "linux")]
+            if after.is_none() {
+                eprintln!("[clips] X11 window disappeared; reopening the detector");
+            } else {
+                eprintln!("[clips] X11 window changed size; reopening the detector");
+            }
+            #[cfg(not(target_os = "linux"))]
+            eprintln!("[clips] X11 window changed size; reopening the detector");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            continue;
+        }
+        failures = if spawned_at.elapsed() > Duration::from_secs(20) {
+            1
+        } else {
+            failures.saturating_add(1)
+        };
+        if failures >= 5 {
+            return Err(Error::Invalid("screen event detector stopped".into()));
+        }
+        tokio::time::sleep(Duration::from_millis(600)).await;
+    }
+}
+
+#[cfg(target_os = "linux")]
+enum WaylandReaderExit {
+    Changed,
+    OutputChanged,
+    Unavailable(String),
+}
+
+#[cfg(target_os = "linux")]
+async fn run_wayland_target(
+    exe: &Path,
+    target: &CaptureTarget,
+    pid: u32,
+    mut initial_wayland: Option<(
+        crate::wayland_capture::WaylandCapture,
+        crate::wayland_capture::OwnedFrame,
+    )>,
+) -> Result<()> {
+    if !matches!(target, CaptureTarget::Wayland { .. }) {
+        return Err(Error::Invalid("Wayland capture target expected".into()));
+    }
+    let mut failures = 0u32;
+    loop {
+        while crate::recorder::playing()
+            && crate::recorder::game_kind() == Some(GameKind::Pubg)
+            && crate::recorder::state() != 2
+        {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        if !crate::recorder::playing() || crate::recorder::game_kind() != Some(GameKind::Pubg) {
+            return Ok(());
+        }
+        let (mut capture, first) = match initial_wayland.take() {
+            Some(pair) => pair,
+            None => {
+                let connected = tokio::task::spawn_blocking(move || {
+                    crate::wayland_capture::WaylandCapture::connect_and_capture(pid)
+                })
+                .await;
+                match connected {
+                    Ok(Ok(pair)) => {
+                        #[cfg(test)]
+                        WAYLAND_READER_RESTARTS
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        pair
+                    }
+                    Ok(Err(e)) => {
+                        eprintln!(
+                            "[clips] Wayland output unavailable; waiting for event detector: {e}"
+                        );
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                        continue;
+                    }
+                    Err(e) => {
+                        return Err(Error::Invalid(format!("Wayland reconnect worker: {e}")));
+                    }
+                }
+            }
+        };
+        if !crate::recorder::playing() || crate::recorder::game_kind() != Some(GameKind::Pubg) {
+            return Ok(());
+        }
+        if crate::recorder::state() != 2 {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            continue;
+        }
+        // Follow output mode changes, output moves, and output disable/enable:
+        // rebuild the frame reader when the geometry or selected output changes
+        // or a fresh screencopy connection becomes available instead of ending
+        // event detection.
+        let info = first.info;
+        let current = CaptureTarget::Wayland {
+            width: info.width,
+            height: info.height,
+            format: info.format,
+        };
+        let output_name = capture.output_name().map(str::to_owned);
+        let initial_fraction = match output_name.clone() {
+            Some(name) => tokio::task::spawn_blocking(move || {
+                crate::wayland_capture::sway_content_fraction_for_pid(pid, &name)
+            })
+            .await
+            .ok()
+            .flatten(),
+            None => None,
+        };
+        let initial_geometry = CaptureGeometry {
+            content: initial_fraction.and_then(|(fraction, rotation, flipped)| {
+                canonical_content_rect(fraction, rotation, flipped)
+            }),
+            window: initial_fraction.and_then(|(fraction, rotation, _)| {
+                window_size_from_fraction(fraction, rotation, (info.width, info.height))
+            }),
+        };
+        let geometry = Arc::new(Mutex::new(initial_geometry));
+        let spawned_at = Instant::now();
+        let mut command = performance::background(exe);
+        command
+            .args(capture_args(&current))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut child = command
+            .spawn()
+            .map_err(|e| Error::Invalid(format!("screen capture could not start: {e}")))?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| Error::Invalid("Wayland capture pipe".into()))?;
+        let mut stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| Error::Invalid("capture pipe".into()))?;
+        let handle = tokio::runtime::Handle::current();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_worker = stop.clone();
+        let geometry_worker = geometry.clone();
+        let output_worker = output_name.clone();
+        let pump =
+            tokio::task::spawn_blocking(move || -> Result<Option<WaylandReaderExit>> {
+                let mut sink = stdin;
+                handle
+                    .block_on(crate::wayland_capture::write_packed_async(
+                        &mut sink,
+                        info,
+                        &first.data,
+                    ))
+                    .map_err(|e| Error::Invalid(format!("Wayland capture pipe: {e}")))?;
+                let interval = Duration::from_millis(1000 / SAMPLE_HZ as u64);
+                let mut next = Instant::now() + interval;
+                let mut next_output_check = Instant::now() + Duration::from_secs(1);
+                loop {
+                    let now = Instant::now();
+                    if next > now {
+                        std::thread::sleep(next - now);
+                    }
+                    if stop_worker.load(Ordering::Relaxed)
+                        || !crate::recorder::playing()
+                        || crate::recorder::state() != 2
+                    {
+                        break;
+                    }
+                    if Instant::now() >= next_output_check {
+                        next_output_check = Instant::now() + Duration::from_secs(1);
+                        if !capture.output_matches_pid(pid) {
+                            return Ok(Some(WaylandReaderExit::OutputChanged));
+                        }
+                    }
+                    let frame = match capture.capture() {
+                        Ok(frame) => frame,
+                        Err(e) => {
+                            if stop_worker.load(Ordering::Relaxed)
+                                || !crate::recorder::playing()
+                                || crate::recorder::state() != 2
+                            {
+                                break;
+                            }
+                            return Ok(Some(WaylandReaderExit::Unavailable(e.to_string())));
+                        }
+                    };
+                    if frame.info != info {
+                        return Ok(Some(WaylandReaderExit::Changed));
+                    }
+                    // Refresh the ROI mapping for the frame we just captured,
+                    // not once per second. A stale mapping can still overlap a
+                    // freshly moved HUD on rotated/flipped outputs and report
+                    // the in-flight feed as a new row before the re-seat warm-up
+                    // starts. Querying after capture keeps the mapping at least
+                    // as fresh as the frame; a one-frame transition is absorbed
+                    // by the re-seat warm-up instead of being mistaken for an
+                    // event. Keep the last known placement when sway IPC is
+                    // transiently unavailable instead of re-seeding against the
+                    // whole output.
+                    let fraction = output_worker.as_deref().and_then(|name| {
+                        crate::wayland_capture::sway_content_fraction_for_pid(pid, name)
+                    });
+                    if let Some((fraction, rotation, flipped)) = fraction {
+                        let mut shared = geometry_worker.lock().unwrap();
+                        if let Some(content) =
+                            canonical_content_rect(fraction, rotation, flipped)
+                        {
+                            shared.content = Some(content);
+                        }
+                        if let Some(size) = window_size_from_fraction(
+                            fraction,
+                            rotation,
+                            (info.width, info.height),
+                        ) {
+                            shared.window = Some(size);
+                        }
+                    }
+                    handle
+                        .block_on(crate::wayland_capture::write_packed_async(
+                            &mut sink,
+                            frame.info,
+                            frame.data(),
+                        ))
+                        .map_err(|e| Error::Invalid(format!("Wayland capture pipe: {e}")))?;
+                    next += interval;
+                    if next < Instant::now() {
+                        next = Instant::now();
+                    }
+                }
+                Ok(None)
+            });
+        analyse_stream(&mut stdout, Some(geometry.clone())).await;
+        stop.store(true, Ordering::Relaxed);
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        let pump_result = pump.await;
+        if !crate::recorder::playing() || crate::recorder::game_kind() != Some(GameKind::Pubg) {
+            return Ok(());
+        }
+        if crate::recorder::state() != 2 {
+            continue;
+        }
+        let outcome = match pump_result {
+            Ok(Ok(outcome)) => outcome,
+            Ok(Err(e)) => {
+                eprintln!("[clips] pubg wayland capture: {e}");
+                None
+            }
+            Err(e) => {
+                eprintln!("[clips] pubg wayland frame pump: {e}");
+                None
+            }
+        };
+        match outcome {
+            Some(WaylandReaderExit::Changed) => {
+                eprintln!("[clips] Wayland output changed; reopening the event detector");
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                continue;
+            }
+            Some(WaylandReaderExit::OutputChanged) => {
+                eprintln!(
+                    "[clips] Wayland game view moved to another output; reopening the event detector"
+                );
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                continue;
+            }
+            Some(WaylandReaderExit::Unavailable(reason)) => {
+                eprintln!(
+                    "[clips] Wayland output unavailable; waiting for event detector to resume: {reason}"
+                );
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                continue;
+            }
+            None => {}
+        }
+        failures = if spawned_at.elapsed() > Duration::from_secs(20) {
+            1
+        } else {
+            failures.saturating_add(1)
+        };
+        if failures >= 5 {
+            return Err(Error::Invalid("screen event detector stopped".into()));
+        }
+        tokio::time::sleep(Duration::from_millis(600)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_sway_x11_entries_for_pid(pid: u32) -> Option<Vec<(u32, u64)>> {
+        fn collect(node: &serde_json::Value, pid: u32, out: &mut Vec<(u32, u64)>) {
+            if node.get("pid").and_then(serde_json::Value::as_u64) == Some(pid as u64) {
+                let window = node
+                    .get("window")
+                    .and_then(serde_json::Value::as_u64)
+                    .and_then(|value| u32::try_from(value).ok());
+                let id = node.get("id").and_then(serde_json::Value::as_u64);
+                if let (Some(window), Some(id)) = (window, id) {
+                    if window != 0 && !out.iter().any(|(known, _)| *known == window) {
+                        out.push((window, id));
+                    }
+                }
+            }
+            for key in ["nodes", "floating_nodes"] {
+                if let Some(children) = node.get(key).and_then(serde_json::Value::as_array) {
+                    for child in children {
+                        collect(child, pid, out);
+                    }
+                }
+            }
+        }
+        let output = std::process::Command::new("swaymsg")
+            .args(["-t", "get_tree", "-r"])
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let tree = serde_json::from_slice::<serde_json::Value>(&output.stdout).ok()?;
+        let mut entries = Vec::new();
+        collect(&tree, pid, &mut entries);
+        Some(entries)
+    }
+
+    fn test_move_sway_window(con_id: u64, x: i32, y: i32) -> bool {
+        for command in [
+            format!("[con_id={con_id}] floating enable"),
+            format!("[con_id={con_id}] move position {x} {y}"),
+        ] {
+            let ok = std::process::Command::new("swaymsg")
+                .arg(&command)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .map(|status| status.success())
+                .unwrap_or(false);
+            if !ok {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn fill(frame: &mut [u8], w: usize, x: usize, y: usize, rw: usize, rh: usize, c: [u8; 3]) {
+        for yy in y..(y + rh).min(frame.len() / w / 3) {
+            for xx in x..(x + rw).min(w) {
+                let i = (yy * w + xx) * 3;
+                frame[i..i + 3].copy_from_slice(&c);
+            }
+        }
+    }
+
+    // Minimal 5×7 font for synthetic ROI fixtures. Only the tests use it.
+    fn glyph(ch: char) -> [[u8; 5]; 7] {
+        let s: &[u8] = match ch.to_ascii_uppercase() {
+            'A' => &[0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
+            'B' => &[0b11110, 0b10001, 0b10001, 0b11110, 0b10001, 0b10001, 0b11110],
+            'C' => &[0b01111, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b01111],
+            'D' => &[0b11110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b11110],
+            'E' => &[0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111],
+            'F' => &[0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b10000],
+            'G' => &[0b01111, 0b10000, 0b10000, 0b10111, 0b10001, 0b10001, 0b01111],
+            'H' => &[0b10001, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
+            'I' => &[0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b11111],
+            'J' => &[0b00111, 0b00010, 0b00010, 0b00010, 0b10010, 0b10010, 0b01100],
+            'K' => &[0b10001, 0b10010, 0b10100, 0b11000, 0b10100, 0b10010, 0b10001],
+            'L' => &[0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111],
+            'M' => &[0b10001, 0b11011, 0b10101, 0b10101, 0b10001, 0b10001, 0b10001],
+            'N' => &[0b10001, 0b11001, 0b10101, 0b10011, 0b10001, 0b10001, 0b10001],
+            'O' => &[0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
+            'P' => &[0b11110, 0b10001, 0b10001, 0b11110, 0b10000, 0b10000, 0b10000],
+            'Q' => &[0b01110, 0b10001, 0b10001, 0b10001, 0b10101, 0b10010, 0b01101],
+            'R' => &[0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001],
+            'S' => &[0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110],
+            'T' => &[0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100],
+            'U' => &[0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
+            'V' => &[0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01010, 0b00100],
+            'W' => &[0b10001, 0b10001, 0b10001, 0b10101, 0b10101, 0b10101, 0b01010],
+            'X' => &[0b10001, 0b10001, 0b01010, 0b00100, 0b01010, 0b10001, 0b10001],
+            'Y' => &[0b10001, 0b10001, 0b01010, 0b00100, 0b00100, 0b00100, 0b00100],
+            'Z' => &[0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b10000, 0b11111],
+            '0' => &[0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110],
+            '1' => &[0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
+            '!' => &[0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00000, 0b00100],
+            '-' => &[0b00000, 0b00000, 0b00000, 0b11111, 0b00000, 0b00000, 0b00000],
+            '.' => &[0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b00110, 0b00110],
+            _ => &[0; 7],
+        };
+        let mut out = [[0u8; 5]; 7];
+        for (y, row) in s.iter().enumerate() {
+            for x in 0..5 {
+                out[y][x] = (row >> (4 - x)) & 1;
+            }
+        }
+        out
+    }
+
+    fn text(frame: &mut [u8], w: usize, x: usize, y: usize, px: usize, text: &str, c: [u8; 3]) {
+        let mut cx = x;
+        for ch in text.chars() {
+            for (gy, row) in glyph(ch).iter().enumerate() {
+                for gx in 0..5 {
+                    if row[gx] != 0 {
+                        fill(frame, w, cx + gx * px, y + gy * px, px, px, c);
+                    }
+                }
+            }
+            cx += 6 * px;
+        }
+    }
+
+    fn scene(w: usize, h: usize) -> Vec<u8> {
+        // Moving-ish gradient world behind the HUD; deterministic per size.
+        let mut out = vec![0u8; w * h * 3];
+        let sx = w / CANON_W;
+        let sy = h / CANON_H;
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y * w + x) * 3;
+                let gx = (x / sx) as u32;
+                let gy = (y / sy) as u32;
+                out[i] = 18u8.saturating_add(((gx / 3) % 45) as u8);
+                out[i + 1] = 24u8.saturating_add(((gy / 2) % 55) as u8);
+                out[i + 2] = 34u8.saturating_add((((gx + gy) / 4) % 45) as u8);
+            }
+        }
+        out
+    }
+
+    fn with_killfeed(w: usize, h: usize, headshot: bool, knock: bool) -> Vec<u8> {
+        let mut f = scene(w, h);
+        let s = w / CANON_W;
+        // dark pill + two kill-feed lines at top-right
+        fill(&mut f, w, 208 * s, 4 * s, 108 * s, 42 * s, [8, 12, 18]);
+        text(&mut f, w, 216 * s, 9 * s, s, "ALPHA", [245, 245, 245]);
+        text(&mut f, w, 268 * s, 9 * s, s, "BETA", [245, 245, 245]);
+        if headshot {
+            fill(&mut f, w, 252 * s, 8 * s, 5 * s, 8 * s, [255, 190, 55]);
+        } else if knock {
+            fill(&mut f, w, 252 * s, 8 * s, 5 * s, 8 * s, [75, 195, 255]);
+        }
+        text(&mut f, w, 222 * s, 23 * s, s, "GAMMA", [245, 245, 245]);
+        text(&mut f, w, 276 * s, 23 * s, s, "DELTA", [245, 245, 245]);
+        f
+    }
+
+    fn with_banner(w: usize, h: usize, text_value: &str, color: [u8; 3], box_w: usize) -> Vec<u8> {
+        let mut f = scene(w, h);
+        let s = w / CANON_W;
+        let px = s.max(1);
+        let chars = text_value.chars().count();
+        let tw = chars * 6 * px;
+        let x = ((CANON_W * s).saturating_sub(tw)) / 2;
+        let y = 72 * s;
+        let bw = box_w * s;
+        fill(&mut f, w, (CANON_W * s - bw) / 2, 66 * s, bw, 34 * s, [7, 10, 14]);
+        text(&mut f, w, x, y, px, text_value, color);
+        f
+    }
+
+    fn chicken(w: usize, h: usize) -> Vec<u8> {
+        let mut f = scene(w, h);
+        let s = w / CANON_W;
+        let px = s.max(1);
+        let msg = "WINNER WINNER CHICKEN DINNER!";
+        let tw = msg.chars().count() * 6 * px;
+        let x = (w.saturating_sub(tw)) / 2;
+        fill(&mut f, w, w / 5, 62 * s, w * 3 / 5, 40 * s, [20, 16, 8]);
+        fill(&mut f, w, w / 5, 62 * s, w * 3 / 5, 2 * s, [255, 196, 62]);
+        fill(&mut f, w, w / 5, 100 * s, w * 3 / 5, 2 * s, [255, 196, 62]);
+        text(&mut f, w, x, 77 * s, px, msg, [255, 205, 72]);
+        f
+    }
+
+    fn death(w: usize, h: usize) -> Vec<u8> {
+        let mut f = scene(w, h);
+        let s = w / CANON_W;
+        for i in (0..f.len()).step_by(3) {
+            f[i] /= 4;
+            f[i + 1] /= 4;
+            f[i + 2] /= 4;
+        }
+        let msg = "YOU ARE DEAD";
+        let tw = msg.chars().count() * 6 * s;
+        text(&mut f, w, (w - tw) / 2, 76 * s, s, msg, [235, 70, 62]);
+        f
+    }
+
+    fn neutral(w: usize, h: usize, seed: u8) -> Vec<u8> {
+        let mut f = vec![0u8; w * h * 3];
+        let mut state = seed.wrapping_mul(37).wrapping_add(11);
+        for (i, chunk) in f.chunks_exact_mut(3).enumerate() {
+            state = state.wrapping_mul(109).wrapping_add(37);
+            let v = 24 + (state >> 2) % 46 + ((i / w) % 17) as u8;
+            chunk[0] = v / 2;
+            chunk[1] = v * 2 / 3;
+            chunk[2] = v;
+        }
+        f
+    }
+
+    /// Panning 3D-world stand-in without any HUD: `phase` shifts the
+    /// gradient so consecutive captured frames keep moving like a live
+    /// camera instead of freezing like a lobby/loading screen.
+    fn backdrop(w: usize, h: usize, phase: u32) -> Vec<u8> {
+        let mut out = vec![0u8; w * h * 3];
+        let sx = (w / CANON_W).max(1);
+        let sy = (h / CANON_H).max(1);
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y * w + x) * 3;
+                let gx = (x / sx) as u32 + phase;
+                let gy = (y / sy) as u32 + phase / 2;
+                out[i] = 18u8.saturating_add(((gx / 3) % 45) as u8);
+                out[i + 1] = 24u8.saturating_add(((gy / 2) % 55) as u8);
+                out[i + 2] = 34u8.saturating_add((((gx + gy) / 4) % 45) as u8);
+            }
+        }
+        out
+    }
+
+    /// PUBG's survival HUD: the bottom-centre health bar drawn while a player
+    /// is alive in a match (the local player, or the spectated player).
+    fn draw_alive_hud(f: &mut [u8], w: usize) {
+        let s = w / CANON_W;
+        fill(f, w, 128 * s, 166 * s, 64 * s, 5 * s, [12, 16, 20]);
+        fill(f, w, 130 * s, 168 * s, 60 * s, 2 * s, [228, 232, 236]);
+    }
+
+    /// Panning in-match frame with the survival HUD.
+    fn world(w: usize, h: usize, phase: u32) -> Vec<u8> {
+        let mut out = backdrop(w, h, phase);
+        draw_alive_hud(&mut out, w);
+        out
+    }
+
+    fn world_feed(
+        w: usize,
+        h: usize,
+        phase: u32,
+        names: &str,
+        headshot: bool,
+        knock: bool,
+    ) -> Vec<u8> {
+        let mut f = world(w, h, phase);
+        let s = w / CANON_W;
+        let part: Vec<&str> = names.split('/').collect();
+        fill(&mut f, w, 208 * s, 4 * s, 108 * s, 42 * s, [8, 12, 18]);
+        text(&mut f, w, 216 * s, 9 * s, s, part[0], [245, 245, 245]);
+        text(&mut f, w, 268 * s, 9 * s, s, part[1], [245, 245, 245]);
+        if headshot {
+            fill(&mut f, w, 252 * s, 8 * s, 5 * s, 8 * s, [255, 190, 55]);
+        } else if knock {
+            fill(&mut f, w, 252 * s, 8 * s, 5 * s, 8 * s, [75, 195, 255]);
+        }
+        text(&mut f, w, 222 * s, 23 * s, s, part[2], [245, 245, 245]);
+        text(&mut f, w, 276 * s, 23 * s, s, part[3], [245, 245, 245]);
+        f
+    }
+
+    /// A fresh kill-feed row pushed in at the top while the older rows shift
+    /// down (PUBG's feed layout). Unlike a name swap in place, this changes
+    /// most of the feed pill, which is what a new row looks like on screen.
+    fn world_feed_shifted(
+        w: usize,
+        h: usize,
+        phase: u32,
+        names: &str,
+        headshot: bool,
+        knock: bool,
+    ) -> Vec<u8> {
+        let mut f = world(w, h, phase);
+        let s = w / CANON_W;
+        let part: Vec<&str> = names.split('/').collect();
+        fill(&mut f, w, 208 * s, 2 * s, 108 * s, 44 * s, [8, 12, 18]);
+        text(&mut f, w, 216 * s, 5 * s, s, part[0], [245, 245, 245]);
+        text(&mut f, w, 268 * s, 5 * s, s, part[1], [245, 245, 245]);
+        if headshot {
+            fill(&mut f, w, 252 * s, 4 * s, 5 * s, 8 * s, [255, 190, 55]);
+        } else if knock {
+            fill(&mut f, w, 252 * s, 4 * s, 5 * s, 8 * s, [75, 195, 255]);
+        }
+        text(&mut f, w, 222 * s, 19 * s, s, part[2], [245, 245, 245]);
+        text(&mut f, w, 276 * s, 19 * s, s, part[3], [245, 245, 245]);
+        text(&mut f, w, 222 * s, 33 * s, s, part[4], [245, 245, 245]);
+        text(&mut f, w, 276 * s, 33 * s, s, part[5], [245, 245, 245]);
+        f
+    }
+
+    fn world_banner(
+        w: usize,
+        h: usize,
+        phase: u32,
+        value: &str,
+        color: [u8; 3],
+        box_w: usize,
+    ) -> Vec<u8> {
+        let mut f = world(w, h, phase);
+        let s = w / CANON_W;
+        let tw = value.chars().count() * 6 * s;
+        let x = w.saturating_sub(tw) / 2;
+        fill(
+            &mut f,
+            w,
+            (w - box_w * s) / 2,
+            66 * s,
+            box_w * s,
+            34 * s,
+            [7, 10, 14],
+        );
+        text(&mut f, w, x, 72 * s, s, value, color);
+        f
+    }
+
+    fn world_death(w: usize, h: usize, phase: u32) -> Vec<u8> {
+        // The death overlay hides the survival HUD and darkens the same
+        // scene; scale every channel so the frame keeps its structure (a high
+        // frame-delta correlation) and is not mistaken for a scene cut.
+        let mut f = backdrop(w, h, phase);
+        for i in (0..f.len()).step_by(3) {
+            f[i] = (u16::from(f[i]) * 3 / 5) as u8;
+            f[i + 1] = (u16::from(f[i + 1]) * 3 / 5) as u8;
+            f[i + 2] = (u16::from(f[i + 2]) * 3 / 5) as u8;
+        }
+        let s = w / CANON_W;
+        text(
+            &mut f,
+            w,
+            ((CANON_W - 12 * 6) / 2) * s,
+            76 * s,
+            s,
+            "YOU ARE DEAD",
+            [235, 70, 62],
+        );
+        f
+    }
+
+    /// Static PUBG lobby screen: opaque menu panels, a centre menu title and
+    /// a top-right friends/clan list that would otherwise read as a centre
+    /// Knock banner and kill-feed rows.
+    fn lobby(w: usize, h: usize, pulse: bool) -> Vec<u8> {
+        let mut f = vec![0u8; w * h * 3];
+        let s = w / CANON_W;
+        fill(&mut f, w, 0, 0, w, h, [70, 76, 92]);
+        fill(&mut f, w, 82 * s, 62 * s, 156 * s, 40 * s, [52, 58, 74]);
+        text(&mut f, w, 96 * s, 69 * s, s, "START MATCH", [242, 242, 242]);
+        text(&mut f, w, 102 * s, 80 * s, s, "PUBG LOBBY", [238, 238, 238]);
+        fill(&mut f, w, 206 * s, 2 * s, 112 * s, 46 * s, [56, 62, 78]);
+        text(&mut f, w, 214 * s, 7 * s, s, "FRIENDS", [238, 238, 238]);
+        text(&mut f, w, 214 * s, 17 * s, s, "MISSIONS", [238, 238, 238]);
+        text(&mut f, w, 214 * s, 27 * s, s, "CLAN LIST", [238, 238, 238]);
+        if pulse {
+            fill(&mut f, w, 278 * s, 14 * s, 12 * s, 12 * s, [224, 70, 64]);
+        }
+        f
+    }
+
+    /// Static dark loading screen with a white map title and tip: the shape
+    /// that used to read as a darkened Death overlay and a white Knock banner.
+    fn loading(w: usize, h: usize, tip: &str) -> Vec<u8> {
+        let mut f = vec![0u8; w * h * 3];
+        let s = w / CANON_W;
+        fill(&mut f, w, 0, 0, w, h, [8, 10, 14]);
+        text(&mut f, w, 122 * s, 70 * s, s, "ERANGEL", [242, 242, 242]);
+        text(&mut f, w, 98 * s, 82 * s, s, tip, [238, 238, 238]);
+        f
+    }
+
+    /// Animated PUBG lobby: the opaque menu panels and their white text stay
+    /// anchored while the menu background pans (a live character / scene
+    /// loop), so the whole-frame "still for 6 frames" latch never trips.
+    /// Background colours stay below the HUD foreground thresholds and each
+    /// step changes luma by less than the 18-level "changed" threshold while
+    /// the frame as a whole keeps moving.
+    fn animated_lobby(w: usize, h: usize, phase: u32) -> Vec<u8> {
+        let mut f = vec![0u8; w * h * 3];
+        let sx = (w / CANON_W).max(1);
+        let sy = (h / CANON_H).max(1);
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y * w + x) * 3;
+                let gx = (x / sx) as u32;
+                let gy = (y / sy) as u32;
+                let wave = ((gx / 2 + gy / 4 + phase) % 12) as u8;
+                f[i] = 70 + wave;
+                f[i + 1] = 76 + wave;
+                f[i + 2] = 92 + wave;
+            }
+        }
+        let s = w / CANON_W;
+        fill(&mut f, w, 82 * s, 62 * s, 156 * s, 40 * s, [52, 58, 74]);
+        text(&mut f, w, 96 * s, 69 * s, s, "START MATCH", [242, 242, 242]);
+        text(&mut f, w, 102 * s, 80 * s, s, "PUBG LOBBY", [238, 238, 238]);
+        fill(&mut f, w, 206 * s, 2 * s, 112 * s, 46 * s, [56, 62, 78]);
+        text(&mut f, w, 214 * s, 7 * s, s, "FRIENDS", [238, 238, 238]);
+        text(&mut f, w, 214 * s, 17 * s, s, "MISSIONS", [238, 238, 238]);
+        text(&mut f, w, 214 * s, 27 * s, s, "CLAN LIST", [238, 238, 238]);
+        // Animated badge / live marker, kept outside the sampled HUD ROIs.
+        let by = 132 + (phase % 16) as usize;
+        fill(&mut f, w, 24 * s, by * s, 12 * s, 12 * s, [224, 70, 64]);
+        f
+    }
+
+    /// Animated dark loading screen: the panning backdrop moves behind the
+    /// anchored map title and rotating tip text.
+    fn animated_loading(w: usize, h: usize, tip: &str, phase: u32) -> Vec<u8> {
+        let mut f = vec![0u8; w * h * 3];
+        let sx = (w / CANON_W).max(1);
+        let sy = (h / CANON_H).max(1);
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y * w + x) * 3;
+                let gx = (x / sx) as u32;
+                let gy = (y / sy) as u32;
+                let wave = ((gx / 2 + gy / 4 + phase) % 12) as u8;
+                f[i] = 8 + wave;
+                f[i + 1] = 10 + wave;
+                f[i + 2] = 14 + wave;
+            }
+        }
+        let s = w / CANON_W;
+        text(&mut f, w, 122 * s, 70 * s, s, "ERANGEL", [242, 242, 242]);
+        text(&mut f, w, 98 * s, 82 * s, s, tip, [238, 238, 238]);
+        f
+    }
+
+    fn analyze_once(w: usize, h: usize, warm: &[Vec<u8>], event: Option<&[u8]>) -> Vec<EventKind> {
+        let mut vision = Vision::new();
+        let now = Instant::now();
+        for f in warm {
+            let _ = vision.analyze(&Frame { width: w, height: h, rgb: f }, now);
+        }
+        let Some(bytes) = event else {
+            let f = scene(w, h);
+            return vision
+                .analyze(&Frame { width: w, height: h, rgb: &f }, now)
+                .into_iter()
+                .map(|d| d.kind)
+                .collect();
+        };
+        let mut found = Vec::new();
+        for _ in 0..3 {
+            let next = vision.analyze(&Frame { width: w, height: h, rgb: bytes }, now);
+            for d in next {
+                if !found.contains(&d.kind) {
+                    found.push(d.kind);
+                }
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn all_five_pubg_events_are_detected_at_1080p_and_1440p() {
+        for (w, h) in [(1920, 1080), (2560, 1440)] {
+            let warm: Vec<Vec<u8>> = (0..4).map(|_| scene(w, h)).collect();
+            let kill = with_banner(w, h, "YOU KILLED ENEMY", [240, 72, 62], 150);
+            assert!(analyze_once(w, h, &warm, Some(&kill)).contains(&EventKind::Kill), "{w}x{h} kill");
+            let knock = with_banner(w, h, "ENEMY KNOCKED OUT", [238, 242, 246], 160);
+            assert!(analyze_once(w, h, &warm, Some(&knock)).contains(&EventKind::Knock), "{w}x{h} knock");
+            let hs = with_killfeed(w, h, true, false);
+            let got = analyze_once(w, h, &warm, Some(&hs));
+            assert!(got.contains(&EventKind::Headshot) && got.contains(&EventKind::Kill), "{w}x{h} headshot {got:?}");
+            let kf = with_killfeed(w, h, false, false);
+            assert!(analyze_once(w, h, &warm, Some(&kf)).contains(&EventKind::Kill), "{w}x{h} killfeed");
+            let kf_knock = with_killfeed(w, h, false, true);
+            assert!(analyze_once(w, h, &warm, Some(&kf_knock)).contains(&EventKind::Knock), "{w}x{h} knockfeed");
+            let win = chicken(w, h);
+            assert!(analyze_once(w, h, &warm, Some(&win)).contains(&EventKind::ChickenDinner), "{w}x{h} chicken");
+            let dead = death(w, h);
+            assert!(analyze_once(w, h, &warm, Some(&dead)).contains(&EventKind::Death), "{w}x{h} death");
+            let quiet = scene(w, h);
+            assert!(analyze_once(w, h, &warm, Some(&quiet)).is_empty(), "{w}x{h} neutral scene must stay quiet");
+        }
+    }
+
+    fn fill_scaled(
+        frame: &mut [u8],
+        w: usize,
+        content: ContentMap,
+        x: usize,
+        y: usize,
+        rw: usize,
+        rh: usize,
+        c: [u8; 3],
+    ) {
+        if let Some(roi) = map_roi(
+            Rect {
+                x,
+                y,
+                w: rw,
+                h: rh,
+            },
+            content,
+        ) {
+            fill(frame, w, roi.x, roi.y, roi.w, roi.h, c);
+        }
+    }
+
+    fn text_scaled(
+        frame: &mut [u8],
+        w: usize,
+        content: ContentMap,
+        x: usize,
+        y: usize,
+        value: &str,
+        c: [u8; 3],
+    ) {
+        let mut cx = x;
+        for ch in value.chars() {
+            for (gy, row) in glyph(ch).iter().enumerate() {
+                for gx in 0..5 {
+                    if row[gx] != 0 {
+                        fill_scaled(frame, w, content, cx + gx, y + gy, 1, 1, c);
+                    }
+                }
+            }
+            cx += 6;
+        }
+    }
+
+    fn with_window_background(w: usize, h: usize, content: ContentMap) -> Vec<u8> {
+        let mut f = neutral(w, h, 3);
+        if let Some(roi) = map_roi(
+            Rect {
+                x: 0,
+                y: 0,
+                w: CANON_W,
+                h: CANON_H,
+            },
+            content,
+        ) {
+            fill(&mut f, w, roi.x, roi.y, roi.w, roi.h, [18, 24, 34]);
+        }
+        f
+    }
+
+    fn with_window_killfeed(w: usize, h: usize, content: ContentMap, headshot: bool) -> Vec<u8> {
+        let mut f = with_window_background(w, h, content);
+        fill_scaled(&mut f, w, content, 208, 4, 108, 42, [8, 12, 18]);
+        let white = [245, 245, 245];
+        text_scaled(&mut f, w, content, 216, 9, "ALPHA", white);
+        text_scaled(&mut f, w, content, 268, 9, "BETA", white);
+        if headshot {
+            fill_scaled(&mut f, w, content, 252, 8, 5, 8, [255, 190, 55]);
+        }
+        text_scaled(&mut f, w, content, 222, 23, "GAMMA", white);
+        text_scaled(&mut f, w, content, 276, 23, "DELTA", white);
+        f
+    }
+
+    fn with_window_banner(
+        w: usize,
+        h: usize,
+        content: ContentMap,
+        value: &str,
+        color: [u8; 3],
+        box_w: usize,
+    ) -> Vec<u8> {
+        let mut f = with_window_background(w, h, content);
+        fill_scaled(
+            &mut f,
+            w,
+            content,
+            (CANON_W - box_w) / 2,
+            66,
+            box_w,
+            34,
+            [7, 10, 14],
+        );
+        let chars = value.chars().count();
+        let x = (CANON_W - chars * 6) / 2;
+        text_scaled(&mut f, w, content, x, 72, value, color);
+        f
+    }
+
+    fn with_window_death(w: usize, h: usize, content: ContentMap) -> Vec<u8> {
+        let mut f = with_window_background(w, h, content);
+        if let Some(roi) = map_roi(
+            Rect {
+                x: 0,
+                y: 0,
+                w: CANON_W,
+                h: CANON_H,
+            },
+            content,
+        ) {
+            fill(&mut f, w, roi.x, roi.y, roi.w, roi.h, [0, 0, 0]);
+        }
+        let value = "YOU DIED";
+        let mut cx = (CANON_W - value.chars().count() * 12) / 2;
+        for ch in value.chars() {
+            for (gy, row) in glyph(ch).iter().enumerate() {
+                for gx in 0..5 {
+                    if row[gx] != 0 {
+                        fill_scaled(
+                            &mut f,
+                            w,
+                            content,
+                            cx + gx * 2,
+                            72 + gy * 2,
+                            2,
+                            2,
+                            [240, 72, 62],
+                        );
+                    }
+                }
+            }
+            cx += 12;
+        }
+        fill_scaled(&mut f, w, content, 112, 92, 96, 2, [180, 50, 45]);
+        f
+    }
+
+    fn plain_content(x: i32, y: i32, w: i32, h: i32) -> ContentMap {
+        ContentMap {
+            x,
+            y,
+            w,
+            h,
+            rotation: 0,
+            flipped: false,
+        }
+    }
+
+    #[test]
+    fn canonical_content_rect_tracks_output_offset_and_scale() {
+        // Sway HEADLESS-2: 1280x720 at scale 2 => 640x360 logical at (1600, 0).
+        // A native Wayland 480x270 window at global (1760, 90) covers the
+        // right-bottom three quarters of that output.
+        let fraction = crate::wayland_capture::view_fraction_in_output(
+            (1760, 90, 480, 270),
+            "HEADLESS-2",
+            "HEADLESS-2",
+            (1600, 0, 640, 360),
+        )
+        .expect("view fraction");
+        assert_eq!(
+            canonical_content_rect(fraction, 0, false),
+            Some(plain_content(80, 45, 240, 135))
+        );
+        // A view on another output has no mapping for the captured one.
+        assert!(crate::wayland_capture::view_fraction_in_output(
+            (1760, 90, 480, 270),
+            "HEADLESS-2",
+            "HEADLESS-1",
+            (0, 0, 1600, 900),
+        )
+        .is_none());
+        // Partly off-screen content keeps its full unclipped geometry so
+        // HUD anchors stay aligned with the client surface.
+        let clipped = canonical_content_rect((-0.125, 0.5, 0.5, 0.75), 0, false).unwrap();
+        assert_eq!(clipped, plain_content(-40, 90, 160, 135));
+        assert_eq!(
+            map_roi(FEED_ROI, clipped),
+            Some(Rect { x: 66, y: 92, w: 53, h: 37 })
+        );
+        assert!(canonical_content_rect((-2.0, 0.0, 1.0, 1.0), 0, false).is_none());
+        // 1280x720 output rotated 90 => 720x1280 logical. A 480x270 view at
+        // logical (161, 91) lands at buffer (920, 160) with swapped axes.
+        let logical = crate::wayland_capture::view_fraction_in_output(
+            (1760, 90, 480, 270),
+            "HEADLESS-2",
+            "HEADLESS-2",
+            (1600, 0, 720, 1280),
+        )
+        .expect("rotated view fraction");
+        let buffer = crate::wayland_capture::buffer_fraction(logical, "90").expect("90");
+        assert_eq!(
+            canonical_content_rect(buffer, 90, false),
+            Some(ContentMap {
+                x: 230,
+                y: 40,
+                w: 68,
+                h: 120,
+                rotation: 90,
+                flipped: false,
+            })
+        );
+    }
+
+    #[test]
+    fn hud_squeeze_tracks_ultrawide_window_geometry() {
+        // 16:9 resolutions keep the 1:1 calibration; 21:9 windows squeeze the
+        // HUD to ~75% horizontally and 32:9 to 50%.
+        assert_eq!(hud_squeeze_for_size(1920, 1080), 1.0);
+        assert_eq!(hud_squeeze_for_size(2560, 1440), 1.0);
+        assert_eq!(hud_squeeze_for_size(3840, 2160), 1.0);
+        assert_eq!(hud_squeeze_for_size(1280, 1024), 1.0);
+        assert!((hud_squeeze_for_size(2560, 1080) - 0.75).abs() < 0.01);
+        assert!((hud_squeeze_for_size(3440, 1440) - 0.75).abs() < 0.01);
+        assert!((hud_squeeze_for_size(5120, 1440) - 0.5).abs() < 0.01);
+        // Unknown or absurd geometry must not inflate detection features.
+        assert_eq!(hud_squeeze_for_size(0, 1080), 1.0);
+        assert_eq!(hud_squeeze_for_size(1080, 0), 1.0);
+        assert_eq!(hud_squeeze_for_size(10000, 100), 0.5);
+    }
+
+    #[test]
+    fn window_size_from_fraction_tracks_wayland_window_and_rotation() {
+        // Fullscreen 21:9 window on a 21:9 output.
+        assert_eq!(
+            window_size_from_fraction((0.0, 0.0, 1.0, 1.0), 0, (2560, 1080)),
+            Some((2560, 1080))
+        );
+        // Half-width window on a 3440x1440 output.
+        assert_eq!(
+            window_size_from_fraction((0.0, 0.0, 0.5, 1.0), 0, (3440, 1440)),
+            Some((1720, 1440))
+        );
+        // A 90-degree rotated output swaps the buffer axes back to the
+        // window's upright size.
+        assert_eq!(
+            window_size_from_fraction((0.0, 0.0, 0.75, 0.5), 90, (1920, 1080)),
+            Some((540, 1440))
+        );
+        // Empty or off-screen fractions carry no usable geometry.
+        assert_eq!(
+            window_size_from_fraction((0.0, 0.0, 0.0, 1.0), 0, (1920, 1080)),
+            None
+        );
+        assert_eq!(
+            window_size_from_fraction((2.0, 0.0, 1.0, 1.0), 0, (0, 0)),
+            None
+        );
+    }
+
+    #[test]
+    fn map_roi_maps_hud_anchors_inside_window_content() {
+        let content = plain_content(80, 45, 240, 135);
+        let feed = map_roi(FEED_ROI, content).unwrap();
+        assert_eq!(feed, Rect { x: 239, y: 47, w: 80, h: 37 });
+        let center = map_roi(CENTER_ROI, content).unwrap();
+        assert_eq!(center, Rect { x: 139, y: 90, w: 123, h: 41 });
+        // A window too small to contain the HUD anchor collapses and is skipped.
+        assert!(map_roi(FEED_ROI, plain_content(80, 45, 1, 1)).is_none());
+        // 90-degree rotated window: the HUD anchor turns with the window.
+        let rotated = ContentMap {
+            x: 230,
+            y: 40,
+            w: 68,
+            h: 120,
+            rotation: 90,
+            flipped: false,
+        };
+        assert_eq!(
+            map_roi(FEED_ROI, rotated).unwrap(),
+            Rect { x: 278, y: 120, w: 19, h: 39 }
+        );
+        // 180-degree rotation mirrors both axes inside a full-frame window.
+        let flipped = ContentMap {
+            x: 0,
+            y: 0,
+            w: 320,
+            h: 180,
+            rotation: 180,
+            flipped: false,
+        };
+        assert_eq!(
+            map_roi(FEED_ROI, flipped).unwrap(),
+            Rect { x: 2, y: 128, w: 106, h: 50 }
+        );
+    }
+
+    #[test]
+    fn content_local_point_inverts_all_orientations() {
+        let bases = [
+            plain_content(80, 45, 240, 135),
+            plain_content(-60, 140, 120, 68),
+            plain_content(260, -20, 120, 68),
+        ];
+        for base in bases {
+            for rotation in [0u16, 90, 180, 270] {
+                for flipped in [false, true] {
+                    let content = ContentMap {
+                        rotation,
+                        flipped,
+                        ..base
+                    };
+                    for (u, v) in [(0.0, 0.0), (78.0, 60.0), (242.0, 114.0), (319.0, 179.0)] {
+                        let (x, y) = content.point(u, v);
+                        let (got_u, got_v) = content.local_point(x, y).expect("inverse point");
+                        assert!((got_u - u).abs() < 1e-9, "{content:?}: u {got_u} != {u}");
+                        assert!((got_v - v).abs() < 1e-9, "{content:?}: v {got_v} != {v}");
+                    }
+                }
+            }
+        }
+        let full = plain_content(0, 0, 320, 180);
+        assert!(full.covers_output_point(160.0, 90.0));
+        assert!(!full.covers_output_point(320.0, 180.0));
+        let cropped = plain_content(260, 140, 120, 68);
+        assert!(cropped.covers_output_point(300.0, 170.0));
+        assert!(!cropped.covers_output_point(250.0, 130.0));
+    }
+
+    #[test]
+    fn vision_maps_feed_roi_into_window_content_rect() {
+        let content = plain_content(80, 45, 240, 135);
+        let base = neutral(320, 180, 3);
+        let warm = [base.clone(), base.clone()];
+        let event = with_window_killfeed(320, 180, content, true);
+        fn frame_size(bytes: &[u8]) -> Frame<'_> {
+            Frame {
+                width: 320,
+                height: 180,
+                rgb: bytes,
+            }
+        }
+        let now = Instant::now();
+        // Whole-output ROIs (the pre-fix behaviour) miss the window feed.
+        let mut plain = Vision::new();
+        for f in &warm {
+            let _ = plain.analyze(&frame_size(f), now);
+        }
+        let unmapped: Vec<EventKind> = plain
+            .analyze(&frame_size(&event), now)
+            .into_iter()
+            .map(|d| d.kind)
+            .collect();
+        assert!(
+            unmapped.is_empty(),
+            "whole-output ROIs must not fire from the shifted window: {unmapped:?}"
+        );
+        // Window-relative ROIs detect the headshot + kill in the same frame.
+        let mut mapped = Vision::with_content(Some(content));
+        for f in &warm {
+            let _ = mapped.analyze(&frame_size(f), now);
+        }
+        let mut kinds = Vec::new();
+        for _ in 0..3 {
+            for d in mapped.analyze(&frame_size(&event), now) {
+                if !kinds.contains(&d.kind) {
+                    kinds.push(d.kind);
+                }
+            }
+        }
+        assert!(
+            kinds.contains(&EventKind::Headshot) && kinds.contains(&EventKind::Kill),
+            "mapped window ROIs did not detect the headshot kill feed: {kinds:?}"
+        );
+    }
+
+    #[test]
+    fn vision_maps_feed_roi_into_rotated_window_content() {
+        // Measured 480x270 windows in a 1280x720 wlr-screencopy buffer map to
+        // these 320x180 canonical rects for 90/180/270-degree output transforms.
+        let cases = [
+            ContentMap {
+                x: 230,
+                y: 40,
+                w: 68,
+                h: 120,
+                rotation: 90,
+                flipped: false,
+            },
+            ContentMap {
+                x: 160,
+                y: 90,
+                w: 120,
+                h: 68,
+                rotation: 180,
+                flipped: false,
+            },
+            ContentMap {
+                x: 90,
+                y: 40,
+                w: 68,
+                h: 120,
+                rotation: 270,
+                flipped: false,
+            },
+        ];
+        let base = neutral(320, 180, 3);
+        let warm = [base.clone(), base.clone()];
+        fn frame_size(bytes: &[u8]) -> Frame<'_> {
+            Frame {
+                width: 320,
+                height: 180,
+                rgb: bytes,
+            }
+        }
+        let now = Instant::now();
+        for content in cases {
+            let event = with_window_killfeed(320, 180, content, true);
+            // Treating the rotated window as unrotated (pre-fix) misses the feed.
+            let mut wrong = Vision::with_content(Some(plain_content(
+                content.x, content.y, content.w, content.h,
+            )));
+            for f in &warm {
+                let _ = wrong.analyze(&frame_size(f), now);
+            }
+            let missed: Vec<EventKind> = wrong
+                .analyze(&frame_size(&event), now)
+                .into_iter()
+                .map(|d| d.kind)
+                .collect();
+            assert!(
+                missed.is_empty(),
+                "unrotated ROIs must not fire from a rotated window: {missed:?}"
+            );
+            for _ in 0..3 {
+                let mut mapped = Vision::with_content(Some(content));
+                for f in &warm {
+                    let _ = mapped.analyze(&frame_size(f), now);
+                }
+                let mut kinds = Vec::new();
+                for _ in 0..3 {
+                    for d in mapped.analyze(&frame_size(&event), now) {
+                        if !kinds.contains(&d.kind) {
+                            kinds.push(d.kind);
+                        }
+                    }
+                }
+                assert!(
+                    kinds.contains(&EventKind::Headshot) && kinds.contains(&EventKind::Kill),
+                    "rotated window ROIs did not detect the headshot kill feed for {content:?}: {kinds:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn vision_maps_feed_roi_into_flipped_window_content() {
+        // Measured 480x270 windows in a 1280x720 wlr-screencopy buffer map to
+        // these 320x180 canonical rects for flipped output transforms.
+        let cases = [
+            ContentMap {
+                x: 160,
+                y: 23,
+                w: 120,
+                h: 67,
+                rotation: 0,
+                flipped: true,
+            },
+            ContentMap {
+                x: 230,
+                y: 20,
+                w: 68,
+                h: 120,
+                rotation: 90,
+                flipped: true,
+            },
+            ContentMap {
+                x: 40,
+                y: 90,
+                w: 120,
+                h: 68,
+                rotation: 180,
+                flipped: true,
+            },
+            ContentMap {
+                x: 23,
+                y: 40,
+                w: 67,
+                h: 120,
+                rotation: 270,
+                flipped: true,
+            },
+        ];
+        let base = neutral(320, 180, 3);
+        let warm = [base.clone(), base.clone()];
+        fn frame_size(bytes: &[u8]) -> Frame<'_> {
+            Frame {
+                width: 320,
+                height: 180,
+                rgb: bytes,
+            }
+        }
+        let now = Instant::now();
+        for content in cases {
+            let event = with_window_killfeed(320, 180, content, true);
+            // Treating the flipped window as upright (pre-fix) misses the feed.
+            let mut wrong = Vision::with_content(Some(ContentMap {
+                flipped: false,
+                ..content
+            }));
+            for f in &warm {
+                let _ = wrong.analyze(&frame_size(f), now);
+            }
+            let missed: Vec<EventKind> = wrong
+                .analyze(&frame_size(&event), now)
+                .into_iter()
+                .map(|d| d.kind)
+                .collect();
+            assert!(
+                missed.is_empty(),
+                "upright ROIs must not fire from a flipped window: {missed:?}"
+            );
+            for _ in 0..3 {
+                let mut mapped = Vision::with_content(Some(content));
+                for f in &warm {
+                    let _ = mapped.analyze(&frame_size(f), now);
+                }
+                let mut kinds = Vec::new();
+                for _ in 0..3 {
+                    for d in mapped.analyze(&frame_size(&event), now) {
+                        if !kinds.contains(&d.kind) {
+                            kinds.push(d.kind);
+                        }
+                    }
+                }
+                assert!(
+                    kinds.contains(&EventKind::Headshot) && kinds.contains(&EventKind::Kill),
+                    "flipped window ROIs did not detect the headshot kill feed for {content:?}: {kinds:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn vision_maps_roi_for_partially_offscreen_window() {
+        // A 480x270 window at logical (-240, 90) on a 1280x720 output leaves
+        // only its right half visible. Its unclipped canonical rect starts at
+        // x=-60, so the headshot marker remains inside FEED_ROI.
+        let content = plain_content(-60, 23, 120, 67);
+        assert_eq!(
+            map_roi(FEED_ROI, content),
+            Some(Rect { x: 20, y: 24, w: 39, h: 18 })
+        );
+        let base = neutral(320, 180, 3);
+        let warm = [base.clone(), base.clone()];
+        let event = with_window_killfeed(320, 180, content, true);
+        fn frame_size(bytes: &[u8]) -> Frame<'_> {
+            Frame {
+                width: 320,
+                height: 180,
+                rgb: bytes,
+            }
+        }
+        let now = Instant::now();
+        // The previous clipped content rect (x=0..60) drops the gold marker
+        // and misclassifies the headshot as a kill.
+        let clipped = plain_content(0, 23, 60, 67);
+        let mut wrong = Vision::with_content(Some(clipped));
+        for f in &warm {
+            let _ = wrong.analyze(&frame_size(f), now);
+        }
+        let wrong_kinds: Vec<EventKind> = wrong
+            .analyze(&frame_size(&event), now)
+            .into_iter()
+            .map(|d| d.kind)
+            .collect();
+        assert!(
+            !wrong_kinds.contains(&EventKind::Headshot),
+            "clipped content must not see the offscreen headshot marker: {wrong_kinds:?}"
+        );
+        let mut mapped = Vision::with_content(Some(content));
+        for f in &warm {
+            let _ = mapped.analyze(&frame_size(f), now);
+        }
+        let mut kinds = Vec::new();
+        for _ in 0..3 {
+            for d in mapped.analyze(&frame_size(&event), now) {
+                if !kinds.contains(&d.kind) {
+                    kinds.push(d.kind);
+                }
+            }
+        }
+        assert!(
+            kinds.contains(&EventKind::Headshot) && kinds.contains(&EventKind::Kill),
+            "offscreen window ROIs did not detect the headshot kill feed: {kinds:?}"
+        );
+    }
+
+    fn analyze_with_content(
+        content: ContentMap,
+        background: &[u8],
+        event: &[u8],
+    ) -> Vec<EventKind> {
+        fn frame_size(bytes: &[u8]) -> Frame<'_> {
+            Frame {
+                width: 320,
+                height: 180,
+                rgb: bytes,
+            }
+        }
+        let now = Instant::now();
+        let mut vision = Vision::with_content(Some(content));
+        for _ in 0..2 {
+            let _ = vision.analyze(&frame_size(background), now);
+        }
+        let mut kinds = Vec::new();
+        for _ in 0..3 {
+            for d in vision.analyze(&frame_size(event), now) {
+                if !kinds.contains(&d.kind) {
+                    kinds.push(d.kind);
+                }
+            }
+        }
+        kinds
+    }
+
+    #[test]
+    fn vision_analyzes_each_visible_roi_when_other_roi_is_offscreen() {
+        // A 480x270 window at logical (160,640) on a 1280x720 output leaves
+        // only its top strip visible. FEED_ROI still intersects the frame,
+        // while CENTER_ROI is entirely below it; the visible feed must not be
+        // discarded just because the other HUD anchor is off-screen.
+        let bottom = plain_content(40, 160, 120, 68);
+        assert_eq!(
+            map_roi(FEED_ROI, bottom),
+            Some(Rect { x: 120, y: 161, w: 39, h: 19 })
+        );
+        assert_eq!(map_roi(CENTER_ROI, bottom), None);
+        let bottom_bg = with_window_background(320, 180, bottom);
+        let bottom_event = with_window_killfeed(320, 180, bottom, true);
+        let feed_kinds = analyze_with_content(bottom, &bottom_bg, &bottom_event);
+        assert!(
+            feed_kinds.contains(&EventKind::Headshot)
+                && feed_kinds.contains(&EventKind::Kill),
+            "bottom-offscreen window did not detect the visible headshot feed: {feed_kinds:?}"
+        );
+
+        // The inverse crop (window shifted above the output) hides FEED_ROI
+        // while CENTER_ROI remains visible; the center banner must still work.
+        let top = plain_content(40, -20, 120, 68);
+        assert_eq!(map_roi(FEED_ROI, top), None);
+        assert!(map_roi(CENTER_ROI, top).is_some());
+        let top_bg = with_window_background(320, 180, top);
+        let top_event = with_window_banner(
+            320,
+            180,
+            top,
+            "YOU KILLED ENEMY",
+            [240, 72, 62],
+            150,
+        );
+        let banner_kinds = analyze_with_content(top, &top_bg, &top_event);
+        assert!(
+            banner_kinds.contains(&EventKind::Kill),
+            "top-offscreen window did not detect the visible center banner: {banner_kinds:?}"
+        );
+    }
+
+    /// Build a 1280x720 output frame containing the 480x270 Wayland ROI
+    /// helper window at `(win_x, 90)`. The helper renders a 320x180 HUD
+    /// template scaled by 1.5 px per canonical pixel (see helper/roi_window.c).
+    fn right_edge_banner_frame(win_x: usize, banner: bool) -> Vec<u8> {
+        let (ow, oh) = (1280usize, 720usize);
+        let (ww, wh) = (480usize, 270usize);
+        let mut out = neutral(ow, oh, 5);
+        let mut win = vec![0u8; ww * wh * 3];
+        fill(&mut win, ww, 0, 0, ww, wh, [18, 24, 34]);
+        if banner {
+            fill(&mut win, ww, 90, 93, 300, 63, [7, 10, 14]);
+            text(&mut win, ww, 96, 108, 3, "YOU KILLED ENEMY", [240, 72, 62]);
+        }
+        let visible = ow - win_x;
+        for y in 0..wh {
+            let dst = ((90 + y) * ow + win_x) * 3;
+            let src = y * ww * 3;
+            out[dst..dst + visible * 3].copy_from_slice(&win[src..src + visible * 3]);
+        }
+        out
+    }
+
+    #[test]
+    fn vision_detects_banner_in_partially_visible_right_edge_roi() {
+        // A 480x270 window at logical (1120, 90) on a 1280x720 output leaves
+        // only its left 160 px (33%) visible. FEED_ROI is completely
+        // off-screen and CENTER_ROI keeps only its first 29 columns of the
+        // window's HUD template; the visible red banner must still emit Kill.
+        let content = plain_content(280, 23, 120, 67);
+        assert_eq!(map_roi(FEED_ROI, content), None);
+        assert_eq!(
+            map_roi(CENTER_ROI, content),
+            Some(Rect {
+                x: 309,
+                y: 45,
+                w: 11,
+                h: 20
+            })
+        );
+        let warm = right_edge_banner_frame(1120, false);
+        let event = right_edge_banner_frame(1120, true);
+        fn frame(bytes: &[u8]) -> Frame<'_> {
+            Frame {
+                width: 1280,
+                height: 720,
+                rgb: bytes,
+            }
+        }
+        let now = Instant::now();
+        let mut vision = Vision::with_content(Some(content));
+        for _ in 0..2 {
+            let _ = vision.analyze(&frame(&warm), now);
+        }
+        let mut kinds = Vec::new();
+        for _ in 0..3 {
+            for d in vision.analyze(&frame(&event), now) {
+                if !kinds.contains(&d.kind) {
+                    kinds.push(d.kind);
+                }
+            }
+        }
+        assert!(
+            kinds.contains(&EventKind::Kill),
+            "partially visible right-edge banner was not detected: {kinds:?}"
+        );
+    }
+
+    #[test]
+    fn vision_detects_death_overlay_in_right_bottom_cropped_window() {
+        // A 480x270 window at logical (1040, 560) on a 1280x720 output leaves
+        // only its top-left 240x160 px visible. The desktop outside the window
+        // stays bright, so whole-output luminance barely moves when the death
+        // overlay darkens the game; the visible window content still must.
+        let content = plain_content(260, 140, 120, 67);
+        let warm = with_window_background(320, 180, content);
+        let event = with_window_death(320, 180, content);
+        let kinds = analyze_with_content(content, &warm, &event);
+        assert!(
+            kinds.contains(&EventKind::Death),
+            "right/bottom cropped death overlay was not classified as Death: {kinds:?}"
+        );
+    }
+
+    #[test]
+    fn vision_detects_death_overlay_in_flipped_cropped_window() {
+        // Measured 480x270 windows in a 1280x720 wlr-screencopy buffer on
+        // flipped outputs, moved so the window is cropped by the output edge
+        // while the death banner stays visible. The bright desktop outside the
+        // window must not dilute the darkening, and the flipped HUD axes must
+        // still map the visible banner into the centre ROI.
+        let cases = [
+            // 480x270 at logical (1040, 560) on a flipped 1280x720 output:
+            // buffer fraction (-0.1875, 0.7778, 0.375, 0.375) keeps the
+            // top-right 60x40 canonical pixels inside the output.
+            ContentMap {
+                x: -60,
+                y: 140,
+                w: 120,
+                h: 68,
+                rotation: 0,
+                flipped: true,
+            },
+            ContentMap {
+                x: 220,
+                y: 23,
+                w: 120,
+                h: 67,
+                rotation: 0,
+                flipped: true,
+            },
+            ContentMap {
+                x: 270,
+                y: 20,
+                w: 68,
+                h: 120,
+                rotation: 90,
+                flipped: true,
+            },
+            ContentMap {
+                x: -20,
+                y: 90,
+                w: 120,
+                h: 68,
+                rotation: 180,
+                flipped: true,
+            },
+            ContentMap {
+                x: 23,
+                y: 100,
+                w: 67,
+                h: 120,
+                rotation: 270,
+                flipped: true,
+            },
+        ];
+        for content in cases {
+            let warm = with_window_background(320, 180, content);
+            let event = with_window_death(320, 180, content);
+            let kinds = analyze_with_content(content, &warm, &event);
+            assert!(
+                kinds.contains(&EventKind::Death),
+                "flipped/cropped death overlay was not classified as Death for {content:?}: {kinds:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn vision_detects_death_overlay_in_right_top_bottom_cropped_window() {
+        // A 1600x900 window at logical (700, -45) on a 1280x720 output leaves
+        // only its left 580x720 strip visible; the canonical content rect is
+        // {x:175, y:-11, w:400, h:225}. The centred death announcement is
+        // almost entirely off the right edge, so only a narrow red fragment
+        // remains in CENTER_ROI while the visible window content darkens.
+        let content = plain_content(175, -11, 400, 225);
+        let warm = with_window_background(320, 180, content);
+        let event = with_window_death(320, 180, content);
+        let kinds = analyze_with_content(content, &warm, &event);
+        assert!(
+            kinds.contains(&EventKind::Death),
+            "right/top/bottom cropped death overlay was not classified as Death: {kinds:?}"
+        );
+    }
+
+    #[test]
+    fn vision_detects_center_banners_in_rotated_window_content() {
+        // A 480x270 window in a 1280x720 buffer maps to a 120x68 canonical
+        // rect, so 90/270-degree outputs are 68x120. The banner stays upright
+        // inside the game window while the captured frame shows it rotated;
+        // `Vision::feature` iterates the canonical ROI and maps every sample
+        // through `ContentMap::point`, so mask/span_x/bands stay in canonical
+        // axes for all rotations and flips and Kill/Knock/Chicken must fire.
+        let cases = [
+            ContentMap {
+                x: 230,
+                y: 40,
+                w: 68,
+                h: 120,
+                rotation: 90,
+                flipped: false,
+            },
+            ContentMap {
+                x: 90,
+                y: 40,
+                w: 68,
+                h: 120,
+                rotation: 270,
+                flipped: false,
+            },
+            ContentMap {
+                x: 230,
+                y: 20,
+                w: 68,
+                h: 120,
+                rotation: 90,
+                flipped: true,
+            },
+            ContentMap {
+                x: 230,
+                y: 20,
+                w: 68,
+                h: 120,
+                rotation: 270,
+                flipped: true,
+            },
+            ContentMap {
+                x: 160,
+                y: 90,
+                w: 120,
+                h: 68,
+                rotation: 180,
+                flipped: false,
+            },
+            ContentMap {
+                x: 40,
+                y: 90,
+                w: 120,
+                h: 68,
+                rotation: 180,
+                flipped: true,
+            },
+        ];
+        let banners = [
+            ("YOU KILLED ENEMY", [240u8, 72, 62], 150usize, EventKind::Kill),
+            ("ENEMY KNOCKED OUT", [238, 242, 246], 160, EventKind::Knock),
+            (
+                "WINNER WINNER CHICKEN DINNER",
+                [255, 190, 55],
+                260,
+                EventKind::ChickenDinner,
+            ),
+        ];
+        for content in cases {
+            let warm = with_window_background(320, 180, content);
+            for (text, color, box_w, expected) in banners {
+                let event = with_window_banner(320, 180, content, text, color, box_w);
+                let kinds = analyze_with_content(content, &warm, &event);
+                assert!(
+                    kinds.contains(&expected),
+                    "rotated banner {text:?} was not detected as {expected:?} for {content:?}: {kinds:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn vision_death_overlay_does_not_emit_kill_banner_on_held_frames() {
+        // A held death overlay keeps the window dark and its red "YOU DIED"
+        // text on every frame. Only the darkening transition is Death; the
+        // following static frames must not be reclassified as a red kill
+        // banner from CENTER_ROI (the Wayland content-mapped path used to
+        // emit Death then Kill for the same overlay).
+        let cases = [
+            plain_content(0, 0, 320, 180),
+            plain_content(80, 45, 240, 135),
+            ContentMap {
+                x: 175,
+                y: -11,
+                w: 225,
+                h: 400,
+                rotation: 90,
+                flipped: false,
+            },
+        ];
+        for content in cases {
+            let warm = with_window_background(320, 180, content);
+            let event = with_window_death(320, 180, content);
+            let kinds = analyze_with_content(content, &warm, &event);
+            assert!(
+                kinds.contains(&EventKind::Death),
+                "death overlay was not detected for {content:?}: {kinds:?}"
+            );
+            assert!(
+                !kinds.contains(&EventKind::Kill),
+                "held death overlay was reclassified as Kill for {content:?}: {kinds:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn vision_long_held_death_overlay_stays_death_and_never_kills() {
+        // The moving luma baseline used to drift toward the darkened death
+        // frame; after ~12 sampled frames `darkened` cleared and the red
+        // "YOU DIED" text on the still-held overlay was reclassified as a
+        // Kill banner. A centre banner on screen must keep the baseline from
+        // adapting so the overlay keeps reading as darkened while shown.
+        let content = plain_content(0, 0, 320, 180);
+        let warm = with_window_background(320, 180, content);
+        let event = with_window_death(320, 180, content);
+        fn frame(bytes: &[u8]) -> Frame<'_> {
+            Frame {
+                width: 320,
+                height: 180,
+                rgb: bytes,
+            }
+        }
+        let now = Instant::now();
+        let mut vision = Vision::with_content(Some(content));
+        for _ in 0..2 {
+            let _ = vision.analyze(&frame(&warm), now);
+        }
+        let mut kinds = Vec::new();
+        for _ in 0..30 {
+            for d in vision.analyze(&frame(&event), now) {
+                if !kinds.contains(&d.kind) {
+                    kinds.push(d.kind);
+                }
+            }
+        }
+        assert!(
+            kinds.contains(&EventKind::Death),
+            "held death overlay was not detected: {kinds:?}"
+        );
+        assert!(
+            !kinds.contains(&EventKind::Kill),
+            "long held death overlay was reclassified as Kill: {kinds:?}"
+        );
+    }
+
+    #[test]
+    fn vision_detects_scaled_hud_and_4_3_events() {
+        // PUBG's HUD scale setting shrinks both glyph axes; the window aspect
+        // independently widens (4:3) or squeezes (ultrawide) the canonical
+        // horizontal extent. Widgets stay anchored (centre banners at the
+        // centre, the kill feed at the top-right), so a smaller HUD scale
+        // shrinks text and its ROI densities instead of moving it off-ROI.
+        // At 70% the default 16:9 thresholds miss the kill/knock/death cues.
+        let cases: [(&str, (u32, u32), f32); 5] = [
+            ("16:9 hud1.0", (1920, 1080), 1.0),
+            ("16:9 hud0.8", (1920, 1080), 0.8),
+            ("16:9 hud0.7", (1920, 1080), 0.7),
+            ("21:9 hud0.8", (2560, 1080), 0.8),
+            ("4:3 hud1.0", (1024, 768), 1.0),
+        ];
+        for (label, (ww, wh), hud) in cases {
+            let (fw, fh) = (640usize, 360usize);
+            // 16:9 is the 1:1 calibration; narrower/wider windows scale the
+            // horizontal HUD axis in the captured 320x180 canonical grid.
+            let qy = hud;
+            let qx = ((16.0 / 9.0) / (ww as f32 / wh as f32)) * hud;
+            let warm: Vec<Vec<u8>> = (0..4).map(|_| scene(fw, fh)).collect();
+            let tag = format!("{label} {ww}x{wh}@{fw}x{fh} qx={qx:.3} qy={qy:.3}");
+            let kill = ui_banner(fw, fh, qx, qy, "YOU KILLED ENEMY", [240, 72, 62], 150.0);
+            assert!(
+                analyze_window_frame((ww, wh), fw, fh, &warm, Some(&kill))
+                    .contains(&EventKind::Kill),
+                "{tag} kill banner missed"
+            );
+            let knock =
+                ui_banner(fw, fh, qx, qy, "ENEMY KNOCKED OUT", [238, 242, 246], 160.0);
+            assert!(
+                analyze_window_frame((ww, wh), fw, fh, &warm, Some(&knock))
+                    .contains(&EventKind::Knock),
+                "{tag} knock banner missed"
+            );
+            let hs = ui_feed(fw, fh, qx, qy, true, false);
+            let got = analyze_window_frame((ww, wh), fw, fh, &warm, Some(&hs));
+            assert!(
+                got.contains(&EventKind::Headshot) && got.contains(&EventKind::Kill),
+                "{tag} headshot feed missed: {got:?}"
+            );
+            let kn = ui_feed(fw, fh, qx, qy, false, true);
+            assert!(
+                analyze_window_frame((ww, wh), fw, fh, &warm, Some(&kn))
+                    .contains(&EventKind::Knock),
+                "{tag} knock feed missed"
+            );
+            let win = ui_chicken(fw, fh, qx, qy);
+            assert!(
+                analyze_window_frame((ww, wh), fw, fh, &warm, Some(&win))
+                    .contains(&EventKind::ChickenDinner),
+                "{tag} chicken dinner missed"
+            );
+            let dead = ui_death(fw, fh, qx, qy);
+            assert!(
+                analyze_window_frame((ww, wh), fw, fh, &warm, Some(&dead))
+                    .contains(&EventKind::Death),
+                "{tag} death overlay missed"
+            );
+            assert!(
+                analyze_window_frame((ww, wh), fw, fh, &warm, None).is_empty(),
+                "{tag} quiet scene must stay quiet"
+            );
+        }
+    }
+
+    #[test]
+    fn vision_detects_32_9_hud_events_with_subcell_sampling() {
+        // A 32:9 window halves the horizontal HUD extent. Squashed into the
+        // 640x360 capture frame its glyph strokes are 1px wide, so a single
+        // sample per canonical cell either hits or misses a whole stroke and
+        // the knock and chicken-dinner banners were dropped.
+        let (ww, wh, fw, fh) = (5120u32, 1440u32, 640usize, 360usize);
+        let q = hud_squeeze_for_size(ww, wh);
+        let warm: Vec<Vec<u8>> = (0..4).map(|_| scene(fw, fh)).collect();
+        let kill = ui_banner(fw, fh, q, 1.0, "YOU KILLED ENEMY", [240, 72, 62], 150.0);
+        assert!(
+            analyze_window_frame((ww, wh), fw, fh, &warm, Some(&kill)).contains(&EventKind::Kill),
+            "32:9 kill banner missed"
+        );
+        let knock = ui_banner(fw, fh, q, 1.0, "ENEMY KNOCKED OUT", [238, 242, 246], 160.0);
+        assert!(
+            analyze_window_frame((ww, wh), fw, fh, &warm, Some(&knock)).contains(&EventKind::Knock),
+            "32:9 knock banner missed"
+        );
+        let hs = ui_feed(fw, fh, q, 1.0, true, false);
+        let got = analyze_window_frame((ww, wh), fw, fh, &warm, Some(&hs));
+        assert!(
+            got.contains(&EventKind::Headshot) && got.contains(&EventKind::Kill),
+            "32:9 headshot feed missed: {got:?}"
+        );
+        let kn = ui_feed(fw, fh, q, 1.0, false, true);
+        assert!(
+            analyze_window_frame((ww, wh), fw, fh, &warm, Some(&kn)).contains(&EventKind::Knock),
+            "32:9 knock feed missed"
+        );
+        let win = ui_chicken(fw, fh, q, 1.0);
+        assert!(
+            analyze_window_frame((ww, wh), fw, fh, &warm, Some(&win))
+                .contains(&EventKind::ChickenDinner),
+            "32:9 chicken dinner missed"
+        );
+        let dead = ui_death(fw, fh, q, 1.0);
+        assert!(
+            analyze_window_frame((ww, wh), fw, fh, &warm, Some(&dead)).contains(&EventKind::Death),
+            "32:9 death overlay missed"
+        );
+        assert!(
+            analyze_window_frame((ww, wh), fw, fh, &warm, None).is_empty(),
+            "32:9 quiet scene must stay quiet"
+        );
+    }
+
+    #[test]
+    fn vision_holds_kill_attribution_through_long_spectating_until_a_menu() {
+        // After death the player can spectate for minutes. Other players'
+        // kill-feed rows and centre banners keep arriving while the in-match
+        // camera keeps panning, so the hold must last well past the old 30 s
+        // window. A lobby/loading screen ends it so the next match counts.
+        let (w, h) = (2560, 1440);
+        let start = Instant::now();
+        let mut vision = Vision::new();
+        let at_ms = std::cell::Cell::new(0u64);
+        // Two prebuilt panning world frames cycled in order stand in for a
+        // live camera: consecutive frames keep moving without paying for a
+        // fresh 2560x1440 fixture on every 333 ms tick of a 180 s spectate.
+        let phases = [20u32, 40u32];
+        let worlds: Vec<Vec<u8>> = phases.iter().map(|&p| world(w, h, p)).collect();
+        let mut tick = 0usize;
+        let step = |vision: &mut Vision, bytes: &[u8]| -> Vec<EventKind> {
+            let now = at_ms.get() + 333;
+            at_ms.set(now);
+            vision
+                .analyze(
+                    &Frame {
+                        width: w,
+                        height: h,
+                        rgb: bytes,
+                    },
+                    start + Duration::from_millis(now),
+                )
+                .into_iter()
+                .map(|d| d.kind)
+                .collect()
+        };
+        let advance = |vision: &mut Vision, tick: &mut usize| -> Vec<EventKind> {
+            let frame = &worlds[*tick % worlds.len()];
+            *tick += 1;
+            step(vision, frame)
+        };
+        for _ in 0..6 {
+            assert!(advance(&mut vision, &mut tick).is_empty());
+        }
+        let dead = world_death(w, h, phases[1]);
+        let mut death_seen = Vec::new();
+        for _ in 0..3 {
+            death_seen.extend(step(&mut vision, &dead));
+        }
+        assert!(
+            death_seen.contains(&EventKind::Death),
+            "death overlay was not detected: {death_seen:?}"
+        );
+
+        // Killcam + spectator: the camera keeps moving while other players'
+        // kills arrive at 5 s, 35 s, 65 s, 120 s and 180 s.
+        let mut suppressed = Vec::new();
+        for offset_s in [5u64, 35, 65, 120, 180] {
+            while at_ms.get() < offset_s * 1000 {
+                suppressed.extend(advance(&mut vision, &mut tick));
+            }
+            let feed_phase = phases[tick % phases.len()];
+            tick += 1;
+            suppressed.extend(step(
+                &mut vision,
+                &world_feed(w, h, feed_phase, "ALPHA/BETA/GAMMA/DELTA", true, false),
+            ));
+            let banner_phase = phases[tick % phases.len()];
+            tick += 1;
+            suppressed.extend(step(
+                &mut vision,
+                &world_banner(w, h, banner_phase, "ENEMY KNOCKED OUT", [238, 242, 246], 160),
+            ));
+        }
+        assert!(
+            !suppressed.iter().any(|k| matches!(
+                k,
+                EventKind::Kill | EventKind::Knock | EventKind::Headshot
+            )),
+            "killcam/spectator feed and banners were attributed as player kills: {suppressed:?}"
+        );
+
+        // Returning to the lobby ends the hold; the next match is attributed.
+        let menu = lobby(w, h, false);
+        for _ in 0..4 {
+            let _ = step(&mut vision, &menu);
+        }
+        let mut live = Vec::new();
+        for _ in 0..8 {
+            live.extend(advance(&mut vision, &mut tick));
+        }
+        assert!(
+            live.is_empty(),
+            "quiet match start after the lobby must stay quiet: {live:?}"
+        );
+        let feed = world_feed(
+            w,
+            h,
+            phases[tick % phases.len()],
+            "ALPHA/BETA/GAMMA/DELTA",
+            false,
+            true,
+        );
+        let mut recovered = Vec::new();
+        for _ in 0..3 {
+            recovered.extend(step(&mut vision, &feed));
+        }
+        assert!(
+            recovered.contains(&EventKind::Knock),
+            "kill feed stayed suppressed after the lobby and a new match: {recovered:?}"
+        );
+    }
+
+    #[test]
+    fn vision_animated_lobby_releases_the_death_hold_for_the_next_match() {
+        // Regression: the real PUBG lobby keeps animating (background scene,
+        // character loop), so the "still for 6 frames" lobby latch never
+        // fired. The post-death kill attribution hold was then renewed on
+        // every lobby frame and survived into the next match, silencing its
+        // first kill feed. An animated lobby must be recognised as
+        // non-gameplay (no survival HUD), which clears the hold, and the next
+        // match must be attributed again once its survival HUD is back.
+        let (w, h) = (1920, 1080);
+        let start = Instant::now();
+        let mut vision = Vision::new();
+        let at_ms = std::cell::Cell::new(0u64);
+        let step = |vision: &mut Vision, bytes: &[u8]| -> Vec<EventKind> {
+            let now = at_ms.get() + 333;
+            at_ms.set(now);
+            vision
+                .analyze(
+                    &Frame {
+                        width: w,
+                        height: h,
+                        rgb: bytes,
+                    },
+                    start + Duration::from_millis(now),
+                )
+                .into_iter()
+                .map(|d| d.kind)
+                .collect()
+        };
+
+        // Guard that the fixture really animates: the whole-frame stillness
+        // condition must never be what recognised the lobby.
+        let mut probe = Vision::new();
+        let _ = probe.analyze(
+            &Frame {
+                width: w,
+                height: h,
+                rgb: &animated_lobby(w, h, 0),
+            },
+            start,
+        );
+        let _ = probe.analyze(
+            &Frame {
+                width: w,
+                height: h,
+                rgb: &animated_lobby(w, h, 4),
+            },
+            start,
+        );
+        let (_, _, lobby_motion, _) = probe.frame_delta(None).expect("frame delta");
+        assert!(
+            lobby_motion >= STATIC_MOTION_MAX,
+            "animated lobby fixture must keep moving: motion={lobby_motion}"
+        );
+
+        let mut phase = 0u32;
+        for _ in 0..6 {
+            phase += 20;
+            assert!(step(&mut vision, &world(w, h, phase)).is_empty());
+        }
+        let dead = world_death(w, h, phase);
+        let mut death_seen = Vec::new();
+        for _ in 0..3 {
+            death_seen.extend(step(&mut vision, &dead));
+        }
+        assert!(
+            death_seen.contains(&EventKind::Death),
+            "death overlay was not detected: {death_seen:?}"
+        );
+        assert!(
+            vision.dead_until.is_some(),
+            "death overlay did not arm the kill attribution hold"
+        );
+
+        // Killcam / spectating: the survival HUD stays up (the spectated
+        // player's health bar) while other players' feeds and banners arrive.
+        let mut suppressed = Vec::new();
+        for i in 0..12u32 {
+            phase += 20;
+            if i % 3 == 0 {
+                suppressed.extend(step(&mut vision, &world(w, h, phase)));
+            }
+            suppressed.extend(step(
+                &mut vision,
+                &world_feed(w, h, phase, "ALPHA/BETA/GAMMA/DELTA", true, false),
+            ));
+            suppressed.extend(step(
+                &mut vision,
+                &world_banner(w, h, phase, "ENEMY KNOCKED OUT", [238, 242, 246], 160),
+            ));
+        }
+        assert!(
+            !suppressed.iter().any(|k| matches!(
+                k,
+                EventKind::Kill | EventKind::Knock | EventKind::Headshot
+            )),
+            "spectator feed and banners were attributed as player kills: {suppressed:?}"
+        );
+
+        // Animated lobby: panning background, anchored white menu text, no
+        // survival HUD.
+        let phases = [0u32, 4, 8];
+        let lobbies: Vec<Vec<u8>> = phases.iter().map(|&p| animated_lobby(w, h, p)).collect();
+        let mut stray = Vec::new();
+        for i in 0..18 {
+            stray.extend(step(&mut vision, &lobbies[i % lobbies.len()]));
+        }
+        assert!(
+            stray.is_empty(),
+            "animated lobby UI was attributed as a match event: {stray:?}"
+        );
+        assert!(
+            vision.non_gameplay,
+            "animated lobby was not recognised as a non-gameplay screen"
+        );
+        assert!(
+            vision.dead_until.is_none(),
+            "kill attribution hold survived the animated lobby"
+        );
+
+        // Loading screen (animated tips), then the new match: the survival
+        // HUD (health bar) returns and the camera starts panning again.
+        for i in 0..16u32 {
+            let tip = if i % 8 < 4 {
+                "ERANGEL LOADING TIP"
+            } else {
+                "PUBG LOADING TIP"
+            };
+            stray.extend(step(&mut vision, &animated_loading(w, h, tip, (i * 4) % 12)));
+        }
+        assert!(
+            stray.is_empty(),
+            "loading screen text was attributed as a match event: {stray:?}"
+        );
+        assert!(
+            vision.dead_until.is_none(),
+            "loading screen re-armed the kill attribution hold"
+        );
+        let mut live = Vec::new();
+        for _ in 0..10 {
+            phase += 20;
+            live.extend(step(&mut vision, &world(w, h, phase)));
+        }
+        assert!(
+            live.is_empty(),
+            "quiet match start after the animated lobby must stay quiet: {live:?}"
+        );
+        assert!(
+            !vision.non_gameplay,
+            "non-gameplay state survived the survival HUD returning"
+        );
+
+        // First kill feed of the next match must be attributed again.
+        let feed = world_feed(
+            w,
+            h,
+            phase,
+            "ALPHA/BETA/GAMMA/DELTA",
+            false,
+            true,
+        );
+        let mut recovered = Vec::new();
+        for _ in 0..3 {
+            recovered.extend(step(&mut vision, &feed));
+        }
+        assert!(
+            recovered.contains(&EventKind::Knock),
+            "kill attribution stayed held into the next match: {recovered:?}"
+        );
+    }
+
+    #[test]
+    fn vision_spectating_with_survival_hud_and_a_still_feed_row_never_latches_a_lobby() {
+        // Safety for the animated-lobby release: while dead, the survival HUD
+        // is still on screen (the spectated player's health bar) and a
+        // spectated camera can stand still with a lingering kill-feed row.
+        // That must never read as a lobby: latching one would drop the death
+        // hold and attribute the spectated player's kills to the local user.
+        let (w, h) = (1920, 1080);
+        let start = Instant::now();
+        let mut vision = Vision::new();
+        let at_ms = std::cell::Cell::new(0u64);
+        let step = |vision: &mut Vision, bytes: &[u8]| -> Vec<EventKind> {
+            let now = at_ms.get() + 333;
+            at_ms.set(now);
+            vision
+                .analyze(
+                    &Frame {
+                        width: w,
+                        height: h,
+                        rgb: bytes,
+                    },
+                    start + Duration::from_millis(now),
+                )
+                .into_iter()
+                .map(|d| d.kind)
+                .collect()
+        };
+        let mut phase = 0u32;
+        for _ in 0..6 {
+            phase += 20;
+            assert!(step(&mut vision, &world(w, h, phase)).is_empty());
+        }
+        let dead = world_death(w, h, phase);
+        let mut death_seen = Vec::new();
+        for _ in 0..3 {
+            death_seen.extend(step(&mut vision, &dead));
+        }
+        assert!(
+            death_seen.contains(&EventKind::Death),
+            "death overlay was not detected: {death_seen:?}"
+        );
+
+        // A still spectated camera with a lingering feed row (well past
+        // STATIC_SCREEN_FRAMES) and the survival HUD on screen.
+        let still_row = world_feed(w, h, 0, "ALPHA/BETA/GAMMA/DELTA", false, true);
+        let mut suppressed = Vec::new();
+        for _ in 0..12 {
+            suppressed.extend(step(&mut vision, &still_row));
+        }
+        assert!(
+            !vision.non_gameplay,
+            "a still spectated frame with the survival HUD latched the lobby state"
+        );
+        assert!(
+            vision.dead_until.is_some(),
+            "the death hold was dropped during a still spectated frame"
+        );
+        // A white knockout banner held for ~1.7 s while the camera pans.
+        let banner = world_banner(w, h, 20, "ENEMY KNOCKED OUT", [238, 242, 246], 160);
+        for _ in 0..5 {
+            suppressed.extend(step(&mut vision, &banner));
+        }
+        assert!(
+            !vision.non_gameplay,
+            "a white knockout banner during spectating latched the lobby state"
+        );
+        assert!(
+            vision.dead_until.is_some(),
+            "the death hold was dropped by a knockout banner during spectating"
+        );
+        assert!(
+            !suppressed.iter().any(|k| matches!(
+                k,
+                EventKind::Kill | EventKind::Knock | EventKind::Headshot
+            )),
+            "spectator feed and banner were attributed as player kills: {suppressed:?}"
+        );
+    }
+
+    #[test]
+    fn vision_starts_quiet_when_launched_on_an_animated_lobby() {
+        // Launching the detector while PUBG is already sitting in an animated
+        // lobby must not read the moving-with-menu-text screen as an event and
+        // must still attribute the first kill feed of the match.
+        let (w, h) = (1920, 1080);
+        let start = Instant::now();
+        let mut vision = Vision::new();
+        let at_ms = std::cell::Cell::new(0u64);
+        let step = |vision: &mut Vision, bytes: &[u8]| -> Vec<EventKind> {
+            let now = at_ms.get() + 333;
+            at_ms.set(now);
+            vision
+                .analyze(
+                    &Frame {
+                        width: w,
+                        height: h,
+                        rgb: bytes,
+                    },
+                    start + Duration::from_millis(now),
+                )
+                .into_iter()
+                .map(|d| d.kind)
+                .collect()
+        };
+        let phases = [0u32, 4, 8];
+        let lobbies: Vec<Vec<u8>> = phases.iter().map(|&p| animated_lobby(w, h, p)).collect();
+        let mut stray = Vec::new();
+        for i in 0..16 {
+            stray.extend(step(&mut vision, &lobbies[i % lobbies.len()]));
+        }
+        assert!(
+            stray.is_empty(),
+            "animated lobby at launch was attributed as a match event: {stray:?}"
+        );
+        assert!(
+            vision.non_gameplay,
+            "animated lobby at launch was not recognised as non-gameplay"
+        );
+        let mut phase = 0u32;
+        let mut live = Vec::new();
+        for _ in 0..10 {
+            phase += 20;
+            live.extend(step(&mut vision, &world(w, h, phase)));
+        }
+        assert!(
+            live.is_empty(),
+            "quiet match start after the animated lobby must stay quiet: {live:?}"
+        );
+        assert!(
+            !vision.non_gameplay,
+            "non-gameplay state survived the survival HUD returning"
+        );
+        let feed = world_feed(w, h, phase, "ALPHA/BETA/GAMMA/DELTA", true, false);
+        let mut found = Vec::new();
+        for _ in 0..3 {
+            for k in step(&mut vision, &feed) {
+                if !found.contains(&k) {
+                    found.push(k);
+                }
+            }
+        }
+        assert!(
+            found.contains(&EventKind::Headshot) && found.contains(&EventKind::Kill),
+            "first kill feed after an animated lobby at launch was missed: {found:?}"
+        );
+    }
+
+    #[test]
+    fn vision_suppresses_lobby_and_loading_ui_until_the_match_starts() {
+        // A match ends into the lobby, the lobby animates a badge inside the
+        // kill-feed ROI, then a dark loading screen shows a white tip, and a
+        // tip swap animates again. None of that is a match event; the first
+        // kill feed of the next match still has to be detected.
+        let (w, h) = (1920, 1080);
+        let start = Instant::now();
+        let mut vision = Vision::new();
+        let at_ms = std::cell::Cell::new(0u64);
+        let mut phase = 0u32;
+        let step = |vision: &mut Vision, bytes: &[u8]| -> Vec<EventKind> {
+            let now = at_ms.get() + 333;
+            at_ms.set(now);
+            vision
+                .analyze(
+                    &Frame {
+                        width: w,
+                        height: h,
+                        rgb: bytes,
+                    },
+                    start + Duration::from_millis(now),
+                )
+                .into_iter()
+                .map(|d| d.kind)
+                .collect()
+        };
+        for _ in 0..6 {
+            phase += 20;
+            assert!(step(&mut vision, &world(w, h, phase)).is_empty());
+        }
+        let mut stray = Vec::new();
+        let menu = lobby(w, h, false);
+        for _ in 0..8 {
+            stray.extend(step(&mut vision, &menu));
+        }
+        let pulsed = lobby(w, h, true);
+        for _ in 0..8 {
+            stray.extend(step(&mut vision, &pulsed));
+        }
+        assert!(
+            stray.is_empty(),
+            "lobby UI was attributed as a match event: {stray:?}"
+        );
+        let tip = loading(w, h, "ERANGEL LOADING TIP");
+        for _ in 0..8 {
+            stray.extend(step(&mut vision, &tip));
+        }
+        let next_tip = loading(w, h, "PUBG LOADING TIP");
+        for _ in 0..8 {
+            stray.extend(step(&mut vision, &next_tip));
+        }
+        assert!(
+            stray.is_empty(),
+            "loading screen text was attributed as a match event: {stray:?}"
+        );
+        let mut live = Vec::new();
+        for _ in 0..8 {
+            phase += 20;
+            live.extend(step(&mut vision, &world(w, h, phase)));
+        }
+        assert!(
+            live.is_empty(),
+            "quiet match start after loading must stay quiet: {live:?}"
+        );
+        let feed = world_feed(w, h, phase, "ALPHA/BETA/GAMMA/DELTA", true, false);
+        let mut found = Vec::new();
+        for _ in 0..3 {
+            for k in step(&mut vision, &feed) {
+                if !found.contains(&k) {
+                    found.push(k);
+                }
+            }
+        }
+        assert!(
+            found.contains(&EventKind::Headshot) && found.contains(&EventKind::Kill),
+            "first kill feed after lobby/loading was missed: {found:?}"
+        );
+    }
+
+    #[test]
+    fn vision_starts_quiet_when_launched_on_a_lobby_or_loading_screen() {
+        // The detector can start while PUBG is already sitting in the lobby
+        // or on the dark loading screen. Seeding the background model from
+        // the first real frame must keep that screen's menu/tip text from
+        // reading as a Knock banner or kill-feed rows, and the first feed of
+        // the match must still be detected once gameplay starts.
+        let (w, h) = (1920, 1080);
+        for (label, start_screen) in [
+            ("lobby", lobby(w, h, false)),
+            ("loading", loading(w, h, "ERANGEL LOADING TIP")),
+        ] {
+            let start = Instant::now();
+            let mut vision = Vision::new();
+            let at_ms = std::cell::Cell::new(0u64);
+            let mut phase = 0u32;
+            let step = |vision: &mut Vision, bytes: &[u8]| -> Vec<EventKind> {
+                let now = at_ms.get() + 333;
+                at_ms.set(now);
+                vision
+                    .analyze(
+                        &Frame {
+                            width: w,
+                            height: h,
+                            rgb: bytes,
+                        },
+                        start + Duration::from_millis(now),
+                    )
+                    .into_iter()
+                    .map(|d| d.kind)
+                    .collect()
+            };
+            let mut stray = Vec::new();
+            for _ in 0..8 {
+                stray.extend(step(&mut vision, &start_screen));
+            }
+            assert!(
+                stray.is_empty(),
+                "{label} at launch was attributed as a match event: {stray:?}"
+            );
+            let mut live = Vec::new();
+            for _ in 0..8 {
+                phase += 20;
+                live.extend(step(&mut vision, &world(w, h, phase)));
+            }
+            assert!(
+                live.is_empty(),
+                "quiet match start after {label} at launch must stay quiet: {live:?}"
+            );
+            let feed = world_feed(w, h, phase, "ALPHA/BETA/GAMMA/DELTA", true, false);
+            let mut found = Vec::new();
+            for _ in 0..3 {
+                for k in step(&mut vision, &feed) {
+                    if !found.contains(&k) {
+                        found.push(k);
+                    }
+                }
+            }
+            assert!(
+                found.contains(&EventKind::Headshot) && found.contains(&EventKind::Kill),
+                "first kill feed after {label} at launch was missed: {found:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn vision_keeps_detecting_new_rows_during_a_short_still_pause() {
+        // Boundary: standing still for a little over a second with a
+        // kill-feed row on screen must not latch the lobby state. The next
+        // fresh row is still a new event.
+        let (w, h) = (1920, 1080);
+        let start = Instant::now();
+        let mut vision = Vision::new();
+        let at_ms = std::cell::Cell::new(0u64);
+        let step = |vision: &mut Vision, bytes: &[u8]| -> Vec<EventKind> {
+            let now = at_ms.get() + 333;
+            at_ms.set(now);
+            vision
+                .analyze(
+                    &Frame {
+                        width: w,
+                        height: h,
+                        rgb: bytes,
+                    },
+                    start + Duration::from_millis(now),
+                )
+                .into_iter()
+                .map(|d| d.kind)
+                .collect()
+        };
+        let still = world(w, h, 0);
+        for _ in 0..4 {
+            assert!(step(&mut vision, &still).is_empty());
+        }
+        let first = world_feed(w, h, 0, "ALPHA/BETA/GAMMA/DELTA", true, false);
+        let mut seen = Vec::new();
+        seen.extend(step(&mut vision, &first));
+        assert!(
+            seen.contains(&EventKind::Headshot) && seen.contains(&EventKind::Kill),
+            "first feed row while still was missed: {seen:?}"
+        );
+        // Hold the same row well below STATIC_SCREEN_FRAMES of stillness.
+        for _ in 0..4 {
+            let _ = step(&mut vision, &first);
+        }
+        let next = world_feed_shifted(
+            w,
+            h,
+            0,
+            "OMEGA/SIGMA/THETA/DELTA/ALPHA/BETA",
+            false,
+            false,
+        );
+        let mut fresh = Vec::new();
+        for _ in 0..2 {
+            fresh.extend(step(&mut vision, &next));
+        }
+        assert!(
+            fresh.contains(&EventKind::Kill),
+            "a fresh kill-feed row after a short still pause was suppressed: {fresh:?}"
+        );
+        assert!(
+            !vision.non_gameplay,
+            "a still in-match frame with a changing kill feed latched the lobby state"
+        );
+    }
+
+    /// PUBG scales HUD elements with the window height (UE4 ShortestSide
+    /// DPI): a 21:9 window keeps the 16:9 text height but squeezes the
+    /// horizontal HUD extent, while a 4:3 window widens it, all in the
+    /// 320x180 window-fraction canonical grid. A smaller in-game HUD scale
+    /// shrinks both axes. `qx`/`qy` are those canonical per-axis scales; each
+    /// widget stays anchored to the same screen point (centre banners at the
+    /// centre, the kill feed at the top-right) so changing the scale resizes
+    /// it instead of drifting it out of the ROI.
+    fn ui_rect(
+        f: &mut [u8],
+        fw: usize,
+        fh: usize,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        c: [u8; 3],
+    ) {
+        let sx = fw as f32 / CANON_W as f32;
+        let sy = fh as f32 / CANON_H as f32;
+        let px0 = (x0 * sx).round().max(0.0) as usize;
+        let py0 = (y0 * sy).round().max(0.0) as usize;
+        let px1 = (x1 * sx).round().max(0.0) as usize;
+        let py1 = (y1 * sy).round().max(0.0) as usize;
+        if px1 <= px0 || py1 <= py0 || px0 >= fw || py0 >= fh {
+            return;
+        }
+        fill(
+            f,
+            fw,
+            px0,
+            py0,
+            (px1 - px0).min(fw - px0),
+            (py1 - py0).min(fh - py0),
+            c,
+        );
+    }
+
+    fn ui_text(
+        f: &mut [u8],
+        fw: usize,
+        fh: usize,
+        x: f32,
+        y: f32,
+        qx: f32,
+        qy: f32,
+        value: &str,
+        c: [u8; 3],
+    ) {
+        let mut cx = x;
+        for ch in value.chars() {
+            for (gy, row) in glyph(ch).iter().enumerate() {
+                for gx in 0..5 {
+                    if row[gx] != 0 {
+                        ui_rect(
+                            f,
+                            fw,
+                            fh,
+                            cx + gx as f32 * qx,
+                            y + gy as f32 * qy,
+                            cx + (gx + 1) as f32 * qx,
+                            y + (gy + 1) as f32 * qy,
+                            c,
+                        );
+                    }
+                }
+            }
+            cx += 6.0 * qx;
+        }
+    }
+
+    fn ui_feed(fw: usize, fh: usize, qx: f32, qy: f32, headshot: bool, knock: bool) -> Vec<u8> {
+        let mut f = scene(fw, fh);
+        // Top-right anchored: the right margin scales, the widget grows left.
+        let right = 320.0 - 4.0 * qx;
+        let pill_x = right - 108.0 * qx;
+        let top = 4.0 * qy;
+        ui_rect(
+            &mut f,
+            fw,
+            fh,
+            pill_x,
+            top,
+            right,
+            top + 42.0 * qy,
+            [8, 12, 18],
+        );
+        ui_text(
+            &mut f,
+            fw,
+            fh,
+            pill_x + 8.0 * qx,
+            top + 5.0 * qy,
+            qx,
+            qy,
+            "ALPHA",
+            [245, 245, 245],
+        );
+        ui_text(
+            &mut f,
+            fw,
+            fh,
+            pill_x + 60.0 * qx,
+            top + 5.0 * qy,
+            qx,
+            qy,
+            "BETA",
+            [245, 245, 245],
+        );
+        if headshot {
+            ui_rect(
+                &mut f,
+                fw,
+                fh,
+                pill_x + 44.0 * qx,
+                top + 4.0 * qy,
+                pill_x + 49.0 * qx,
+                top + 12.0 * qy,
+                [255, 190, 55],
+            );
+        } else if knock {
+            ui_rect(
+                &mut f,
+                fw,
+                fh,
+                pill_x + 44.0 * qx,
+                top + 4.0 * qy,
+                pill_x + 49.0 * qx,
+                top + 12.0 * qy,
+                [75, 195, 255],
+            );
+        }
+        ui_text(
+            &mut f,
+            fw,
+            fh,
+            pill_x + 14.0 * qx,
+            top + 19.0 * qy,
+            qx,
+            qy,
+            "GAMMA",
+            [245, 245, 245],
+        );
+        ui_text(
+            &mut f,
+            fw,
+            fh,
+            pill_x + 68.0 * qx,
+            top + 19.0 * qy,
+            qx,
+            qy,
+            "DELTA",
+            [245, 245, 245],
+        );
+        f
+    }
+
+    fn ui_banner(
+        fw: usize,
+        fh: usize,
+        qx: f32,
+        qy: f32,
+        value: &str,
+        color: [u8; 3],
+        box_w: f32,
+    ) -> Vec<u8> {
+        let mut f = scene(fw, fh);
+        let tw = value.chars().count() as f32 * 6.0 * qx;
+        let x = (320.0 - tw) / 2.0;
+        let bw = box_w * qx;
+        let cy = 83.0;
+        ui_rect(
+            &mut f,
+            fw,
+            fh,
+            (320.0 - bw) / 2.0,
+            cy - 17.0 * qy,
+            (320.0 + bw) / 2.0,
+            cy + 17.0 * qy,
+            [7, 10, 14],
+        );
+        ui_text(&mut f, fw, fh, x, 75.5 - 3.5 * qy, qx, qy, value, color);
+        f
+    }
+
+    fn ui_chicken(fw: usize, fh: usize, qx: f32, qy: f32) -> Vec<u8> {
+        let mut f = scene(fw, fh);
+        let msg = "WINNER WINNER CHICKEN DINNER!";
+        let tw = msg.chars().count() as f32 * 6.0 * qx;
+        let x = (320.0 - tw) / 2.0;
+        let bw = 192.0 * qx;
+        let cy = 82.0;
+        let top = cy - 20.0 * qy;
+        let bottom = cy + 20.0 * qy;
+        ui_rect(
+            &mut f,
+            fw,
+            fh,
+            (320.0 - bw) / 2.0,
+            top,
+            (320.0 + bw) / 2.0,
+            bottom,
+            [20, 16, 8],
+        );
+        ui_rect(
+            &mut f,
+            fw,
+            fh,
+            (320.0 - bw) / 2.0,
+            top,
+            (320.0 + bw) / 2.0,
+            top + 2.0 * qy,
+            [255, 196, 62],
+        );
+        ui_rect(
+            &mut f,
+            fw,
+            fh,
+            (320.0 - bw) / 2.0,
+            bottom - 2.0 * qy,
+            (320.0 + bw) / 2.0,
+            bottom,
+            [255, 196, 62],
+        );
+        ui_text(&mut f, fw, fh, x, 80.5 - 3.5 * qy, qx, qy, msg, [255, 205, 72]);
+        f
+    }
+
+    fn ui_death(fw: usize, fh: usize, qx: f32, qy: f32) -> Vec<u8> {
+        let mut f = scene(fw, fh);
+        for i in (0..f.len()).step_by(3) {
+            f[i] /= 4;
+            f[i + 1] /= 4;
+            f[i + 2] /= 4;
+        }
+        let msg = "YOU ARE DEAD";
+        let tw = msg.chars().count() as f32 * 6.0 * qx;
+        ui_text(
+            &mut f,
+            fw,
+            fh,
+            (320.0 - tw) / 2.0,
+            79.5 - 3.5 * qy,
+            qx,
+            qy,
+            msg,
+            [235, 70, 62],
+        );
+        f
+    }
+
+    fn analyze_window_frame(
+        window: (u32, u32),
+        fw: usize,
+        fh: usize,
+        warm: &[Vec<u8>],
+        event: Option<&[u8]>,
+    ) -> Vec<EventKind> {
+        let mut vision = Vision::new();
+        vision.set_window_size(window.0, window.1);
+        let now = Instant::now();
+        for f in warm {
+            let _ = vision.analyze(
+                &Frame {
+                    width: fw,
+                    height: fh,
+                    rgb: f,
+                },
+                now,
+            );
+        }
+        let Some(bytes) = event else {
+            let quiet = scene(fw, fh);
+            return vision
+                .analyze(
+                    &Frame {
+                        width: fw,
+                        height: fh,
+                        rgb: &quiet,
+                    },
+                    now,
+                )
+                .into_iter()
+                .map(|d| d.kind)
+                .collect();
+        };
+        let mut found = Vec::new();
+        for _ in 0..3 {
+            for d in vision.analyze(
+                &Frame {
+                    width: fw,
+                    height: fh,
+                    rgb: bytes,
+                },
+                now,
+            ) {
+                if !found.contains(&d.kind) {
+                    found.push(d.kind);
+                }
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn vision_detects_ultrawide_and_4k_hud_events_with_the_captured_window_size() {
+        // Production frames reach the detector at 640x360 after the capture
+        // scale, so only the source window size tells a 21:9 HUD apart from
+        // 16:9. The HUD is drawn the way PUBG lays it out for each window.
+        let cases: [(u32, u32, usize, usize); 6] = [
+            (1920, 1080, 640, 360),
+            (2560, 1440, 640, 360),
+            (3840, 2160, 640, 360),
+            (2560, 1080, 640, 360),
+            (3440, 1440, 640, 360),
+            (2560, 1080, 2560, 1080),
+        ];
+        for (ww, wh, fw, fh) in cases {
+            let q = hud_squeeze_for_size(ww, wh);
+            let warm: Vec<Vec<u8>> = (0..4).map(|_| scene(fw, fh)).collect();
+            let tag = format!("{ww}x{wh}@{fw}x{fh}");
+            let kill = ui_banner(fw, fh, q, 1.0, "YOU KILLED ENEMY", [240, 72, 62], 150.0);
+            assert!(
+                analyze_window_frame((ww, wh), fw, fh, &warm, Some(&kill)).contains(&EventKind::Kill),
+                "{tag} kill banner missed"
+            );
+            let knock = ui_banner(fw, fh, q, 1.0, "ENEMY KNOCKED OUT", [238, 242, 246], 160.0);
+            assert!(
+                analyze_window_frame((ww, wh), fw, fh, &warm, Some(&knock)).contains(&EventKind::Knock),
+                "{tag} knock banner missed"
+            );
+            let hs = ui_feed(fw, fh, q, 1.0, true, false);
+            let got = analyze_window_frame((ww, wh), fw, fh, &warm, Some(&hs));
+            assert!(
+                got.contains(&EventKind::Headshot) && got.contains(&EventKind::Kill),
+                "{tag} headshot feed missed: {got:?}"
+            );
+            let kn = ui_feed(fw, fh, q, 1.0, false, true);
+            assert!(
+                analyze_window_frame((ww, wh), fw, fh, &warm, Some(&kn)).contains(&EventKind::Knock),
+                "{tag} knock feed missed"
+            );
+            let win = ui_chicken(fw, fh, q, 1.0);
+            assert!(
+                analyze_window_frame((ww, wh), fw, fh, &warm, Some(&win)).contains(&EventKind::ChickenDinner),
+                "{tag} chicken dinner missed"
+            );
+            let dead = ui_death(fw, fh, q, 1.0);
+            assert!(
+                analyze_window_frame((ww, wh), fw, fh, &warm, Some(&dead)).contains(&EventKind::Death),
+                "{tag} death overlay missed"
+            );
+            assert!(
+                analyze_window_frame((ww, wh), fw, fh, &warm, None).is_empty(),
+                "{tag} quiet scene must stay quiet"
+            );
+        }
+    }
+
+    #[test]
+    fn vision_reseat_keeps_in_flight_state_and_detects_new_events() {
+        let full = plain_content(0, 0, 320, 180);
+        let moved = plain_content(40, 45, 240, 135);
+        let neutral_full = with_window_background(320, 180, full);
+        let event_full = with_window_killfeed(320, 180, full, true);
+        let neutral_moved = with_window_background(320, 180, moved);
+        let event_moved = with_window_killfeed(320, 180, moved, true);
+        fn frame(bytes: &[u8]) -> Frame<'_> {
+            Frame {
+                width: 320,
+                height: 180,
+                rgb: bytes,
+            }
+        }
+        let mut clock = Instant::now();
+        let mut step = |vision: &mut Vision, bytes: &[u8]| -> Vec<EventKind> {
+            clock += Duration::from_millis(700);
+            vision
+                .analyze(&frame(bytes), clock)
+                .into_iter()
+                .map(|d| d.kind)
+                .collect()
+        };
+        let mut vision = Vision::with_content(Some(full));
+        for _ in 0..2 {
+            assert!(step(&mut vision, &neutral_full).is_empty());
+        }
+        let first = step(&mut vision, &event_full);
+        assert!(
+            first.contains(&EventKind::Headshot) && first.contains(&EventKind::Kill),
+            "precondition: kill feed was not detected before the geometry change: {first:?}"
+        );
+        // The window moves while the feed is still on screen: re-anchoring the
+        // ROI must not emit the same feed again.
+        vision.reseat_content(Some(moved));
+        let mut repeated = Vec::new();
+        for _ in 0..5 {
+            repeated.extend(step(&mut vision, &event_moved));
+        }
+        assert!(
+            repeated.is_empty(),
+            "in-flight feed was re-emitted after the ROI re-seat: {repeated:?}"
+        );
+        // The feed clears; a fresh feed after the move must still be detected.
+        for _ in 0..4 {
+            let _ = step(&mut vision, &neutral_moved);
+        }
+        let mut fresh = Vec::new();
+        for _ in 0..3 {
+            fresh.extend(step(&mut vision, &event_moved));
+        }
+        assert!(
+            fresh.contains(&EventKind::Headshot) && fresh.contains(&EventKind::Kill),
+            "fresh feed after the ROI re-seat was missed: {fresh:?}"
+        );
+    }
+
+    /// Ground-truth accuracy (14 event cases across 1080p/1440p + quiet
+    /// scenes) and the per-frame CPU cost of `Vision::analyze`. Run with:
+    /// `cargo test --release measure_accuracy_and_cpu -- --ignored --nocapture`
+    #[test]
+    #[ignore = "benchmark: prints accuracy and CPU measurements as JSON"]
+    fn measure_accuracy_and_cpu() {
+        for (w, h) in [(1920, 1080), (2560, 1440)] {
+            let warm: Vec<Vec<u8>> = (0..4).map(|_| scene(w, h)).collect();
+            let cases: Vec<(&str, Vec<u8>)> = vec![
+                ("kill", with_banner(w, h, "YOU KILLED ENEMY", [240, 72, 62], 150)),
+                ("knock", with_banner(w, h, "ENEMY KNOCKED OUT", [238, 242, 246], 160)),
+                ("headshot", with_killfeed(w, h, true, false)),
+                ("kill", with_killfeed(w, h, false, false)),
+                ("knock", with_killfeed(w, h, false, true)),
+                ("chicken_dinner", chicken(w, h)),
+                ("death", death(w, h)),
+            ];
+            let mut hits = 0usize;
+            let mut seen_cases = Vec::new();
+            for (expected, bytes) in &cases {
+                let found = analyze_once(w, h, &warm, Some(bytes));
+                let hit = found.iter().any(|k| k.as_str() == *expected);
+                hits += hit as usize;
+                seen_cases.push(serde_json::json!({
+                    "expected": expected,
+                    "seen": found.iter().map(|k| k.as_str()).collect::<Vec<_>>(),
+                    "hit": hit,
+                }));
+            }
+            // False positives: 60 quiet frames with different synthetic world
+            // noise after two warm-up frames.
+            let mut stray = 0usize;
+            let mut vision = Vision::new();
+            let now = Instant::now();
+            for f in warm.iter().take(2) {
+                let _ = vision.analyze(&Frame { width: w, height: h, rgb: f }, now);
+            }
+            for i in 2..62u16 {
+                let frame = world(w, h, u32::from(i) * 20);
+                if !vision
+                    .analyze(&Frame { width: w, height: h, rgb: &frame }, now)
+                    .is_empty()
+                {
+                    stray += 1;
+                }
+            }
+            // CPU: 240 analyses of a prebuilt frame, timed without fixture
+            // generation. 3 Hz production sampling = 30 analyses per second.
+            let sample = with_banner(w, h, "YOU KILLED ENEMY", [240, 72, 62], 150);
+            let mut vision = Vision::new();
+            for f in &warm {
+                let _ = vision.analyze(&Frame { width: w, height: h, rgb: f }, now);
+            }
+            let mut times = Vec::with_capacity(240);
+            for _ in 0..240 {
+                let start = Instant::now();
+                let _ = vision.analyze(
+                    &Frame { width: w, height: h, rgb: &sample },
+                    now,
+                );
+                times.push(start.elapsed().as_secs_f64() * 1000.0);
+            }
+            times.sort_by(|a, b| a.total_cmp(b));
+            let avg = times.iter().sum::<f64>() / times.len() as f64;
+            let p95 = times[(times.len() * 95 / 100).min(times.len() - 1)];
+            let max = *times.last().unwrap();
+            println!(
+                "PUBG_MEASURE {}",
+                serde_json::json!({
+                    "resolution": format!("{w}x{h}"),
+                    "cases": cases.len(),
+                    "detected": hits,
+                    "accuracy": hits as f64 / cases.len() as f64,
+                    "detail": seen_cases,
+                    "quiet_frames": 60,
+                    "false_positives": stray,
+                    "analyze_ms_avg": avg,
+                    "analyze_ms_p95": p95,
+                    "analyze_ms_max": max,
+                    "cpu_percent_at_3hz_one_core": avg * 3.0 / 10.0,
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn tracker_coalesces_and_saves_three_seconds_after_the_burst() {
+        let mut t = Tracker::default();
+        let start = Instant::now();
+        assert_eq!(t.push(start, EventKind::Kill), Push::Added);
+        assert_eq!(t.push(start + Duration::from_millis(500), EventKind::Kill), Push::Duplicate);
+        assert_eq!(t.push(start + Duration::from_secs(1), EventKind::Headshot), Push::Added);
+        // The burst keeps a full 3 s of post-roll after its latest event.
+        assert_eq!(t.pending_due(), Some(start + Duration::from_secs(4)));
+        assert_eq!(t.push(start + Duration::from_secs(4), EventKind::Knock), Push::Added);
+        assert_eq!(t.pending_due(), Some(start + Duration::from_secs(7)));
+        assert!(!t.take_due(start + Duration::from_secs(6)));
+        assert!(t.take_due(start + Duration::from_secs(7)));
+        let m = t.markers(start + Duration::from_secs(7), 30.0);
+        assert_eq!(m.len(), 3);
+        assert!(m.iter().any(|e| e.kind == "kill"));
+        assert!(m.iter().any(|e| e.kind == "headshot"));
+        assert!(m.iter().any(|e| e.kind == "knock"));
+        // A save cools down auto-saving, but still records the marker.
+        assert_eq!(t.push(start + Duration::from_secs(8), EventKind::Kill), Push::Added);
+        assert!(t.pending_due().is_none());
+    }
+
+    #[test]
+    fn tracker_markers_keep_the_newest_events_when_the_cap_is_hit() {
+        // A busy match can produce more than 50 events inside one clip window.
+        // The marker list is capped at 50, so it must keep the events nearest
+        // the clip end (the burst that just triggered the save), not the
+        // oldest ones.
+        let mut t = Tracker::default();
+        let start = Instant::now();
+        let kinds = [EventKind::Kill, EventKind::Headshot, EventKind::Knock];
+        for i in 0..60u64 {
+            let at = start + Duration::from_secs(i);
+            assert_eq!(t.push(at, kinds[(i % 3) as usize]), Push::Added);
+        }
+        let end = start + Duration::from_secs(60);
+        let markers = t.markers(end, 120.0);
+        assert_eq!(markers.len(), 50);
+        let newest = markers.last().expect("marker");
+        assert!(
+            (newest.offset_s - 119.0).abs() < 1e-6,
+            "markers dropped the newest event: {:?}",
+            markers.iter().map(|m| m.offset_s).collect::<Vec<_>>()
+        );
+        let oldest = markers.first().expect("marker");
+        assert!(
+            (oldest.offset_s - 70.0).abs() < 1e-6,
+            "markers kept too old an event: {}",
+            oldest.offset_s
+        );
+    }
+
+    #[test]
+    fn capture_paths_are_os_screen_readers_only() {
+        let x11 = capture_args(&CaptureTarget::X11 {
+            display: ":99".into(),
+            window_id: 42,
+        });
+        assert!(x11.windows(2).any(|w| w[0] == "x11grab" && w[1] == "-framerate"));
+        assert!(x11.windows(2).any(|w| w[0] == "-framerate" && w[1] == "3"));
+        assert!(x11.iter().all(|a| !a.contains("game_capture") && !a.contains("inject")));
+        #[cfg(not(target_os = "linux"))]
+        {
+            let gdi = capture_args(&CaptureTarget::Gdi {
+                title: Some("PUBG: BATTLEGROUNDS".into()),
+            });
+            assert!(gdi.iter().any(|a| a == "gdigrab"));
+            assert!(gdi.iter().any(|a| a == "title=PUBG: BATTLEGROUNDS"));
+            assert!(gdi.iter().any(|a| a == "rawvideo"));
+            assert!(gdi
+                .iter()
+                .all(|a| !a.contains("game_capture") && !a.contains("d3d11")));
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let wayland = capture_args(&CaptureTarget::Wayland {
+                width: 1280,
+                height: 720,
+                format: crate::wayland_capture::PixelFormat::Bgr0,
+            });
+            assert!(wayland.windows(2).any(|w| w[0] == "-f" && w[1] == "rawvideo"));
+            assert!(wayland.windows(2).any(|w| w[0] == "-pix_fmt" && w[1] == "bgr0"));
+            assert!(wayland.windows(2).any(|w| w[0] == "-s" && w[1] == "1280x720"));
+            assert!(wayland.windows(2).any(|w| w[0] == "-i" && w[1] == "pipe:0"));
+            assert!(wayland.iter().any(|a| a == "rgb24"));
+            assert!(wayland
+                .iter()
+                .all(|a| !a.contains("game_capture") && !a.contains("inject")));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs a running sway/Wayland session and weston-simple-shm"]
+    async fn real_wayland_event_frames() {
+        assert!(std::env::var_os("WAYLAND_DISPLAY").is_some());
+        let ffmpeg = clips::tool_for(&clips::load_settings().await, "ffmpeg");
+        let mut client = tokio::process::Command::new("weston-simple-shm")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("weston-simple-shm");
+        tokio::time::sleep(Duration::from_millis(700)).await;
+
+        let pid = client.id().unwrap_or(0);
+        if let Ok(expected_output) = std::env::var("CAPTURE_OUTPUT") {
+            crate::wayland_capture::place_test_client_on_output(pid, &expected_output).await;
+        }
+        let mut capture =
+            crate::wayland_capture::WaylandCapture::connect_for_pid(pid).expect("Wayland capture");
+        let first = capture.capture_owned().expect("first Wayland frame");
+        let target = CaptureTarget::Wayland {
+            width: first.info.width,
+            height: first.info.height,
+            format: first.info.format,
+        };
+        let mut command = performance::background(&ffmpeg);
+        command
+            .args(capture_args(&target))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut child = command.spawn().expect("event frame reader");
+        let stdin = child.stdin.take().expect("event pipe");
+        let mut stdout = child.stdout.take().expect("event stdout");
+        let handle = tokio::runtime::Handle::current();
+        let info = first.info;
+        let pump = tokio::task::spawn_blocking(move || -> std::result::Result<(), String> {
+            let mut sink = stdin;
+            handle
+                .block_on(crate::wayland_capture::write_packed_async(
+                    &mut sink,
+                    info,
+                    &first.data,
+                ))
+                .map_err(|e| e.to_string())?;
+            for _ in 0..8 {
+                std::thread::sleep(Duration::from_millis(333));
+                let frame = capture.capture().map_err(|e| e.to_string())?;
+                handle
+                    .block_on(crate::wayland_capture::write_packed_async(
+                        &mut sink,
+                        frame.info,
+                        frame.data(),
+                    ))
+                    .map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        });
+
+        let mut frames = Vec::new();
+        let mut frame = vec![0u8; FRAME_BYTES];
+        for _ in 0..6 {
+            tokio::time::timeout(Duration::from_secs(10), stdout.read_exact(&mut frame))
+                .await
+                .expect("event frame timeout")
+                .expect("event frame read");
+            frames.push(frame.clone());
+        }
+        pump.await.expect("pump thread").expect("pump");
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        let _ = client.kill().await;
+        let _ = client.wait().await;
+
+        let mean = frames
+            .iter()
+            .flat_map(|f| f.iter())
+            .map(|&b| b as u64)
+            .sum::<u64>() as f64
+            / (frames.len() * FRAME_BYTES) as f64;
+        let max_diff = frames
+            .windows(2)
+            .map(|pair| {
+                pair[0]
+                    .iter()
+                    .zip(&pair[1])
+                    .map(|(&a, &b)| (a as i32 - b as i32).unsigned_abs())
+                    .sum::<u32>() as f64
+                    / FRAME_BYTES as f64
+            })
+            .fold(0.0f64, f64::max);
+        assert!(mean > 1.0, "Wayland event frames are black (mean={mean:.2})");
+        assert!(
+            max_diff > 0.5,
+            "Wayland event frames are static (max_diff={max_diff:.2})"
+        );
+        println!(
+            "wayland_event_frames frames={} bytes_each={} mean_rgb={mean:.2} max_frame_diff={max_diff:.2}",
+            frames.len(),
+            FRAME_BYTES
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs a 2-output sway/Wayland session and a delayed weston-simple-shm"]
+    async fn real_wayland_delayed_event_target() {
+        assert!(std::env::var_os("WAYLAND_DISPLAY").is_some());
+        let expected = std::env::var("CAPTURE_OUTPUT").expect("CAPTURE_OUTPUT");
+        let background = std::env::var("CAPTURE_BACKGROUND").expect("CAPTURE_BACKGROUND");
+        let mut client = tokio::process::Command::new("sh")
+            .args(["-c", "sleep 1.5; exec weston-simple-shm"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("delayed weston-simple-shm");
+        let pid = client.id().unwrap_or(0);
+        let started = Instant::now();
+        let selected = select_linux_target(pid, GameKind::Pubg).await;
+        let ready_ms = started.elapsed().as_millis();
+        let _ = client.kill().await;
+        let _ = client.wait().await;
+        let (target, initial) = selected.expect("delayed Wayland event target");
+        let CaptureTarget::Wayland { width, height, .. } = target else {
+            panic!("expected Wayland event target");
+        };
+        let first_output = crate::wayland_capture::WaylandCapture::connect()
+            .ok()
+            .and_then(|capture| capture.output_name().map(str::to_owned));
+        assert_ne!(
+            first_output.as_deref(),
+            Some(expected.as_str()),
+            "delayed view target must not already be the first output"
+        );
+        let (capture, first) = initial.expect("initial Wayland frame");
+        assert_eq!(capture.output_name(), Some(expected.as_str()));
+        let (b, g, r) = crate::wayland_capture::corner_bgr(&first);
+        match background.as_str() {
+            "red" => assert!(r > b + 80, "event target is not red: b={b} g={g} r={r}"),
+            "blue" => assert!(b > r + 80, "event target is not blue: b={b} g={g} r={r}"),
+            other => panic!("unknown CAPTURE_BACKGROUND {other}"),
+        }
+        assert!(
+            ready_ms >= 1200 && ready_ms < 6000,
+            "event target did not wait for the delayed view: {ready_ms}ms"
+        );
+        println!(
+            "wayland_delayed_event_target ready_ms={ready_ms} output={expected} width={width} height={height} bgr={b},{g},{r}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs a real XWayland session and an X11 client without _NET_WM_PID"]
+    async fn real_xwayland_event_target_without_pid() {
+        assert!(std::env::var_os("DISPLAY").is_some());
+        assert!(std::env::var_os("WAYLAND_DISPLAY").is_some());
+        let mut client = tokio::process::Command::new("xmessage")
+            .args([
+                "-name",
+                "fullmoon-x11",
+                "-title",
+                "PUBG XWayland",
+                "-geometry",
+                "400x200+60+60",
+                "hello",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("xmessage");
+        let pid = client.id().unwrap_or(0);
+        let started = Instant::now();
+        let selected = select_linux_target(pid, GameKind::Pubg).await;
+        let ready_ms = started.elapsed().as_millis();
+        let _ = client.kill().await;
+        let _ = client.wait().await;
+        let (target, _) = selected.expect("XWayland event target");
+        let CaptureTarget::X11 { window_id, .. } = target else {
+            panic!("expected X11 event target for XWayland client");
+        };
+        assert!(
+            ready_ms < 4000,
+            "XWayland event target waited too long: {ready_ms}ms"
+        );
+        println!("xwayland_event_target ready_ms={ready_ms} window_id={window_id:#x}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs a real XWayland session with duplicate-titled X11 clients without _NET_WM_PID"]
+    async fn real_xwayland_duplicate_title_event_target() {
+        assert!(std::env::var_os("DISPLAY").is_some());
+        assert!(std::env::var_os("WAYLAND_DISPLAY").is_some());
+        let spawn = |name: &str, geometry: &str, text: &str| {
+            tokio::process::Command::new("xmessage")
+                .args([
+                    "-name",
+                    name,
+                    "-title",
+                    "PUBG Duplicate",
+                    "-geometry",
+                    geometry,
+                    text,
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .kill_on_drop(true)
+                .spawn()
+                .expect("xmessage")
+        };
+        let mut decoy = spawn("fullmoon-decoy", "400x200+40+40", "decoy");
+        let mut client = spawn("fullmoon-target", "400x200+480+40", "target");
+        let pid = client.id().unwrap_or(0);
+        let started = Instant::now();
+        let selected = select_linux_target(pid, GameKind::Pubg).await;
+        let ready_ms = started.elapsed().as_millis();
+        let (target, _) = selected.expect("duplicate-title XWayland event target");
+        let CaptureTarget::X11 { window_id, .. } = target else {
+            panic!("expected X11 event target for duplicate-titled XWayland client");
+        };
+        use x11rb::protocol::xproto::ConnectionExt as _;
+        let (conn, _) = x11rb::connect(None).expect("X11 connection");
+        let wm_class = conn
+            .get_property(
+                false,
+                window_id,
+                x11rb::protocol::xproto::AtomEnum::WM_CLASS,
+                x11rb::protocol::xproto::AtomEnum::STRING,
+                0,
+                10,
+            )
+            .unwrap()
+            .reply()
+            .unwrap();
+        let class = String::from_utf8_lossy(&wm_class.value).to_string();
+        assert!(
+            class.contains("fullmoon-target"),
+            "event detector selected the wrong duplicate-titled window: WM_CLASS={class:?}"
+        );
+        let _ = decoy.kill().await;
+        let _ = client.kill().await;
+        let _ = decoy.wait().await;
+        let _ = client.wait().await;
+        assert!(
+            ready_ms < 4000,
+            "duplicate-title XWayland event target waited too long: {ready_ms}ms"
+        );
+        println!(
+            "xwayland_dup_title_event_target ready_ms={ready_ms} window_id={window_id:#x} class=fullmoon-target"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs XWayland, one PID with two PID-less windows, and a cross-PID decoy"]
+    async fn real_xwayland_multi_window_cross_pid_decoy_event_targets_own_main() {
+        assert!(std::env::var_os("DISPLAY").is_some());
+        assert!(std::env::var_os("WAYLAND_DISPLAY").is_some());
+        let helper = std::env::var("CAPTURE_HELPER_BIN").expect("CAPTURE_HELPER_BIN");
+        let ids_dir =
+            std::path::PathBuf::from(std::env::var("CAPTURE_IDS_DIR").expect("CAPTURE_IDS_DIR"));
+        std::fs::create_dir_all(&ids_dir).unwrap();
+        let decoy_file = ids_dir.join("decoy.id");
+        let target_file = ids_dir.join("target.id");
+
+        let mut decoy = tokio::process::Command::new(&helper)
+            .args([
+                decoy_file.to_str().expect("decoy id path"),
+                "720",
+                "405",
+                "0",
+                "0",
+                "#c02020",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("cross-PID decoy helper");
+        let mut target = tokio::process::Command::new(&helper)
+            .args([
+                target_file.to_str().expect("target id path"),
+                "480",
+                "270",
+                "760",
+                "0",
+                "#2020c0",
+                "240",
+                "135",
+                "0",
+                "450",
+                "#20c020",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("same-PID two-window helper");
+        let decoy_pid = decoy.id().unwrap_or(0);
+        let target_pid = target.id().unwrap_or(0);
+
+        let mut ready = None;
+        for _ in 0..80 {
+            let decoy_file = decoy_file.clone();
+            let target_file = target_file.clone();
+            let ids = tokio::task::spawn_blocking(move || {
+                let decoy_ids: Vec<u32> = std::fs::read_to_string(&decoy_file)
+                    .ok()?
+                    .split_whitespace()
+                    .filter_map(|part| part.parse().ok())
+                    .collect();
+                let target_ids: Vec<u32> = std::fs::read_to_string(&target_file)
+                    .ok()?
+                    .split_whitespace()
+                    .filter_map(|part| part.parse().ok())
+                    .collect();
+                if decoy_ids.len() != 1 || target_ids.len() != 2 {
+                    return None;
+                }
+                let decoy_window = decoy_ids[0];
+                let main_window = target_ids[0];
+                let overlay_window = target_ids[1];
+                if crate::recorder::xreplay_window(decoy_pid, GameKind::Pubg).is_some()
+                    || crate::recorder::xreplay_window(target_pid, GameKind::Pubg).is_some()
+                {
+                    return None;
+                }
+                let decoy_entries = test_sway_x11_entries_for_pid(decoy_pid)?;
+                let target_entries = test_sway_x11_entries_for_pid(target_pid)?;
+                if decoy_entries.len() != 1 || target_entries.len() != 2 {
+                    return None;
+                }
+                if decoy_entries[0].0 != decoy_window
+                    || !target_entries
+                        .iter()
+                        .any(|(window, _)| *window == main_window)
+                    || !target_entries
+                        .iter()
+                        .any(|(window, _)| *window == overlay_window)
+                {
+                    return None;
+                }
+                let (decoy_w, decoy_h, decoy_viewable) =
+                    crate::recorder::xreplay_window_state(decoy_window)?;
+                let (main_w, main_h, main_viewable) =
+                    crate::recorder::xreplay_window_state(main_window)?;
+                let (overlay_w, overlay_h, overlay_viewable) =
+                    crate::recorder::xreplay_window_state(overlay_window)?;
+                if !decoy_viewable
+                    || !main_viewable
+                    || !overlay_viewable
+                    || decoy_w <= main_w
+                    || decoy_h <= main_h
+                    || main_w <= overlay_w
+                    || main_h <= overlay_h
+                {
+                    return None;
+                }
+                let decoy_con = decoy_entries[0].1;
+                let main_con = target_entries
+                    .iter()
+                    .find(|(window, _)| *window == main_window)?
+                    .1;
+                let overlay_con = target_entries
+                    .iter()
+                    .find(|(window, _)| *window == overlay_window)?
+                    .1;
+                if !test_move_sway_window(decoy_con, 0, 0)
+                    || !test_move_sway_window(overlay_con, 0, 450)
+                    || !test_move_sway_window(main_con, 760, 0)
+                {
+                    return None;
+                }
+                Some((
+                    main_window,
+                    overlay_window,
+                    decoy_window,
+                    (main_w, main_h),
+                    (overlay_w, overlay_h),
+                    (decoy_w, decoy_h),
+                ))
+            })
+            .await
+            .ok()
+            .flatten();
+            if let Some(ids) = ids {
+                ready = Some(ids);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let Some((main_window, overlay_window, decoy_window, main_size, overlay_size, decoy_size)) =
+            ready
+        else {
+            let _ = decoy.kill().await;
+            let _ = target.kill().await;
+            let _ = decoy.wait().await;
+            let _ = target.wait().await;
+            panic!("same-PID multi-window cross-PID decoy did not become ready");
+        };
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        let started = Instant::now();
+        let selected = select_linux_target(target_pid, GameKind::Pubg).await;
+        let ready_ms = started.elapsed().as_millis();
+        let _ = decoy.kill().await;
+        let _ = target.kill().await;
+        let _ = decoy.wait().await;
+        let _ = target.wait().await;
+        let (target, _) = selected.expect("same-PID multi-window cross-PID event target");
+        let CaptureTarget::X11 { window_id, .. } = target else {
+            panic!("expected X11 event target for same-PID multi-window cross-PID decoy");
+        };
+        println!(
+            "xwayland_multi_window_cross_pid_decoy_event main={main_window:#x}:{}x{} overlay={overlay_window:#x}:{}x{} decoy={decoy_window:#x}:{}x{} selected={window_id:#x} ready_ms={ready_ms}",
+            main_size.0,
+            main_size.1,
+            overlay_size.0,
+            overlay_size.1,
+            decoy_size.0,
+            decoy_size.1
+        );
+        assert_eq!(
+            window_id, main_window,
+            "event detector selected the cross-PID decoy instead of the target PID's main window"
+        );
+        assert!(
+            ready_ms < 4000,
+            "same-PID multi-window cross-PID event target waited too long: {ready_ms}ms"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs XWayland and two PID-less clients with identical title/class"]
+    async fn real_xwayland_cross_pid_duplicate_event_targets_sway_window() {
+        assert!(std::env::var_os("DISPLAY").is_some());
+        assert!(std::env::var_os("WAYLAND_DISPLAY").is_some());
+        let helper = std::env::var("CAPTURE_HELPER_BIN").expect("CAPTURE_HELPER_BIN");
+        let ids_dir =
+            std::path::PathBuf::from(std::env::var("CAPTURE_IDS_DIR").expect("CAPTURE_IDS_DIR"));
+        std::fs::create_dir_all(&ids_dir).unwrap();
+        let spawn = |id_file: &Path, w: &str, h: &str, x: &str, y: &str, bg: &str| {
+            tokio::process::Command::new(&helper)
+                .args([id_file.to_str().expect("id file path"), w, h, x, y, bg])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .kill_on_drop(true)
+                .spawn()
+                .expect("XWayland duplicate-window helper")
+        };
+        let decoy_file = ids_dir.join("decoy.id");
+        let target_file = ids_dir.join("target.id");
+        let mut decoy = spawn(&decoy_file, "720", "405", "0", "0", "#c02020");
+        let mut target = spawn(&target_file, "480", "270", "780", "0", "#2020c0");
+        let decoy_pid = decoy.id().unwrap_or(0);
+        let target_pid = target.id().unwrap_or(0);
+
+        let mut ready = None;
+        for _ in 0..80 {
+            let target_file = target_file.clone();
+            let decoy_file = decoy_file.clone();
+            let ids = tokio::task::spawn_blocking(move || {
+                let target_window: u32 = std::fs::read_to_string(&target_file)
+                    .ok()?
+                    .trim()
+                    .parse()
+                    .ok()?;
+                let decoy_window: u32 = std::fs::read_to_string(&decoy_file)
+                    .ok()?
+                    .trim()
+                    .parse()
+                    .ok()?;
+                if crate::wayland_capture::sway_x11_window_for_pid(target_pid)? != target_window {
+                    return None;
+                }
+                if crate::wayland_capture::sway_x11_window_for_pid(decoy_pid)? != decoy_window {
+                    return None;
+                }
+                if crate::recorder::xreplay_window(target_pid, GameKind::Pubg).is_some()
+                    || crate::recorder::xreplay_window(decoy_pid, GameKind::Pubg).is_some()
+                {
+                    return None;
+                }
+                Some((target_window, decoy_window))
+            })
+            .await
+            .ok()
+            .flatten();
+            if let Some(ids) = ids {
+                ready = Some(ids);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let Some((target_window, decoy_window)) = ready else {
+            let _ = decoy.kill().await;
+            let _ = target.kill().await;
+            let _ = decoy.wait().await;
+            let _ = target.wait().await;
+            panic!("cross-PID PID-less duplicate XWayland windows did not become ready");
+        };
+
+        let started = Instant::now();
+        let selected = select_linux_target(target_pid, GameKind::Pubg).await;
+        let ready_ms = started.elapsed().as_millis();
+        let _ = decoy.kill().await;
+        let _ = target.kill().await;
+        let _ = decoy.wait().await;
+        let _ = target.wait().await;
+        let (target, _) = selected.expect("XWayland cross-PID duplicate event target");
+        let CaptureTarget::X11 { window_id, .. } = target else {
+            panic!("expected X11 event target for cross-PID XWayland duplicate");
+        };
+        println!(
+            "xwayland_cross_pid_duplicate_event target={target_window:#x} decoy={decoy_window:#x} selected={window_id:#x} ready_ms={ready_ms}"
+        );
+        assert_eq!(
+            window_id, target_window,
+            "event detector selected the larger duplicate from another PID"
+        );
+        assert!(
+            ready_ms < 4000,
+            "cross-PID XWayland event target waited too long: {ready_ms}ms"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs a sway headless output that can be resized at runtime"]
+    async fn real_wayland_output_resize_keeps_event_detection() {
+        assert!(std::env::var_os("WAYLAND_DISPLAY").is_some());
+        let output = std::env::var("CAPTURE_OUTPUT").unwrap_or_else(|_| "HEADLESS-1".to_string());
+        let ffmpeg = clips::tool_for(&clips::load_settings().await, "ffmpeg");
+        let mut client = tokio::process::Command::new("weston-simple-shm")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("weston-simple-shm");
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        let pid = client.id().unwrap_or(0);
+        crate::recorder::set_test_session(true, Some(GameKind::Pubg), 2);
+        let (target, first) = select_linux_target(pid, GameKind::Pubg)
+            .await
+            .expect("Wayland event target");
+        assert!(
+            matches!(target, CaptureTarget::Wayland { .. }),
+            "expected Wayland target, got {}",
+            target.label()
+        );
+        let task = tokio::spawn(async move {
+            run_wayland_target(&ffmpeg, &target, pid, first).await
+        });
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        assert!(!task.is_finished(), "event detection stopped before the resize");
+        let status = tokio::process::Command::new("swaymsg")
+            .args(["--", "output", &output, "mode", "--custom", "800x600"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await
+            .expect("swaymsg resize");
+        assert!(status.success(), "swaymsg output resize failed");
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        let alive = !task.is_finished();
+        crate::recorder::set_test_session(false, None, 0);
+        let stopped = tokio::time::timeout(Duration::from_secs(5), task).await;
+        let _ = client.kill().await;
+        let _ = client.wait().await;
+        let _ = tokio::process::Command::new("swaymsg")
+            .args(["--", "output", &output, "mode", "--custom", "1024x576"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
+        assert!(
+            alive,
+            "Wayland event detection stopped on output resize"
+        );
+        match stopped {
+            Ok(Ok(Ok(()))) => {}
+            Ok(Ok(Err(e))) => panic!("event detection failed after resize: {e}"),
+            other => panic!("event detection did not stop cleanly: {other:?}"),
+        }
+        println!("wayland_resize_event alive_after_resize={alive} output={output}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs a 2-output sway/Wayland session where a view can move at runtime"]
+    async fn real_wayland_output_move_keeps_event_detection() {
+        assert!(std::env::var_os("WAYLAND_DISPLAY").is_some());
+        let initial_output = std::env::var("CAPTURE_OUTPUT").expect("CAPTURE_OUTPUT");
+        let next_output = std::env::var("CAPTURE_NEXT_OUTPUT").expect("CAPTURE_NEXT_OUTPUT");
+        let ffmpeg = clips::tool_for(&clips::load_settings().await, "ffmpeg");
+        let mut client = tokio::process::Command::new("weston-simple-shm")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("weston-simple-shm");
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        let pid = client.id().unwrap_or(0);
+        crate::wayland_capture::place_test_client_on_output(pid, &initial_output).await;
+        crate::recorder::set_test_session(true, Some(GameKind::Pubg), 2);
+        let (target, first) = select_linux_target(pid, GameKind::Pubg)
+            .await
+            .expect("Wayland event target");
+        assert!(
+            matches!(target, CaptureTarget::Wayland { .. }),
+            "expected Wayland target, got {}",
+            target.label()
+        );
+        let before = WAYLAND_READER_RESTARTS.load(std::sync::atomic::Ordering::Relaxed);
+        let task =
+            tokio::spawn(async move { run_wayland_target(&ffmpeg, &target, pid, first).await });
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        assert!(
+            !task.is_finished(),
+            "event detection stopped before the output move"
+        );
+        crate::wayland_capture::move_test_client_to_output(pid, &next_output).await;
+        let mut restarts = before;
+        for _ in 0..60 {
+            restarts = WAYLAND_READER_RESTARTS.load(std::sync::atomic::Ordering::Relaxed);
+            if restarts > before || task.is_finished() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        let alive_after = !task.is_finished();
+        crate::recorder::set_test_session(false, None, 0);
+        let stopped = tokio::time::timeout(Duration::from_secs(5), task).await;
+        let _ = client.kill().await;
+        let _ = client.wait().await;
+        assert!(alive_after, "event detection stopped on output move");
+        assert!(
+            restarts > before,
+            "event detector did not reconnect after output move"
+        );
+        match stopped {
+            Ok(Ok(Ok(()))) => {}
+            Ok(Ok(Err(e))) => panic!("event detection failed after output move: {e}"),
+            other => panic!("event detection did not stop cleanly: {other:?}"),
+        }
+        println!(
+            "wayland_move_event initial_output={initial_output} next_output={next_output} restarts={} alive_after={alive_after}",
+            restarts - before
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs a sway headless output that can be disabled at runtime"]
+    async fn real_wayland_output_disable_keeps_event_detection() {
+        assert!(std::env::var_os("WAYLAND_DISPLAY").is_some());
+        let output = std::env::var("CAPTURE_OUTPUT").unwrap_or_else(|_| "HEADLESS-1".to_string());
+        let ffmpeg = clips::tool_for(&clips::load_settings().await, "ffmpeg");
+        let mut client = tokio::process::Command::new("weston-simple-shm")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("weston-simple-shm");
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        let pid = client.id().unwrap_or(0);
+        crate::recorder::set_test_session(true, Some(GameKind::Pubg), 2);
+        let (target, first) = select_linux_target(pid, GameKind::Pubg)
+            .await
+            .expect("Wayland event target");
+        assert!(
+            matches!(target, CaptureTarget::Wayland { .. }),
+            "expected Wayland target, got {}",
+            target.label()
+        );
+        let before = WAYLAND_READER_RESTARTS.load(std::sync::atomic::Ordering::Relaxed);
+        let task = tokio::spawn(async move {
+            run_wayland_target(&ffmpeg, &target, pid, first).await
+        });
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        assert!(
+            !task.is_finished(),
+            "event detection stopped before the output disable"
+        );
+        let disabled = tokio::process::Command::new("swaymsg")
+            .args(["--", "output", &output, "disable"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await
+            .expect("swaymsg disable");
+        let disabled_ok = disabled.success();
+        tokio::time::sleep(Duration::from_millis(3500)).await;
+        let alive_disabled = !task.is_finished();
+        let enabled = tokio::process::Command::new("swaymsg")
+            .args(["--", "output", &output, "enable"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await
+            .expect("swaymsg enable");
+        let enabled_ok = enabled.success();
+        let mut restarts = before;
+        for _ in 0..60 {
+            restarts = WAYLAND_READER_RESTARTS.load(std::sync::atomic::Ordering::Relaxed);
+            if restarts > before || task.is_finished() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        let alive_resumed = !task.is_finished();
+        crate::recorder::set_test_session(false, None, 0);
+        let stopped = tokio::time::timeout(Duration::from_secs(5), task).await;
+        let _ = client.kill().await;
+        let _ = client.wait().await;
+        let _ = tokio::process::Command::new("swaymsg")
+            .args(["--", "output", &output, "mode", "--custom", "1024x576"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
+        assert!(disabled_ok, "swaymsg output disable failed");
+        assert!(enabled_ok, "swaymsg output enable failed");
+        assert!(
+            alive_disabled,
+            "Wayland event detection stopped while output was disabled"
+        );
+        assert!(
+            alive_resumed,
+            "Wayland event detection stopped after output was re-enabled"
+        );
+        assert!(
+            restarts > before,
+            "Wayland event detector did not reconnect after output re-enable"
+        );
+        match stopped {
+            Ok(Ok(Ok(()))) => {}
+            Ok(Ok(Err(e))) => panic!("event detection failed after output disable: {e}"),
+            other => panic!("event detection did not stop cleanly: {other:?}"),
+        }
+        println!(
+            "wayland_disable_event alive_disabled={alive_disabled} alive_resumed={alive_resumed} restarts={} output={output}",
+            restarts - before
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs an XWayland session whose X11 window can be resized at runtime"]
+    async fn real_x11_window_resize_keeps_event_detection() {
+        assert!(std::env::var_os("DISPLAY").is_some());
+        assert!(std::env::var_os("WAYLAND_DISPLAY").is_some());
+        let ffmpeg = clips::tool_for(&clips::load_settings().await, "ffmpeg");
+        let mut client = tokio::process::Command::new("xmessage")
+            .args([
+                "-name",
+                "fullmoon-resize",
+                "-title",
+                "PUBG Resize",
+                "-geometry",
+                "400x200+40+40",
+                "hello",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("xmessage");
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        let pid = client.id().unwrap_or(0);
+        crate::recorder::set_test_session(true, Some(GameKind::Pubg), 2);
+        let (target, _) = select_linux_target(pid, GameKind::Pubg)
+            .await
+            .expect("X11 event target");
+        let CaptureTarget::X11 { window_id, .. } = target else {
+            panic!("expected X11 event target, got {}", target.label());
+        };
+        let before = X11_READER_RESTARTS.load(std::sync::atomic::Ordering::Relaxed);
+        let task = tokio::spawn(async move { run_screen_target(&ffmpeg, &target, pid).await });
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        assert!(
+            !task.is_finished(),
+            "event detection stopped before the resize"
+        );
+        let status = tokio::process::Command::new("swaymsg")
+            .arg(format!("[pid={pid}] resize set 600 300"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await
+            .expect("swaymsg resize");
+        assert!(status.success(), "swaymsg window resize failed");
+        tokio::time::sleep(Duration::from_millis(2000)).await;
+        let restarts = X11_READER_RESTARTS.load(std::sync::atomic::Ordering::Relaxed);
+        let alive_grow = !task.is_finished();
+        let _ = tokio::process::Command::new("swaymsg")
+            .arg(format!("[pid={pid}] resize set 200 100"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let alive_shrink = !task.is_finished();
+        crate::recorder::set_test_session(false, None, 0);
+        let stopped = tokio::time::timeout(Duration::from_secs(5), task).await;
+        let _ = client.kill().await;
+        let _ = client.wait().await;
+        assert!(alive_grow, "event detection stopped on window grow");
+        assert!(
+            restarts > before,
+            "event detection did not reopen the window reader after resize"
+        );
+        assert!(
+            alive_shrink,
+            "event detection did not recover from window shrink"
+        );
+        match stopped {
+            Ok(Ok(Ok(()))) => {}
+            Ok(Ok(Err(e))) => panic!("event detection failed after resize: {e}"),
+            other => panic!("event detection did not stop cleanly: {other:?}"),
+        }
+        println!(
+            "x11_resize_event restarts={} alive_grow={alive_grow} alive_shrink={alive_shrink} window={window_id:#x}",
+            restarts - before
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs an XWayland session whose X11 window can be unmapped at runtime"]
+    async fn real_x11_window_unmap_keeps_event_detection() {
+        assert!(std::env::var_os("DISPLAY").is_some());
+        assert!(std::env::var_os("WAYLAND_DISPLAY").is_some());
+        let ffmpeg = clips::tool_for(&clips::load_settings().await, "ffmpeg");
+        let mut client = tokio::process::Command::new("xmessage")
+            .args([
+                "-name",
+                "fullmoon-unmap",
+                "-title",
+                "PUBG Unmap",
+                "-geometry",
+                "400x200+40+40",
+                "hello",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("xmessage");
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        let pid = client.id().unwrap_or(0);
+        crate::recorder::set_test_session(true, Some(GameKind::Pubg), 2);
+        let (target, _) = select_linux_target(pid, GameKind::Pubg)
+            .await
+            .expect("X11 event target");
+        let CaptureTarget::X11 { window_id, .. } = target else {
+            panic!("expected X11 event target, got {}", target.label());
+        };
+        let initial = x11_window_state(window_id)
+            .await
+            .expect("X11 event window state");
+        assert!(initial.viewable, "X11 event window was not viewable");
+        let before = X11_READER_RESTARTS.load(std::sync::atomic::Ordering::Relaxed);
+        let task = tokio::spawn(async move { run_screen_target(&ffmpeg, &target, pid).await });
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        assert!(!task.is_finished(), "event detection stopped before the unmap");
+        let window_arg = format!("{window_id:#x}");
+        let status = tokio::process::Command::new("xdotool")
+            .args(["windowunmap", &window_arg])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await
+            .expect("xdotool windowunmap");
+        assert!(status.success(), "xdotool windowunmap failed");
+        let mut unmapped = false;
+        for _ in 0..40 {
+            if x11_window_state(window_id)
+                .await
+                .is_some_and(|state| !state.viewable)
+            {
+                unmapped = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(unmapped, "X11 event window did not become unviewable");
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        let alive_unmapped = !task.is_finished();
+        let status = tokio::process::Command::new("xdotool")
+            .args(["windowmap", &window_arg])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await
+            .expect("xdotool windowmap");
+        assert!(status.success(), "xdotool windowmap failed");
+        let mut remapped = false;
+        for _ in 0..40 {
+            if x11_window_state(window_id)
+                .await
+                .is_some_and(|state| state.viewable)
+            {
+                remapped = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(remapped, "X11 event window did not become viewable again");
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let alive_remapped = !task.is_finished();
+        let restarts = X11_READER_RESTARTS.load(std::sync::atomic::Ordering::Relaxed);
+        crate::recorder::set_test_session(false, None, 0);
+        let stopped = tokio::time::timeout(Duration::from_secs(5), task).await;
+        let _ = client.kill().await;
+        let _ = client.wait().await;
+        assert!(alive_unmapped, "event detection stopped while window was unmapped");
+        assert!(alive_remapped, "event detection did not resume after remap");
+        assert!(
+            restarts > before,
+            "event detection did not reopen the window reader after unmap/remap"
+        );
+        match stopped {
+            Ok(Ok(Ok(()))) => {}
+            Ok(Ok(Err(e))) => panic!("event detection failed after unmap/remap: {e}"),
+            other => panic!("event detection did not stop cleanly: {other:?}"),
+        }
+        println!(
+            "x11_unmap_event alive_unmapped={alive_unmapped} alive_remapped={alive_remapped} restarts={} viewable_before={} viewable_unmapped={unmapped} viewable_remapped={remapped} window={window_id:#x}",
+            restarts - before,
+            initial.viewable
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs XWayland and a helper with two same-PID PUBG windows"]
+    async fn real_x11_multi_window_event_targets_main() {
+        assert!(std::env::var_os("DISPLAY").is_some());
+        assert!(std::env::var_os("WAYLAND_DISPLAY").is_some());
+        let helper = std::env::var("CAPTURE_MULTI_BIN").expect("CAPTURE_MULTI_BIN");
+        let id_file = std::path::PathBuf::from(
+            std::env::var("CAPTURE_MULTI_ID_FILE").expect("CAPTURE_MULTI_ID_FILE"),
+        );
+        let _ = tokio::fs::remove_file(&id_file).await;
+        let ffmpeg = clips::tool_for(&clips::load_settings().await, "ffmpeg");
+        let mut client = tokio::process::Command::new(&helper)
+            .arg(&id_file)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("X11 multi-window helper");
+        let pid = client.id().unwrap_or(0);
+        let mut ids = None;
+        for _ in 0..80 {
+            if let Ok(text) = tokio::fs::read_to_string(&id_file).await {
+                let values: Vec<u32> = text
+                    .split_whitespace()
+                    .filter_map(|part| part.parse().ok())
+                    .collect();
+                if values.len() == 2 {
+                    ids = Some((values[0], values[1]));
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let (overlay, main_window) = ids.expect("two X11 window ids");
+        let mut both_registered = false;
+        for _ in 0..80 {
+            let list = tokio::process::Command::new("xprop")
+                .args(["-root", "_NET_CLIENT_LIST"])
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+                .await
+                .ok()
+                .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+                .unwrap_or_default();
+            let listed = list.contains(&format!("0x{overlay:x}"))
+                && list.contains(&format!("0x{main_window:x}"));
+            let viewable = x11_window_state(overlay)
+                .await
+                .is_some_and(|state| state.viewable)
+                && x11_window_state(main_window)
+                    .await
+                    .is_some_and(|state| state.viewable);
+            if listed && viewable {
+                both_registered = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(
+            both_registered,
+            "both same-PID X11 windows were not registered as viewable"
+        );
+        crate::recorder::set_test_session(true, Some(GameKind::Pubg), 2);
+        let (target, _) = select_linux_target(pid, GameKind::Pubg)
+            .await
+            .expect("multi-window event target");
+        let CaptureTarget::X11 { window_id, .. } = target else {
+            panic!("expected X11 event target, got {}", target.label());
+        };
+        let restarts_before = X11_READER_RESTARTS.load(std::sync::atomic::Ordering::Relaxed);
+        let task = tokio::spawn(async move { run_screen_target(&ffmpeg, &target, pid).await });
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        let alive_after = !task.is_finished();
+        let restarts = X11_READER_RESTARTS.load(std::sync::atomic::Ordering::Relaxed);
+        crate::recorder::set_test_session(false, None, 0);
+        let stopped = tokio::time::timeout(Duration::from_secs(5), task).await;
+        let _ = client.kill().await;
+        let _ = client.wait().await;
+        assert_eq!(
+            window_id, main_window,
+            "event detector selected the overlay instead of the largest game window"
+        );
+        assert!(
+            alive_after,
+            "event detection stopped on the selected main window"
+        );
+        match stopped {
+            Ok(Ok(Ok(()))) => {}
+            Ok(Ok(Err(e))) => panic!("event detection failed on multi-window target: {e}"),
+            other => panic!("event detection did not stop cleanly: {other:?}"),
+        }
+        println!(
+            "x11_multi_window_event target={window_id:#x} overlay={overlay:#x} main={main_window:#x} restarts={} alive_after={alive_after}",
+            restarts - restarts_before
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs an XWayland session whose X11 window can be recreated at runtime"]
+    async fn real_x11_window_recreate_keeps_event_detection() {
+        assert!(std::env::var_os("DISPLAY").is_some());
+        assert!(std::env::var_os("WAYLAND_DISPLAY").is_some());
+        let helper = std::env::var("CAPTURE_X11_RECREATE_BIN").expect("CAPTURE_X11_RECREATE_BIN");
+        let id_file = std::path::PathBuf::from(
+            std::env::var("CAPTURE_WINDOW_ID_FILE").expect("CAPTURE_WINDOW_ID_FILE"),
+        );
+        let _ = tokio::fs::remove_file(&id_file).await;
+        let ffmpeg = clips::tool_for(&clips::load_settings().await, "ffmpeg");
+        let mut client = tokio::process::Command::new(&helper)
+            .arg(&id_file)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("X11 window recreate helper");
+        let pid = client.id().unwrap_or(0);
+        let mut initial_window = None;
+        for _ in 0..60 {
+            if let Ok(text) = tokio::fs::read_to_string(&id_file).await {
+                if let Ok(id) = text.trim().parse::<u32>() {
+                    initial_window = Some(id);
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let initial_window = initial_window.expect("initial X11 window id");
+        let mut viewable = false;
+        for _ in 0..50 {
+            if x11_window_state(initial_window)
+                .await
+                .is_some_and(|state| state.viewable)
+            {
+                viewable = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(viewable, "initial recreate-test window was not viewable");
+        crate::recorder::set_test_session(true, Some(GameKind::Pubg), 2);
+        let (target, _) = select_linux_target(pid, GameKind::Pubg)
+            .await
+            .expect("X11 event target");
+        let CaptureTarget::X11 { window_id, .. } = target else {
+            panic!("expected X11 event target, got {}", target.label());
+        };
+        assert_eq!(window_id, initial_window);
+        let restarts_before = X11_READER_RESTARTS.load(std::sync::atomic::Ordering::Relaxed);
+        let replacements_before =
+            X11_WINDOW_REPLACEMENTS.load(std::sync::atomic::Ordering::Relaxed);
+        let task = tokio::spawn(async move { run_screen_target(&ffmpeg, &target, pid).await });
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        assert!(
+            !task.is_finished(),
+            "event detection stopped before the window recreate"
+        );
+        let status = tokio::process::Command::new("/usr/bin/kill")
+            .args(["-USR1", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await
+            .expect("kill -USR1");
+        assert!(status.success(), "kill -USR1 failed");
+        let mut replacement = window_id;
+        for _ in 0..60 {
+            if let Ok(text) = tokio::fs::read_to_string(&id_file).await {
+                if let Ok(id) = text.trim().parse::<u32>() {
+                    if id != window_id {
+                        replacement = id;
+                        break;
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_ne!(
+            replacement, window_id,
+            "X11 helper did not recreate its window"
+        );
+        let mut replacement_viewable = false;
+        for _ in 0..50 {
+            if x11_window_state(replacement)
+                .await
+                .is_some_and(|state| state.viewable)
+            {
+                replacement_viewable = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(
+            replacement_viewable,
+            "recreated X11 window was not viewable"
+        );
+        let mut replacements = replacements_before;
+        for _ in 0..60 {
+            replacements = X11_WINDOW_REPLACEMENTS.load(std::sync::atomic::Ordering::Relaxed);
+            if replacements > replacements_before || task.is_finished() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let alive_after = !task.is_finished();
+        let last_window = X11_LAST_WINDOW_ID.load(std::sync::atomic::Ordering::Relaxed);
+        let restarts = X11_READER_RESTARTS.load(std::sync::atomic::Ordering::Relaxed);
+        crate::recorder::set_test_session(false, None, 0);
+        let stopped = tokio::time::timeout(Duration::from_secs(5), task).await;
+        let _ = client.kill().await;
+        let _ = client.wait().await;
+        assert!(alive_after, "event detection stopped on window recreate");
+        assert!(
+            replacements > replacements_before,
+            "event detector did not resolve a replacement X11 window"
+        );
+        assert_eq!(
+            last_window, replacement,
+            "event detector did not follow the recreated X11 window"
+        );
+        match stopped {
+            Ok(Ok(Ok(()))) => {}
+            Ok(Ok(Err(e))) => panic!("event detection failed after window recreate: {e}"),
+            other => panic!("event detection did not stop cleanly: {other:?}"),
+        }
+        println!(
+            "x11_recreate_event window_before={window_id:#x} window_after={replacement:#x} replacements={} restarts={} alive_after={alive_after}",
+            replacements - replacements_before,
+            restarts - restarts_before
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs a 2-output sway session and two native Wayland windows from one PID"]
+    async fn real_wayland_multi_window_event_targets_main() {
+        assert!(std::env::var_os("WAYLAND_DISPLAY").is_some());
+        let helper = std::env::var("CAPTURE_MULTI_BIN").expect("CAPTURE_MULTI_BIN");
+        let ready_file = std::path::PathBuf::from(
+            std::env::var("CAPTURE_MULTI_READY_FILE").expect("CAPTURE_MULTI_READY_FILE"),
+        );
+        let _ = tokio::fs::remove_file(&ready_file).await;
+        let ffmpeg = clips::tool_for(&clips::load_settings().await, "ffmpeg");
+        let mut client = tokio::process::Command::new(&helper)
+            .arg(&ready_file)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("Wayland multi-window helper");
+        let pid = client.id().unwrap_or(0);
+        let mut ready = false;
+        for _ in 0..80 {
+            if let Ok(text) = tokio::fs::read_to_string(&ready_file).await {
+                if text.trim().parse::<u32>().ok() == Some(pid) {
+                    ready = true;
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(ready, "Wayland multi-window helper did not become ready");
+        let mut view_areas = Vec::new();
+        for _ in 0..80 {
+            view_areas = tokio::task::spawn_blocking(move || {
+                crate::wayland_capture::sway_view_areas_for_pid(pid)
+            })
+            .await
+            .unwrap_or_default();
+            if view_areas.len() >= 2 && view_areas.iter().any(|(_, area)| *area > 0) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(
+            view_areas.len() >= 2,
+            "expected two native Wayland views, got {view_areas:?}"
+        );
+        let mut sorted = view_areas.clone();
+        sorted.sort_by_key(|(_, area)| *area);
+        let (overlay_output, overlay_area) = sorted[0].clone();
+        let (main_output, main_area) = sorted[sorted.len() - 1].clone();
+        assert_ne!(
+            overlay_output, main_output,
+            "multi-window views did not land on separate outputs: {view_areas:?}"
+        );
+        let selected_output = tokio::task::spawn_blocking(move || {
+            crate::wayland_capture::WaylandCapture::connect_for_pid(pid)
+                .ok()
+                .and_then(|capture| capture.output_name().map(str::to_owned))
+        })
+        .await
+        .unwrap()
+        .expect("selected Wayland output");
+        assert_eq!(
+            selected_output, main_output,
+            "event detector selected the smaller overlay output"
+        );
+        crate::recorder::set_test_session(true, Some(GameKind::Pubg), 2);
+        let (target, first) = select_linux_target(pid, GameKind::Pubg)
+            .await
+            .expect("multi-window Wayland event target");
+        assert!(
+            matches!(target, CaptureTarget::Wayland { .. }),
+            "expected Wayland target, got {}",
+            target.label()
+        );
+        let restarts_before = WAYLAND_READER_RESTARTS.load(std::sync::atomic::Ordering::Relaxed);
+        let task =
+            tokio::spawn(async move { run_wayland_target(&ffmpeg, &target, pid, first).await });
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        let alive_after = !task.is_finished();
+        let restarts = WAYLAND_READER_RESTARTS.load(std::sync::atomic::Ordering::Relaxed);
+        crate::recorder::set_test_session(false, None, 0);
+        let stopped = tokio::time::timeout(Duration::from_secs(5), task).await;
+        let _ = client.kill().await;
+        let _ = client.wait().await;
+        assert!(
+            alive_after,
+            "event detection stopped on the selected main Wayland output"
+        );
+        assert_eq!(
+            restarts, restarts_before,
+            "event detector unexpectedly reconnected"
+        );
+        match stopped {
+            Ok(Ok(Ok(()))) => {}
+            Ok(Ok(Err(e))) => panic!("event detection failed on multi-window Wayland target: {e}"),
+            other => panic!("event detection did not stop cleanly: {other:?}"),
+        }
+        println!(
+            "wayland_multi_window_event selected_output={selected_output} overlay_output={overlay_output}:area={overlay_area} main_output={main_output}:area={main_area} restarts={} alive_after={alive_after}",
+            restarts - restarts_before
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs two sway headless outputs with an offset/scaled output and a native Wayland HUD window"]
+    async fn real_wayland_offset_scaled_window_roi_detects_kill() {
+        assert!(std::env::var_os("WAYLAND_DISPLAY").is_some());
+        assert!(
+            std::env::var_os("DISPLAY").is_none(),
+            "this measurement targets native Wayland output capture"
+        );
+        let helper = std::env::var("CAPTURE_ROI_BIN").expect("CAPTURE_ROI_BIN");
+        let ready_file = std::path::PathBuf::from(
+            std::env::var("CAPTURE_ROI_READY_FILE").expect("CAPTURE_ROI_READY_FILE"),
+        );
+        let go_file = std::path::PathBuf::from(
+            std::env::var("CAPTURE_ROI_GO_FILE").expect("CAPTURE_ROI_GO_FILE"),
+        );
+        let output = std::env::var("CAPTURE_OUTPUT").unwrap_or_else(|_| "HEADLESS-2".to_string());
+        let _ = std::fs::remove_file(&ready_file);
+        let _ = std::fs::remove_file(&go_file);
+        let mut client = tokio::process::Command::new(&helper)
+            .args([
+                ready_file.to_str().expect("ready file"),
+                go_file.to_str().expect("go file"),
+                "480",
+                "270",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("Wayland ROI window helper");
+        let pid = client.id().unwrap_or(0);
+        let mut ready = false;
+        for _ in 0..80 {
+            if let Ok(text) = tokio::fs::read_to_string(&ready_file).await {
+                if text.trim().parse::<u32>().ok() == Some(pid) {
+                    ready = true;
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(ready, "Wayland ROI window helper did not become ready");
+        let output_for_view = output.clone();
+        let mut placed = false;
+        for _ in 0..80 {
+            let view =
+                tokio::task::spawn_blocking(move || crate::wayland_capture::sway_view_for_pid(pid))
+                    .await
+                    .unwrap_or(crate::wayland_capture::SwayView::Unavailable);
+            if let crate::wayland_capture::SwayView::Found {
+                output: view_output,
+                native: true,
+                ..
+            } = view
+            {
+                if view_output == output_for_view {
+                    placed = true;
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(placed, "Wayland ROI window did not land on {output}");
+        tokio::time::sleep(Duration::from_millis(400)).await;
+
+        reset_session();
+        crate::recorder::set_test_session(true, Some(GameKind::Pubg), 2);
+        let started = Instant::now();
+        let (target, first) = select_linux_target(pid, GameKind::Pubg)
+            .await
+            .expect("Wayland output event target");
+        let select_ms = started.elapsed().as_millis();
+        let (width, height) = match &target {
+            CaptureTarget::Wayland { width, height, .. } => (*width, *height),
+            other => panic!("expected Wayland output target, got {}", other.label()),
+        };
+        assert!(
+            (width as f64 / height as f64 - 16.0 / 9.0).abs() < 0.01,
+            "unexpected Wayland capture aspect {width}x{height}"
+        );
+        let fraction = crate::wayland_capture::sway_content_fraction_for_pid(pid, &output);
+        println!(
+            "wayland_offset_scaled_roi_map output={output} fraction={fraction:?} content={:?}",
+            fraction.and_then(|(fraction, rotation, flipped)| {
+                canonical_content_rect(fraction, rotation, flipped)
+            })
+        );
+        let ffmpeg = clips::tool_for(&clips::load_settings().await, "ffmpeg");
+        let task =
+            tokio::spawn(async move { run_wayland_target(&ffmpeg, &target, pid, first).await });
+        tokio::time::sleep(Duration::from_millis(1600)).await;
+        tokio::fs::write(&go_file, b"go\n").await.unwrap();
+        let mut detected: Option<&'static str> = None;
+        for _ in 0..40 {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            if let Some(kind) = TRACK
+                .lock()
+                .unwrap()
+                .events
+                .iter()
+                .map(|event| event.kind.as_str())
+                .find(|kind| matches!(*kind, "kill" | "headshot" | "knock"))
+            {
+                detected = Some(kind);
+                break;
+            }
+        }
+        let elapsed_ms = started.elapsed().as_millis();
+        crate::recorder::set_test_session(false, None, 0);
+        let stopped = tokio::time::timeout(Duration::from_secs(5), task).await;
+        let _ = client.kill().await;
+        let _ = client.wait().await;
+        let _ = std::fs::remove_file(&go_file);
+        match stopped {
+            Ok(Ok(Ok(()))) => {}
+            Ok(Ok(Err(e))) => panic!("Wayland ROI event detector failed: {e}"),
+            other => panic!("Wayland ROI event detector did not stop cleanly: {other:?}"),
+        }
+        let expected = match std::env::var("CAPTURE_ROI_HELPER_MODE").as_deref() {
+            Ok("banner") => "kill",
+            _ => "headshot",
+        };
+        assert_eq!(
+            detected,
+            Some(expected),
+            "Wayland ROI mapping did not preserve the expected PUBG event (helper mode expects {expected})"
+        );
+        println!(
+            "wayland_offset_scaled_roi_event output={output} target={width}x{height} select_ms={select_ms} detected={detected:?} elapsed_ms={elapsed_ms}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs a sway headless output with a native Wayland HUD window cropped on the right and bottom edges"]
+    async fn real_wayland_cropped_window_death_overlay_is_detected() {
+        assert!(std::env::var_os("WAYLAND_DISPLAY").is_some());
+        assert!(
+            std::env::var_os("DISPLAY").is_none(),
+            "this measurement targets native Wayland output capture"
+        );
+        assert_eq!(
+            std::env::var("CAPTURE_ROI_HELPER_MODE").as_deref(),
+            Ok("death"),
+            "the cropped death-overlay measurement needs the death helper"
+        );
+        let helper = std::env::var("CAPTURE_ROI_BIN").expect("CAPTURE_ROI_BIN");
+        let ready_file = std::path::PathBuf::from(
+            std::env::var("CAPTURE_ROI_READY_FILE").expect("CAPTURE_ROI_READY_FILE"),
+        );
+        let go_file = std::path::PathBuf::from(
+            std::env::var("CAPTURE_ROI_GO_FILE").expect("CAPTURE_ROI_GO_FILE"),
+        );
+        let output = std::env::var("CAPTURE_OUTPUT").unwrap_or_else(|_| "HEADLESS-2".to_string());
+        let _ = std::fs::remove_file(&ready_file);
+        let _ = std::fs::remove_file(&go_file);
+        let mut client = tokio::process::Command::new(&helper)
+            .args([
+                ready_file.to_str().expect("ready file"),
+                go_file.to_str().expect("go file"),
+                "480",
+                "270",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("Wayland ROI window helper");
+        let pid = client.id().unwrap_or(0);
+        let mut ready = false;
+        for _ in 0..80 {
+            if let Ok(text) = tokio::fs::read_to_string(&ready_file).await {
+                if text.trim().parse::<u32>().ok() == Some(pid) {
+                    ready = true;
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(ready, "Wayland ROI window helper did not become ready");
+        let output_for_view = output.clone();
+        let mut placed = false;
+        for _ in 0..80 {
+            let view =
+                tokio::task::spawn_blocking(move || crate::wayland_capture::sway_view_for_pid(pid))
+                    .await
+                    .unwrap_or(crate::wayland_capture::SwayView::Unavailable);
+            if let crate::wayland_capture::SwayView::Found {
+                output: view_output,
+                native: true,
+                ..
+            } = view
+            {
+                if view_output == output_for_view {
+                    placed = true;
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(placed, "Wayland ROI window did not land on {output}");
+        tokio::time::sleep(Duration::from_millis(400)).await;
+
+        reset_session();
+        crate::recorder::set_test_session(true, Some(GameKind::Pubg), 2);
+        let started = Instant::now();
+        let (target, first) = select_linux_target(pid, GameKind::Pubg)
+            .await
+            .expect("Wayland output event target");
+        let select_ms = started.elapsed().as_millis();
+        let (width, height) = match &target {
+            CaptureTarget::Wayland { width, height, .. } => (*width, *height),
+            other => panic!("expected Wayland output target, got {}", other.label()),
+        };
+        let fraction = crate::wayland_capture::sway_content_fraction_for_pid(pid, &output);
+        println!(
+            "wayland_cropped_death_map output={output} fraction={fraction:?} content={:?}",
+            fraction.and_then(|(fraction, rotation, flipped)| {
+                canonical_content_rect(fraction, rotation, flipped)
+            })
+        );
+        let ffmpeg = clips::tool_for(&clips::load_settings().await, "ffmpeg");
+        let task =
+            tokio::spawn(async move { run_wayland_target(&ffmpeg, &target, pid, first).await });
+        tokio::time::sleep(Duration::from_millis(1600)).await;
+        tokio::fs::write(&go_file, b"go\n").await.unwrap();
+        let mut detected: Option<&'static str> = None;
+        for _ in 0..40 {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            if let Some(kind) = TRACK
+                .lock()
+                .unwrap()
+                .events
+                .iter()
+                .map(|event| event.kind.as_str())
+                .find(|kind| *kind == "death")
+            {
+                detected = Some(kind);
+                break;
+            }
+        }
+        let elapsed_ms = started.elapsed().as_millis();
+        let events: Vec<&'static str> = TRACK
+            .lock()
+            .unwrap()
+            .events
+            .iter()
+            .map(|event| event.kind.as_str())
+            .collect();
+        crate::recorder::set_test_session(false, None, 0);
+        let stopped = tokio::time::timeout(Duration::from_secs(5), task).await;
+        let _ = client.kill().await;
+        let _ = client.wait().await;
+        let _ = std::fs::remove_file(&go_file);
+        match stopped {
+            Ok(Ok(Ok(()))) => {}
+            Ok(Ok(Err(e))) => panic!("Wayland death event detector failed: {e}"),
+            other => panic!("Wayland death event detector did not stop cleanly: {other:?}"),
+        }
+        assert_eq!(
+            detected,
+            Some("death"),
+            "a cropped death overlay was not reported as Death (events={events:?})"
+        );
+        println!(
+            "wayland_cropped_death_event output={output} target={width}x{height} select_ms={select_ms} detected={detected:?} events={events:?} elapsed_ms={elapsed_ms}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn wayland_content_for_pid(pid: u32, output: &str) -> Option<ContentMap> {
+        let output = output.to_owned();
+        tokio::task::spawn_blocking(move || {
+            crate::wayland_capture::sway_content_fraction_for_pid(pid, &output).and_then(
+                |(fraction, rotation, flipped)| canonical_content_rect(fraction, rotation, flipped),
+            )
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[derive(Clone)]
+    struct WaylandReseedCase {
+        action: String,
+        move_position: (i32, i32),
+        reseed_delay: Duration,
+        initial_transform: Option<&'static str>,
+        expected_orientation: Option<(u16, bool)>,
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn run_wayland_mid_session_roi_reseed(case: WaylandReseedCase) {
+        assert!(std::env::var_os("WAYLAND_DISPLAY").is_some());
+        assert!(
+            std::env::var_os("DISPLAY").is_none(),
+            "this measurement targets native Wayland output capture"
+        );
+        let helper = std::env::var("CAPTURE_ROI_BIN").expect("CAPTURE_ROI_BIN");
+        let ready_file = std::path::PathBuf::from(
+            std::env::var("CAPTURE_ROI_READY_FILE").expect("CAPTURE_ROI_READY_FILE"),
+        );
+        let go_file = std::path::PathBuf::from(
+            std::env::var("CAPTURE_ROI_GO_FILE").expect("CAPTURE_ROI_GO_FILE"),
+        );
+        let output = std::env::var("CAPTURE_OUTPUT").unwrap_or_else(|_| "HEADLESS-2".to_string());
+        let _ = std::fs::remove_file(&ready_file);
+        let _ = std::fs::remove_file(&go_file);
+        let mut client = tokio::process::Command::new(&helper)
+            .args([
+                ready_file.to_str().expect("ready file"),
+                go_file.to_str().expect("go file"),
+                "480",
+                "270",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("Wayland ROI window helper");
+        let pid = client.id().unwrap_or(0);
+        let mut ready = false;
+        for _ in 0..80 {
+            if let Ok(text) = tokio::fs::read_to_string(&ready_file).await {
+                if text.trim().parse::<u32>().ok() == Some(pid) {
+                    ready = true;
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(ready, "Wayland ROI window helper did not become ready");
+        let output_for_view = output.clone();
+        let mut placed = false;
+        for _ in 0..80 {
+            let view =
+                tokio::task::spawn_blocking(move || crate::wayland_capture::sway_view_for_pid(pid))
+                    .await
+                    .unwrap_or(crate::wayland_capture::SwayView::Unavailable);
+            if let crate::wayland_capture::SwayView::Found {
+                output: view_output,
+                native: true,
+                ..
+            } = view
+            {
+                if view_output == output_for_view {
+                    placed = true;
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(placed, "Wayland ROI window did not land on {output}");
+
+        if let Some(transform) = case.initial_transform {
+            let status = tokio::process::Command::new("swaymsg")
+                .args(["--", "output", &output, "transform", transform])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .await
+                .expect("swaymsg initial transform");
+            assert!(
+                status.success(),
+                "swaymsg initial output transform failed: {transform}"
+            );
+            let mut transformed = false;
+            for _ in 0..60 {
+                if let Some(content) = wayland_content_for_pid(pid, &output).await {
+                    if case.expected_orientation.is_none_or(|orientation| {
+                        (content.rotation, content.flipped) == orientation
+                    }) {
+                        transformed = true;
+                        break;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            assert!(
+                transformed,
+                "sway did not report transform {transform} for the view"
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(400)).await;
+
+        let Some(before) = wayland_content_for_pid(pid, &output).await else {
+            panic!("initial Wayland ROI content map missing");
+        };
+        if let Some(orientation) = case.expected_orientation {
+            assert_eq!(
+                (before.rotation, before.flipped),
+                orientation,
+                "unexpected initial output orientation: before={before:?}"
+            );
+        }
+
+        reset_session();
+        crate::recorder::set_test_session(true, Some(GameKind::Pubg), 2);
+        let started = Instant::now();
+        let (target, first) = select_linux_target(pid, GameKind::Pubg)
+            .await
+            .expect("Wayland output event target");
+        assert!(
+            matches!(target, CaptureTarget::Wayland { .. }),
+            "expected Wayland target, got {}",
+            target.label()
+        );
+        let ffmpeg = clips::tool_for(&clips::load_settings().await, "ffmpeg");
+        let restarts_before = WAYLAND_READER_RESTARTS.load(std::sync::atomic::Ordering::Relaxed);
+        let task =
+            tokio::spawn(async move { run_wayland_target(&ffmpeg, &target, pid, first).await });
+
+        // Baseline warm-up on the neutral window, then show the kill feed so
+        // it is still on screen when the window geometry changes.
+        tokio::time::sleep(Duration::from_millis(1600)).await;
+        tokio::fs::write(&go_file, b"go\n").await.unwrap();
+        let mut first_detected: Option<&'static str> = None;
+        for _ in 0..40 {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            if let Some(kind) = TRACK
+                .lock()
+                .unwrap()
+                .events
+                .iter()
+                .map(|event| event.kind.as_str())
+                .find(|kind| matches!(*kind, "kill" | "headshot" | "knock"))
+            {
+                first_detected = Some(kind);
+                break;
+            }
+        }
+        let first_ms = started.elapsed().as_millis();
+        assert!(
+            first_detected.is_some(),
+            "in-flight feed was not detected before the geometry change"
+        );
+
+        // Keep the feed on screen for the configured pre-reseed window,
+        // then clear the tracker so only emissions caused by the ROI re-seat
+        // are counted.
+        tokio::time::sleep(case.reseed_delay).await;
+        reset_session();
+        let command = match case.action.as_str() {
+            "move" => format!(
+                "[pid={pid}] move position {} {}",
+                case.move_position.0, case.move_position.1
+            ),
+            "resize" => format!("[pid={pid}] resize set 640 360"),
+            _ => format!("[pid={pid}] fullscreen enable"),
+        };
+        let status = tokio::process::Command::new("swaymsg")
+            .args([command.as_str()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await
+            .expect("swaymsg mid-session geometry change");
+        assert!(
+            status.success(),
+            "swaymsg mid-session geometry change failed: {command}"
+        );
+        let change_at = Instant::now();
+        let mut after = before;
+        for _ in 0..60 {
+            if let Some(content) = wayland_content_for_pid(pid, &output).await {
+                if content != before {
+                    after = content;
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let reseed_ms = change_at.elapsed().as_millis();
+        assert_ne!(
+            after, before,
+            "sway did not report a new window rect after {}",
+            case.action
+        );
+        if let Some(orientation) = case.expected_orientation {
+            assert_eq!(
+                (after.rotation, after.flipped),
+                orientation,
+                "re-seat changed the output orientation unexpectedly: after={after:?}"
+            );
+        }
+        // Let the running capture loop consume the new ROI mapping and
+        // analyse several frames while the feed is still on screen.
+        tokio::time::sleep(Duration::from_millis(2600)).await;
+        let duplicates: Vec<&'static str> = TRACK
+            .lock()
+            .unwrap()
+            .events
+            .iter()
+            .map(|event| event.kind.as_str())
+            .filter(|kind| matches!(*kind, "kill" | "headshot" | "knock"))
+            .collect();
+        let restarts =
+            WAYLAND_READER_RESTARTS.load(std::sync::atomic::Ordering::Relaxed) - restarts_before;
+        assert!(
+            duplicates.is_empty(),
+            "mid-session ROI re-seed re-emitted an in-flight event: {duplicates:?}"
+        );
+        assert_eq!(
+            restarts, 0,
+            "mid-session ROI re-seed reopened the Wayland capture reader"
+        );
+
+        // The new mapping must still detect a fresh event after the change.
+        let _ = std::fs::remove_file(&go_file);
+        tokio::time::sleep(Duration::from_millis(1300)).await;
+        reset_session();
+        tokio::fs::write(&go_file, b"go\n").await.unwrap();
+        let mut next_detected: Option<&'static str> = None;
+        for _ in 0..40 {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            if let Some(kind) = TRACK
+                .lock()
+                .unwrap()
+                .events
+                .iter()
+                .map(|event| event.kind.as_str())
+                .find(|kind| matches!(*kind, "kill" | "headshot" | "knock"))
+            {
+                next_detected = Some(kind);
+                break;
+            }
+        }
+        let elapsed_ms = started.elapsed().as_millis();
+        crate::recorder::set_test_session(false, None, 0);
+        let stopped = tokio::time::timeout(Duration::from_secs(5), task).await;
+        let _ = client.kill().await;
+        let _ = client.wait().await;
+        let _ = std::fs::remove_file(&go_file);
+        match stopped {
+            Ok(Ok(Ok(()))) => {}
+            Ok(Ok(Err(e))) => panic!("Wayland ROI event detector failed: {e}"),
+            other => panic!("Wayland ROI event detector did not stop cleanly: {other:?}"),
+        }
+        let expected = match std::env::var("CAPTURE_ROI_HELPER_MODE").as_deref() {
+            Ok("banner") => "kill",
+            _ => "headshot",
+        };
+        assert_eq!(
+            next_detected,
+            Some(expected),
+            "Wayland ROI re-seat did not detect a fresh event with the new mapping"
+        );
+        println!(
+            "wayland_mid_session_roi_reseed action={} before={:?} after={:?} reseed_delay_ms={} reseed_ms={} first_detected={:?} first_ms={} duplicates={:?} next_detected={:?} restarts={} elapsed_ms={}",
+            case.action,
+            before,
+            after,
+            case.reseed_delay.as_millis(),
+            reseed_ms,
+            first_detected,
+            first_ms,
+            duplicates,
+            next_detected,
+            restarts,
+            elapsed_ms
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs sway headless outputs and a native Wayland HUD window moved or resized mid-session"]
+    async fn real_wayland_mid_session_roi_reseed_keeps_event_detection() {
+        let action =
+            std::env::var("CAPTURE_ROI_ACTION").unwrap_or_else(|_| "fullscreen".to_string());
+        run_wayland_mid_session_roi_reseed(WaylandReseedCase {
+            action,
+            move_position: (640, 180),
+            reseed_delay: Duration::from_millis(1700),
+            initial_transform: None,
+            expected_orientation: None,
+        })
+        .await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs a sway headless output and a native Wayland HUD window nudged mid-session after rotate+flip"]
+    async fn real_wayland_rotated_mid_session_roi_reseed_keeps_event_detection() {
+        run_wayland_mid_session_roi_reseed(WaylandReseedCase {
+            action: "move".to_string(),
+            move_position: (220, 90),
+            reseed_delay: Duration::from_millis(850),
+            initial_transform: Some("flipped-90"),
+            expected_orientation: Some((90, true)),
+        })
+        .await;
+    }
+}

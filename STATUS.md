@@ -103,7 +103,8 @@
 ## 검증 기록 (증거는 위 외부 디렉터리)
 - M1 f705ab1 · Windows x64 ZIP SHA-256 고정, 게임 연동, 격리 프로필·재시작, 한국어/영어 UX. m1-cargo 90 통과/2 명시적 제외, npm 45/45, Vite 2.63초. Debian 30.2.3 Xvfb 창 테스트: 실제 저장 7.402667초 / 4,573,321 B, **검은 화면**으로 프레임 검증 실패. Windows 트레이/설치·macOS 미검증. Linux와 macOS는 기존 설치 사용.
 - M2 143de68 · m2-cargo 91 통과/2 제외, npm 45/45, Vite 7.65초. FFmpeg 5개 하드웨어 프로브 모두 불가 → obs_x264, 2 threads/720p30 실제 로그 확인. Minecraft 26.1.2 llvmpipe에서도 7.3초 파일은 검은 영상. 당시 GPU 및 플레이 FPS 미측정(후속 `5575731`에서 Linux CPU 경로 FPS 실측).
-- M2 보완 f320e82 · m2-x11.log: 실제 Minecraft 26.1.2 시작 화면, X11 창 PID 지정 → RAM → 무재인코딩 MP4 → 썸네일. 7.000초/1,386,113 B, clip-94d474…jpg 육안 확인. Linux CPU 경로는 무음, Wayland 미지원.
+- M2 보완 f320e82 · m2-x11.log: 실제 Minecraft 26.1.2 시작 화면, X11 창 PID 지정 → RAM → 무재인코딩 MP4 → 썸네일. 7.000초/1,386,113 B, clip-94d474…jpg 육안 확인. 당시 Linux CPU 경로는 무음이었고 후속 Linux 오디오 경계에서 해소됐다. Wayland 미지원.
+- M2 후속 Linux CPU 오디오 · `xreplay` 기본 출력 monitor AAC; Xvfb+격리 PulseAudio에서 실제 H.264/AAC 8초 클립 재생 → 744,102 B/6.0225 s/1124×720 H.264 180프레임/AAC 48 kHz 2ch/RMS 1847.3(−24.98 dBFS)/440 Hz/AV 길이차 0.0225 s, 유휴 세그먼트 2·최종 6, `cargo test` 124 passed/0 failed/12 ignored·`custom-protocol` 빌드 22.07 s (`linux-audio/run3/analysis.json`, `linux-audio/cargo-test.log`)
 - M3 2d45759 · Gradle test jar 247건/24초, 번들 교체. cargo 92 통과/2 제외(중복·쿨다운·마커 포함), npm 45/45, Vite 4.24초. 사망/회복·번역 이벤트와 승인된 서버 notice ID 기반. 실제 PvP·서버 notice 매핑과 토스트 왕복은 미검증.
 - M4 019faa5 · cargo 93 통과/3 제외, npm 45/45, Vite 4.22초. m4-real: Minecraft 30초/5,838,913 B. m4-trim: 실제 6초 H.264 4개 상한 모두 통과, 원본 byte equality 확인. m4-full: 29초 8/10 MB 2-pass 결과 각각 1,205,546 / 1,205,538 B. 게임 시작 화면 소재이며 격전 장면 아님.
 - M4 화질 추가: m4-ssim.log · 29초 25 MB 상한(509,764 B)과 같은 구간 원본 비교 SSIM All 0.997432. 시작 화면 한정.
@@ -1418,3 +1419,6 @@
 - 검증: `CARGO_TARGET_DIR=/mnt/ssd120/build/fullmoon-clips/cargo-target cargo test --offline -j 2 --bin fullmoon clips::tests:: -- --test-threads=1` **17 passed / 0 failed**, 같은 환경의 `highlights::tests::` 단일 모듈 테스트 **2 passed / 0 failed / 1 ignored**(실제 Minecraft 왕복은 ignored 유지, `post-fix-burst-coalesce-rust.log`). 전체 `PATH=/opt/node22/bin:$PATH npm test` **123 passed / 0 failed**(`post-fix-npm-test.log`), `npx tsc --noEmit` exit 0(`post-fix-tsc.log`).
 - 증거: 레포 밖 `/mnt/ssd120/evidence/fullmoon-clips/clips-boundary-audit/`의 `audit-summary.md`, `pre-fix-burst-coalesce.log`, `post-fix-burst-coalesce-rust.log`, `post-fix-npm-test.log`, `post-fix-tsc.log`, `selected-defect.patch`, 고모션 마스터/프로브/`pre-fix-*` 로그와 `manual-*` 결과.
 - 한계(정직): 선택 결함은 프로덕션 Rust 잠금·타임라인 경계와 단위 계약으로 재현·검증했으며 실제 OBS+Minecraft에서 수동 저장과 자동 burst 저장을 동시에 발생시키는 데스크톱 E2E는 실행하지 않았다. 용량 감사는 합성 15초·30초 고모션 클립 중심이며 60초/600초 경계는 추가 인코딩하지 않았다.
+
+## PUBG 클립 지원
+- 별도 상태·실측 기록은 [PUBG_STATUS.md](PUBG_STATUS.md)를 참고한다.

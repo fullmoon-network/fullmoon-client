@@ -58,7 +58,9 @@ where
 
 fn valid_obs_url(url: &str) -> bool {
     let url = url.trim();
-    (url.starts_with("ws://") || url.starts_with("wss://")) && url.len() > 5
+    url.strip_prefix("wss://")
+        .or_else(|| url.strip_prefix("ws://"))
+        .is_some_and(|host| !host.is_empty())
 }
 
 fn parse_hotkey(raw: &str) -> std::result::Result<Shortcut, String> {
@@ -111,6 +113,14 @@ async fn write_settings_to(dir: &Path, settings: &ClipSettings) -> Result<()> {
     {
         use tokio::io::AsyncWriteExt;
         let mut file = opts.open(&tmp).await?;
+        // `mode(0o600)` only applies when the temp file is created; a stale
+        // world-readable tmp would otherwise carry its mode onto settings.json
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .await?;
+        }
         file.write_all(&bytes).await?;
         file.sync_all().await?;
     }
@@ -185,7 +195,9 @@ async fn load_index_from(dir: &Path) -> Vec<Clip> {
     let mut kept = Vec::with_capacity(saved.len());
     let mut changed = false;
     for mut clip in saved {
-        if !tokio::fs::try_exists(&clip.path).await.unwrap_or(false) {
+        // A tampered index must not surface (or keep) a file outside the clip
+        // folder even when that file exists; `contained` resolves symlinks too.
+        if !contained(dir, Path::new(&clip.path)).await {
             changed = true;
             continue;
         }
@@ -346,7 +358,7 @@ pub async fn save_clip_for_event(event: std::time::Instant) -> Result<Option<Cli
         Saved::Coalesced(_) => None,
     })
 }
-async fn capture(end: std::time::Instant) -> Result<Clip> {
+async fn capture(requested: std::time::Instant) -> Result<Clip> {
     let settings = load_settings().await;
     if !settings.enabled {
         return Err(Error::Invalid(
@@ -354,27 +366,56 @@ async fn capture(end: std::time::Instant) -> Result<Clip> {
         ));
     }
 
-    let saved = recorder::save().await?;
+    let requested_utc = time::OffsetDateTime::now_utc();
+    let (saved, captured_end) = recorder::save().await?;
+    // The Linux RAM replay buffer only saves closed one-second GOPs, so the
+    // clip's last frame can be up to a segment before the save call. Anchor
+    // event markers and clipStartUtc to the wall clock the saved frames end
+    // on when the backend reports it; OBS and other backends keep the call
+    // time.
+    let (end, ended_utc) = match captured_end {
+        Some(wall) => {
+            let ended_utc = time::OffsetDateTime::from(wall);
+            let behind = std::time::Duration::try_from(requested_utc - ended_utc)
+                .unwrap_or_default();
+            (
+                requested.checked_sub(behind).unwrap_or(requested),
+                ended_utc,
+            )
+        }
+        None => (requested, requested_utc),
+    };
     if !contained(&paths::obs_dir().join("inbox"), Path::new(&saved)).await {
         return Err(Error::Invalid("unexpected save path".into()));
     }
-    import_file(&settings, Path::new(&saved), end).await
+    import_file(&settings, Path::new(&saved), end, ended_utc).await
+}
+
+/// Where a clip came from. Empty `game`/`replay` on a live capture means the
+/// core fills them from the running game profile and PUBG's local replay files.
+#[derive(Debug, Clone, Default)]
+pub struct ClipSource {
+    pub game: String,
+    pub ended_utc: Option<time::OffsetDateTime>,
+    pub clip_start_utc: Option<String>,
+    pub replay: Option<crate::pubg_replay::ReplayMeta>,
 }
 
 async fn import_file(
     settings: &ClipSettings,
     source: &Path,
     end: std::time::Instant,
+    ended_utc: time::OffsetDateTime,
 ) -> Result<Clip> {
     if !tokio::fs::try_exists(source).await.unwrap_or(false) {
         return Err(Error::Invalid(format!(
-            "OBS reported a save at {} but there is no file there",
+            "the recording engine reported a save at {} but there is no file there",
             source.display()
         )));
     }
     let extension = video_extension(source).ok_or_else(|| {
         Error::Invalid(format!(
-            "OBS saved {} with an extension the library does not accept",
+            "the recording engine saved {} with an extension the library does not accept",
             source.display()
         ))
     })?;
@@ -386,7 +427,20 @@ async fn import_file(
 
     move_file(source, &destination).await?;
 
-    register(settings, id, destination, Some(end), vec![]).await
+    register(
+        settings,
+        id,
+        destination,
+        Some(end),
+        vec![],
+        Some(ClipSource {
+            game: String::new(),
+            ended_utc: Some(ended_utc),
+            clip_start_utc: None,
+            replay: None,
+        }),
+    )
+    .await
 }
 
 pub async fn register(
@@ -395,15 +449,45 @@ pub async fn register(
     destination: PathBuf,
     end: Option<std::time::Instant>,
     events: Vec<crate::model::Marker>,
+    source: Option<ClipSource>,
 ) -> Result<Clip> {
     let size = tokio::fs::metadata(&destination).await?.len();
     let duration = probe_duration(settings, &destination).await;
     let thumbnail = make_thumbnail(settings, &destination, &id, duration).await;
 
+    let source = source.unwrap_or_default();
+    let live = source.game.is_empty();
+    let game = if live {
+        recorder::game_kind()
+            .unwrap_or(crate::game::GameKind::Minecraft)
+            .id()
+            .to_owned()
+    } else {
+        source.game.clone()
+    };
+    let events = end
+        .map(|at| match game.as_str() {
+            "pubg" => crate::pubg_events::markers(at, duration.unwrap_or_default()),
+            _ => crate::highlights::markers(at, duration.unwrap_or_default()),
+        })
+        .unwrap_or(events);
+    let clip_start_utc = source.clip_start_utc.clone().or_else(|| {
+        source.ended_utc.map(|ended| {
+            let millis = (duration.unwrap_or_default() * 1000.0).round() as i64;
+            iso(ended - time::Duration::milliseconds(millis))
+        })
+    });
+    let replay = if live && game == "pubg" {
+        crate::pubg_replay::load_latest().await
+    } else {
+        source.replay.clone()
+    };
+
     let clip = Clip {
-        events: end
-            .map(|at| crate::highlights::markers(at, duration.unwrap_or_default()))
-            .unwrap_or(events),
+        events,
+        game,
+        clip_start_utc,
+        replay,
         id,
         path: destination.to_string_lossy().into_owned(),
         thumbnail_path: thumbnail.map(|p| p.to_string_lossy().into_owned()),
@@ -524,6 +608,24 @@ pub async fn make_thumbnail(
     }
 }
 
+// ── preview cache ─────────────────────────────────────────────
+
+/// Paths for the lazily generated WebView-safe preview proxy and its source
+/// fingerprint. They stay under `<clips>/.preview/`, so containment checks and
+/// deletion keep the same boundary as every other clip artifact.
+fn preview_cache_paths_in(dir: &Path, id: &str) -> (PathBuf, PathBuf) {
+    let id = sanitize_id(id);
+    let preview = dir.join(".preview");
+    (
+        preview.join(format!("preview-{id}.webm")),
+        preview.join(format!("preview-{id}.json")),
+    )
+}
+
+pub fn preview_cache_paths(id: &str) -> (PathBuf, PathBuf) {
+    preview_cache_paths_in(&paths::clips_dir(), id)
+}
+
 // ── thumbnail ─────────────────────────────────────────────────
 
 /// The stored thumbnail as a `data:` URL, or null when the clip has none. The
@@ -574,11 +676,14 @@ async fn delete_from(dir: &Path, id: &str) -> Result<()> {
         .ok_or_else(|| Error::NotFound(format!("clip {id}")))?;
     let clip = index.remove(position);
 
-    let targets = std::iter::once(Some(PathBuf::from(&clip.path)))
+    let mut targets: Vec<PathBuf> = std::iter::once(Some(PathBuf::from(&clip.path)))
         .chain(std::iter::once(
             clip.thumbnail_path.as_deref().map(PathBuf::from),
         ))
-        .flatten();
+        .flatten()
+        .collect();
+    let (preview, stamp) = preview_cache_paths_in(dir, &clip.id);
+    targets.extend([preview, stamp]);
     for target in targets {
         if contained(dir, &target).await {
             let _ = tokio::fs::remove_file(&target).await;
@@ -729,10 +834,13 @@ pub async fn install_hotkey(app: &AppHandle) -> bool {
     }
 }
 
-fn now_iso() -> String {
-    time::OffsetDateTime::now_utc()
-        .format(&time::format_description::well_known::Rfc3339)
+fn iso(at: time::OffsetDateTime) -> String {
+    at.format(&time::format_description::well_known::Rfc3339)
         .unwrap_or_else(|_| "1970-01-01T00:00:00Z".into())
+}
+
+fn now_iso() -> String {
+    iso(time::OffsetDateTime::now_utc())
 }
 
 #[cfg(test)]
@@ -753,6 +861,9 @@ mod tests {
     fn clip(id: &str, created: &str, path: PathBuf) -> Clip {
         Clip {
             events: vec![],
+            game: "minecraft".into(),
+            clip_start_utc: None,
+            replay: None,
             id: id.into(),
             path: path.to_string_lossy().into_owned(),
             thumbnail_path: None,
@@ -760,6 +871,48 @@ mod tests {
             duration_sec: Some(12.5),
             size_bytes: 1024,
         }
+    }
+
+    #[test]
+    fn legacy_index_rows_read_as_minecraft_and_keep_their_fields() {
+        let clip: Clip = serde_json::from_str(
+            r#"{"id":"old","path":"/x/old.mp4","thumbnailPath":null,"createdAt":"2026-01-01T00:00:00Z","durationSec":30.0,"sizeBytes":1024}"#,
+        )
+        .expect("legacy clip row");
+        assert_eq!(clip.game, "minecraft");
+        assert!(clip.clip_start_utc.is_none());
+        assert!(clip.replay.is_none());
+        let value = serde_json::to_value(&clip).unwrap();
+        assert_eq!(value["game"], "minecraft");
+        assert_eq!(value["events"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn pubg_clip_metadata_round_trips_through_the_index_json() {
+        let mut clip = clip("pubg-1", "2026-12-26T11:30:00Z", PathBuf::from("/tmp/x.mp4"));
+        clip.game = "pubg".into();
+        clip.clip_start_utc = Some("2026-12-26T11:29:30.000Z".into());
+        clip.replay = Some(crate::pubg_replay::ReplayMeta {
+            map: Some("Erangel".into()),
+            game_mode: Some("squad-fpp".into()),
+            kills: Some(5),
+            rank: Some(1),
+            total_players: Some(64),
+            match_id: Some("match.1".into()),
+            started_at_utc: Some("2026-12-26T11:06:00Z".into()),
+        });
+        let text = serde_json::to_string(&clip).unwrap();
+        let back: Clip = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.game, "pubg");
+        assert_eq!(back.clip_start_utc.as_deref(), Some("2026-12-26T11:29:30.000Z"));
+        let replay = back.replay.expect("replay metadata");
+        assert_eq!(replay.map.as_deref(), Some("Erangel"));
+        assert_eq!(replay.game_mode.as_deref(), Some("squad-fpp"));
+        assert_eq!(replay.kills, Some(5));
+        assert_eq!(replay.rank, Some(1));
+        assert_eq!(replay.total_players, Some(64));
+        assert_eq!(replay.match_id.as_deref(), Some("match.1"));
+        assert!(text.contains("\"clipStartUtc\"") && text.contains("\"gameMode\""));
     }
 
     #[test]
@@ -853,6 +1006,30 @@ mod tests {
     }
 
     #[test]
+    fn scheme_only_obs_urls_are_refused() {
+        // "ws://" is 5 bytes so the old length check rejected it, but the
+        // one-byte-longer "wss://" slipped through with no host at all.
+        for url in ["ws://", "wss://", "  wss://  "] {
+            assert!(!valid_obs_url(url), "{url:?} must be refused");
+            let patched = apply_patch(
+                ClipSettings::default(),
+                ClipSettingsPatch {
+                    automatic: None,
+                    enabled: None,
+                    obs_url: Some(url.into()),
+                    obs_password: None,
+                    hotkey: None,
+                    ffmpeg_path: None,
+                },
+            );
+            assert!(patched.is_err(), "{url:?} must be refused by apply_patch");
+        }
+        for url in ["ws://127.0.0.1:4455", "wss://obs.example:4455"] {
+            assert!(valid_obs_url(url), "{url:?} must be accepted");
+        }
+    }
+
+    #[test]
     fn corrupt_settings_fall_back_to_defaults() {
         let settings = settings_from_bytes(b"{ not json");
         assert_eq!(settings.obs_url, ClipSettings::default().obs_url);
@@ -884,6 +1061,35 @@ mod tests {
                 .mode();
             assert_eq!(mode & 0o777, 0o600);
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn settings_stay_private_even_when_the_tmp_file_already_exists() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("settings-tmp-mode");
+        let tmp = dir.join("settings.json.tmp");
+        std::fs::write(&tmp, b"stale").expect("stale tmp");
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644))
+            .expect("seed world-readable tmp");
+
+        let settings = ClipSettings {
+            obs_password: "hunter2".into(),
+            ..ClipSettings::default()
+        };
+        write_settings_to(&dir, &settings).await.expect("write");
+
+        let mode = std::fs::metadata(dir.join("settings.json"))
+            .expect("metadata")
+            .permissions()
+            .mode();
+        assert_eq!(
+            mode & 0o777,
+            0o600,
+            "settings.json kept the stale tmp file's permissions"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -923,6 +1129,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_index_pointing_outside_the_clip_folder_is_dropped() {
+        let dir = scratch("index-escape");
+        let clips_dir = dir.join("clips");
+        std::fs::create_dir_all(&clips_dir).expect("clips dir");
+        let inside = clips_dir.join("kept.mkv");
+        let outside = dir.join("escape.mkv");
+        std::fs::write(&inside, b"x").expect("inside file");
+        std::fs::write(&outside, b"x").expect("outside file");
+
+        let entries = vec![
+            clip("escape", "2026-02-01T00:00:00Z", outside.clone()),
+            clip("kept", "2026-01-01T00:00:00Z", inside.clone()),
+        ];
+        write_index_to(&clips_dir, &entries).await.expect("write index");
+
+        let listed = load_index_from(&clips_dir).await;
+        assert_eq!(
+            listed.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
+            ["kept"]
+        );
+        // the escape row is pruned from disk, not just hidden from the caller
+        let raw = read_raw_index(&clips_dir).await;
+        assert_eq!(raw.len(), 1);
+        assert_eq!(raw[0].id, "kept");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn containment_is_true_only_inside_the_folder() {
         let root = scratch("contain");
         let inside = root.join("clips");
@@ -943,6 +1178,10 @@ mod tests {
     async fn deleting_drops_the_entry_even_when_the_file_is_already_gone() {
         let dir = scratch("delete-gone");
         std::fs::write(dir.join("thumb.jpg"), b"x").expect("thumb");
+        let (preview, stamp) = preview_cache_paths_in(&dir, "gone");
+        std::fs::create_dir_all(preview.parent().unwrap()).expect("preview dir");
+        std::fs::write(&preview, b"webm").expect("preview");
+        std::fs::write(&stamp, b"{}").expect("preview stamp");
         let entries = vec![Clip {
             thumbnail_path: Some(dir.join("thumb.jpg").to_string_lossy().into_owned()),
             ..clip("gone", "2026-01-01T00:00:00Z", dir.join("gone.mkv"))
@@ -955,6 +1194,7 @@ mod tests {
             !dir.join("thumb.jpg").exists(),
             "the thumbnail goes with it"
         );
+        assert!(!preview.exists() && !stamp.exists(), "the preview cache goes with it");
 
         assert!(delete_from(&dir, "gone").await.is_err(), "and only once");
 
