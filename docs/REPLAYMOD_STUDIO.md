@@ -1,0 +1,196 @@
+# Fullmoon Replay Studio — ReplayMod (.mcpr) / 클립 스튜디오 연동 설계
+
+- 상태: **R1 구현·검증 완료**, R2–R4 설계 확정
+- 작업 레인: `/mnt/ssd240/lane-fullmoon-replay` · `feat/clips-replaymod-studio`
+- 릴리즈 격리: 이 문서와 구현은 **12/31 릴리즈(`release/client-1231-rc`)와 완전 별개**다. 메인 저장소, Oracle, 타 레인은 수정하지 않는다.
+- 목표: Minecraft ReplayMod 리플레이를 PUBG 리플레이처럼 직관적으로 탐색·카메라 연출·클립화하고, Fullmoon Clip Studio의 미디어 빈과 타임라인 마커로 원클릭 전달한다.
+
+## 1. UX 원칙
+
+사용자는 파일 형식, 내부 컨테이너, JSON 키, 키프레임 수식, 좌표 계산을 알 필요가 없다.
+
+1. **리플레이를 연다** — 자동 탐색된 리플레이와 렌더 영상이 카드로 보인다.
+2. **하이라이트를 누른다** — 킬·클러치·보스 같은 사건 칩을 누르면 해당 장면으로 즉시 이동한다.
+3. **카메라를 한 번에 고른다** — 다음 네 가지 프리셋 카드만 보여준다.
+   - **3인칭 궤도** (`orbit`)
+   - **팔로우** (`follow`)
+   - **시네마틱 팬** (`cinematic-pan`)
+   - **슬로우 줌** (`dramatic-zoom`)
+4. **클립 스튜디오로 보낸다** — 한 번의 버튼으로 미디어 빈과 하이라이트 마커를 Studio에 전달한다.
+
+UI 문구에는 `.mcpr`, `.tmcpr`, `JSON`, `markers.json`, `timelines.json`, `keyframe`, `quaternion` 같은 구현 용어를 노출하지 않는다. 오류도 안정적인 사용자 문장으로 매핑하고, 원본 파일 경로·ZIP 내부 구조·파서 예외는 네이티브 로그에만 남긴다.
+
+## 2. R1–R4 마일스톤
+
+### R1 — 안전한 로컬 기반 + 무손실 편집 코어 (이번 구현)
+
+범위:
+
+- `replay_recordings/*.mcpr`와 `replay_videos/*.mp4` 자동 탐색
+  - 데이터 루트 바로 아래 폴더와 `instances/*/minecraft/replay_*` 폴더를 함께 스캔한다.
+  - 경로를 키로 쓰지 않고 정규화 경로 해시 기반의 안정적인 `id`로 UI와 IPC를 연결한다.
+- 안전한 ZIP 파싱
+  - 모든 엔트리의 경로 탈출(`..`, 절대 경로, 드라이브 문자, 백슬래시), 중복 이름, 심볼릭 링크를 거부한다.
+  - 엔트리 수·전체 선언 크기·엔트리 크기 상한, 실제 읽기 상한(`limit + 1`), 압축률 상한으로 ZIP bomb을 방어한다.
+  - 허용 목록 엔트리만 읽는다: `metaData.json`, `markers.json`, `timelines.json`, `thumb.jpg`/`thumb.png`/legacy `thumb`, `recording.tmcpr` 존재 확인.
+- 메타데이터·마커·카메라 경로·썸네일 읽기
+  - 썸네일은 4 MiB 이하만 읽어 `data:image/...;base64,...`로 반환한다.
+  - 레거시 `thumb`의 7바이트 ReplayMod 매직 헤더를 안전하게 벗긴다.
+- Fullmoon 하이라이트 → ReplayMod 마커 주입
+  - 입력은 기존 클립 이벤트와 같은 `{ kind, offsetS }` 형태이며, 클립이 리플레이 안에서 시작하는 위치 `clipOffsetMs`를 더해 배치한다.
+  - 기존 마커 배열과 미지의 필드를 의미적으로 보존하고, 같은 시각·이름의 Fullmoon 마커는 중복 주입하지 않는다.
+  - 마커 위치가 없으면 기존 카메라 경로의 가장 가까운 위치, 기존 마커 위치, 기본 안전 좌표 순으로 보완한다.
+- 원클릭 카메라 프리셋 → ReplayMod 메인 타임라인 생성
+  - ReplayMod가 실제로 읽는 `timelines.json`의 `""` 키(메인 타임라인)에 시간 경로 + 카메라 경로 두 개를 생성한다.
+  - 시간 경로: `timestamp` 속성, 선형 보간.
+  - 카메라 경로: `camera:position`, `camera:rotation`, 큐빅 스플라인 보간.
+  - 다른 타임라인 키는 보존한다.
+  - 선택 구간이 전체가 아니면 앞뒤에 고정 키를 추가해 전체 리플레이에서 안전하게 재생되도록 한다.
+- 무손실 저장
+  - 첫 편집 전 원본을 `<파일명>.mcpr.bak`으로 한 번만 백업한다. 이후 편집은 최초 원본 백업을 덮어쓰지 않는다.
+  - 원본 ZIP의 변경하지 않는 엔트리는 **raw copy**하여 압축 바이트와 CRC를 그대로 유지한다. 특히 `recording.tmcpr`는 압축 해제·재압축하지 않는다.
+  - 임시 파일에 새 ZIP을 쓰고, `recording.tmcpr`의 CRC/압축 크기/원본 크기와 교체 대상 엔트리의 왕복 내용을 검증한 뒤 같은 디렉터리의 원자적 교체를 수행한다.
+  - 실패 시 원본과 `.bak`을 유지하고 임시 `.part` 파일을 제거한다.
+- Tauri IPC / TypeScript 계약
+  - `replaymod_list`
+  - `replaymod_inspect`
+  - `replaymod_thumbnail`
+  - `replaymod_apply_preset`
+  - `replaymod_inject_highlights`
+  - `replaymod_send_to_studio`
+  - `PinionCore`, `TauriCore`, `MockCore`에 동일 계약을 추가한다.
+- Studio 연동 계약
+  - `ReplayStudioHandoff { item, mediaBin, markers }`
+  - 렌더된 `.mp4`는 기존 Studio 미디어 가져오기 경로를 통해 미디어 빈에 등록한다.
+  - `.mcpr`의 마커는 `StudioMarker`(`id`, `time`, `label`, `kind`)로 변환한다. `Fullmoon · kill` 형태의 이름은 Studio 마커 `kind = "kill"`로 복원한다.
+  - R1에서는 `.mcpr` 자체를 재생 가능한 미디어로 꾸며내지 않는다. 실제 영상화는 R3에서 다룬다.
+
+R1 완료 기준:
+
+- 실제 유효 `.mcpr` ZIP 픽스처로 탐색·메타·마커·타임라인·썸네일 왕복 테스트 통과
+- 4개 프리셋 모두 유효한 ReplayMod 타임라인 구조 생성
+- 마커 주입 후 `recording.tmcpr`와 원본 `.bak`의 무손실성 검증
+- 경로 탈출 및 ZIP bomb 거부 테스트
+- `cargo test --offline -j 2 replaymod`, `npm test`, `npx tsc --noEmit` 통과
+- 증거 저장: `/mnt/ssd240/evidence/fullmoon-replay/`
+
+### R2 — ReplayMod 라이브러리 화면 (원클릭 UX)
+
+범위:
+
+- 사이드바/클립 영역에 **리플레이** 화면 추가. 카드에는 이름, 길이, 서버/버전 대신 사용자 친화적 설명, 썸네일, 하이라이트 개수만 표시한다.
+- 카드 클릭 시:
+  - 하이라이트 타임라인과 점프 칩 표시
+  - 네 가지 카메라 프리셋 카드 표시
+  - "클립 스튜디오로 보내기" 주 버튼 표시
+- 프리셋 적용은 1클릭(확인 모달 없음)으로 수행하고, `.bak`이 있으면 "원래 카메라로 되돌리기"를 제공한다.
+- 렌더된 영상 카드는 바로 미디어 빈으로 보내고, 리플레이 카드는 R3 전까지 "스튜디오에서 영상 만들기"로 안내한다.
+- 파일 선택 대화상자 없이 자동 탐색 결과를 사용하며, 새로고침 버튼과 폴더 열기만 보조 동작으로 둔다.
+- 한국어/영어 i18n 키를 동시에 추가하고, 기술 용어가 노출되지 않는지 계약 테스트로 고정한다.
+
+완료 기준:
+
+- 키보드만으로 카드 선택 → 하이라이트 점프 → 프리셋 → Studio 보내기 가능
+- 1366×768과 1920×1080에서 레이아웃 깨짐 없음
+- 빈 상태·손상된 파일·읽기 전용 파일·백업 존재 상태의 사용자 문구 명확
+- 스크린샷/접근성 증거 저장
+
+### R3 — Clip Studio 완전 연동 (리플레이 → 영상 → 타임라인)
+
+범위:
+
+- R1의 `ReplayStudioHandoff`를 실제 Studio 프로젝트 생성 흐름에 연결한다.
+- `.mcpr`에서 선택 구간을 정하고 ReplayMod/헤드리스 렌더 또는 녹화 경로로 영상 자산을 만든 뒤 미디어 빈에 자동 등록한다.
+- 리플레이 마커를 Studio 타임라인 마커로 가져오고, 사건별로 컷/줌/트랜지션 제안을 생성한다.
+- Studio에서 다시 리플레이로 돌아갈 때 프리셋/구간 메타데이터를 유지한다.
+- 프록시·파형·프레임 추출·렌더 취소를 기존 Studio 캐시/저널 정책과 공유한다.
+- `recording.tmcpr` 재인코딩이나 원본 영상 덮어쓰기는 하지 않는다.
+
+완료 기준:
+
+- 리플레이 카드 → 프리셋 → 선택 구간 영상화 → Studio 미디어 빈 → 마커 배치 → MP4 내보내기까지 한 흐름
+- 대용량 리플레이에서 메모리 사용 상한 유지, 취소 시 임시 파일 정리
+- Studio 프로젝트 재열기 시 미디어·마커·구간 왕복 일치
+
+### R4 — 완성도·성능·배포 검증
+
+범위:
+
+- 대용량 `.mcpr`(수 GB) 탐색/편집 성능 측정과 캐시 전략 확정
+- ReplayMod 실제 버전별 파일 호환 매트릭스(Minecraft 1.16–1.21.x, 구형 `thumb` 포함)
+- Windows/macOS/Linux에서 ZIP 원자적 교체·파일 잠금·백업 복구 검증
+- 손상된 ZIP, 디스크 부족, 읽기 전용, 동시 편집, 게임 실행 중 파일 잠금 시나리오
+- 한국어/영어 카피 감수, 키보드·스크린리더·색 대비 점검
+- 12/31 릴리즈와 분리된 별도 통합 승인 절차 및 릴리즈 노트 초안
+- 성능/호환/복구 증거를 `evidence/fullmoon-replay/`에 아카이브
+
+완료 기준:
+
+- 모든 플랫폼 스모크 통과, 원본 무손실 복구 시나리오 통과
+- 대용량 파일에서 UI 응답성 유지
+- 별도 릴리즈 승인 없이는 메인/릴리즈 브랜치에 병합하지 않음
+
+## 3. R1 데이터 흐름
+
+```text
+replay_recordings/*.mcpr ─┐
+                          ├─> 안전 ZIP 검증 ─> 메타/마커/타임라인/썸네일 ─> ReplayMediaItem / ReplayInspection
+replay_videos/*.mp4 ──────┘
+
+Fullmoon 하이라이트(offsetS) + clipOffsetMs
+        └─> markers.json 병합 ─┐
+                               ├─> 무손실 ZIP 재작성 ─> .bak 보장 ─> 원자적 교체
+원클릭 프리셋(4종)             │
+        └─> timelines.json ""  ┘
+
+id ─> ReplayStudioHandoff { mediaBin, StudioMarker[] }
+```
+
+## 4. R1 IPC 계약
+
+| 명령 | 입력 | 출력 | 비고 |
+| --- | --- | --- | --- |
+| `replaymod_list` | 없음 | `ReplayMediaItem[]` | 자동 탐색, 읽기 실패 항목은 `readable: false` |
+| `replaymod_inspect` | `id` | `ReplayInspection` | 메타·마커·카메라 경로·썸네일 data URL |
+| `replaymod_thumbnail` | `id` | `string \| null` | 목록과 상세를 가볍게 유지 |
+| `replaymod_apply_preset` | `ReplayPresetRequest` | `ReplayEditResult` | `orbit`/`follow`/`cinematic-pan`/`dramatic-zoom` |
+| `replaymod_inject_highlights` | `ReplayHighlightRequest` | `ReplayEditResult` | 중복은 멱등하게 무시 |
+| `replaymod_send_to_studio` | `ReplayStudioRequest` | `ReplayStudioHandoff` | 미디어 빈 + Studio 마커 계약 |
+
+보안 불변식:
+
+- 웹뷰는 임의 파일 경로를 편집 명령에 넘기지 않는다. 항상 `replaymod_list`가 발급한 `id`만 사용한다.
+- 읽기/쓰기 모두 같은 ZIP 검증기를 통과해야 한다.
+- 쓰기 성공은 (1) 임시 ZIP 검증, (2) `recording.tmcpr` 지문 일치, (3) 교체 엔트리 바이트 일치, (4) `.bak` 존재를 모두 만족해야 한다.
+
+## 5. ReplayMod 호환 메모
+
+R1이 읽고 쓰는 핵심 엔트리:
+
+- `metaData.json`: ReplayMod `ReplayMetaData` (`fileFormat: "MCPR"`, `duration`, `date`, `mcversion`, `serverName`/`customServerName`, `fileFormatVersion`, `protocol`).
+- `markers.json`: 배열. 각 항목은 `realTimestamp`와 `value.name`, `value.position { x, y, z, yaw, pitch, roll }`.
+- `timelines.json`: 객체. ReplayMod SimplePathing은 `""` 키를 메인 타임라인으로 읽는다. 값은 `[시간 경로, 카메라 경로]` 배열이며 각 경로는 `keyframes`, `segments`, `interpolators`를 가진다.
+- `thumb.jpg` (또는 레거시 `thumb`, `thumb.png`): 썸네일.
+- `recording.tmcpr`: 패킷 스트림. R1은 내용을 해석하거나 변경하지 않고 raw copy로만 보존한다.
+
+R1의 한계:
+
+- 패킷 스트림에서 플레이어/엔티티 좌표를 해석하지 않는다. 따라서 `follow`는 기존 마커 좌표가 2개 이상이면 그 경로를 따르고, 아니면 현재 카메라 기준의 부드러운 전진 추적 경로를 만든다.
+- 프리셋은 ReplayMod가 사용하는 메인 타임라인 `""`를 갱신한다. 원본 타임라인 전체는 `.bak`에 남고, 별도 타임라인 키는 보존된다.
+- `.mcpr`를 직접 Studio 영상으로 바꾸는 렌더 단계는 R3 범위다. R1은 미디어 빈/마커 계약과 `.mp4` 가져오기 경로를 준비한다.
+
+## 6. 검증 명령
+
+```bash
+# Rust 단위·왕복 테스트 (격리 타깃)
+cd launcher/src-tauri
+CARGO_TARGET_DIR=/mnt/ssd240/build/fullmoon-replay/cargo-target \
+  cargo test --offline -j 2 replaymod
+
+# 프런트엔드 계약 + 타입
+cd launcher
+npm test
+npx tsc --noEmit
+```
+
+증거는 `/mnt/ssd240/evidence/fullmoon-replay/`에 명령·환경·출력과 함께 저장한다. 실제 빌드 산출물과 증거는 저장소에 커밋하지 않는다.

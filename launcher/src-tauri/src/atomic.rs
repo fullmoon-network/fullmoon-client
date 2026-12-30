@@ -134,6 +134,18 @@ impl Drop for TempFile {
     }
 }
 
+/// Replace `to` with an already-created, flushed sibling file. The caller owns
+/// cleanup of `from` when this fails; on success `from` is consumed by the
+/// rename. Reuses the same Windows retry policy as [`TempFile::commit`].
+pub(crate) async fn replace_prepared(from: &Path, to: &Path) -> Result<()> {
+    replace_file(from, to).await.map_err(|e| {
+        Error::Invalid(format!(
+            "could not move temporary file into {}: {e}",
+            to.display()
+        ))
+    })
+}
+
 #[cfg(not(windows))]
 async fn replace_file(from: &Path, to: &Path) -> std::io::Result<()> {
     tokio::fs::rename(from, to).await

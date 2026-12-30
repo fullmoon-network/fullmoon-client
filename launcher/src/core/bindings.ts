@@ -14,6 +14,7 @@ import type {
   StudioMediaImportResult,
   StudioPeaks,
   StudioProject,
+  StudioMarker,
   StudioProjectSummary,
   StudioProxy,
   StudioRenderRequest,
@@ -324,6 +325,116 @@ export interface ClipStatus {
   message: string | null;
 }
 
+// ── replaymod — ReplayMod recordings + rendered replay videos ─
+/* R1 library contract. A `recording` is an `.mcpr`; a `video` is an `.mp4`
+   already rendered by ReplayMod. The UI only receives stable ids and never
+   passes an arbitrary path back to the core. */
+
+export type ReplayMediaKind = "recording" | "video";
+
+/** One-click camera presets. Their user-facing labels live in i18n, never here. */
+export type ReplayCameraPreset = "orbit" | "follow" | "cinematic-pan" | "dramatic-zoom";
+
+export interface ReplayPosition {
+  x: number;
+  y: number;
+  z: number;
+  yaw?: number;
+  pitch?: number;
+  roll?: number;
+}
+
+export interface ReplayMediaItem {
+  id: string;
+  name: string;
+  kind: ReplayMediaKind;
+  path: string;
+  durationMs: number | null;
+  recordedAtMs: number | null;
+  minecraftVersion: string | null;
+  serverName: string | null;
+  markerCount: number;
+  cameraKeyframeCount: number;
+  hasThumbnail: boolean;
+  sizeBytes: number;
+  readable: boolean;
+}
+
+export interface ReplayMetadata {
+  singleplayer: boolean;
+  serverName: string | null;
+  durationMs: number;
+  recordedAtMs: number | null;
+  minecraftVersion: string | null;
+  fileFormatVersion: number | null;
+  protocol: number | null;
+}
+
+export interface ReplayMarker {
+  label: string;
+  timeMs: number;
+  position: ReplayPosition | null;
+}
+
+export interface ReplayCameraPath {
+  timeline: string;
+  keyframeCount: number;
+  startMs: number | null;
+  endMs: number | null;
+}
+
+export interface ReplayInspection {
+  item: ReplayMediaItem;
+  metadata: ReplayMetadata | null;
+  markers: ReplayMarker[];
+  cameraPaths: ReplayCameraPath[];
+  thumbnailDataUrl: string | null;
+}
+
+/** A Fullmoon highlight in clip-local seconds, matching Clip.events[].offsetS. */
+export interface ReplayHighlight {
+  kind: string;
+  offsetS: number;
+  label?: string | null;
+  position?: ReplayPosition | null;
+}
+
+export interface ReplayHighlightRequest {
+  id: string;
+  highlights: ReplayHighlight[];
+  /** Where the clip starts inside the recording, in milliseconds. */
+  clipOffsetMs?: number;
+}
+
+export interface ReplayPresetRequest {
+  id: string;
+  preset: ReplayCameraPreset;
+  startMs?: number | null;
+  endMs?: number | null;
+  /** Optional world-space target; omitted lets the core use the replay camera/markers. */
+  focus?: [number, number, number] | null;
+}
+
+export interface ReplayEditResult {
+  id: string;
+  backupPath: string | null;
+  markersAdded: number;
+  preset: ReplayCameraPreset | null;
+  cameraKeyframes: number;
+}
+
+export interface ReplayStudioRequest {
+  id: string;
+}
+
+/** One-click Studio handoff. `.mp4` joins the media bin; `.mcpr` contributes
+ *  its marker package now and becomes playable media in R3. */
+export interface ReplayStudioHandoff {
+  item: ReplayMediaItem;
+  mediaBin: StudioMediaImportResult;
+  markers: StudioMarker[];
+}
+
 // ── events ────────────────────────────────────────────────────
 
 export interface CoreEvents {
@@ -435,6 +546,15 @@ export interface PinionCore {
   /** the stored thumbnail as a `data:` URL, or null when the core made none —
    *  the webview has no filesystem access, so this is how the cover is shown */
   clips_thumbnail(id: string): Promise<string | null>;
+
+  // replaymod — ReplayMod library, safe edits and Clip Studio handoff
+  replaymod_list(): Promise<ReplayMediaItem[]>;
+  replaymod_inspect(id: string): Promise<ReplayInspection>;
+  /** thumbnail bytes become a self-contained data URL; null when absent */
+  replaymod_thumbnail(id: string): Promise<string | null>;
+  replaymod_apply_preset(req: ReplayPresetRequest): Promise<ReplayEditResult>;
+  replaymod_inject_highlights(req: ReplayHighlightRequest): Promise<ReplayEditResult>;
+  replaymod_send_to_studio(req: ReplayStudioRequest): Promise<ReplayStudioHandoff>;
 
   // studio — universal multi-track editor, media bin, projects and local FFmpeg render
   studio_project_save(project: StudioProject): Promise<StudioProjectSummary>;

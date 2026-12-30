@@ -35,6 +35,15 @@ import type {
   WalletInfo,
   WalletTx,
   PinionCore,
+  ReplayCameraPreset,
+  ReplayEditResult,
+  ReplayHighlightRequest,
+  ReplayInspection,
+  ReplayMarker,
+  ReplayMediaItem,
+  ReplayPresetRequest,
+  ReplayStudioHandoff,
+  ReplayStudioRequest,
   ServerEntry,
   ServerStatus,
   Settings,
@@ -47,6 +56,7 @@ import type {
   StudioPeaks,
   StudioPreviewTrimRequest,
   StudioPreviewTrimResult,
+  StudioMarker,
   StudioProject,
   StudioProjectSummary,
   StudioProxy,
@@ -596,6 +606,52 @@ export class MockCore implements PinionCore {
   private timers = new Set<ReturnType<typeof setTimeout>>();
   private authPolls = new Map<string, number>();
   private studioRenderCancels = new Map<string, boolean>();
+  private replayItems: ReplayMediaItem[] = [
+    {
+      id: "replay-demo-recording",
+      name: "성벽 위의 결투",
+      kind: "recording",
+      path: "/mock/replay_recordings/wall-duel.mcpr",
+      durationMs: 42000,
+      recordedAtMs: Date.parse("2026-12-29T12:00:00.000Z"),
+      minecraftVersion: "1.21.4",
+      serverName: "Fullmoon",
+      markerCount: 2,
+      cameraKeyframeCount: 3,
+      hasThumbnail: false,
+      sizeBytes: 28_400_000,
+      readable: true,
+    },
+    {
+      id: "replay-demo-video",
+      name: "보름달 하이라이트",
+      kind: "video",
+      path: "/mock/replay_videos/fullmoon-highlight.mp4",
+      durationMs: 30000,
+      recordedAtMs: Date.parse("2026-12-29T11:30:00.000Z"),
+      minecraftVersion: null,
+      serverName: null,
+      markerCount: 0,
+      cameraKeyframeCount: 0,
+      hasThumbnail: false,
+      sizeBytes: 22_100_000,
+      readable: true,
+    },
+  ];
+  private replayMarkers: Record<string, ReplayMarker[]> = {
+    "replay-demo-recording": [
+      {
+        label: "보스 처치",
+        timeMs: 8000,
+        position: { x: 12, y: 65, z: 4, yaw: 30, pitch: 8, roll: 0 },
+      },
+      {
+        label: "마지막 클러치",
+        timeMs: 19500,
+        position: { x: 18, y: 64, z: 11, yaw: 45, pitch: 10, roll: 0 },
+      },
+    ],
+  };
 
   constructor() {
     const saved = loadState();
@@ -1302,6 +1358,167 @@ export class MockCore implements PinionCore {
       clipCount,
       sizeBytes: new Blob([JSON.stringify(project)]).size,
     };
+  }
+
+  async replaymod_list(): Promise<ReplayMediaItem[]> {
+    await sleep(20);
+    return [...this.replayItems]
+      .sort((a, b) => (b.recordedAtMs ?? 0) - (a.recordedAtMs ?? 0))
+      .map((item) => ({ ...item }));
+  }
+
+  private replayItem(id: string): ReplayMediaItem {
+    const item = this.replayItems.find((candidate) => candidate.id === id);
+    if (!item) throw new Error(`replay ${id} not found`);
+    return item;
+  }
+
+  async replaymod_inspect(id: string): Promise<ReplayInspection> {
+    await sleep(20);
+    const item = this.replayItem(id);
+    const markers = (this.replayMarkers[id] ?? []).map((marker) => ({
+      ...marker,
+      position: marker.position ? { ...marker.position } : null,
+    }));
+    return {
+      item: { ...item },
+      metadata:
+        item.kind === "recording"
+          ? {
+              singleplayer: false,
+              serverName: item.serverName,
+              durationMs: item.durationMs ?? 0,
+              recordedAtMs: item.recordedAtMs,
+              minecraftVersion: item.minecraftVersion,
+              fileFormatVersion: 14,
+              protocol: 769,
+            }
+          : null,
+      markers,
+      cameraPaths:
+        item.kind === "recording" && item.cameraKeyframeCount > 0
+          ? [
+              {
+                timeline: "main",
+                keyframeCount: item.cameraKeyframeCount,
+                startMs: 0,
+                endMs: item.durationMs,
+              },
+            ]
+          : [],
+      thumbnailDataUrl: null,
+    };
+  }
+
+  async replaymod_thumbnail(_id: string): Promise<string | null> {
+    await sleep(10);
+    return null;
+  }
+
+  async replaymod_apply_preset(req: ReplayPresetRequest): Promise<ReplayEditResult> {
+    await sleep(25);
+    const item = this.replayItem(req.id);
+    if (item.kind !== "recording" || !item.readable) {
+      throw new Error("only readable ReplayMod recordings can receive camera presets");
+    }
+    if (req.startMs != null && req.endMs != null && req.endMs <= req.startMs) {
+      throw new Error("camera range is empty");
+    }
+    const counts: Record<ReplayCameraPreset, number> = {
+      orbit: 7,
+      follow: 5,
+      "cinematic-pan": 4,
+      "dramatic-zoom": 4,
+    };
+    const cameraKeyframes = counts[req.preset];
+    item.cameraKeyframeCount = cameraKeyframes;
+    return {
+      id: item.id,
+      backupPath: `${item.path}.bak`,
+      markersAdded: 0,
+      preset: req.preset,
+      cameraKeyframes,
+    };
+  }
+
+  async replaymod_inject_highlights(req: ReplayHighlightRequest): Promise<ReplayEditResult> {
+    await sleep(25);
+    const item = this.replayItem(req.id);
+    if (item.kind !== "recording" || !item.readable) {
+      throw new Error("only readable ReplayMod recordings can receive markers");
+    }
+    if (req.highlights.length > 1000) throw new Error("too many highlight events");
+    const existing = [...(this.replayMarkers[item.id] ?? [])];
+    const baseMs = Math.max(0, req.clipOffsetMs ?? 0);
+    const fallback = existing.find((marker) => marker.position)?.position ?? {
+      x: 0,
+      y: 64,
+      z: 0,
+      yaw: 0,
+      pitch: 0,
+      roll: 0,
+    };
+    let added = 0;
+    for (const highlight of req.highlights) {
+      if (!Number.isFinite(highlight.offsetS)) throw new Error("highlight offset is not finite");
+      const rawMs = Math.round(baseMs + Math.max(0, highlight.offsetS) * 1000);
+      const timeMs = item.durationMs && item.durationMs > 0 ? Math.min(item.durationMs, rawMs) : rawMs;
+      const kind = highlight.kind.trim().toLowerCase().replace(/[^a-z0-9_-]/g, "") || "highlight";
+      const label = highlight.label?.trim() || `Fullmoon · ${kind}`;
+      if (existing.some((marker) => marker.timeMs === timeMs && marker.label === label)) continue;
+      existing.push({
+        label,
+        timeMs,
+        position: highlight.position ? { ...highlight.position } : { ...fallback },
+      });
+      added += 1;
+    }
+    this.replayMarkers[item.id] = existing;
+    item.markerCount = existing.length;
+    return {
+      id: item.id,
+      backupPath: added > 0 ? `${item.path}.bak` : null,
+      markersAdded: added,
+      preset: null,
+      cameraKeyframes: item.cameraKeyframeCount,
+    };
+  }
+
+  async replaymod_send_to_studio(req: ReplayStudioRequest): Promise<ReplayStudioHandoff> {
+    await sleep(25);
+    const item = this.replayItem(req.id);
+    const markers: StudioMarker[] = (this.replayMarkers[item.id] ?? []).map((marker, index) => ({
+      id: `${item.id}-mock-marker-${index}`,
+      time: marker.timeMs / 1000,
+      label: marker.label,
+      kind: marker.label.startsWith("Fullmoon · ")
+        ? marker.label.slice("Fullmoon · ".length)
+        : "replay",
+    }));
+    const mediaBin =
+      item.kind === "video"
+        ? {
+            assets: [
+              {
+                id: `replay-${item.id}`,
+                name: `${item.name}.mp4`,
+                kind: "video" as const,
+                path: item.path,
+                sourceClipId: null,
+                durationSec: (item.durationMs ?? 0) / 1000,
+                width: 1920,
+                height: 1080,
+                fps: 60,
+                hasAudio: true,
+                channels: 2,
+                sizeBytes: item.sizeBytes,
+                missing: false,
+              },
+            ],
+            rejected: [],
+          }
+        : { assets: [], rejected: [] };
+    return { item: { ...item }, mediaBin, markers };
   }
 
   async studio_project_save(project: StudioProject): Promise<StudioProjectSummary> {

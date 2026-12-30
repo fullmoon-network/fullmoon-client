@@ -32,6 +32,13 @@ import type {
   WalletInfo,
   WalletTx,
   PinionCore,
+  ReplayEditResult,
+  ReplayHighlightRequest,
+  ReplayInspection,
+  ReplayMediaItem,
+  ReplayPresetRequest,
+  ReplayStudioHandoff,
+  ReplayStudioRequest,
   ServerEntry,
   ServerStatus,
   Settings,
@@ -182,6 +189,19 @@ export class TauriCore implements PinionCore {
   clips_settings_set = async (patch: Partial<ClipSettings>): Promise<ClipSettings> =>
     clipSettingsView(await this.clipCall<CoreClipSettings>("clips_settings_set", { patch }));
   clips_thumbnail = (id: string) => this.clipCall<string | null>("clips_thumbnail", { id });
+
+  // replaymod
+  replaymod_list = () => this.call<ReplayMediaItem[]>("replaymod_list");
+  replaymod_inspect = (id: string) =>
+    this.call<ReplayInspection>("replaymod_inspect", { id });
+  replaymod_thumbnail = (id: string) =>
+    this.call<string | null>("replaymod_thumbnail", { id });
+  replaymod_apply_preset = (req: ReplayPresetRequest) =>
+    this.call<ReplayEditResult>("replaymod_apply_preset", { req });
+  replaymod_inject_highlights = (req: ReplayHighlightRequest) =>
+    this.call<ReplayEditResult>("replaymod_inject_highlights", { req });
+  replaymod_send_to_studio = (req: ReplayStudioRequest) =>
+    this.call<ReplayStudioHandoff>("replaymod_send_to_studio", { req });
 
   // studio
   studio_project_save = (project: StudioProject) =>

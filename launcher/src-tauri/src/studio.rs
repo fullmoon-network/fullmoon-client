@@ -1660,7 +1660,7 @@ fn reject_media(result: &mut StudioMediaImportResult, raw: &str, reason: StudioM
 /// Import a batch of local paths. Every entry is validated on its own: an
 /// unsupported, 0-byte, missing or corrupt file lands in `rejected` with a
 /// reason while the valid media in the same drop/pick is still imported.
-async fn import_media_in(root: &Path, raw_paths: &[String]) -> Result<StudioMediaImportResult> {
+pub(crate) async fn import_media_in(root: &Path, raw_paths: &[String]) -> Result<StudioMediaImportResult> {
     if raw_paths.len() > 1000 {
         return Err(Error::Invalid("import at most 1000 files at once".into()));
     }

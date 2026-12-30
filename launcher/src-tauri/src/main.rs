@@ -36,6 +36,7 @@ mod portable;
 mod pubg_events;
 mod pubg_replay;
 mod recorder;
+mod replaymod;
 mod ping;
 mod shaders;
 mod share;
@@ -156,6 +157,12 @@ fn main() {
             studio::studio_render,
             studio::studio_render_cancel,
             studio::studio_preview_trim,
+            replaymod::replaymod_list,
+            replaymod::replaymod_inspect,
+            replaymod::replaymod_thumbnail,
+            replaymod::replaymod_apply_preset,
+            replaymod::replaymod_inject_highlights,
+            replaymod::replaymod_send_to_studio,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Fullmoon")
