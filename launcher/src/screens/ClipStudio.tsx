@@ -697,6 +697,9 @@ export function ClipStudio({
   const projectRef = useRef(project);
   const playheadRef = useRef(0);
   const dirtyRef = useRef(dirty);
+  /* Ids removed through the project dialog. A late autosave flush, a queued
+   * recovery write, or an in-flight save must never recreate a deleted id. */
+  const deletedProjectIdsRef = useRef<Set<string>>(new Set());
   /* Bumped by every document mutation so an in-flight save can tell whether
    * the editor still holds the exact snapshot it started from. */
   const revisionRef = useRef(0);
@@ -979,15 +982,19 @@ export function ClipStudio({
 
   /* autosave into both the local .fmproj draft and the core recovery slot */
   useEffect(() => {
-    if (isStressStudioFixture() || !dirty) return;
+    if (isStressStudioFixture() || !dirty || deletedProjectIdsRef.current.has(project.id)) return;
     const timer = window.setTimeout(() => {
+      if (deletedProjectIdsRef.current.has(project.id)) return;
       const snapshot = writeRecoveryDraft(project);
       if (!snapshot) return;
       void recoveryQueue
         .save(snapshot)
         .then(() => {
-          /* A queued save from another project must not stamp the header. */
-          if (projectRef.current.id === snapshot.id) setAutosaveAt(new Date());
+          /* A queued save from another project must not stamp the header, and
+           * a project deleted while the write was queued must not get one. */
+          if (!deletedProjectIdsRef.current.has(snapshot.id) && projectRef.current.id === snapshot.id) {
+            setAutosaveAt(new Date());
+          }
         })
         .catch(() => {});
     }, 1200);
@@ -997,7 +1004,9 @@ export function ClipStudio({
   useEffect(
     () => () => {
       if (isStressStudioFixture() || !dirtyRef.current) return;
-      const snapshot = writeRecoveryDraft(projectRef.current);
+      const current = projectRef.current;
+      if (deletedProjectIdsRef.current.has(current.id)) return;
+      const snapshot = writeRecoveryDraft(current);
       if (snapshot) void recoveryQueue.save(snapshot).catch(() => {});
     },
     [recoveryQueue],
@@ -1010,7 +1019,9 @@ export function ClipStudio({
   useEffect(() => {
     const flush = () => {
       if (isStressStudioFixture() || !dirtyRef.current) return;
-      const snapshot = writeRecoveryDraft(projectRef.current);
+      const current = projectRef.current;
+      if (deletedProjectIdsRef.current.has(current.id)) return;
+      const snapshot = writeRecoveryDraft(current);
       if (snapshot) void recoveryQueue.save(snapshot).catch(() => {});
     };
     window.addEventListener("pagehide", flush);
@@ -1065,6 +1076,9 @@ export function ClipStudio({
 
   /* project list / recovery / save actions */
   const saveProject = useCallback(async () => {
+    /* The editor may still be one render behind a just-deleted project; never
+     * let a stale Save click put the deleted id back into the store. */
+    if (deletedProjectIdsRef.current.has(projectRef.current.id)) return;
     setSaving(true);
     const startedAtRevision = revisionRef.current;
     try {
@@ -1072,6 +1086,13 @@ export function ClipStudio({
       if (!decoded.ok) throw new Error(decoded.code);
       const saved = decoded.project;
       await core.studio_project_save(saved);
+      if (deletedProjectIdsRef.current.has(saved.id)) {
+        /* The project was deleted while this save IPC was in flight. The
+         * backend upsert resurrected the deleted id, so remove it again and
+         * leave the editor's replacement project alone. */
+        await core.studio_project_delete(saved.id).catch(() => {});
+        return;
+      }
       /* Edits that landed while the IPC was in flight are not part of `saved`:
        * keep the newer document, its dirty flag and its recovery slots instead
        * of overwriting history and clearing recovery with the stale snapshot. */
@@ -1095,7 +1116,9 @@ export function ClipStudio({
 
   const preserveDirtyProject = useCallback(() => {
     if (isStressStudioFixture() || !dirtyRef.current) return;
-    const snapshot = writeRecoveryDraft(projectRef.current);
+    const current = projectRef.current;
+    if (deletedProjectIdsRef.current.has(current.id)) return;
+    const snapshot = writeRecoveryDraft(current);
     if (snapshot) void recoveryQueue.save(snapshot).catch(() => {});
   }, [recoveryQueue]);
 
@@ -1137,23 +1160,41 @@ export function ClipStudio({
   }, [notify, recovery, recoveryQueue, replaceProject]);
 
   /* Deleting a project must also forget its autosaved copies: otherwise the
-   * next launch would offer the deleted project straight back as a recovery. */
+   * next launch would offer the deleted project straight back as a recovery.
+   * When the deleted project is the one open in the editor, detach the editor
+   * from that id by switching to a clean blank project so dirty, autosave and
+   * a later save all target a fresh id instead of resurrecting the deleted
+   * one (or rewriting its draft/recovery slot after the purge). */
   const forgetDeletedProject = useCallback(
     (id: string) => {
+      deletedProjectIdsRef.current.add(id);
       try {
         localStorage.removeItem(`pinion.studio.draft.${id}`);
       } catch {
         /* storage unavailable: nothing local to purge */
       }
-      void core
-        .studio_recovery_load()
+      setRecovery((current) => (current && current.project.id === id ? null : current));
+      if (projectRef.current.id === id) {
+        const blank = createBlankProject(lang === "ko" ? "새 프로젝트" : "Untitled project");
+        /* Keep the refs in sync before the next render: unmount, pagehide and
+         * Save handlers can run in between and must not see the deleted id. */
+        projectRef.current = blank;
+        dirtyRef.current = false;
+        replaceProject(blank, false);
+      }
+      /* Wait for already-queued writes before reading the slot, otherwise a
+       * pending autosave for this id could land after the purge and recreate
+       * the recovery slot. Other projects' slots are left untouched. */
+      void recoveryQueue
+        .idle()
+        .then(() => core.studio_recovery_load())
         .then((slot) => {
           if (slot && slot.id === id) return recoveryQueue.clear();
           return undefined;
         })
         .catch(() => {});
     },
-    [recoveryQueue],
+    [lang, recoveryQueue, replaceProject],
   );
 
   const discardRecovery = useCallback(() => {

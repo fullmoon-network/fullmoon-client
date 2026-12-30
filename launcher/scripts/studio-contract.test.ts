@@ -870,7 +870,10 @@ test("E1: switching or creating a project preserves a dirty recovery snapshot fi
   assert.match(loadSection, /preserveDirtyProject\(\);/);
   assert.match(newSection, /replaceProject\(blank, false\)/);
   assert.match(loadSection, /replaceProject\(normalizeProject\(loaded\), false\)/);
-  assert.match(clipStudio, /const snapshot = writeRecoveryDraft\(projectRef\.current\);/);
+  const preserveSection = clipStudio.slice(preserveStart, newStart);
+  assert.match(preserveSection, /const current = projectRef\.current;/);
+  assert.match(preserveSection, /if \(deletedProjectIdsRef\.current\.has\(current\.id\)\) return;/);
+  assert.match(preserveSection, /const snapshot = writeRecoveryDraft\(current\);/);
 });
 
 test("E1: restored recovery stays dirty so autosave re-arms the recovery slots", () => {
@@ -890,11 +893,11 @@ test("E1: restored recovery stays dirty so autosave re-arms the recovery slots",
   // never persist the recovered snapshot again.
   assert.match(
     clipStudio,
-    /if \(isStressStudioFixture\(\) \|\| !dirty\) return;\s*\n\s*const timer = window\.setTimeout/,
+    /if \(isStressStudioFixture\(\) \|\| !dirty \|\| deletedProjectIdsRef\.current\.has\(project\.id\)\) return;\s*\n\s*const timer = window\.setTimeout/,
   );
   assert.match(
     clipStudio,
-    /if \(isStressStudioFixture\(\) \|\| !dirtyRef\.current\) return;\s*\n\s*const snapshot = writeRecoveryDraft\(projectRef\.current\);/,
+    /if \(isStressStudioFixture\(\) \|\| !dirtyRef\.current\) return;\s*\n\s*const current = projectRef\.current;\s*\n\s*if \(deletedProjectIdsRef\.current\.has\(current\.id\)\) return;\s*\n\s*const snapshot = writeRecoveryDraft\(current\);/,
   );
 });
 
@@ -910,7 +913,9 @@ test("E1: window close flushes a dirty snapshot before the autosave debounce fir
   assert.ok(flushStart >= 0, "pagehide/beforeunload flush handler must be defined");
   const flushSection = clipStudio.slice(flushStart, flushStart + 500);
   assert.match(flushSection, /if \(isStressStudioFixture\(\) \|\| !dirtyRef\.current\) return;/);
-  assert.match(flushSection, /const snapshot = writeRecoveryDraft\(projectRef\.current\);/);
+  assert.match(flushSection, /const current = projectRef\.current;/);
+  assert.match(flushSection, /if \(deletedProjectIdsRef\.current\.has\(current\.id\)\) return;/);
+  assert.match(flushSection, /const snapshot = writeRecoveryDraft\(current\);/);
   assert.match(flushSection, /if \(snapshot\) void recoveryQueue\.save\(snapshot\)\.catch\(\(\) => \{\}\);/);
 });
 
@@ -930,8 +935,12 @@ test("E1: autosave timestamp never leaks across projects or newer edits", () => 
     "switching projects must drop the previous project's autosave timestamp",
   );
 
-  // A queued core save from an earlier project must not stamp the header.
-  assert.match(clipStudio, /if \(projectRef\.current\.id === snapshot\.id\) setAutosaveAt\(new Date\(\)\);/);
+  // A queued core save from an earlier project (or a deleted project) must
+  // not stamp the header.
+  assert.match(
+    clipStudio,
+    /if \(!deletedProjectIdsRef\.current\.has\(snapshot\.id\) && projectRef\.current\.id === snapshot\.id\) \{\s*\n\s*setAutosaveAt\(new Date\(\)\);/,
+  );
   // The label still distinguishes autosaved / unsaved / saved by `dirty`.
   assert.match(clipStudio, /dirty\s*\n\s*\? autosaveAt/);
 });
@@ -948,10 +957,16 @@ test("E1: deleting a project forgets its local draft and matching recovery slot"
   assert.match(clipStudio, /onDeleted=\{forgetDeletedProject\}/);
 
   const forgetStart = clipStudio.indexOf("const forgetDeletedProject = useCallback");
-  assert.ok(forgetStart >= 0, "forgetDeletedProject callback must exist");
-  const forgetSection = clipStudio.slice(forgetStart, forgetStart + 800);
+  const discardStart = clipStudio.indexOf("const discardRecovery = useCallback");
+  assert.ok(forgetStart >= 0 && discardStart > forgetStart, "forgetDeletedProject callback must exist");
+  const forgetSection = clipStudio.slice(forgetStart, discardStart);
   assert.match(forgetSection, /localStorage\.removeItem\(`pinion\.studio\.draft\.\$\{id\}`\)/);
-  assert.match(forgetSection, /void core\s*\n\s*\.studio_recovery_load\(\)/);
+  // Wait for already-queued writes before reading the slot so a pending
+  // autosave cannot land after the purge and recreate the slot.
+  assert.match(
+    forgetSection,
+    /void recoveryQueue\s*\n\s*\.idle\(\)\s*\n\s*\.then\(\(\) => core\.studio_recovery_load\(\)\)/,
+  );
   assert.match(forgetSection, /if \(slot && slot\.id === id\) return recoveryQueue\.clear\(\);/);
   assert.doesNotMatch(
     forgetSection,
@@ -998,6 +1013,67 @@ test("E1: project deletion requires an explicit confirmation", () => {
   assert.ok(openReset > 0 && openReset < clipStudio.indexOf("void refresh();", openStart));
   assert.ok(studioCss.includes(".studio-project-delete-confirm"));
   assert.match(studioCss, /\.studio-project-card \{[^}]*flex-wrap: wrap/);
+});
+
+test("E1: deleting the currently open project detaches the editor and prevents resurrection", () => {
+  const forgetStart = clipStudio.indexOf("const forgetDeletedProject = useCallback");
+  const discardStart = clipStudio.indexOf("const discardRecovery = useCallback");
+  assert.ok(forgetStart >= 0 && discardStart > forgetStart);
+  const forgetSection = clipStudio.slice(forgetStart, discardStart);
+
+  // Deleting the open project must detach the editor from the deleted id:
+  // switch to a clean blank project and clear dirty/autosave synchronously for
+  // unmount/pagehide/Save handlers that can run before the next render.
+  assert.match(forgetSection, /deletedProjectIdsRef\.current\.add\(id\);/);
+  assert.match(forgetSection, /if \(projectRef\.current\.id === id\) \{/);
+  assert.match(forgetSection, /const blank = createBlankProject\(/);
+  assert.match(forgetSection, /projectRef\.current = blank;/);
+  assert.match(forgetSection, /dirtyRef\.current = false;/);
+  assert.match(forgetSection, /replaceProject\(blank, false\);/);
+  assert.ok(
+    forgetSection.indexOf("dirtyRef.current = false") < forgetSection.indexOf("replaceProject(blank, false)"),
+    "dirty must be cleared before the clean replacement render",
+  );
+  assert.match(
+    forgetSection,
+    /setRecovery\(\(current\) => \(current && current\.project\.id === id \? null : current\)\);/,
+    "a recovery dialog offering the deleted project must be dismissed",
+  );
+
+  // Autosave debounce, unmount cleanup and pagehide/beforeunload flush must
+  // all refuse to write the deleted id back into a draft or recovery slot.
+  const autosaveStart = clipStudio.indexOf("/* autosave into both");
+  const nativeDropStart = clipStudio.indexOf("/* native Tauri file drops");
+  assert.ok(autosaveStart >= 0 && nativeDropStart > autosaveStart);
+  const writers = clipStudio.slice(autosaveStart, nativeDropStart);
+  assert.match(writers, /!dirty \|\| deletedProjectIdsRef\.current\.has\(project\.id\)/);
+  assert.match(writers, /if \(deletedProjectIdsRef\.current\.has\(project\.id\)\) return;/);
+  assert.match(writers, /!deletedProjectIdsRef\.current\.has\(snapshot\.id\)/);
+  assert.equal(
+    (writers.match(/if \(deletedProjectIdsRef\.current\.has\(current\.id\)\) return;/g) ?? []).length,
+    2,
+    "unmount cleanup and pagehide flush must both skip a deleted snapshot",
+  );
+
+  // Switching projects/new project must not preserve a deleted snapshot.
+  const preserveStart = clipStudio.indexOf("const preserveDirtyProject = useCallback");
+  const newStart = clipStudio.indexOf("const newBlankProject = useCallback");
+  assert.ok(preserveStart >= 0 && newStart > preserveStart);
+  assert.match(clipStudio.slice(preserveStart, newStart), /deletedProjectIdsRef\.current\.has\(current\.id\)/);
+
+  // Manual save: a stale Save click is ignored, and an in-flight save that
+  // raced the delete re-deletes the upserted id instead of claiming success.
+  const saveStart = clipStudio.indexOf("const saveProject = useCallback");
+  assert.ok(saveStart >= 0 && preserveStart > saveStart);
+  const saveSection = clipStudio.slice(saveStart, preserveStart);
+  assert.match(saveSection, /if \(deletedProjectIdsRef\.current\.has\(projectRef\.current\.id\)\) return;/);
+  assert.match(saveSection, /if \(deletedProjectIdsRef\.current\.has\(saved\.id\)\) \{/);
+  assert.match(saveSection, /core\.studio_project_delete\(saved\.id\)/);
+  assert.ok(
+    saveSection.indexOf("deletedProjectIdsRef.current.has(saved.id)") <
+      saveSection.indexOf('notify(t("studio.toastSaved")'),
+    "a deleted project must never report a successful save",
+  );
 });
 
 test("E1: recovery probe prunes dead .fmproj drafts but keeps offerable ones", () => {
@@ -1301,7 +1377,10 @@ test("E1: the ?studio=stress fixture never writes autosave drafts or recovery sl
   assert.match(clipStudio, /if \(isStressStudioFixture\(\)\) return;/);
 
   // Autosave, unmount flush, pagehide flush and project-switch preserve all bail.
-  assert.equal((clipStudio.match(/isStressStudioFixture\(\) \|\| !dirty\)/g) ?? []).length, 1);
+  assert.equal(
+    (clipStudio.match(/isStressStudioFixture\(\) \|\| !dirty(?: \|\| deletedProjectIdsRef\.current\.has\(project\.id\))?\)/g) ?? []).length,
+    1,
+  );
   assert.equal(
     (clipStudio.match(/isStressStudioFixture\(\) \|\| !dirtyRef\.current\)/g) ?? []).length,
     3,
