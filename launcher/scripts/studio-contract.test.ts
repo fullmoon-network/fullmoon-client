@@ -3681,6 +3681,65 @@ test("E2b: timeline virtual window survives non-finite layout reads", () => {
   );
 });
 
+test("E2c: timeline vertical scroll reuses frame/peak caches and keeps row DOM small", async () => {
+  // FrameCache.peek lets a remounted row paint its thumbnail in the first
+  // render; it must not advance LRU hit/miss statistics like a lookup does.
+  const frames = new cache.FrameCache(4);
+  const asset = { id: "asset-scroll" } as StudioAsset;
+  let frameLoads = 0;
+  assert.equal(frames.peek(asset, 1.25, 180, 1), undefined);
+  await frames.getOrLoad(asset, 1.25, 180, 1, async () => {
+    frameLoads++;
+    return "thumb://scroll";
+  });
+  const stats = frames.lru.stats();
+  assert.equal(frames.peek(asset, 1.25, 180, 1), "thumb://scroll");
+  assert.deepEqual(frames.lru.stats(), stats, "peek must be a non-mutating render-time read");
+  assert.equal(frameLoads, 1);
+
+  // Four clips on one audio track mount together and all ask for peaks; only
+  // one decode may run, and empty buckets must not poison the cache.
+  const peaks = new cache.PeakCache();
+  let peakLoads = 0;
+  const load = () => {
+    peakLoads++;
+    return new Promise<number[]>((resolve) => setTimeout(() => resolve([0.2, 0.8]), 5));
+  };
+  const [a, b, c] = await Promise.all([
+    peaks.load("audio-scroll", load),
+    peaks.load("audio-scroll", load),
+    peaks.load("audio-scroll", load),
+  ]);
+  assert.equal(peakLoads, 1, "concurrent clips must share one waveform decode");
+  assert.deepEqual(a, [0.2, 0.8]);
+  assert.equal(b, a);
+  assert.equal(c, a);
+  assert.equal(peaks.peek("audio-scroll"), a);
+  assert.equal(await peaks.load("audio-scroll", load), a);
+  assert.equal(peakLoads, 1);
+  assert.deepEqual(await peaks.load("audio-empty", async () => []), []);
+  assert.equal(peaks.peek("audio-empty"), undefined);
+
+  // Row DOM: the waveform is one SVG path instead of 44 <i> bars, laneLength
+  // is passed in instead of rescanning every clip per row, and a scroll frame
+  // whose virtual row slice did not change must not re-render the timeline.
+  const rowSource = timeline.slice(
+    timeline.indexOf("const TrackRow = memo"),
+    timeline.indexOf("export interface StudioTimelineProps"),
+  );
+  assert.ok(rowSource.includes("laneLength,"), "TrackRow must receive the shared lane length");
+  assert.ok(!rowSource.includes("timelineLength("), "TrackRow must not rescan the project per row");
+  assert.ok(timeline.includes("laneLength={laneLength}"));
+  assert.ok(!timeline.includes("bars.map"), "44 waveform <i> bars must not be recreated per clip mount");
+  assert.ok(timeline.includes('<svg className="studio-wave" viewBox="0 0 175 100" preserveAspectRatio="none" aria-hidden>'));
+  assert.ok(timeline.includes("studioFrameCache.peek("));
+  assert.ok(timeline.includes("studioPeakCache.load("));
+  assert.ok(timeline.includes("const laneLength = useMemo(() => timelineLength(project, 12), [project]);"));
+  assert.ok(timeline.includes("before.start === after.start && before.end === after.end"));
+  assert.ok(source("src/components/Icon.tsx").includes("export const Icon = memo(function Icon("));
+  assert.ok(!studioCss.includes(".studio-wave i"), "removed waveform bar nodes must not keep dead CSS");
+});
+
 /* ───────────────────────── E4: export presets ───────────────────────── */
 
 test("E4: universal export presets — YouTube 1080p/4K60, Shorts 9:16, Discord 8/25MB, Clip SNS", () => {

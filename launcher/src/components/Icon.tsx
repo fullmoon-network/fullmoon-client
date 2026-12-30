@@ -1,7 +1,7 @@
 /* Bespoke icon set — 24×24, 1.7px stroke, round caps.
    No icon library; every glyph is drawn for this shell. */
 
-import type { CSSProperties } from "react";
+import { memo, type CSSProperties } from "react";
 
 const P = {
   home: (
@@ -320,7 +320,10 @@ const P = {
 
 export type IconName = keyof typeof P;
 
-export function Icon({
+/* Memoized: the timeline toolbar and every track row contain ~10 icons each.
+ * Without this, each scroll-driven timeline commit re-invokes every icon and
+ * recreates its <svg> children, even when the glyph props are identical. */
+export const Icon = memo(function Icon({
   name,
   size = 18,
   strokeWidth = 1.7,
@@ -350,4 +353,4 @@ export function Icon({
       {P[name]}
     </svg>
   );
-}
+});

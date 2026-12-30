@@ -1547,13 +1547,12 @@
 .studio-clip.is-selected .studio-clip-handle { opacity: 1; }
 .studio-clip.is-locked .studio-clip-handle { opacity: 0; cursor: default; }
 .studio-clip-cross { position: absolute; inset: 0; background: repeating-linear-gradient(135deg, transparent 0 5px, color-mix(in srgb, var(--clip-bar) 20%, transparent) 5px 6px); pointer-events: none; }
-.studio-wave { position: absolute; inset: 4px 2px 2px; display: flex; align-items: center; gap: 1px; opacity: 0.4; pointer-events: none; }
-.studio-wave i { display: block; flex: 1 1 0; min-width: 1px; border-radius: 0; background: var(--clip-bar); }
+.studio-wave { position: absolute; left: 2px; top: 5px; bottom: 2px; width: min(175px, calc(100% - 4px)); opacity: 0.42; pointer-events: none; color: var(--clip-bar); fill: currentColor; }
 /* Audio: one label row above an unobstructed waveform. */
 .studio-clip.kind-audio .studio-clip-main { flex-direction: row; align-items: flex-start; justify-content: flex-start; gap: 6px; margin: 0; padding: 4px 7px 0; border-radius: 0; background: transparent; }
 .studio-clip.kind-audio .studio-clip-title { flex: 0 1 auto; }
 .studio-clip.kind-audio .studio-clip-meta { flex: 0 1 auto; line-height: 14px; }
-.studio-clip.kind-audio .studio-wave { inset: 19px 2px 2px; opacity: 0.75; }
+.studio-clip.kind-audio .studio-wave { inset: 19px 2px 2px; width: auto; opacity: 0.75; }
 
 /* ── Timeline overlays ───────────────────────────────────── */
 .studio-timeline-empty { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px; color: var(--text-3); text-align: center; }
@@ -1862,15 +1861,14 @@
   border-color: transparent;
 }
 
-/* Light mode audio waveform: bright light mint/white on saturated teal clip */
+/* Light mode audio waveform: bright light mint/white on saturated teal clip.
+   The waveform is a single SVG path (fill: currentColor), not <i> bar nodes. */
 .studio-shell .studio-clip.kind-audio .studio-wave {
   opacity: 0.78;
+  color: rgba(255, 255, 255, 0.78);
 }
-.studio-shell .studio-clip.kind-audio .studio-wave i {
-  background: rgba(255, 255, 255, 0.78);
-}
-[data-theme="dark"] .studio-shell .studio-clip.kind-audio .studio-wave i {
-  background: rgba(165, 232, 223, 0.72);
+[data-theme="dark"] .studio-shell .studio-clip.kind-audio .studio-wave {
+  color: rgba(165, 232, 223, 0.72);
 }
 
 /* 2. Remove stacked double footer & web-template coaching/telemetry noise */
