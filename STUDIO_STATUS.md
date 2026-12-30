@@ -941,3 +941,32 @@ E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 �
   - TS 계약 `E4: in-flight export can be cancelled and discard partial scratch artifacts`: 새 Tauri 명령 등록(14→15개), `renderId` 배선, MockCore 취소·클립 미등록, UI 취소 버튼·재시도 문구, Rust 취소 레지스트리·프로세스 kill·스크래치 가드를 단언한다.
 - **검증**: `PATH=/opt/node22/bin:$PATH npm test` **159/159 pass**(신규 계약 1개 포함), `npx tsc --noEmit` 통과(출력 0), `npm run build` 통과, `CARGO_TARGET_DIR=/mnt/ssd120/build/fullmoon-studio/cargo-target cargo test -j 2 studio::tests` **27 passed / 0 failed / 13 ignored**. 로그: `/mnt/ssd120/evidence/fullmoon-studio/render-cancel-{npm-test,tsc,build,cargo-studio}.log`, 하네스 `render-cancel-ui-probe.mjs`.
 - **한계(정직)**: UI 실측은 MockCore + headless Chromium이고, 실제 FFmpeg 취소·임시파일 정리는 Rust 실렌더 테스트로 검증했다. Tauri 명령 등록과 IPC 배선은 컴파일·계약 테스트로 확인했지만 WebKitGTK 네이티브 창에서 취소 버튼을 직접 클릭하지는 않았다. 취소는 협력적 체크포인트 방식이라 FFmpeg 인코딩 구간에서는 즉시(수초 내) 멈추지만, 녹화 대기(`performance::idle`)나 미디어 메타데이터 preflight 같은 비인코딩 구간에서는 다음 체크포인트에서 반영된다.
+
+### 파이프라인 결함 수정: 같은 시각 키프레임 중복이 FFmpeg 키프레임 후속 구간을 지우던 문제 (2026-12-30)
+
+- **감사 범위와 선정 사유**:
+  - 64트랙×4클립(256클립) stress fixture를 headless Chromium 160(1600×1000, `http://127.0.0.1:5933/?studio=stress`)에서 실측했다. 초기 DOM은 **8/64 트랙·24/256 클립·1,361노드**로 가상화가 유지됐고, idle **60.9fps(16.43ms)**, 수평 스크롤 **60.4fps**, 실제 ruler 마우스 스크럽 **60.1fps(p95 16.7ms, >33ms 0)**였다. 수직 스크롤은 **50.2fps(19.93ms, p95 33.4ms, >33ms 9회)**로 가장 느린 UI 구간이었지만 출력 정합성 오류는 없었다(`timeline-bench-2026-12-30.json`). 모델 마이크로벤치도 148,040B stress JSON에서 `normalizeProject` 1.265ms, `updateClip` 1.45ms, `updateKeyframe` 3.695ms로 정규화 비용이 지배적이지 않았다(`model-effects-microbench-2026-12-30.json`).
+  - 고급 효과의 UI→Rust 경로(키프레임 easing, PiP, 크로마키, 블렌드, 오디오 normalize/fade/ducking)를 계약·그래프 테스트와 함께 감사했다. `filter_graph_plan_exercises_every_effect_path`와 `audio_mix_contract_matches_preview_gain_model`은 통과했고, 실제 파이프라인 결함으로 **같은 시각의 키프레임이 FFmpeg keyframe expression의 이후 구간을 통째로 지우는 문제**를 선택했다. 수직 스크롤 50fps는 성능 저하였지만 프리뷰/내보내기 결과를 왜곡하는 키프레임 결함보다 영향이 낮다고 판단했다.
+- **원인**:
+  - `launcher/src/studio/model.ts`의 `addKeyframeAt()`은 현재 재생 위치(로컬 시간)에 이미 키프레임이 있어도 새 키프레임을 append했다. Inspector에서 같은 위치에 `현재 위치에 키프레임`을 다시 누르면 동일 `at`의 키프레임이 2개 생기고, `keyframeId`는 먼저 찾은 중복을 가리켰다.
+  - 프리뷰 `transformAt()`은 동일 시각 중복 중 뒤쪽 항목으로 다음 구간을 보간하지만, Rust `keyframe_value_expr_with_var()`는 역순으로 `if(lt(t,gb), segment, expr)`를 만들다가 `gb - ga < 0.0001`인 zero-span에서 `expr = vb`로 기존 `expr`을 덮어썼다. 이 때문에 중복 시각 **이후의 모든 키프레임 구간과 최종값이 FFmpeg 그래프에서 사라졌다**.
+- **수정 전 재현**:
+  - TS 신규 계약 테스트 2개가 `0 passed / 2 failed`: 같은 시각에 두 번째 add가 4번째 키프레임을 만들고 원본 프로젝트를 반환하지 않았으며, `normalizeProject`도 `[0,1,1,2]`를 그대로 남겼다(`keyframe-duplicate-unit-before.log`).
+  - Rust 신규 테스트 `duplicate_keyframe_times_do_not_collapse_following_render_segments` 실패. 키프레임 `[0s:1x, 1s:2x, 1s:2x, 2s:4x]`에 대해 정상 expression은 1→2초 구간 `2x→4x`를 포함하지만, 수정 전 생성식은 `if(lt(t,0),...,if(lt(t,1),...,2.000000))`으로 t≥1초에서 2x에 고정됐다(`keyframe-duplicate-rust-before.log`). 즉 t=1.5초 프리뷰는 3.0x, FFmpeg 내보내기는 2.0x로 갈라졌다.
+- **수정**:
+  - TS `KEYFRAME_TIME_EPSILON = 0.001`(1ms)을 추가하고, `addKeyframeAt()`이 같은 시각(±1ms)의 기존 키프레임을 찾으면 새 키프레임을 만들지 않고 기존 id를 반환하며 원본 프로젝트를 그대로 돌려준다(Undo/dirty 변화 없음). `normalizeProject()`는 저장·가져오기 키프레임을 정렬한 뒤 같은 시각의 중복을 뒤쪽 키프레임으로 정규화한다.
+  - Rust `normalize_project()`도 같은 1ms 기준으로 중복 시각을 뒤쪽 키프레임만 남기도록 정규화한다. `keyframe_value_expr_with_var()`는 expression을 만들기 전에 정렬된 키프레임의 동일 시각을 제거하고, zero-span 방어 분기에서 더 이상 `expr`을 덮어쓰지 않는다.
+  - 회귀 테스트: TS `E3: adding a keyframe at an existing time reuses it instead of creating a duplicate`, `E3: persisted duplicate keyframe times are canonicalized before preview evaluation`; Rust `duplicate_keyframe_times_do_not_collapse_following_render_segments`.
+- **수정 후 실측**:
+  - Headless Chromium UI(`keyframe-duplicate-ui-probe.mjs`, MockCore stress, 1600×1000): 클립 선택 후 4.00초에서 키프레임 추가 → 칩 `[0.00초, 4.00초, 7.80초]` 3개. 같은 위치에서 다시 추가 → 여전히 3개, 중복 0, 페이지 오류 0(`keyframe-duplicate-ui-probe.json`, `invariant` 모두 `true`).
+  - TS 대상 테스트 **2/2 pass**, Rust 신규 테스트 **1/1 pass**. 기존 `keyframe_interpolation_matches_linear_and_eased_curves`, `extension_allowlist_and_project_normalization` 회귀 테스트도 각각 1/1 pass.
+  - 효과 그래프 감사 재확인: `filter_graph_plan_exercises_every_effect_path` **1/1 pass**, `audio_mix_contract_matches_preview_gain_model` **1/1 pass**.
+- **검증**:
+  - `PATH=/opt/node22/bin:$PATH npm test` → **161 passed / 0 failed** (`keyframe-duplicate-npm-test.log`).
+  - `npx tsc --noEmit` → 통과, 출력 0 (`keyframe-duplicate-tsc.log`).
+  - `PATH=/opt/node22/bin:$PATH npm run build` → 통과 (`keyframe-duplicate-build.log`).
+  - `CARGO_TARGET_DIR=/mnt/ssd120/build/fullmoon-studio/cargo-target cargo test -j 2 studio::tests::duplicate_keyframe_times_do_not_collapse_following_render_segments` → **1 passed** (`keyframe-duplicate-rust-after.log`). 추가 단일 회귀: interpolation, normalization, effect graph, audio contract 각각 **1 passed**.
+  - 통합 요약: `/mnt/ssd120/evidence/fullmoon-studio/keyframe-duplicate-summary.json`.
+- **한계(정직)**:
+  - UI 실측은 MockCore + headless Chromium 160이고, Rust 검증은 생성 filter expression 계약과 기존 effect/audio graph 테스트다. 이번 결함에 대해 64트랙 실제 FFmpeg 재인코딩까지 새로 돌리지는 않았다.
+  - 수직 스크롤 50.2fps는 이번 회차에서 수정하지 않은 잔여 성능 관찰이다. 가상화 자체는 8/64행·24/256클립으로 정상 동작했고, 수평 스크롤·스크럽은 60fps였다.

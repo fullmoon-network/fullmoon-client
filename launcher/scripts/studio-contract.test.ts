@@ -1909,6 +1909,52 @@ test("E3: split exactly on a keyframe keeps the boundary keyframe on both halves
   assert.equal(left.keyframes.length + right.keyframes.length, base.keyframes.length + 1);
 });
 
+test("E3: adding a keyframe at an existing time reuses it instead of creating a duplicate", () => {
+  let project = model.createBlankProject("dup-keyframes");
+  const trackId = project.tracks[0].id;
+  const clip = model.blankClip({ id: "dup-clip", start: 2, duration: 4 });
+  clip.keyframes = [
+    { ...model.makeKeyframe(0, { scale: 1 }), easing: "linear" },
+    { ...model.makeKeyframe(1, { scale: 2 }), easing: "linear" },
+    { ...model.makeKeyframe(4, { scale: 4 }), easing: "linear" },
+  ];
+  project = model.addClip(project, trackId, clip);
+
+  const existingId = model.locateClip(project, "dup-clip")!.clip.keyframes[1].id;
+  const result = model.addKeyframeAt(project, "dup-clip", 3);
+  assert.equal(result.keyframeId, existingId, "existing keyframe at the playhead must be selected");
+  assert.equal(result.project, project, "adding on an existing keyframe must not create an undo step");
+  assert.equal(
+    model.locateClip(result.project, "dup-clip")!.clip.keyframes.length,
+    3,
+    "duplicate keyframe timestamp must not be appended",
+  );
+});
+
+test("E3: persisted duplicate keyframe times are canonicalized before preview evaluation", () => {
+  let project = model.createBlankProject("dup-keyframes-normalize");
+  const trackId = project.tracks[0].id;
+  const clip = model.blankClip({ id: "dup-normalize", start: 0, duration: 2 });
+  clip.keyframes = [
+    { ...model.makeKeyframe(0, { scale: 1 }), id: "k0", easing: "linear" },
+    { ...model.makeKeyframe(1, { scale: 2 }), id: "k1", easing: "linear" },
+    { ...model.makeKeyframe(1, { scale: 3 }), id: "k1-later", easing: "linear" },
+    { ...model.makeKeyframe(2, { scale: 4 }), id: "k2", easing: "linear" },
+  ];
+  project = model.addClip(project, trackId, clip);
+
+  const clean = model.normalizeProject(project);
+  const keyframes = model.locateClip(clean, "dup-normalize")!.clip.keyframes;
+  assert.deepEqual(keyframes.map((k) => k.at), [0, 1, 2]);
+  assert.deepEqual(keyframes.map((k) => k.id), ["k0", "k1-later", "k2"], "the later value wins");
+  assert.equal(model.transformAt(model.locateClip(clean, "dup-normalize")!.clip, 1.5).scale, 3.5);
+  assert.equal(
+    JSON.stringify(model.normalizeProject(model.cloneProject(clean))),
+    JSON.stringify(clean),
+    "keyframe deduplication must be idempotent",
+  );
+});
+
 test("E3: non-finite keyframe times are rejected instead of persisting NaN", () => {
   let project = model.createBlankProject("kf-nan");
   const trackId = project.tracks[0].id;

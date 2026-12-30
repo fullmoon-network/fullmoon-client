@@ -36,6 +36,10 @@ use crate::{
 
 // ── wire types (mirror launcher/src/studio/types.ts) ─────────
 
+/// Matches `KEYFRAME_TIME_EPSILON` in `launcher/src/studio/model.ts`:
+/// keyframes closer than 1 ms are one edit point, never two graph segments.
+const KEYFRAME_TIME_EPSILON: f64 = 0.001;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum StudioAssetKind {
@@ -882,6 +886,20 @@ fn normalize_project(project: &mut StudioProject) {
                 a.at.partial_cmp(&b.at)
                     .unwrap_or(std::cmp::Ordering::Equal)
             });
+            // A shared timestamp cannot define a span. Canonicalize by keeping
+            // the later keyframe, matching the UI's transformAt() selection.
+            let mut deduped_keyframes: Vec<StudioKeyframe> =
+                Vec::with_capacity(clip.keyframes.len());
+            for keyframe in clip.keyframes.drain(..) {
+                if let Some(previous) = deduped_keyframes.last_mut() {
+                    if (keyframe.at - previous.at).abs() <= KEYFRAME_TIME_EPSILON {
+                        *previous = keyframe;
+                        continue;
+                    }
+                }
+                deduped_keyframes.push(keyframe);
+            }
+            clip.keyframes = deduped_keyframes;
             if clip.text.is_none() && clip.kind == StudioClipKind::Text {
                 clip.text = Some(StudioText::default());
             }
@@ -2484,6 +2502,20 @@ fn keyframe_value_expr_with_var(
         a.at.partial_cmp(&b.at)
             .unwrap_or(std::cmp::Ordering::Equal)
     });
+    // Normalized projects have no duplicate timestamps, but plans can be built
+    // from legacy in-memory data. Collapse them before emitting nested if()
+    // segments so a zero-length span cannot overwrite the next segment.
+    let mut unique: Vec<&StudioKeyframe> = Vec::with_capacity(sorted.len());
+    for keyframe in sorted {
+        if let Some(previous) = unique.last_mut() {
+            if (keyframe.at - previous.at).abs() <= KEYFRAME_TIME_EPSILON {
+                *previous = keyframe;
+                continue;
+            }
+        }
+        unique.push(keyframe);
+    }
+    let mut sorted = unique;
     if sorted.len() > 48 {
         let step = (sorted.len() / 48).max(1);
         let mut reduced: Vec<&StudioKeyframe> = sorted.iter().step_by(step).copied().collect();
@@ -2504,7 +2536,8 @@ fn keyframe_value_expr_with_var(
         let va = field(a);
         let vb = field(b);
         if gb - ga < 0.0001 {
-            expr = format!("{vb:.6}");
+            // Keep the already-built later segment: replacing `expr` with `vb`
+            // silently erased every keyframe after a duplicate timestamp.
             continue;
         }
         let p = format!("(({time_var}-{ga:.4})/{:.4})", gb - ga);
@@ -5941,6 +5974,44 @@ mod tests {
         let (radians, rotating) = keyframe_rotation_radians(&eased, 0.0, 0.0);
         assert!(rotating);
         assert!(radians.contains("in_time") == false && radians.contains("lt(t,"));
+    }
+
+    #[test]
+    fn duplicate_keyframe_times_do_not_collapse_following_render_segments() {
+        let duplicate = vec![
+            keyframe("k0", 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, StudioEasing::Linear),
+            keyframe("k1", 1.0, 0.0, 0.0, 2.0, 0.0, 1.0, StudioEasing::Linear),
+            keyframe("k2", 1.0, 0.0, 0.0, 2.0, 0.0, 1.0, StudioEasing::Linear),
+            keyframe("k3", 2.0, 0.0, 0.0, 4.0, 0.0, 1.0, StudioEasing::Linear),
+        ];
+        let canonical = vec![duplicate[0].clone(), duplicate[2].clone(), duplicate[3].clone()];
+        let field = |k: &StudioKeyframe| k.scale;
+        let duplicate_expr = keyframe_value_expr_with_var(&duplicate, field, 1.0, 0.0, "t");
+        let canonical_expr = keyframe_value_expr_with_var(&canonical, field, 1.0, 0.0, "t");
+        assert_eq!(
+            duplicate_expr, canonical_expr,
+            "duplicate timestamps must not erase the segment to the next keyframe"
+        );
+        assert!(duplicate_expr.contains("4.000000"));
+
+        let mut project = base_project("dup_keyframes", 1280, 720, 30);
+        let mut clip = video_clip("dup", Some("asset"), 0.0, 2.0);
+        clip.keyframes = duplicate;
+        let mut track = StudioTrack {
+            id: "track".into(),
+            kind: StudioTrackKind::Video,
+            ..StudioTrack::default()
+        };
+        track.clips = vec![clip];
+        project.tracks.push(track);
+        normalize_project(&mut project);
+        let normalized = &project.tracks[0].clips[0].keyframes;
+        assert_eq!(normalized.len(), 3, "normalization must remove duplicate timestamps");
+        assert_eq!(
+            normalized.iter().map(|k| k.id.as_str()).collect::<Vec<_>>(),
+            vec!["k0", "k2", "k3"],
+            "the later keyframe at a duplicated timestamp wins"
+        );
     }
 
     #[test]

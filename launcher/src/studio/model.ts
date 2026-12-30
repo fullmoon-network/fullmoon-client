@@ -30,6 +30,9 @@ export const MIN_SPEED = 0.25;
 export const MAX_SPEED = 4;
 export const HISTORY_LIMIT = 80;
 export const PROJECT_VERSION = 1 as const;
+/** Keyframes closer than 1 ms are the same edit point. Keeping two would make
+ *  the preview pick one and the FFmpeg expression builder collapse the span. */
+export const KEYFRAME_TIME_EPSILON = 0.001;
 
 export const TRACK_KINDS: StudioTrackKind[] = [
   "video",
@@ -1266,7 +1269,7 @@ export function normalizeProject(project: StudioProject): StudioProject {
       clip.crossfade = 0;
       // Persisted/imported keyframes need the same finite/range guarantees as
       // clip transforms; a single NaN `at` otherwise poisons transformAt().
-      clip.keyframes = (Array.isArray(clip.keyframes) ? clip.keyframes : [])
+      const sortedKeyframes = (Array.isArray(clip.keyframes) ? clip.keyframes : [])
         .filter((k) => Boolean(k) && typeof k === "object" && Number.isFinite(k.at))
         .map((k): StudioKeyframe => ({
           ...k,
@@ -1280,6 +1283,18 @@ export function normalizeProject(project: StudioProject): StudioProject {
           easing: k.easing === "linear" ? "linear" : "ease-in-out",
         }))
         .sort((a, b) => a.at - b.at);
+      const dedupedKeyframes: StudioKeyframe[] = [];
+      for (const keyframe of sortedKeyframes) {
+        const previous = dedupedKeyframes[dedupedKeyframes.length - 1];
+        if (previous && Math.abs(keyframe.at - previous.at) <= KEYFRAME_TIME_EPSILON) {
+          // Interpolation uses the later keyframe at a shared timestamp, so
+          // canonicalize the same way instead of leaving an unreachable chip.
+          dedupedKeyframes[dedupedKeyframes.length - 1] = keyframe;
+        } else {
+          dedupedKeyframes.push(keyframe);
+        }
+      }
+      clip.keyframes = dedupedKeyframes;
       // Caption/sticker metadata also round-trips through saved JSON. A
       // missing block or non-string content used to reach wrapCaptionText()
       // and `.slice()` during preview/timeline render and throw.
@@ -1790,6 +1805,14 @@ export function addKeyframeAt(
   if (!Number.isFinite(at)) return { project, keyframeId: null };
   const { clip } = found;
   const local = clamp(at - clip.start, 0, clip.duration);
+  const existing = clip.keyframes.reduce<StudioKeyframe | null>((match, keyframe) => (
+    Math.abs(keyframe.at - local) <= KEYFRAME_TIME_EPSILON ? keyframe : match
+  ), null);
+  if (existing) {
+    // Re-selecting the playhead is not an edit. Appending a second keyframe at
+    // the same time made the preview and FFmpeg graph evaluate different spans.
+    return { project, keyframeId: existing.id };
+  }
   if (clip.keyframes.length === 0) {
     const first = makeKeyframe(0, {
       posX: clip.posX,
