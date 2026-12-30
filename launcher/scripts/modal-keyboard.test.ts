@@ -34,6 +34,19 @@ test("Tab stays inside the modal and Escape closes it", () => {
   assert.match(modal, /if \(!dialog\?\.contains\(active\)\)/);
 });
 
+test("Shift+Tab from the dialog itself enters the last control, not the page", () => {
+  assert.match(
+    modal,
+    /if \(active === dialog\) \{\n\s+e\.preventDefault\(\);\n\s+\(e\.shiftKey \? last : first\)\.focus\(\);\n\s+return;\n\s+\}/,
+  );
+  const selfGuard = modal.indexOf("if (active === dialog)");
+  const outsideGuard = modal.indexOf("if (!dialog?.contains(active))");
+  assert.ok(
+    selfGuard > 0 && selfGuard < outsideGuard,
+    "the dialog-itself guard must run before the outside-dialog fallback",
+  );
+});
+
 test("a content swap inside an open modal pulls focus back in", () => {
   assert.match(
     modal,

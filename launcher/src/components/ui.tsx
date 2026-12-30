@@ -257,6 +257,14 @@ export function Modal({
       const first = items[0];
       const last = items[items.length - 1];
       const active = document.activeElement;
+      /* On open (and after a content swap) the dialog itself holds focus.
+         It is not in DOM tab order, so an untrapped Shift+Tab from here
+         would walk back out to the page behind the scrim. */
+      if (active === dialog) {
+        e.preventDefault();
+        (e.shiftKey ? last : first).focus();
+        return;
+      }
       if (!dialog?.contains(active)) {
         e.preventDefault();
         first.focus();
