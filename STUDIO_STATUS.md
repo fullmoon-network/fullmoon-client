@@ -14,6 +14,7 @@
 - [x] **프리뷰 contain/cover 프레임 맞춤** — 실제 320×320 H.264 MP4 업로드(blob, readyState 4) 후 16:9 스테이지 729×410·비디오 727×408, 중앙 non-dark **0.699(contain) → 1.000(cover)**, 9:16 full/half 비율 0.563, 오류 0 — 계약 단언 4개 추가
 - [x] **프리뷰 자막·스티커 그래픽** — 실제 자막 2줄·좌측 정렬(42→15.91px, 75.6×44.5)과 ♥ 스티커(148→56.06px, 71.2×76.2)를 스테이지 729.3×410.2 안에 렌더, fallback 1/1→0/0·실제 그래픽 0/0→1/1, 자막 흰 픽셀 421/3,496·스티커 금색 1,326/5,544, 오류 0 — 계약 테스트 1개 추가
 - [x] **프리뷰 그래픽 9:16·키프레임/회전/블렌드·색보정** — 9:16(230.8×410.2, 0.5625)에서 자막 #FFB000·스티커 ★의 키프레임(0.37s **16.5°/1.1266/0.9375**, 정점 **-24°/1.0/0.6**)·blend(screen/lighten)·stage 내부를 실측(오류 0). 자막 Mono 채도 **124.3→7.78**, 스티커 Vivid **113.59→174.55**를 확인하고, Rust `build_text_layer`가 `color_grade_chain`을 누락해 내보내기만 색보정을 잃던 버그를 수정(프로덕션 자막 체인 A/B 채도 **75.67→0.00**, max 116→0) — Rust 테스트 1개·npm 계약 1개 추가
+- [x] **자막·스티커 색보정 RGBA→YUV 손상·프리멀티플라이 제거** — FFmpeg `hue/eq/colorbalance`가 straight RGBA를 `yuva444p`로 자동 변환하며 알파(224→196)·휘도(텍스트 113→129, 박스 3→0)를 왜곡하고 `drawtext alpha=`가 페이드 중 글자색을 51까지 프리멀티플라이하던 문제를 커버리지 마스크(`alphaextract`+`alphamerge`)+`overlay=format=gbrp`+16-bit RGB `colorchannelmixer`/`lutrgb` 체인으로 수정; CSS Mono 기준 박스 `(3,3,3,224)`·텍스트 `(113,113,113,255)`·회색 배경 `(18,18,18)` 정확 일치, 페이드 0.5s 글자 51→113(대비 1.66→4.24), 프리뷰/내보내기 필터 순서 일치 — TS 계약 1개 갱신·Rust 단위 2개 추가
 - [x] **긴 자막 자동 줄바꿈·overlay/multiply RGB 정합** — TS/Rust 공용 결정적 줄바꿈(48px 혼합 캡션 2줄 [442,158]·9:16 [136,50], 42px 한글 80자 35/35/10, FFmpeg textfile 일치·2줄 밴드 [279,295]/[297,313])과 GBRAP `overlay=format=gbrp`+`split=2`+`maskedmerge` 경로를 적용; multiply [40,50,26] vs 프리뷰 [42,51,29] Δmax 3, overlay [81,100,89] vs [83,102,90] Δmax 2, 알파 밖 [51,102,153] Δ0, 오류 0 — 계약 테스트 2개 추가·Rust 단위 1개/실렌더 2개 추가
 - [x] **프리뷰 페이드 인/아웃** — 실제 2.0s 320×320 H.264(blob·readyState 4)에 fadeIn/Out 0.8s를 UI로 설정해 seek 0.2/0.4/0.8/1.2/1.6/1.8s에서 opacity **1.000×6 → 0.25/0.50/1.00/1.00/0.50/0.25**으로 수정; Rust `clip_fades` max/clamp 의미와 일치, 페이드 중 하위 레이어 컬링 방지 — 계약 테스트 1개 추가
 - [x] **전체 클립 페이드 컨트롤** — Inspector의 Fade in/out을 Audio 전용에서 Effects 공용 섹션으로 이동해 video·image·text·sticker·audio에 노출; 실제 4종 0.8s fade로 seek opacity **0.25/0.50/1.00/1.00/0.50/0.25**, 오류 0 — 계약 테스트 1개 추가
@@ -970,3 +971,31 @@ E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 �
 - **한계(정직)**:
   - UI 실측은 MockCore + headless Chromium 160이고, Rust 검증은 생성 filter expression 계약과 기존 effect/audio graph 테스트다. 이번 결함에 대해 64트랙 실제 FFmpeg 재인코딩까지 새로 돌리지는 않았다.
   - 수직 스크롤 50.2fps는 이번 회차에서 수정하지 않은 잔여 성능 관찰이다. 가상화 자체는 8/64행·24/256클립으로 정상 동작했고, 수평 스크롤·스크럽은 60fps였다.
+
+### 시각 결함 수정: 자막·스티커 색보정의 RGBA→YUV 손상과 drawtext 프리멀티플라이 (2026-12-30)
+
+- **원인**:
+  - `build_text_layer()`가 미디어용 `color_grade_chain()`을 재사용해 `drawtext`의 RGBA 출력에 `hue=s=0,eq=contrast=1.12`를 적용했다. FFmpeg 픽셀 포맷 협상이 `rgba(csp:gbr,pc) → yuva444p(csp:unknown) → rgba`로 자동 삽입(verbose `auto_scale_0/1`)돼 알파·휘도가 손상됐다.
+  - 실측(pre-geometry 1.25s, graphic55/`#FF4D4D` on `#0B101F@0.878`, Mono): CSS 기준은 박스 `(3,3,3,a224)`·텍스트 `(113,113,113,a255)`인데, 수정 전 FFmpeg는 박스 `(0,0,0,a196)`·텍스트 최대 `(129,129,129,a255)`로 알파 224→196, 박스 RGB 3→0이 깨졌다. 회색 `#808080` 위 합성 박스도 CSS 기대 `(18,18,18)` 대신 `(30,30,30)`이었다.
+  - `drawtext`의 `alpha='opacity'` 옵션은 페이드 구간에서 글자색을 알파만큼 프리멀티플라이해, 0.5s(불투명도 0.475)에 글자 straight RGB가 `(51,51,51)`까지 내려가 박스 `(0,0,0)` 위 대비가 **1.66:1**로 뭉갰다.
+  - 반대로 TS 계약은 `color_grade_chain` 재사용을 "정상"으로 고정하고 있었다.
+- **수정**:
+  - Rust `graphic_color_grade_filters()`를 추가해 텍스트·자막·스티커 전용 등급 체인을 `gbrap16`(16-bit planar RGB)에서 적용한다. CSS `COLOR_PRESETS`와 같은 함수 순서(`Warm`: sepia→saturate→contrast, `Cool`: saturate→hue-rotate→contrast, `Vivid`: saturate→contrast, `Mono`: grayscale→contrast, `Cinematic`: contrast→saturate→sepia)를 `colorchannelmixer` 행렬과 `lutrgb` contrast로 재현하며 알파는 건드리지 않는다. 미디어용 `color_grade_chain()`은 그대로 둔다.
+  - `build_text_layer()`는 `drawtext`를 불투명 흰색 커버리지 마스크(박스/글자 각각)로만 두 번 그리고 `alphaextract,format=gray`로 마스크를 뽑은 뒤, CSS straight 색상 소스와 `alphamerge`→`overlay=format=gbrp`로 합성한다. 박스 알파는 `colorchannelmixer=aa=…`, 글자 알파는 `alphamerge`가 담당하고 `drawtext alpha=`와 `@alpha` 색상 표기는 제거했다.
+  - 등급은 기하 변환 전에 수행하고, scale/rotate가 있을 때만 `premultiply=inplace=1`→`zoompan`/`rotate`→`unpremultiply=inplace=1`로 주입해 리샘플링 가장자리와 straight RGB를 보존한다. opacity 키프레임은 기존 `opacity_chain()`(sendcmd+`colorchannelmixer aa`)을 그대로 쓴다. 사용하지 않게 된 `ff_color()` 제거.
+  - TS `studio-contract.test.ts`: `color_grade_chain` 재사용 금지, 마스크/alphamerge/RGB-only 등급/premultiply→rotate→unpremultiply→setsar 순서, CSS `COLOR_PRESETS` 필터 문자열 일치를 검증한다.
+- **수정 전/후 실측** (`caption-grade-summary.json`, `caption-grade-measure.py`):
+  - 픽셀 포맷: before `rgba→yuva444p→rgba`, after `gbrap→gbrap16le→gbrap`만(전 구간 YUV 0회).
+  - 0.5s 페이드: before 박스 `(0,0,0,a37)`·글자 `(51,51,51,a70)` 대비 1.66:1 → after 박스 `(3,3,3,a106)`·글자 `(113,113,113,a121)` 대비 4.24:1.
+  - 1.25s(pre-geometry): before 박스 `(0,0,0,a196)`·글자 `(129,129,129,a255)` → after 박스 `(3,3,3,a224)`·글자 `(113,113,113,a255)` = CSS Mono 기준과 정확 일치.
+  - 1.25s `#808080` 합성: before 박스 `(30,30,30)` → after `(18,18,18)` = CSS `rgba(11,16,31,.878)`+Mono 기대값.
+  - 1.5s(post-geometry rotate/zoom): before 박스 `(0,0,0,a196)` → after `(3,3,3,a224)`, 글자 최대 `(89,89,89)`.
+  - 산출물: `caption-grade-before/after-{opacity,pregeo,postgeo,overgray}.{fc,log,rgba}`, `caption-grade-before-after-side-by-side.png`, `caption-grade-before-after-0.5s-side-by-side.png`, `caption-grade-css-swatches.{json,mjs,png}`(Chromium 159 기준), 실제 재렌더 `outputs/evidence-multitrack.{mp4,filter.txt}`·`-0.5s/-1.5s/-3.0s.png`.
+- **검증**:
+  - `PATH=/opt/node22/bin:$PATH npm test` → **161 passed / 0 failed** (`caption-grade-npm-test.log`).
+  - `npx tsc --noEmit` → 통과, 출력 0 (`caption-grade-tsc.log`).
+  - `CARGO_TARGET_DIR=/mnt/ssd120/build/fullmoon-studio/cargo-target FULLMOON_STUDIO_SCRATCH=/mnt/ssd120/build/fullmoon-studio/test-tmp cargo test -j 2` → **131 passed / 0 failed / 21 ignored** (`caption-grade-cargo-test.log`).
+  - `cargo test -j 2 studio::tests::real_multitrack_render_evidence -- --ignored --nocapture` → **1 passed**, 실제 production 렌더 재생성. 동 테스트가 ignore 상태에서 방치돼 있던 ducking 창 기대값 `3.8500`을 현재 더킹 계약(비더킹 voice 클립 `second` 2.6–4.4s 포함)에 맞는 `4.4000`으로 복원했다.
+- **한계(정직)**:
+  - 64트랙 수직 스크롤 50.2fps(p95 33.4ms) 성능 병목은 이번 1순위 시각 결함 회차에서 수정하지 않았다(2순위).
+  - CSS 기준은 Chromium 159 실측 swatch이며, macOS Safari/Firefox의 CSS filter 반올림은 ±1 차이 날 수 있다.

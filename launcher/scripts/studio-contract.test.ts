@@ -3305,15 +3305,55 @@ test("E3: caption and sticker color presets apply in preview and FFmpeg text lay
   assert.ok(preview.includes('className={`studio-preview-layer ${clip.kind === "media" || clip.kind === "image" ? "is-media" : "is-graphic"}'));
   assert.ok(preview.includes("COLOR_PRESETS.find((p) => p.id === clip.colorPreset)"));
 
-  // Export: build_text_layer shares the media grade chain, after rotation and
-  // before setsar/fade/blend, so the preset is no longer preview-only.
+  // Preview is the color reference: CSS `filter` applies each preset's
+  // functions in order to straight RGB of the flattened text+background element.
+  const previewFilters = model.COLOR_PRESETS.map((preset) => preset.filter);
+  for (const filter of [
+    "sepia(.18) saturate(1.16) contrast(1.04)",
+    "saturate(.92) hue-rotate(8deg) contrast(1.06)",
+    "saturate(1.45) contrast(1.12)",
+    "grayscale(1) contrast(1.12)",
+    "contrast(1.16) saturate(.84) sepia(.10)",
+  ]) {
+    assert.ok(previewFilters.includes(filter), `preview COLOR_PRESETS missing ${filter}`);
+  }
+
+  // Export: text/sticker layers must not reuse the YUV media chain. FFmpeg's
+  // hue/eq/colorbalance auto-scale RGBA to yuva444p and corrupt alpha/luma.
+  // The graphic path draws opaque coverage masks, merges them with straight
+  // CSS colors, then grades in 16-bit planar RGB before transforms.
   const textStart = studioRs.indexOf("fn build_text_layer(");
   const textEnd = studioRs.indexOf("fn finalize(", textStart);
   assert.ok(textStart >= 0 && textEnd > textStart);
   const textLayer = studioRs.slice(textStart, textEnd);
-  const gradeAt = textLayer.indexOf("color_grade_chain(clip.color_preset)");
-  assert.ok(gradeAt > textLayer.indexOf("rotate=angle="), "text grade must follow rotation");
-  assert.ok(gradeAt < textLayer.indexOf(",setsar=1"), "text grade must precede setsar/fade");
+  assert.ok(textLayer.includes("graphic_color_grade_filters(clip.color_preset)"));
+  assert.ok(!textLayer.includes("color_grade_chain(clip.color_preset)"), "graphic layer must not use the media YUV grade");
+  assert.ok(textLayer.includes("format=gbrap16"));
+  assert.ok(textLayer.includes("format=gbrap"));
+  assert.ok(textLayer.includes("alphaextract,format=gray"));
+  assert.ok(textLayer.includes("alphamerge"));
+  assert.ok(textLayer.includes("box=1:boxcolor=white"));
+  assert.ok(textLayer.includes("fontcolor=white:box=0"));
+  assert.ok(textLayer.includes("overlay=format=gbrp"));
+  assert.ok(textLayer.includes("colorchannelmixer=aa="));
+  assert.ok(!textLayer.includes("alpha='"), "drawtext alpha premultiplies glyph/box colour");
+  assert.ok(textLayer.includes("premultiply=inplace=1"));
+  assert.ok(textLayer.includes("unpremultiply=inplace=1"));
+  const gradeAt = textLayer.indexOf("graphic_color_grade_filters(clip.color_preset)");
+  assert.ok(gradeAt < textLayer.indexOf("premultiply=inplace=1"), "grade must precede geometry premultiply");
+  assert.ok(textLayer.indexOf("rotate=angle=") < textLayer.indexOf("unpremultiply=inplace=1"), "rotation must run premultiplied");
+  const setsarAt = textLayer.indexOf('push("setsar=1"');
+  assert.ok(textLayer.indexOf("unpremultiply=inplace=1") < setsarAt, "unpremultiply must precede setsar");
+
+  const gradeStart = studioRs.indexOf("fn graphic_color_grade_filters(");
+  const gradeEnd = studioRs.indexOf("/* Keep caption line breaks", gradeStart);
+  assert.ok(gradeStart >= 0 && gradeEnd > gradeStart);
+  const gradeFn = studioRs.slice(gradeStart, gradeEnd);
+  assert.ok(gradeFn.includes("rgb_mixer_filter"));
+  assert.ok(gradeFn.includes("rgb16_contrast_filter"));
+  assert.ok(!gradeFn.includes("hue=") && !gradeFn.includes("eq=") && !gradeFn.includes("colorbalance="));
+  assert.ok(studioRs.includes("fn css_grayscale()"));
+  assert.ok(studioRs.includes("fn css_hue_rotate(degrees: f64)"));
   for (const preset of ["Warm", "Cool", "Vivid", "Mono", "Cinematic"]) {
     assert.ok(studioRs.includes(`StudioColorPreset::${preset} =>`), `missing ${preset} grade mapping`);
   }
