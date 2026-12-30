@@ -552,6 +552,8 @@ const ko = {
     resolution: "해상도",
     importedFmt: "{n}개 미디어를 가져왔어요.",
     importError: "미디어를 가져오지 못했어요. 지원 형식과 파일 접근 권한을 확인해 주세요.",
+    importedSkippedFmt: "{n}개 미디어를 가져왔어요. {skipped}개 파일은 비어 있거나 손상되었거나 지원하지 않아 건너뛰었어요.",
+    importRejectedFmt: "가져올 수 있는 미디어가 없어요. {n}개 파일이 비어 있거나 손상되었거나 지원하지 않는 형식이에요.",
     dragAssetHint: "끌어서 타임라인에 놓거나 +를 누르세요",
     preview: "프리뷰",
     aacTrim: "AAC 트림 {trim}×",

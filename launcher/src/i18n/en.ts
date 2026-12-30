@@ -554,6 +554,8 @@ const en: Dict = {
     resolution: "Resolution",
     importedFmt: "Imported {n} media items.",
     importError: "Couldn’t import media. Check the file type and access permission.",
+    importedSkippedFmt: "Imported {n} media items. Skipped {skipped} empty, corrupt, or unsupported files.",
+    importRejectedFmt: "No usable media to import. {n} files were empty, corrupt, or unsupported.",
     dragAssetHint: "Drag onto the timeline or press +",
     preview: "Preview",
     aacTrim: "AAC trim {trim}×",

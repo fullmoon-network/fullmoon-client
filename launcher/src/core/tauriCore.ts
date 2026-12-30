@@ -42,6 +42,7 @@ import type {
 } from "./bindings";
 import type {
   StudioAsset,
+  StudioMediaImportResult,
   StudioPeaks,
   StudioProject,
   StudioProjectSummary,
@@ -181,7 +182,7 @@ export class TauriCore implements PinionCore {
   studio_recovery_load = () => this.call<StudioProject | null>("studio_recovery_load");
   studio_recovery_clear = () => this.call<void>("studio_recovery_clear");
   studio_media_import = (paths: string[]) =>
-    this.call<StudioAsset[]>("studio_media_import", { paths });
+    this.call<StudioMediaImportResult>("studio_media_import", { paths });
   studio_media_preview = async (asset: StudioAsset) => {
     const path = await this.call<string>("studio_media_preview", { asset });
     return convertFileSrc(path);

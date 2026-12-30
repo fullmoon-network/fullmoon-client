@@ -53,6 +53,21 @@ export interface StudioAsset {
   missing?: boolean;
 }
 
+/** Per-file reason a media-bin path was skipped instead of failing the batch. */
+export type StudioMediaRejectReason = "missing" | "not-a-file" | "unsupported" | "empty" | "unreadable";
+
+export interface StudioMediaRejection {
+  name: string;
+  path: string;
+  reason: StudioMediaRejectReason;
+}
+
+/** Result of importing a batch of files: valid assets plus per-file rejects. */
+export interface StudioMediaImportResult {
+  assets: StudioAsset[];
+  rejected: StudioMediaRejection[];
+}
+
 export interface StudioChromaKey {
   enabled: boolean;
   color: string;

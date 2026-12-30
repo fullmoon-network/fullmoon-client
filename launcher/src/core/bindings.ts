@@ -11,6 +11,7 @@
 import type { Anchor } from "./hud";
 import type {
   StudioAsset,
+  StudioMediaImportResult,
   StudioPeaks,
   StudioProject,
   StudioProjectSummary,
@@ -414,7 +415,7 @@ export interface PinionCore {
   studio_recovery_save(project: StudioProject): Promise<void>;
   studio_recovery_load(): Promise<StudioProject | null>;
   studio_recovery_clear(): Promise<void>;
-  studio_media_import(paths: string[]): Promise<StudioAsset[]>;
+  studio_media_import(paths: string[]): Promise<StudioMediaImportResult>;
   /** returns a webview-playable URL for a user-imported local asset */
   studio_media_preview(asset: StudioAsset): Promise<string>;
   studio_proxy(asset: StudioAsset, height: 480 | 720): Promise<StudioProxy>;

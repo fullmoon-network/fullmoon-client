@@ -41,6 +41,7 @@ import type {
 } from "./bindings";
 import type {
   StudioAsset,
+  StudioMediaImportResult,
   StudioPeaks,
   StudioPreviewTrimRequest,
   StudioPreviewTrimResult,
@@ -54,7 +55,7 @@ import { isAnchor } from "./hud";
 import { levelOf } from "./logLevel";
 import { loadState, saveState } from "./persistence";
 import BRAND from "../brand";
-import { stereoDownmixPeak } from "../studio/model";
+import { assetKindForMime, stereoDownmixPeak } from "../studio/model";
 import { decodeProjectFile, decodeProjectValue, encodeProjectFile, snapshotProjectForRecovery } from "../studio/projectFile";
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
@@ -1283,17 +1284,19 @@ export class MockCore implements PinionCore {
     if (typeof localStorage !== "undefined") localStorage.removeItem("pinion.studio.recovery.v1");
   }
 
-  async studio_media_import(paths: string[]): Promise<StudioAsset[]> {
+  async studio_media_import(paths: string[]): Promise<StudioMediaImportResult> {
     await sleep(30);
-    return paths.map((path) => {
+    const result: StudioMediaImportResult = { assets: [], rejected: [] };
+    for (const raw of paths) {
+      const path = raw.trim();
+      if (!path) continue;
       const name = path.split(/[\\/]/).pop() || path;
-      const lower = name.toLowerCase();
-      const kind: StudioAsset["kind"] = /\.(png|jpe?g|webp|gif|bmp)$/.test(lower)
-        ? "image"
-        : /\.(mp3|wav|ogg|oga|m4a|aac|flac)$/.test(lower)
-          ? "audio"
-          : "video";
-      return {
+      const kind = assetKindForMime(name);
+      if (!kind) {
+        result.rejected.push({ name, path, reason: "unsupported" });
+        continue;
+      }
+      result.assets.push({
         id: uid(),
         name,
         kind,
@@ -1304,8 +1307,9 @@ export class MockCore implements PinionCore {
         fps: kind === "image" ? 0 : 30,
         hasAudio: kind !== "image",
         sizeBytes: 0,
-      };
-    });
+      });
+    }
+    return result;
   }
 
   async studio_media_preview(asset: StudioAsset): Promise<string> {

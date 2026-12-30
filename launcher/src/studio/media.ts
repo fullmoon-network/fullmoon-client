@@ -3,7 +3,7 @@
  * so drag/drop and the visual harness work without inventing render output. */
 import { core, isRealCore } from "../core/client";
 import { assetKindForMime, clamp, uid } from "./model.ts";
-import type { StudioAsset } from "./types.ts";
+import type { StudioAsset, StudioMediaImportResult, StudioMediaRejection, StudioMediaRejectReason } from "./types.ts";
 import { mediaElementHasAudio } from "./mediaProbe.ts";
 
 export const STUDIO_MEDIA_EXTENSIONS = [
@@ -34,35 +34,43 @@ export const STUDIO_MEDIA_ACCEPT = `${STUDIO_MEDIA_EXTENSIONS.map((ext) => `.${e
 
 const previewUrls = new Map<string, string>();
 
-function mediaElementMetadata(url: string, kind: "video" | "audio"): Promise<{ duration: number; width: number; height: number; hasAudio: boolean }> {
+type MediaElementMetadata =
+  | { ok: true; duration: number; width: number; height: number; hasAudio: boolean }
+  | { ok: false };
+
+function mediaElementMetadata(url: string, kind: "video" | "audio"): Promise<MediaElementMetadata> {
   return new Promise((resolve) => {
     const el = document.createElement(kind === "video" ? "video" : "audio");
     let settled = false;
-    const finish = (value: { duration: number; width: number; height: number; hasAudio: boolean }) => {
+    const finish = (value: MediaElementMetadata) => {
       if (settled) return;
       settled = true;
+      window.clearTimeout(timer);
+      el.onloadedmetadata = null;
+      el.onerror = null;
       el.removeAttribute("src");
       el.load();
       resolve(value);
     };
-    const timer = window.setTimeout(
-      () => finish({ duration: 10, width: kind === "video" ? 1920 : 0, height: kind === "video" ? 1080 : 0, hasAudio: true }),
-      3500,
-    );
+    const timer = window.setTimeout(() => finish({ ok: false }), 3500);
     el.preload = "metadata";
     el.onloadedmetadata = () => {
-      window.clearTimeout(timer);
+      /* A 0-byte or corrupt blob fails here (or fires onerror); never invent
+       * placeholder duration/dimensions for it. */
+      if (!Number.isFinite(el.duration) || el.duration <= 0) {
+        finish({ ok: false });
+        return;
+      }
+      const video = el as HTMLVideoElement;
       finish({
-        duration: Number.isFinite(el.duration) && el.duration > 0 ? el.duration : 10,
-        width: kind === "video" ? (el as HTMLVideoElement).videoWidth || 1920 : 0,
-        height: kind === "video" ? (el as HTMLVideoElement).videoHeight || 1080 : 0,
+        ok: true,
+        duration: el.duration,
+        width: kind === "video" ? video.videoWidth : 0,
+        height: kind === "video" ? video.videoHeight : 0,
         hasAudio: kind === "audio" ? true : mediaElementHasAudio(el),
       });
     };
-    el.onerror = () => {
-      window.clearTimeout(timer);
-      finish({ duration: 10, width: kind === "video" ? 1920 : 0, height: kind === "video" ? 1080 : 0, hasAudio: true });
-    };
+    el.onerror = () => finish({ ok: false });
     el.src = url;
   });
 }
@@ -88,81 +96,122 @@ async function browserMediaChannels(url: string): Promise<number> {
   }
 }
 
-function imageMetadata(url: string): Promise<{ width: number; height: number }> {
+type ImageMetadata = { ok: true; width: number; height: number } | { ok: false };
+
+function imageMetadata(url: string): Promise<ImageMetadata> {
   return new Promise((resolve) => {
     const img = new Image();
-    const timer = window.setTimeout(() => resolve({ width: 1920, height: 1080 }), 2500);
+    let settled = false;
+    const finish = (value: ImageMetadata) => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      img.onload = null;
+      img.onerror = null;
+      resolve(value);
+    };
+    const timer = window.setTimeout(() => finish({ ok: false }), 2500);
     img.onload = () => {
-      window.clearTimeout(timer);
-      resolve({ width: img.naturalWidth || 1920, height: img.naturalHeight || 1080 });
+      if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+        finish({ ok: true, width: img.naturalWidth, height: img.naturalHeight });
+      } else {
+        finish({ ok: false });
+      }
     };
-    img.onerror = () => {
-      window.clearTimeout(timer);
-      resolve({ width: 1920, height: 1080 });
-    };
+    img.onerror = () => finish({ ok: false });
     img.src = url;
   });
 }
 
+type BrowserImportEntry = { asset: StudioAsset } | { rejection: StudioMediaRejection };
+
+function rejectFile(file: File, reason: StudioMediaRejectReason): BrowserImportEntry {
+  const name = file.name || "media";
+  return {
+    rejection: {
+      name,
+      path: `mock://local/${encodeURIComponent(name)}`,
+      reason,
+    },
+  };
+}
+
 /** Browser/MockCore path: turn File objects from <input> or OS drop into
  *  StudioAssets with blob preview URLs. This is also the only source of real
- *  pixels in the headless visual harness. */
-export async function importBrowserFiles(files: File[]): Promise<StudioAsset[]> {
-  const accepted = files.filter((file) => assetKindForMime(file.name, file.type));
-  const assets = await Promise.all(
-    accepted.map(async (file) => {
-      const kind = assetKindForMime(file.name, file.type) as StudioAsset["kind"];
+ *  pixels in the headless visual harness. Each file is validated on its own:
+ *  0-byte, unsupported and undecodable files become `rejected` entries instead
+ *  of fabricated 10 s assets or silently vanishing. */
+export async function importBrowserFiles(files: File[]): Promise<StudioMediaImportResult> {
+  const entries = await Promise.all(
+    files.map(async (file): Promise<BrowserImportEntry> => {
+      const kind = assetKindForMime(file.name, file.type);
+      if (!kind) return rejectFile(file, "unsupported");
+      if (file.size === 0) return rejectFile(file, "empty");
       const url = URL.createObjectURL(file);
-      let durationSec = 5;
-      let width = 0;
-      let height = 0;
-      let fps = 0;
-      let hasAudio = kind !== "image";
-      let channels = 0;
+      const unreadable = () => {
+        URL.revokeObjectURL(url);
+        return rejectFile(file, "unreadable");
+      };
+      const build = (values: {
+        kind: StudioAsset["kind"];
+        durationSec: number;
+        width: number;
+        height: number;
+        fps: number;
+        hasAudio: boolean;
+        channels: number;
+      }): BrowserImportEntry => {
+        const asset: StudioAsset = {
+          id: uid("asset"),
+          name: file.name,
+          path: `mock://local/${encodeURIComponent(file.name)}`,
+          url,
+          sizeBytes: file.size,
+          ...values,
+        };
+        previewUrls.set(asset.id, url);
+        return { asset };
+      };
       if (kind === "video") {
         const meta = await mediaElementMetadata(url, "video");
-        durationSec = meta.duration;
-        width = meta.width;
-        height = meta.height;
-        fps = 30;
-        hasAudio = meta.hasAudio;
-        if (hasAudio) channels = await browserMediaChannels(url);
-      } else if (kind === "audio") {
-        const meta = await mediaElementMetadata(url, "audio");
-        durationSec = meta.duration;
-        hasAudio = meta.hasAudio;
-        if (hasAudio) channels = await browserMediaChannels(url);
-      } else {
-        const meta = await imageMetadata(url);
-        width = meta.width;
-        height = meta.height;
+        if (!meta.ok) return unreadable();
+        /* Audio-only containers (an HE-AAC .mp4) load in <video> with a valid
+         * duration but no picture; mirror the native effective_asset_kind()
+         * reclassification to audio. */
+        if (meta.width === 0 && meta.height === 0 && meta.hasAudio) {
+          const channels = await browserMediaChannels(url);
+          return build({ kind: "audio", durationSec: meta.duration, width: 0, height: 0, fps: 0, hasAudio: true, channels });
+        }
+        const hasAudio = meta.hasAudio;
+        const channels = hasAudio ? await browserMediaChannels(url) : 0;
+        return build({ kind: "video", durationSec: meta.duration, width: meta.width, height: meta.height, fps: 30, hasAudio, channels });
       }
-      return {
-        id: uid("asset"),
-        name: file.name,
-        kind,
-        path: `mock://local/${encodeURIComponent(file.name)}`,
-        url,
-        durationSec,
-        width,
-        height,
-        fps,
-        hasAudio,
-        channels,
-        sizeBytes: file.size,
-      } satisfies StudioAsset;
+      if (kind === "audio") {
+        const meta = await mediaElementMetadata(url, "audio");
+        if (!meta.ok) return unreadable();
+        const hasAudio = meta.hasAudio;
+        const channels = hasAudio ? await browserMediaChannels(url) : 0;
+        return build({ kind: "audio", durationSec: meta.duration, width: 0, height: 0, fps: 0, hasAudio, channels });
+      }
+      const meta = await imageMetadata(url);
+      if (!meta.ok) return unreadable();
+      return build({ kind: "image", durationSec: 5, width: meta.width, height: meta.height, fps: 0, hasAudio: false, channels: 0 });
     }),
   );
-  for (const asset of assets) if (asset.url) previewUrls.set(asset.id, asset.url);
-  return assets;
+  const result: StudioMediaImportResult = { assets: [], rejected: [] };
+  for (const entry of entries) {
+    if ("asset" in entry) result.assets.push(entry.asset);
+    else result.rejected.push(entry.rejection);
+  }
+  return result;
 }
 
 /** Native path: accept a mix of arbitrary local video/image/audio paths from
- *  drag/drop or the OS file picker. The Rust core validates extension, probes
- *  duration/dimensions and returns metadata; project JSON stores the link. */
-export async function importNativePaths(paths: string[]): Promise<StudioAsset[]> {
+ *  drag/drop or the OS file picker. The Rust core validates every entry on its
+ *  own, probes duration/dimensions, and reports skipped files with a reason. */
+export async function importNativePaths(paths: string[]): Promise<StudioMediaImportResult> {
   const unique = [...new Set(paths)].filter((path) => path.trim().length > 0);
-  if (!unique.length) return [];
+  if (!unique.length) return { assets: [], rejected: [] };
   return core.studio_media_import(unique);
 }
 
@@ -206,7 +255,7 @@ export async function pickNativePaths(): Promise<string[]> {
   return picked ? [picked] : [];
 }
 
-export async function importFromPicker(): Promise<StudioAsset[]> {
+export async function importFromPicker(): Promise<StudioMediaImportResult> {
   if (!isRealCore) return importBrowserFiles(await pickBrowserFiles());
   return importNativePaths(await pickNativePaths());
 }

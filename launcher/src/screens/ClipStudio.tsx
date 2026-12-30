@@ -86,6 +86,7 @@ import type {
   StudioExportPresetId,
   StudioHistory,
   StudioKeyframe,
+  StudioMediaImportResult,
   StudioProject,
   StudioProjectSummary,
   StudioProxy,
@@ -779,6 +780,31 @@ export function ClipStudio({
     [playheadClock],
   );
 
+  /* Every import path (native drop, OS picker, browser input/drop) returns the
+   * valid assets plus per-file rejects. One 0-byte/corrupt/unsupported file
+   * must not hide the valid files that came with it, and must never be silent. */
+  const applyImport = useCallback(
+    (result: StudioMediaImportResult) => {
+      const { assets: next, rejected } = result;
+      if (next.length) {
+        mutate((current) => {
+          const existing = new Set(current.assets.map((a) => a.path));
+          const fresh = next.filter((a) => !existing.has(a.path));
+          if (!fresh.length) return current;
+          return { ...current, assets: [...current.assets, ...fresh], updatedAt: nowIso() };
+        });
+      }
+      if (next.length && rejected.length) {
+        notify(t("studio.importedSkippedFmt", { n: next.length, skipped: rejected.length }), "info");
+      } else if (next.length) {
+        notify(t("studio.importedFmt", { n: next.length }), "success");
+      } else if (rejected.length) {
+        notify(t("studio.importRejectedFmt", { n: rejected.length }), "error");
+      }
+    },
+    [mutate, notify, t],
+  );
+
   /* playback loop: rAF advances the editor clock, J/K/L sets direction + rate */
   useEffect(() => {
     if (!playing) return;
@@ -1048,16 +1074,7 @@ export function ClipStudio({
             if (!paths.length) return;
             setImporting(true);
             void importNativePaths(paths)
-              .then((next) => {
-                if (next.length) {
-                  mutate((p) => {
-                    const existing = new Set(p.assets.map((a) => a.path));
-                    const fresh = next.filter((a) => !existing.has(a.path));
-                    return { ...p, assets: [...p.assets, ...fresh], updatedAt: nowIso() };
-                  });
-                  notify(t("studio.importedFmt", { n: next.length }), "success");
-                }
-              })
+              .then((result) => applyImport(result))
               .catch(() => notify(t("studio.importError"), "error"))
               .finally(() => setImporting(false));
           }
@@ -1072,7 +1089,7 @@ export function ClipStudio({
       live = false;
       unlisten?.();
     };
-  }, [mutate, notify, t]);
+  }, [applyImport, notify, t]);
 
   /* project list / recovery / save actions */
   const saveProject = useCallback(async () => {
@@ -1279,31 +1296,16 @@ export function ClipStudio({
   }, []);
 
   /* media import + media-bin drops */
-  const addAssets = useCallback(
-    (next: StudioAsset[]) => {
-      if (!next.length) return;
-      mutate((current) => {
-        const existing = new Set(current.assets.map((a) => a.path));
-        const fresh = next.filter((a) => !existing.has(a.path));
-        if (!fresh.length) return current;
-        return { ...current, assets: [...current.assets, ...fresh], updatedAt: nowIso() };
-      });
-      notify(t("studio.importedFmt", { n: next.length }), "success");
-    },
-    [mutate, notify, t],
-  );
-
   const importMedia = useCallback(async () => {
     setImporting(true);
     try {
-      const imported = await importFromPicker();
-      addAssets(imported);
+      applyImport(await importFromPicker());
     } catch {
       notify(t("studio.importError"), "error");
     } finally {
       setImporting(false);
     }
-  }, [addAssets, notify, t]);
+  }, [applyImport, notify, t]);
 
   const onMediaDrop = useCallback(
     async (event: ReactDragEvent) => {
@@ -1312,7 +1314,7 @@ export function ClipStudio({
       if (event.dataTransfer.files?.length && !isRealCore) {
         setImporting(true);
         try {
-          addAssets(await importBrowserFiles([...event.dataTransfer.files]));
+          applyImport(await importBrowserFiles([...event.dataTransfer.files]));
         } catch {
           notify(t("studio.importError"), "error");
         } finally {
@@ -1320,7 +1322,7 @@ export function ClipStudio({
         }
       }
     },
-    [addAssets, notify, t],
+    [applyImport, notify, t],
   );
 
   /* timeline mutation handlers */
@@ -1826,7 +1828,11 @@ export function ClipStudio({
                   aria-label={t("studio.import")}
                   onChange={(e) => {
                     const files = [...(e.target.files ?? [])];
-                    if (files.length) void importBrowserFiles(files).then(addAssets).catch(() => notify(t("studio.importError"), "error"));
+                    if (files.length) {
+                      void importBrowserFiles(files)
+                        .then((result) => applyImport(result))
+                        .catch(() => notify(t("studio.importError"), "error"));
+                    }
                     e.target.value = "";
                   }}
                 />

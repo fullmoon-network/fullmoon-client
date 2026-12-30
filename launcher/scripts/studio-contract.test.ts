@@ -186,6 +186,91 @@ test("E3: browser media import detects embedded audio tracks", () => {
   assert.ok(mediaTs.includes('kind === "audio" ? true : mediaElementHasAudio(el)'));
 });
 
+test("E1: media-bin import rejects empty/corrupt/unsupported files per entry without dropping valid ones", () => {
+  // Rust: structured per-file result instead of aborting the batch on the
+  // first unusable path.
+  assert.match(studioRs, /pub struct StudioMediaImportResult \{/);
+  assert.match(studioRs, /pub struct StudioMediaRejection \{/);
+  assert.match(studioRs, /pub enum StudioMediaRejectReason \{/);
+  for (const variant of ["Missing", "NotAFile", "Unsupported", "Empty", "Unreadable"]) {
+    assert.ok(studioRs.includes(variant), `missing reject reason ${variant}`);
+  }
+  assert.match(
+    studioRs,
+    /pub async fn studio_media_import\(paths: Vec<String>\) -> Result<StudioMediaImportResult>/,
+  );
+  const importStart = studioRs.indexOf(
+    "async fn import_media_in(root: &Path, raw_paths: &[String]) -> Result<StudioMediaImportResult> {",
+  );
+  const importEnd = studioRs.indexOf("async fn resolve_asset_in(", importStart);
+  assert.ok(importStart > 0 && importEnd > importStart, "import_media_in must return the structured result");
+  const importBody = studioRs.slice(importStart, importEnd);
+  assert.match(importBody, /metadata\.is_file\(\)/, "directories must be rejected");
+  assert.match(importBody, /if metadata\.len\(\) == 0 \{[\s\S]*?StudioMediaRejectReason::Empty[\s\S]*?continue;/);
+  assert.match(importBody, /StudioMediaRejectReason::Unsupported[\s\S]*?continue;/);
+  assert.match(importBody, /StudioMediaRejectReason::Unreadable[\s\S]*?continue;/);
+  assert.match(importBody, /StudioMediaRejectReason::Missing/);
+  assert.match(importBody, /if !result\.assets\.is_empty\(\) \{[\s\S]*?save_registry/);
+  assert.ok(
+    studioRs.includes("async fn media_import_batch_skips_unusable_files_and_keeps_valid_ones()"),
+    "missing Rust regression test for the mixed batch",
+  );
+
+  // TypeScript contract + mock core mirror the structured shape.
+  const typesTs = source("src/studio/types.ts");
+  assert.match(typesTs, /export interface StudioMediaImportResult \{/);
+  assert.match(typesTs, /export interface StudioMediaRejection \{/);
+  assert.match(
+    typesTs,
+    /export type StudioMediaRejectReason = "missing" \| "not-a-file" \| "unsupported" \| "empty" \| "unreadable";/,
+  );
+  assert.match(bindings, /studio_media_import\(paths: string\[\]\): Promise<StudioMediaImportResult>/);
+  const mockStart = mock.indexOf("async studio_media_import(");
+  const mockEnd = mock.indexOf("async studio_media_preview", mockStart);
+  assert.ok(mockStart > 0 && mockEnd > mockStart);
+  const mockBody = mock.slice(mockStart, mockEnd);
+  assert.match(mockBody, /const result: StudioMediaImportResult = \{ assets: \[\], rejected: \[\] \};/);
+  assert.match(mockBody, /assetKindForMime\(name\)/);
+  assert.match(mockBody, /reason: "unsupported"/);
+  assert.ok(!mockBody.includes(': "video";'), "the mock importer must not silently default unknown files to video");
+
+  // Browser import: no fabricated metadata, explicit per-file rejects.
+  assert.match(mediaTs, /export async function importBrowserFiles\(files: File\[\]\): Promise<StudioMediaImportResult>/);
+  assert.match(mediaTs, /if \(file\.size === 0\) return rejectFile\(file, "empty"\);/);
+  assert.match(mediaTs, /if \(!kind\) return rejectFile\(file, "unsupported"\);/);
+  assert.match(mediaTs, /if \(!meta\.ok\) return unreadable\(\);/);
+  assert.match(mediaTs, /URL\.revokeObjectURL\(url\)/);
+  const elementProbe = mediaTs.slice(
+    mediaTs.indexOf("function mediaElementMetadata("),
+    mediaTs.indexOf("async function browserMediaChannels("),
+  );
+  assert.ok(!elementProbe.includes("1920"), "corrupt/0-byte probes must not fabricate 1920x1080");
+  assert.ok(!elementProbe.includes("hasAudio: true"), "corrupt/0-byte probes must not fabricate hasAudio");
+  const imageProbe = mediaTs.slice(
+    mediaTs.indexOf("function imageMetadata("),
+    mediaTs.indexOf("type BrowserImportEntry"),
+  );
+  assert.ok(!imageProbe.includes("1920"), "image probes must not fabricate 1920x1080");
+  assert.match(mediaTs, /export async function importNativePaths\(paths: string\[\]\): Promise<StudioMediaImportResult>/);
+
+  // UI: one shared applyImport reports skipped files instead of a fake success.
+  assert.match(clipStudio, /const applyImport = useCallback\(/);
+  assert.ok(
+    (clipStudio.match(/applyImport\(/g) ?? []).length >= 4,
+    "native drop, picker, drop and file input must all route through applyImport",
+  );
+  assert.match(clipStudio, /t\("studio\.importedSkippedFmt", \{ n: next\.length, skipped: rejected\.length \}\)/);
+  assert.match(clipStudio, /t\("studio\.importRejectedFmt", \{ n: rejected\.length \}\), "error"/);
+  assert.ok(!clipStudio.includes("addAssets"), "the old all-or-nothing addAssets path must be gone");
+
+  const enFlat = flatten((en as Record<string, unknown>).studio, "studio");
+  const koFlat = flatten((ko as Record<string, unknown>).studio, "studio");
+  for (const key of ["studio.importedSkippedFmt", "studio.importRejectedFmt"]) {
+    assert.ok(enFlat[key]?.trim(), `missing en ${key}`);
+    assert.ok(koFlat[key]?.trim(), `missing ko ${key}`);
+  }
+});
+
 test("E3: embedded preview video follows its paired audio clock during shuttle", () => {
   assert.ok(preview.includes("function pairedPreviewAudioElement(clipId: string): HTMLAudioElement | null"));
   assert.ok(preview.includes("audio[data-studio-audio=\"${escaped}\"]"));

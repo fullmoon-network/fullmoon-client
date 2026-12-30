@@ -267,6 +267,33 @@ impl Default for StudioAsset {
     }
 }
 
+/// Why a single path in a media-bin import was skipped. One unusable file
+/// must never fail the valid files that were dropped or picked with it.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum StudioMediaRejectReason {
+    Missing,
+    NotAFile,
+    Unsupported,
+    Empty,
+    Unreadable,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct StudioMediaRejection {
+    pub name: String,
+    pub path: String,
+    pub reason: StudioMediaRejectReason,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct StudioMediaImportResult {
+    pub assets: Vec<StudioAsset>,
+    pub rejected: Vec<StudioMediaRejection>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct StudioChromaKey {
@@ -1592,13 +1619,33 @@ fn asset_id_for_path(path: &Path) -> String {
     format!("asset-{}", hex::encode(&digest[..8]))
 }
 
-async fn import_media_in(root: &Path, raw_paths: &[String]) -> Result<Vec<StudioAsset>> {
+fn media_display_name(raw: &str) -> String {
+    Path::new(raw)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.trim().is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| raw.to_owned())
+}
+
+fn reject_media(result: &mut StudioMediaImportResult, raw: &str, reason: StudioMediaRejectReason) {
+    result.rejected.push(StudioMediaRejection {
+        name: media_display_name(raw),
+        path: raw.to_owned(),
+        reason,
+    });
+}
+
+/// Import a batch of local paths. Every entry is validated on its own: an
+/// unsupported, 0-byte, missing or corrupt file lands in `rejected` with a
+/// reason while the valid media in the same drop/pick is still imported.
+async fn import_media_in(root: &Path, raw_paths: &[String]) -> Result<StudioMediaImportResult> {
     if raw_paths.len() > 1000 {
         return Err(Error::Invalid("import at most 1000 files at once".into()));
     }
     let settings = clips::load_settings().await;
     let mut registry = load_registry(root).await;
-    let mut imported = Vec::new();
+    let mut result = StudioMediaImportResult::default();
     let mut seen = HashSet::new();
     for raw in raw_paths {
         let raw = raw.trim();
@@ -1606,31 +1653,46 @@ async fn import_media_in(root: &Path, raw_paths: &[String]) -> Result<Vec<Studio
             continue;
         }
         let candidate = PathBuf::from(raw);
-        let canonical = tokio::fs::canonicalize(&candidate)
-            .await
-            .map_err(|_| Error::Invalid(format!("file not found: {raw}")))?;
-        if !tokio::fs::metadata(&canonical)
-            .await
-            .map(|m| m.is_file())
-            .unwrap_or(false)
-        {
-            return Err(Error::Invalid(format!("not a file: {raw}")));
-        }
+        let canonical = match tokio::fs::canonicalize(&candidate).await {
+            Ok(path) => path,
+            Err(_) => {
+                reject_media(&mut result, raw, StudioMediaRejectReason::Missing);
+                continue;
+            }
+        };
+        let metadata = match tokio::fs::metadata(&canonical).await {
+            Ok(metadata) if metadata.is_file() => metadata,
+            Ok(_) => {
+                reject_media(&mut result, raw, StudioMediaRejectReason::NotAFile);
+                continue;
+            }
+            Err(_) => {
+                reject_media(&mut result, raw, StudioMediaRejectReason::Missing);
+                continue;
+            }
+        };
         if !seen.insert(canonical.clone()) {
             continue;
         }
-        let (_, kind) = extension_kind(&canonical).ok_or_else(|| {
-            Error::Invalid(format!(
-                "unsupported media type: {}",
-                canonical
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .unwrap_or("unknown")
-            ))
-        })?;
-        let probe = probe_media(&settings, &canonical, kind).await?;
+        let (_, kind) = match extension_kind(&canonical) {
+            Some(found) => found,
+            None => {
+                reject_media(&mut result, raw, StudioMediaRejectReason::Unsupported);
+                continue;
+            }
+        };
+        if metadata.len() == 0 {
+            reject_media(&mut result, raw, StudioMediaRejectReason::Empty);
+            continue;
+        }
+        let probe = match probe_media(&settings, &canonical, kind).await {
+            Ok(probe) => probe,
+            Err(_) => {
+                reject_media(&mut result, raw, StudioMediaRejectReason::Unreadable);
+                continue;
+            }
+        };
         let kind = probe.kind;
-        let size = tokio::fs::metadata(&canonical).await?.len();
         let id = asset_id_for_path(&canonical);
         let name = canonical
             .file_name()
@@ -1649,7 +1711,7 @@ async fn import_media_in(root: &Path, raw_paths: &[String]) -> Result<Vec<Studio
             fps: probe.fps,
             has_audio: probe.has_audio,
             channels: probe.channels,
-            size_bytes: size,
+            size_bytes: metadata.len(),
             missing: false,
         };
         if let Some(existing) = registry.iter_mut().find(|a| a.id == id) {
@@ -1657,10 +1719,12 @@ async fn import_media_in(root: &Path, raw_paths: &[String]) -> Result<Vec<Studio
         } else {
             registry.push(asset.clone());
         }
-        imported.push(asset);
+        result.assets.push(asset);
     }
-    save_registry(root, &registry).await?;
-    Ok(imported)
+    if !result.assets.is_empty() {
+        save_registry(root, &registry).await?;
+    }
+    Ok(result)
 }
 
 async fn resolve_asset_in(root: &Path, asset: &StudioAsset) -> Result<PathBuf> {
@@ -1747,7 +1811,7 @@ pub async fn studio_recovery_clear() -> Result<()> {
 // ── Tauri commands: media import / preview ───────────────────
 
 #[tauri::command]
-pub async fn studio_media_import(paths: Vec<String>) -> Result<Vec<StudioAsset>> {
+pub async fn studio_media_import(paths: Vec<String>) -> Result<StudioMediaImportResult> {
     import_media_in(&paths::root(), &paths).await
 }
 
@@ -5854,6 +5918,109 @@ mod tests {
         let _ = tokio::fs::remove_dir_all(&outside).await;
     }
 
+    /// Regression: one unusable file in a multi-file drop must not discard the
+    /// valid media in the same batch.
+    #[tokio::test]
+    async fn media_import_batch_skips_unusable_files_and_keeps_valid_ones() {
+        let root = scratch_dir("import-batch");
+        let src = scratch_dir("import-batch-src");
+        let cases: Vec<(&str, Vec<&str>)> = vec![
+            (
+                "valid.png",
+                vec!["-f", "lavfi", "-i", "color=c=0x336699:s=64x64", "-frames:v", "1"],
+            ),
+            (
+                "valid.mp4",
+                vec![
+                    "-f", "lavfi", "-i", "testsrc2=s=64x64:r=30:d=0.4",
+                    "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=0.4",
+                    "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                    "-c:a", "aac", "-b:a", "64k", "-shortest",
+                ],
+            ),
+            (
+                "valid.wav",
+                vec![
+                    "-f", "lavfi", "-i", "sine=frequency=330:sample_rate=48000:duration=0.4",
+                    "-c:a", "pcm_s16le",
+                ],
+            ),
+        ];
+        for (name, args) in cases {
+            let target = src.join(name);
+            let status = std::process::Command::new("ffmpeg")
+                .args(["-hide_banner", "-loglevel", "error", "-y"])
+                .args(args)
+                .arg(&target)
+                .status()
+                .expect("ffmpeg fixture generation failed to start");
+            assert!(status.success(), "fixture generation failed for {name}");
+        }
+        // Supported extensions with empty or corrupt content, plus an
+        // unsupported extension, must each be rejected without poisoning the
+        // valid files around them.
+        std::fs::write(src.join("empty.mp4"), b"").unwrap();
+        std::fs::write(src.join("corrupt.mp4"), b"definitely not an mp4").unwrap();
+        std::fs::write(src.join("notes.txt"), b"plain text").unwrap();
+        let ordered = ["valid.png", "empty.mp4", "valid.mp4", "corrupt.mp4", "notes.txt", "valid.wav"];
+        let paths: Vec<String> = ordered
+            .iter()
+            .map(|name| src.join(name).to_string_lossy().into_owned())
+            .collect();
+
+        let result = import_media_in(&root, &paths)
+            .await
+            .expect("one unusable file must not abort the whole batch");
+        let names: Vec<&str> = result.assets.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names, vec!["valid.png", "valid.mp4", "valid.wav"]);
+        assert_eq!(result.assets[0].kind, StudioAssetKind::Image);
+        assert_eq!(result.assets[0].width, 64);
+        assert_eq!(result.assets[0].height, 64);
+        assert_eq!(result.assets[1].kind, StudioAssetKind::Video);
+        assert_eq!(result.assets[2].kind, StudioAssetKind::Audio);
+        let rejected: Vec<(&str, StudioMediaRejectReason)> = result
+            .rejected
+            .iter()
+            .map(|item| (item.name.as_str(), item.reason))
+            .collect();
+        assert_eq!(
+            rejected,
+            vec![
+                ("empty.mp4", StudioMediaRejectReason::Empty),
+                ("corrupt.mp4", StudioMediaRejectReason::Unreadable),
+                ("notes.txt", StudioMediaRejectReason::Unsupported),
+            ]
+        );
+        let registry = load_registry(&root).await;
+        let mut registered: Vec<&str> = registry.iter().map(|a| a.name.as_str()).collect();
+        registered.sort();
+        assert_eq!(registered, vec!["valid.mp4", "valid.png", "valid.wav"]);
+
+        // A batch made only of unusable files reports every rejection and
+        // leaves the registry untouched instead of failing with one opaque error.
+        let bad_paths = vec![
+            src.join("empty.mp4").to_string_lossy().into_owned(),
+            src.join("corrupt.mp4").to_string_lossy().into_owned(),
+            src.join("notes.txt").to_string_lossy().into_owned(),
+            src.join("does-not-exist.mp4").to_string_lossy().into_owned(),
+        ];
+        let only_bad = import_media_in(&root, &bad_paths).await.unwrap();
+        assert!(only_bad.assets.is_empty());
+        assert_eq!(
+            only_bad.rejected.iter().map(|item| item.reason).collect::<Vec<_>>(),
+            vec![
+                StudioMediaRejectReason::Empty,
+                StudioMediaRejectReason::Unreadable,
+                StudioMediaRejectReason::Unsupported,
+                StudioMediaRejectReason::Missing,
+            ]
+        );
+        let registry = load_registry(&root).await;
+        assert_eq!(registry.len(), 3, "a fully rejected batch must not touch the registry");
+        let _ = tokio::fs::remove_dir_all(&root).await;
+        let _ = tokio::fs::remove_dir_all(&src).await;
+    }
+
     #[test]
     fn multichannel_peak_filter_matches_preview_contract() {
         // Quad/5.1/7.1 are downmixed to stereo before the shared limiter, so
@@ -6988,7 +7155,7 @@ mod tests {
             .iter()
             .map(|name| fixtures.join(name).to_string_lossy().into_owned())
             .collect::<Vec<_>>();
-        import_media_in(root, &paths).await.unwrap()
+        import_media_in(root, &paths).await.unwrap().assets
     }
 
     fn asset_by_name<'a>(assets: &'a [StudioAsset], name: &str) -> &'a StudioAsset {
