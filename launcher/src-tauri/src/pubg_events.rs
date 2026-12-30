@@ -949,10 +949,10 @@ impl Vision {
                 // The old background model and in-flight HUD state describe a
                 // different scene, so re-learn before attributing anything.
                 // The death hold is kept: the killcam/spectator view begins
-                // with the same kind of cut. A still replacement with UI text
-                // and no survival HUD is classified immediately; an animated
-                // lobby/loading screen is caught by the persistent menu-text
-                // latch below.
+                // with the same kind of cut. A still replacement with centred
+                // UI text and no survival HUD is classified immediately; an
+                // animated lobby/loading screen is caught by the persistent
+                // menu-text latch below.
                 self.reset_hud_state();
                 self.non_gameplay = false;
                 self.cut_pending = true;
@@ -962,10 +962,15 @@ impl Vision {
                 return Vec::new();
             }
             let still = motion < STATIC_MOTION_MAX;
-            let ui_text = feed.bands > 0 || center.bands > 0;
+            // A kill-feed row in the top-right ROI is match HUD (the killer's
+            // row lingers into the death cam), never a lobby/loading
+            // signature. Only centred UI text marks a menu/loading screen; a
+            // feed row alone must not latch non-gameplay and drop the death
+            // hold.
+            let centered_text = center.bands > 0;
             if self.cut_pending {
                 self.cut_pending = false;
-                if still && ui_text && !darkened && !alive_hud {
+                if still && centered_text && !darkened && !alive_hud {
                     self.enter_non_gameplay();
                 } else if menu_headline {
                     self.cut_menu = true;
@@ -976,11 +981,12 @@ impl Vision {
             }
             if !self.non_gameplay {
                 if !darkened && !alive_hud {
-                    // Static lobby/loading screen: still for 6 frames with UI
-                    // text. Never while the survival HUD says we are still in
-                    // a match: a still spectated camera with a lingering feed
-                    // row must not latch the lobby state and drop the hold.
-                    if still && ui_text {
+                    // Static lobby/loading screen: still for 6 frames with
+                    // centred UI text. Never while the survival HUD says we
+                    // are still in a match, and never from a lingering
+                    // kill-feed row alone: a still spectated or death-cam
+                    // frame must not latch the lobby state and drop the hold.
+                    if still && centered_text {
                         self.static_frames = self.static_frames.saturating_add(1);
                         if self.static_frames >= STATIC_SCREEN_FRAMES {
                             self.enter_non_gameplay();
@@ -7279,4 +7285,149 @@ mod tests {
         })
         .await;
     }
+
+    /// Killer-POV death-cam frame: the panning world plus the killer's
+    /// kill-feed row at the top right, without the local survival HUD (the
+    /// death cam does not draw the spectated player's health bar).
+    fn deathcam_feed(w: usize, h: usize, phase: u32, names: &str, headshot: bool) -> Vec<u8> {
+        let mut f = backdrop(w, h, phase);
+        let s = w / CANON_W;
+        let part: Vec<&str> = names.split('/').collect();
+        fill(&mut f, w, 208 * s, 4 * s, 108 * s, 42 * s, [8, 12, 18]);
+        text(&mut f, w, 216 * s, 9 * s, s, part[0], [245, 245, 245]);
+        text(&mut f, w, 268 * s, 9 * s, s, part[1], [245, 245, 245]);
+        if headshot {
+            fill(&mut f, w, 252 * s, 8 * s, 5 * s, 8 * s, [255, 190, 55]);
+        }
+        text(&mut f, w, 222 * s, 23 * s, s, part[2], [245, 245, 245]);
+        text(&mut f, w, 276 * s, 23 * s, s, part[3], [245, 245, 245]);
+        f
+    }
+
+    #[test]
+    fn killcam_transition_with_a_lingering_feed_row_keeps_the_death_hold() {
+        // Regression: after the death overlay the death cam opens with a
+        // scene cut. Its first frames can be still, draw no survival HUD,
+        // and still show the killer's lingering kill-feed row. The post-cut
+        // classifier used to treat any sampled-ROI text — including that
+        // feed row — as a lobby/loading screen, drop the death hold, and
+        // then attribute the moving death cam's kill feed to the local
+        // player as Headshot/Kill.
+        let (w, h) = (1920, 1080);
+        let start = Instant::now();
+        let at_ms = std::cell::Cell::new(0u64);
+        let mut vision = Vision::new();
+        let step = |vision: &mut Vision, bytes: &[u8]| -> Vec<EventKind> {
+            let now = at_ms.get() + 333;
+            at_ms.set(now);
+            vision
+                .analyze(
+                    &Frame {
+                        width: w,
+                        height: h,
+                        rgb: bytes,
+                    },
+                    start + Duration::from_millis(now),
+                )
+                .into_iter()
+                .map(|d| d.kind)
+                .collect()
+        };
+        let mut phase = 0u32;
+        for _ in 0..6 {
+            phase += 20;
+            assert!(step(&mut vision, &world(w, h, phase)).is_empty());
+        }
+        let dead = world_death(w, h, phase);
+        let mut death_seen = Vec::new();
+        for _ in 0..3 {
+            death_seen.extend(step(&mut vision, &dead));
+        }
+        assert!(
+            death_seen.contains(&EventKind::Death),
+            "death overlay was not detected: {death_seen:?}"
+        );
+        assert!(
+            vision.dead_until.is_some(),
+            "death overlay did not arm the kill-attribution hold"
+        );
+
+        // Death cam opens: scene cut to a still killer view with the
+        // lingering kill-feed row and no survival HUD. Hold it still past
+        // STATIC_SCREEN_FRAMES so both the post-cut and stillness latches
+        // see the same row.
+        let still_cam = deathcam_feed(w, h, 140, "ALPHA/BETA/GAMMA/DELTA", false);
+        let mut stray = Vec::new();
+        for _ in 0..(STATIC_SCREEN_FRAMES as usize + 3) {
+            stray.extend(step(&mut vision, &still_cam));
+        }
+        assert!(
+            stray.is_empty(),
+            "a kill-cam transition frame emitted a match event: {stray:?}"
+        );
+        assert!(
+            !vision.non_gameplay,
+            "a kill-cam feed row was latched as a lobby/loading screen"
+        );
+        assert!(
+            vision.dead_until.is_some(),
+            "the death hold was dropped by the kill-cam transition"
+        );
+
+        // Playback starts moving and the killer's further kills scroll
+        // through the feed; none of them belong to the local player.
+        let mut leaked = Vec::new();
+        for _ in 0..12u32 {
+            phase += 20;
+            leaked.extend(step(
+                &mut vision,
+                &deathcam_feed(w, h, phase, "OMEGA/SIGMA/THETA/GAMMA", true),
+            ));
+        }
+        assert!(
+            !leaked.iter().any(|k| matches!(
+                k,
+                EventKind::Kill | EventKind::Knock | EventKind::Headshot
+            )),
+            "kill-cam feed rows were attributed as local player kills: {leaked:?}"
+        );
+        assert!(
+            vision.dead_until.is_some(),
+            "the death hold expired inside the kill cam"
+        );
+
+        // Returning to the lobby (centred white menu text, no survival HUD)
+        // still ends the hold so the next match is attributed again.
+        let menu = lobby(w, h, false);
+        for _ in 0..10 {
+            let _ = step(&mut vision, &menu);
+        }
+        assert!(
+            vision.non_gameplay,
+            "a lobby with centred menu text was not recognised"
+        );
+        assert!(
+            vision.dead_until.is_none(),
+            "the lobby did not clear the death hold"
+        );
+        let mut live = Vec::new();
+        for _ in 0..8 {
+            phase += 20;
+            live.extend(step(&mut vision, &world(w, h, phase)));
+        }
+        assert!(
+            live.is_empty(),
+            "quiet match start after the lobby emitted: {live:?}"
+        );
+        let feed = world_feed(w, h, phase, "ALPHA/BETA/GAMMA/DELTA", false, true);
+        let mut recovered = Vec::new();
+        for _ in 0..3 {
+            recovered.extend(step(&mut vision, &feed));
+        }
+        assert!(
+            recovered.contains(&EventKind::Knock),
+            "the next match's kill feed stayed suppressed: {recovered:?}"
+        );
+    }
+
 }
