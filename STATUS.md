@@ -125,3 +125,8 @@
 - 10초 미디어 클립의 아웃포인트/Inspector duration을 25초로 늘리면 TS 프리즈는 10초로 잘리지만 duration은 25초로 남아, FFmpeg `tpad(10초)+trim(25초)` 레이어가 20초에서 끝나던 불일치를 수정했다. `MAX_FREEZE=10`·`maxMediaClipDuration()`을 단일 계약으로 두고 `trimClip`·Inspector duration/프리즈·타임라인 드래그·`normalizeProject`가 함께 클램프·동기화한다.
 - 실측: 10s@1x 아웃포인트 25s **duration 25→20초**, 불변식 오차 **5→0초**, 실제 FFmpeg 7.1.5 미디어 레이어 20초와 일치. 2x는 15초 상한, 오디오 동일, 텍스트 25초 유지. 상세: `STUDIO_STATUS.md`, 증적: `/mnt/ssd120/evidence/fullmoon-studio/freeze-cap-{before,after,ffmpeg}.json`.
 - 검증: `npm test` **167/167 pass**, `npx tsc --noEmit` 통과, `npm run build` 통과, `git diff --check` 통과. Rust 무변경.
+
+## 후속: Fullmoon Studio 키프레임 opacity export 1프레임 오프셋 수정 (2026-12-31)
+- FFmpeg `sendcmd`가 타임스탬프 <= 현재 프레임 PTS인 명령을 즉시 적용하는데 Rust `opacity_chain()`이 프레임 N 값을 `(N-1)/fps`에 써서 opacity 키프레임 내보내기가 프리뷰보다 1프레임 빨랐다. 명령 시각을 `(N-0.5)/fps`로 옮겨 프레임 N에 정확히 적용한다.
+- 실측: 640×360@30·0.5초 linear opacity 0→1 15프레임에서 8-bit 최대 채널 오차 **17→3**(YUV420 여유 ±4), 실제 FFmpeg 7.1.5 `build_render_plan` 렌더와 Rust 회귀 테스트로 확인. 상세: `STUDIO_STATUS.md`, 증적: `/mnt/ssd120/evidence/fullmoon-studio/opacity-keyframe-{before,after}.json`.
+- 검증: `npm test` **167/167 pass**, `npx tsc --noEmit`, `npm run build`, `cargo test --offline -j 2 studio` **31 passed / 15 ignored**, `git diff --check` 통과.

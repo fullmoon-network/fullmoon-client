@@ -3535,9 +3535,10 @@ impl<'a> RenderGraph<'a> {
                 target_time,
             )
             .clamp(0.0, 1.0);
-            // sendcmd applies a command on the first frame *after* its time,
-            // so address the preceding frame to hit the sampled frame exactly.
-            let command_time = frame.saturating_sub(1) as f64 / self.fps as f64;
+            // sendcmd runs each entry on the first frame whose PTS is at or
+            // after its timestamp. Place the target frame's value halfway
+            // before it so it lands on frame N, not frame N-1.
+            let command_time = (frame as f64 - 0.5) / self.fps as f64;
             commands.push_str(&format!(
                 "{command_time:.6} colorchannelmixer@{instance} aa {value:.6};\n"
             ));
@@ -6175,6 +6176,88 @@ mod tests {
     }
 
     #[test]
+    fn opacity_keyframes_apply_to_their_sampled_frame_not_the_next_one() {
+        let job = scratch_dir("opacity-frame-sync");
+        let mut project = base_project("opacity_frame_sync", 640, 360, 30);
+        let keyframes = vec![
+            keyframe("k0", 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, StudioEasing::Linear),
+            keyframe("k1", 0.5, 0.0, 0.0, 1.0, 0.0, 1.0, StudioEasing::Linear),
+        ];
+        let mut clip = video_clip("fade", Some("vid"), 0.0, 0.5);
+        clip.keyframes = keyframes.clone();
+        project.tracks.push(StudioTrack {
+            id: "video".into(),
+            kind: StudioTrackKind::Video,
+            name: "Video".into(),
+            clips: vec![clip],
+            ..StudioTrack::default()
+        });
+        let mut resolved = HashMap::new();
+        resolved.insert(
+            "vid".into(),
+            ResolvedMedia {
+                path: PathBuf::from("/tmp/opacity-frame-sync.mp4"),
+                kind: StudioAssetKind::Video,
+                duration_sec: 0.5,
+                has_audio: false,
+                peak: 0.0,
+            },
+        );
+        let plan = build_render_plan(&project, &resolved, &job, 640, 360, 30, 0.5).unwrap();
+        assert!(
+            plan.script.contains("sendcmd=f=opacity-1.cmd"),
+            "opacity sendcmd missing: {}",
+            plan.script
+        );
+        assert!(
+            plan.script
+                .contains("colorchannelmixer@opacity1=aa=0.0000"),
+            "frame-0 opacity must stay at the first keyframe until frame 1: {}",
+            plan.script
+        );
+
+        let commands = std::fs::read_to_string(job.join("opacity-1.cmd")).unwrap();
+        let lines: Vec<&str> = commands
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .collect();
+        assert_eq!(
+            lines.len(),
+            15,
+            "one command per post-initial frame expected: {commands}"
+        );
+        for (index, line) in lines.iter().enumerate() {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            assert_eq!(parts.len(), 4, "unexpected sendcmd line: {line}");
+            assert_eq!(parts[1], "colorchannelmixer@opacity1");
+            assert_eq!(parts[2], "aa");
+            let time = parts[0].parse::<f64>().unwrap();
+            let value = parts[3].trim_end_matches(';').parse::<f64>().unwrap();
+            let frame = index + 1;
+            // FFmpeg applies every sendcmd entry whose timestamp is <= the
+            // current frame PTS. Schedule the target frame's value halfway
+            // before it so it lands on frame N rather than frame N-1.
+            let expected_time = (frame as f64 - 0.5) / 30.0;
+            assert!(
+                (time - expected_time).abs() < 1e-5,
+                "frame {frame} command scheduled at {time:.6}s, expected {expected_time:.6}s"
+            );
+            let expected_value = keyframe_value_at(
+                &keyframes,
+                |keyframe| keyframe.opacity,
+                1.0,
+                frame as f64 / 30.0,
+            )
+            .clamp(0.0, 1.0);
+            assert!(
+                (value - expected_value).abs() < 1e-6,
+                "frame {frame} opacity {value:.6}, expected {expected_value:.6}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&job);
+    }
+
+    #[test]
     fn duplicate_keyframe_times_do_not_collapse_following_render_segments() {
         let duplicate = vec![
             keyframe("k0", 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, StudioEasing::Linear),
@@ -8029,6 +8112,177 @@ mod tests {
             "filterGraphPath": result.filter_graph_path,
         }));
         result
+    }
+
+    #[tokio::test]
+    #[ignore = "runs a real FFmpeg opacity render and writes evidence"]
+    async fn opacity_keyframe_ffmpeg_evidence() {
+        let evidence = evidence_dir();
+        std::fs::create_dir_all(&evidence).unwrap();
+        let tag = std::env::var("FULLMOON_STUDIO_EVIDENCE_TAG")
+            .unwrap_or_else(|_| "latest".into());
+        let root = scratch_dir("opacity-keyframe-evidence");
+        let fixture = root.join("white.mp4");
+        let fixture_status = std::process::Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-nostdin",
+                "-y",
+                "-threads",
+                "1",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=white:s=640x360:r=30:d=0.5",
+                "-frames:v",
+                "15",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+            ])
+            .arg(&fixture)
+            .status()
+            .expect("ffmpeg white fixture failed to start");
+        assert!(fixture_status.success(), "could not create white fixture");
+
+        let keyframes = vec![
+            keyframe("k0", 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, StudioEasing::Linear),
+            keyframe("k1", 0.5, 0.0, 0.0, 1.0, 0.0, 1.0, StudioEasing::Linear),
+        ];
+        let mut project = base_project("opacity_keyframe_evidence", 640, 360, 30);
+        let mut clip = video_clip("fade", Some("vid"), 0.0, 0.5);
+        clip.keyframes = keyframes.clone();
+        project.tracks.push(StudioTrack {
+            id: "video".into(),
+            kind: StudioTrackKind::Video,
+            name: "Video".into(),
+            clips: vec![clip],
+            ..StudioTrack::default()
+        });
+        let mut resolved = HashMap::new();
+        resolved.insert(
+            "vid".into(),
+            ResolvedMedia {
+                path: fixture.clone(),
+                kind: StudioAssetKind::Video,
+                duration_sec: 0.5,
+                has_audio: false,
+                peak: 0.0,
+            },
+        );
+        let job = root.join("job");
+        std::fs::create_dir_all(&job).unwrap();
+        let plan = build_render_plan(&project, &resolved, &job, 640, 360, 30, 0.5).unwrap();
+        std::fs::write(job.join("filter.txt"), &plan.script).unwrap();
+        let filter_path = evidence.join(format!("opacity-keyframe-ffmpeg-{tag}.filter.txt"));
+        std::fs::write(&filter_path, &plan.script).unwrap();
+        let cmd_path = evidence.join(format!("opacity-keyframe-ffmpeg-{tag}.cmd"));
+        std::fs::copy(job.join("opacity-1.cmd"), &cmd_path).unwrap();
+
+        let raw = root.join("opacity.rgb");
+        let output = std::process::Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-nostdin",
+                "-y",
+                "-threads",
+                "1",
+                "-filter_threads",
+                "1",
+            ])
+            .args(input_args(&plan.inputs, 30))
+            .arg("-filter_complex_script")
+            .arg(job.join("filter.txt"))
+            .args([
+                "-map",
+                "[vout]",
+                "-frames:v",
+                "15",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "rgb24",
+            ])
+            .arg(&raw)
+            .args(["-map", "[aout]", "-f", "null", "-"])
+            .current_dir(&job)
+            .output()
+            .expect("ffmpeg opacity evidence render failed to start");
+        assert!(
+            output.status.success(),
+            "ffmpeg opacity evidence render failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let bytes = std::fs::read(&raw).unwrap();
+        let frame_bytes = 640 * 360 * 3;
+        assert_eq!(bytes.len(), frame_bytes * 15, "expected 15 rendered frames");
+
+        let mut samples = Vec::new();
+        let mut max_channel_error = 0_i32;
+        for frame in 0..15_u32 {
+            let alpha = keyframe_value_at(
+                &keyframes,
+                |keyframe| keyframe.opacity,
+                1.0,
+                frame as f64 / 30.0,
+            )
+            .clamp(0.0, 1.0);
+            let expected = [
+                7.0 + (255.0 - 7.0) * alpha,
+                11.0 + (255.0 - 11.0) * alpha,
+                26.0 + (255.0 - 26.0) * alpha,
+            ];
+            let center = frame as usize * frame_bytes + (180 * 640 + 320) * 3;
+            let measured = [
+                bytes[center] as i32,
+                bytes[center + 1] as i32,
+                bytes[center + 2] as i32,
+            ];
+            let frame_error = expected
+                .iter()
+                .enumerate()
+                .map(|(channel, value)| (measured[channel] as f64 - value).round().abs() as i32)
+                .max()
+                .unwrap_or(0);
+            max_channel_error = max_channel_error.max(frame_error);
+            samples.push(serde_json::json!({
+                "frame": frame,
+                "time": frame as f64 / 30.0,
+                "previewOpacity": alpha,
+                "expectedRgb": expected,
+                "measuredRgb": measured,
+                "maxChannelError": frame_error,
+            }));
+        }
+        let pass = max_channel_error <= 4;
+        let summary = serde_json::json!({
+            "at": now_iso(),
+            "tag": tag,
+            "fps": 30,
+            "frames": 15,
+            "clipDuration": 0.5,
+            "keyframes": "opacity 0->1 linear over 0.5s",
+            "renderer": "ffmpeg 7.1.5 build_render_plan + sendcmd",
+            "maxChannelError": max_channel_error,
+            "tolerance": 4,
+            "pass": pass,
+            "samples": samples,
+        });
+        let summary_path =
+            evidence.join(format!("opacity-keyframe-ffmpeg-{tag}.json"));
+        std::fs::write(&summary_path, serde_json::to_vec_pretty(&summary).unwrap()).unwrap();
+        assert!(
+            pass,
+            "opacity keyframe export is shifted from preview: max channel error {max_channel_error} > 4"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test]

@@ -1129,3 +1129,26 @@ E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 �
 - **한계(정직)**:
   - 이번 결함은 순수 모델·UI 상한·필터 계약의 산술 불일치이므로 브라우저 픽셀 비교 대신 모델 실측과 실제 FFmpeg 체인 실행으로 확인했다. 실제 Tauri 창에서 드래그 감각을 반복 측정하지는 않았다.
   - 실제 FFmpeg 실측은 10초 합성 비디오/1fps 한 조합의 미디어 레이어이며, 오디오는 같은 TS 불변식과 계약 테스트로만 확인했다. Rust `normalize_project()`의 방어적 freeze clamp 30은 무변경이며, TS가 전달하는 정규화 프로젝트는 이제 항상 0..10초와 `duration=sourceSpan/speed+freeze`를 만족한다.
+
+### 실결함 수정: 키프레임 opacity의 FFmpeg sendcmd가 1프레임 앞당겨 적용되던 문제 (2026-12-31)
+
+- **원인**:
+  - `opacity_chain()`이 `sendcmd` 명령 시각을 `(frame - 1) / fps`로 기록했다. FFmpeg 7.1.5의 `sendcmd`는 타임스탬프가 현재 프레임 PTS 이하인 명령을 그 프레임에 적용하므로, 타깃 프레임 N의 opacity가 프레임 N-1에 먼저 적용됐다.
+  - 프리뷰 `transformAt()`·`keyframe_value_at()`은 프레임 `f`에서 `f / fps`의 키프레임 값을 쓰지만, 내보내기는 한 프레임 앞선 값을 써서 0.5초 선형 0→1 구간에서 프레임 0이 opacity 0 대신 1/15, 프레임 14가 14/15 대신 1.0이 됐다.
+- **수정**:
+  - 각 샘플 프레임의 명령을 `(frame as f64 - 0.5) / fps`로 반프레임 앞에 배치했다. 프레임 0은 기존 `colorchannelmixer@...=aa=initial`로 유지되고, 프레임 N은 N-0.5 프레임 시각의 명령으로 정확히 N에 적용된다. 긴 클립의 stride 샘플링 상한은 유지했다.
+  - Rust 회귀 테스트 `opacity_keyframes_apply_to_their_sampled_frame_not_the_next_one`: `build_render_plan()`이 쓴 `opacity-1.cmd`의 15개 명령 시각·값을 `keyframe_value_at(frame / fps)`와 대조한다.
+  - 실제 FFmpeg 증거 테스트 `opacity_keyframe_ffmpeg_evidence`(ignored): `build_render_plan()` 그대로 640×360@30, 0.5초 linear opacity 0→1, 15프레임을 렌더해 중심 RGB를 프리뷰 기대값과 비교한다(8-bit YUV420 변환 여유 ±4).
+- **수정 전/후 실측** (`opacity-keyframe-ffmpeg-{before,after}.{json,cmd,filter.txt}`, `opacity-keyframe-{rust,ffmpeg}-{before,after}.log`):
+  - 수정 전: 프레임 1 명령이 `0.000000s`에 기록돼 프레임 0 RGB `(22,26,39)` vs 기대 `(7,11,26)`, 프레임 14 `(255,255,255)` vs 기대 `(238,239,240)` — **최대 채널 오차 17**. Rust 회귀 테스트도 `frame 1 command scheduled at 0.000000s, expected 0.016667s`로 실패.
+  - 수정 후: 첫 명령 `0.016667s`, 프레임 0 `(6,10,25)` vs 기대 `(7,11,26)`, 프레임 14 `(236,238,238)` vs 기대 `(238,239,240)` — **최대 채널 오차 3**(YUV420 반올림), 허용치 ±4 통과. Rust 회귀 테스트 통과.
+- **검증**:
+  - `PATH=/opt/node22/bin:$PATH npm test` → **167 passed / 0 failed** (`opacity-keyframe-npm-test.log`).
+  - `npx tsc --noEmit` → 통과, 출력 0 (`opacity-keyframe-tsc.log`).
+  - `PATH=/opt/node22/bin:$PATH npm run build` → 통과, `index-4UDzeMIG.js` **497.12 kB / gzip 157.52 kB** (`opacity-keyframe-build.log`).
+  - `CARGO_TARGET_DIR=/mnt/ssd120/build/fullmoon-studio/cargo-target FULLMOON_STUDIO_SCRATCH=/mnt/ssd120/build/fullmoon-studio/test-tmp cargo test --offline -j 2 studio` → **31 passed / 0 failed / 15 ignored** (`opacity-keyframe-cargo-studio.log`).
+  - `git diff --check` 통과. 이번 회차에는 Vite/Chromium을 띄우지 않았고 테스트용 FFmpeg 프로세스도 남지 않았다.
+- **한계(정직)**:
+  - 픽셀 실측은 640×360@30·0.5초·linear opacity 0→1 한 조합의 중심 픽셀이다. ease-in-out은 같은 `keyframe_value_at()`·`sendcmd` 경로를 타지만 별도 픽셀 렌더로 반복하지 않았다.
+  - 60초를 넘는 클립의 의도적 stride 샘플링(최대 1800개 명령)은 그대로이며, 이번 수정은 각 샘플 명령의 프레임 정렬만 바로잡는다.
+  - 통합 검증 중 공유 호스트 IO pressure가 높아 기존 `cancelled_render_kills_ffmpeg_and_removes_scratch_outputs`가 첫 실행에서 27.9초(제한 20초)로 1회 시간초과했다. 코드 무변경 상태에서 단독 재실행 8.97초·전체 studio 재실행 21.67초에 통과했다(`opacity-keyframe-cancel-rerun.log`).
