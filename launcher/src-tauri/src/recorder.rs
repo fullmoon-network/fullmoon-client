@@ -59,16 +59,19 @@ pub fn state() -> u8 {
 pub fn game_kind() -> Option<GameKind> {
     kind_from_code(KIND.load(SeqCst))
 }
-pub async fn save() -> Result<std::path::PathBuf> {
+/// Saves the replay buffer. The optional instant is when the captured pixels
+/// in the saved file actually end, for backends whose buffer lags the save
+/// call (the Linux RAM buffer only holds closed GOPs).
+pub async fn save() -> Result<(std::path::PathBuf, Option<std::time::SystemTime>)> {
     #[cfg(target_os = "linux")]
-    if let Some(path) = xreplay::save().await? {
-        return Ok(path);
+    if let Some((path, ended)) = xreplay::save_anchored().await? {
+        return Ok((path, ended));
     }
     let mut client = client().await?;
     if !client.replay_active().await? {
         return Err(Error::Invalid("capture inactive".into()));
     }
-    Ok(client.save_replay_file().await?.into())
+    Ok((client.save_replay_file().await?.into(), None))
 }
 async fn client() -> Result<obs::Client> {
     let runtime = ACTIVE

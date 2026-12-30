@@ -17,7 +17,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc,
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines},
@@ -257,7 +257,12 @@ impl Drop for Scratch {
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
-static GOP: Mutex<VecDeque<Arc<Vec<u8>>>> = Mutex::const_new(VecDeque::new());
+/// Closed one-second GOPs kept in RAM. Each entry carries the wall-clock
+/// instant its media timeline ends on (from ffmpeg's CSV segment list), which
+/// is where the saved clip really ends — not the moment `save()` is called,
+/// because the still-open GOP is never part of a clip.
+type Segment = (Arc<Vec<u8>>, Option<SystemTime>);
+static GOP: Mutex<VecDeque<Segment>> = Mutex::const_new(VecDeque::new());
 pub async fn clear() {
     GOP.lock().await.clear();
 }
@@ -498,7 +503,18 @@ async fn wait_for_pulse_event(events: &mut Option<PulseEventStream>) -> bool {
 
 fn append_audio_and_output_args(args: &mut Vec<String>, monitor: Option<&str>) {
     if let Some(monitor) = monitor {
-        args.extend(["-f", "pulse", "-i", monitor].into_iter().map(String::from));
+        args.extend(
+            [
+                "-use_wallclock_as_timestamps",
+                "1",
+                "-f",
+                "pulse",
+                "-i",
+                monitor,
+            ]
+            .into_iter()
+            .map(String::from),
+        );
     }
     args.extend(
         ["-filter_threads", "1", "-map", "0:v:0"]
@@ -545,7 +561,7 @@ fn append_audio_and_output_args(args: &mut Vec<String>, monitor: Option<&str>) {
             "-segment_list",
             "pipe:1",
             "-segment_list_type",
-            "flat",
+            "csv",
             "-segment_wrap",
             "4",
             "%d.ts",
@@ -561,6 +577,12 @@ fn record_args(display: &str, window: u32, monitor: Option<&str>) -> Vec<String>
         "-v".into(),
         "error".into(),
         "-y".into(),
+        // Keep the capture's own wall clock in the segment timestamps (and in
+        // the CSV segment list), so a clip can be anchored to the last frame
+        // actually saved rather than to the save call.
+        "-copyts".into(),
+        "-use_wallclock_as_timestamps".into(),
+        "1".into(),
         "-f".into(),
         "x11grab".into(),
         "-framerate".into(),
@@ -582,6 +604,9 @@ fn record_args_wayland(
         "-v".into(),
         "error".into(),
         "-y".into(),
+        "-copyts".into(),
+        "-use_wallclock_as_timestamps".into(),
+        "1".into(),
         "-f".into(),
         "rawvideo".into(),
         "-pix_fmt".into(),
@@ -739,16 +764,41 @@ async fn select_backend(pid: u32, kind: GameKind) -> Result<RecordBackend> {
     }
 }
 
+/// The segment list is CSV (`name,start,end`). With `-copyts` and
+/// `-use_wallclock_as_timestamps`, `end` is the wall-clock second the closed
+/// segment's media timeline ends on. A relative list (e.g. 1.4, 2.4) or a
+/// malformed line is rejected so a capture without wall-clock timestamps
+/// falls back to the save-call time instead of anchoring a clip in 1970.
+fn parse_segment_end(line: &str, now: SystemTime) -> Option<SystemTime> {
+    let mut fields = line.split(',');
+    fields.next()?;
+    fields.next()?;
+    let secs: f64 = fields.next()?.trim().parse().ok()?;
+    if !secs.is_finite() || secs < 0.0 {
+        return None;
+    }
+    let end = UNIX_EPOCH.checked_add(Duration::try_from_secs_f64(secs).ok()?)?;
+    let behind = match now.duration_since(end) {
+        Ok(elapsed) => elapsed.as_secs_f64(),
+        Err(ahead) => -ahead.duration().as_secs_f64(),
+    };
+    // A clip can only end within the replay buffer (~30 s) of now; allow a
+    // little clock skew on top.
+    (behind >= -5.0 && behind <= 300.0).then_some(end)
+}
+
 async fn collect_segments(child: &mut Child, dir: &Path) -> Result<()> {
     let stdout = child
         .stdout
         .take()
         .ok_or_else(|| Error::Invalid("segment list pipe".into()))?;
     let mut lines = BufReader::new(stdout).lines();
-    while let Some(name) = lines.next_line().await? {
-        if !matches!(name.as_str(), "0.ts" | "1.ts" | "2.ts" | "3.ts") {
+    while let Some(line) = lines.next_line().await? {
+        let name = line.split(',').next().unwrap_or_default().trim();
+        if !matches!(name, "0.ts" | "1.ts" | "2.ts" | "3.ts") {
             break;
         }
+        let ended = parse_segment_end(&line, SystemTime::now());
         let data = tokio::fs::read(dir.join(name)).await?;
         if data.is_empty() {
             continue;
@@ -757,7 +807,7 @@ async fn collect_segments(child: &mut Child, dir: &Path) -> Result<()> {
         if gop.len() == 30 {
             gop.pop_front();
         }
-        gop.push_back(Arc::new(data));
+        gop.push_back((Arc::new(data), ended));
         super::STATE.store(2, super::SeqCst);
     }
     Ok(())
@@ -1033,11 +1083,21 @@ async fn record_wayland(exe: &Path, pid: u32, audio: &mut AudioMonitor) -> Resul
     }
 }
 
-pub async fn save() -> Result<Option<PathBuf>> {
-    let segments = GOP.lock().await.clone();
-    if segments.is_empty() {
-        return Ok(None);
-    }
+/// Remux the closed GOPs in the RAM replay buffer and report the wall-clock
+/// instant the newest segment's media timeline ends on. That is the real end
+/// of the saved clip: the buffer never includes the still-open GOP, and the
+/// timestamp comes from the capture's own wall clock, so encoder, muxer and
+/// audio interleaving latency cannot shift the event markers.
+pub async fn save_anchored() -> Result<Option<(PathBuf, Option<SystemTime>)>> {
+    let (segments, ended) = {
+        let buffer = GOP.lock().await;
+        let Some((_, ended)) = buffer.back() else {
+            return Ok(None);
+        };
+        let ended = *ended;
+        let segments: Vec<_> = buffer.iter().map(|(data, _)| data.clone()).collect();
+        (segments, ended)
+    };
     let dest = paths::obs_dir()
         .join("inbox")
         .join(format!("{}.mp4", uuid::Uuid::new_v4()));
@@ -1066,7 +1126,11 @@ pub async fn save() -> Result<Option<PathBuf>> {
     if !child.wait().await?.success() {
         return Err(Error::Invalid("remux failed".into()));
     }
-    Ok(Some(dest))
+    Ok(Some((dest, ended)))
+}
+
+pub async fn save() -> Result<Option<PathBuf>> {
+    Ok(save_anchored().await?.map(|(path, _)| path))
 }
 
 #[cfg(test)]
@@ -1309,9 +1373,40 @@ mod tests {
         assert_eq!(value(&args, "-f"), Some("x11grab"));
         assert_eq!(value(&args, "-window_id"), Some("42"));
         assert_eq!(value(&args, "-segment_time"), Some("1"));
+        assert_eq!(value(&args, "-segment_list_type"), Some("csv"));
+        assert!(args.iter().any(|arg| arg == "-copyts"));
+        assert!(args.windows(2).any(|w| {
+            w[0] == "-use_wallclock_as_timestamps" && w[1] == "1"
+        }));
         assert!(args.iter().any(|arg| arg == "-an"));
         assert!(!args.iter().any(|arg| arg == "pulse"));
         assert!(!args.iter().any(|arg| arg == "aac"));
+    }
+
+    #[test]
+    fn segment_list_end_anchors_only_to_recent_wall_clock_times() {
+        let now = SystemTime::now();
+        let end = now - Duration::from_millis(1450);
+        let secs = end.duration_since(UNIX_EPOCH).unwrap().as_secs_f64();
+        let line = format!("2.ts,{:.6},{secs:.6}", secs - 1.0);
+        let parsed = parse_segment_end(&line, now).expect("epoch segment end");
+        let drift = parsed
+            .duration_since(end)
+            .or_else(|e| Ok::<_, std::time::SystemTimeError>(e.duration()))
+            .unwrap();
+        assert!(drift < Duration::from_millis(1));
+        // A relative timeline (no -copyts) must never become a 1970 anchor.
+        assert_eq!(parse_segment_end("2.ts,1.400000,2.400000", now), None);
+        assert_eq!(parse_segment_end("2.ts", now), None);
+        assert_eq!(parse_segment_end("2.ts,0,NaN", now), None);
+        assert_eq!(parse_segment_end("2.ts,0,-5", now), None);
+        assert_eq!(parse_segment_end("2.ts,0,1e300", now), None);
+        let future = now + Duration::from_secs(60);
+        let future_secs = future.duration_since(UNIX_EPOCH).unwrap().as_secs_f64();
+        assert_eq!(
+            parse_segment_end(&format!("1.ts,0,{future_secs}"), now),
+            None
+        );
     }
 
     #[test]
@@ -1320,6 +1415,14 @@ mod tests {
         assert!(args.windows(4).any(|w| {
             w[0] == "-f" && w[1] == "pulse" && w[2] == "-i" && w[3] == "fmnull.monitor"
         }));
+        // Both inputs carry wall-clock timestamps so audio stays in the same
+        // clock domain as the video.
+        assert_eq!(
+            args.iter()
+                .filter(|arg| arg.as_str() == "-use_wallclock_as_timestamps")
+                .count(),
+            2
+        );
         assert!(args.windows(2).any(|w| w[0] == "-map" && w[1] == "0:v:0"));
         assert!(args.windows(2).any(|w| w[0] == "-map" && w[1] == "1:a:0"));
         assert_eq!(value(&args, "-c:a"), Some("aac"));
@@ -1345,6 +1448,11 @@ mod tests {
         assert_eq!(value(&args, "-s"), Some("1280x720"));
         assert_eq!(value(&args, "-framerate"), Some("30"));
         assert_eq!(value(&args, "-i"), Some("pipe:0"));
+        assert_eq!(value(&args, "-segment_list_type"), Some("csv"));
+        assert!(args.iter().any(|arg| arg == "-copyts"));
+        assert!(args.windows(2).any(|w| {
+            w[0] == "-use_wallclock_as_timestamps" && w[1] == "1"
+        }));
         assert!(args.iter().any(|arg| arg == "-an"));
         assert!(!args.iter().any(|arg| arg == "x11grab"));
     }
@@ -4583,6 +4691,348 @@ mod tests {
         println!(
             "wayland_multi_window_record selected_output={selected_output} segments={before} bytes={bytes} rgb={r},{g},{b} path={}",
             out.display()
+        );
+    }
+
+    // ── published clip end vs. wall clock ──────────────────────────
+
+    /// Origin for the monotonic clock encoded in the test window's pixels.
+    #[cfg(target_os = "linux")]
+    fn clock_origin() -> Instant {
+        static ORIGIN: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        *ORIGIN.get_or_init(Instant::now)
+    }
+
+    /// 10 ms clock code for one solid 48x48 block: four bits per channel,
+    /// 40.96 s before it wraps. The saved clip's own last frame then says when
+    /// it was captured, independent of the save request's wall clock.
+    #[cfg(target_os = "linux")]
+    fn clock_color(ms: u64) -> (u8, u8, u8) {
+        let tick = ((ms / 10) & 0xFFF) as u16;
+        let r = ((tick & 0x0F) as u8) * 16 + 8;
+        let g = (((tick >> 4) & 0x0F) as u8) * 16 + 8;
+        let b = (((tick >> 8) & 0x0F) as u8) * 16 + 8;
+        (r, g, b)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn decode_clock_tick(r: u8, g: u8, b: u8) -> u64 {
+        // H.264 yuv420 shifts a saturated block by a few levels; snap each
+        // channel back to its nearest 16-level step.
+        let step = |v: u8| -> u64 {
+            (((v as i32 - 8) as f64) / 16.0).round().clamp(0.0, 15.0) as u64
+        };
+        step(r) | (step(g) << 4) | (step(b) << 8)
+    }
+
+    /// A 640x360 X11 window owned by the test process: a dark gradient with a
+    /// bottom-left block carrying the monotonic clock code, redrawn at ~30 Hz.
+    #[cfg(target_os = "linux")]
+    struct ClockWindow {
+        stop: Arc<AtomicBool>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl ClockWindow {
+        const W: usize = 640;
+        const H: usize = 360;
+        /// Centre of the clock block in the 640x360 window.
+        const SAMPLE: (usize, usize) = (32, 320);
+
+        fn spawn() -> Self {
+            let stop = Arc::new(AtomicBool::new(false));
+            let worker_stop = stop.clone();
+            let thread = std::thread::spawn(move || {
+                use x11rb::protocol::xproto::{
+                    CreateGCAux, CreateWindowAux, ImageFormat, PropMode, WindowClass,
+                };
+                use x11rb::wrapper::ConnectionExt as _;
+                let (conn, screen) = x11rb::connect(None).expect("X11 connection");
+                let root = conn.setup().roots[screen].root;
+                let depth = conn.setup().roots[screen].root_depth;
+                let visual = conn.setup().roots[screen].root_visual;
+                let window = conn.generate_id().expect("window id");
+                conn.create_window(
+                    depth,
+                    window,
+                    root,
+                    20,
+                    20,
+                    Self::W as u16,
+                    Self::H as u16,
+                    0,
+                    WindowClass::INPUT_OUTPUT,
+                    visual,
+                    &CreateWindowAux::new().background_pixel(0x000c0c0c),
+                )
+                .expect("create window");
+                let net_wm_name = conn
+                    .intern_atom(false, b"_NET_WM_NAME")
+                    .unwrap()
+                    .reply()
+                    .unwrap()
+                    .atom;
+                let utf8 = conn
+                    .intern_atom(false, b"UTF8_STRING")
+                    .unwrap()
+                    .reply()
+                    .unwrap()
+                    .atom;
+                let net_wm_pid = conn
+                    .intern_atom(false, b"_NET_WM_PID")
+                    .unwrap()
+                    .reply()
+                    .unwrap()
+                    .atom;
+                conn.change_property8(
+                    PropMode::REPLACE,
+                    window,
+                    AtomEnum::WM_NAME,
+                    AtomEnum::STRING,
+                    b"PUBG Marker Test",
+                )
+                .unwrap();
+                conn.change_property8(
+                    PropMode::REPLACE,
+                    window,
+                    net_wm_name,
+                    utf8,
+                    b"PUBG Marker Test",
+                )
+                .unwrap();
+                conn.change_property32(
+                    PropMode::REPLACE,
+                    window,
+                    net_wm_pid,
+                    AtomEnum::CARDINAL,
+                    &[std::process::id()],
+                )
+                .unwrap();
+                conn.change_property8(
+                    PropMode::REPLACE,
+                    window,
+                    AtomEnum::WM_CLASS,
+                    AtomEnum::STRING,
+                    b"tslgame\0tslgame",
+                )
+                .unwrap();
+                let gc = conn.generate_id().expect("gc id");
+                conn.create_gc(gc, window, &CreateGCAux::new()).unwrap();
+                conn.map_window(window).unwrap();
+                conn.flush().unwrap();
+
+                // Paint the dark gradient once; only the 48x48 clock block
+                // moves, so the drawn tick stays fresh within a few ms of the
+                // moment x11grab samples it.
+                let mut pixels = vec![0u8; Self::W * Self::H * 4];
+                for y in 0..Self::H {
+                    for x in 0..Self::W {
+                        let i = (y * Self::W + x) * 4;
+                        let band = ((x / 8) % 24) as u8;
+                        pixels[i] = 24 + band;
+                        pixels[i + 1] = 30 + (y / 9) as u8 % 20;
+                        pixels[i + 2] = 36 + (band / 2);
+                        pixels[i + 3] = 0;
+                    }
+                }
+                conn.put_image(
+                    ImageFormat::Z_PIXMAP,
+                    window,
+                    gc,
+                    Self::W as u16,
+                    Self::H as u16,
+                    0,
+                    0,
+                    0,
+                    depth,
+                    &pixels,
+                )
+                .unwrap();
+                conn.flush().unwrap();
+                let mut block = vec![0u8; 48 * 48 * 4];
+                while !worker_stop.load(Ordering::Relaxed) {
+                    let (r, g, b) = clock_color(clock_origin().elapsed().as_millis() as u64);
+                    for pixel in block.chunks_exact_mut(4) {
+                        pixel[0] = b;
+                        pixel[1] = g;
+                        pixel[2] = r;
+                        pixel[3] = 0;
+                    }
+                    conn.put_image(
+                        ImageFormat::Z_PIXMAP,
+                        window,
+                        gc,
+                        48,
+                        48,
+                        8,
+                        296,
+                        0,
+                        depth,
+                        &block,
+                    )
+                    .unwrap();
+                    conn.flush().unwrap();
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                let _ = conn.free_gc(gc);
+                let _ = conn.destroy_window(window);
+                let _ = conn.flush();
+            });
+            Self {
+                stop,
+                thread: Some(thread),
+            }
+        }
+
+        fn shutdown(mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn wait_for_segments(count: usize, limit: Duration) -> bool {
+        let deadline = Instant::now() + limit;
+        while Instant::now() < deadline {
+            if GOP.lock().await.len() >= count {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        false
+    }
+
+    /// The PUBG auto-save saves whatever the RAM replay buffer holds when the
+    /// post-roll expires: closed one-second GOPs that end on a keyframe, so
+    /// the clip's last frame can be up to a segment before the save request.
+    /// Event markers (and clipStartUtc) must be anchored to the clip's own
+    /// end, not to the wall clock of the save call.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs an X11 display with a window manager (Xvfb + xfwm4) and ffmpeg"]
+    async fn real_clip_markers_anchor_to_the_saved_clip_end() {
+        assert!(std::env::var_os("DISPLAY").is_some());
+        assert!(std::env::var_os("FULLMOON_DATA_ROOT").is_some());
+        let root = paths::root();
+        let out = std::env::var("CAPTURE_OUT")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| root.join("clip-marker-boundary.mp4"));
+        let ffmpeg = clips::tool_for(&clips::load_settings().await, "ffmpeg");
+
+        let clock = ClockWindow::spawn();
+        // The WM publishes _NET_CLIENT_LIST/_NET_WM_PID and the recorder picks
+        // the window the same way production does.
+        let pid = std::process::id();
+        let mut found = None;
+        for _ in 0..60 {
+            found = tokio::task::spawn_blocking(move || window_for(pid, GameKind::Pubg))
+                .await
+                .unwrap();
+            if found.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let window = found.expect("test clock window");
+        crate::recorder::set_test_session(true, Some(GameKind::Pubg), 2);
+        paths::ensure_dir(&paths::obs_dir().join("inbox"))
+            .await
+            .unwrap();
+        clear().await;
+        crate::pubg_events::reset_session();
+        let capture = tokio::spawn(record(pid, GameKind::Pubg));
+
+        assert!(
+            wait_for_segments(2, Duration::from_secs(10)).await,
+            "replay buffer did not close two GOPs (window={window:#x})"
+        );
+        // A kill the detector reports at this instant; the post-roll then
+        // lands 0.9 s into the next GOP, where the buffer is nearly a full
+        // segment stale.
+        let t_event = Instant::now();
+        crate::pubg_events::push_detection(
+            t_event,
+            &crate::pubg_events::Detection {
+                kind: crate::pubg_events::EventKind::Kill,
+                confidence: 0.9,
+                roi: "killfeed",
+            },
+        );
+        assert!(
+            wait_for_segments(3, Duration::from_secs(10)).await,
+            "replay buffer did not close the third GOP"
+        );
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        let t_call = Instant::now();
+        let call_ms = clock_origin().elapsed().as_millis() as i64;
+        let clip = crate::clips::save_clip().await.expect("save PUBG clip");
+        crate::pubg_events::reset_session();
+        let _ = capture.abort();
+        let _ = capture.await;
+        crate::recorder::set_test_session(false, None, 0);
+
+        let clip_path = PathBuf::from(&clip.path);
+        let decoded = tokio::process::Command::new(&ffmpeg)
+            .args(["-v", "error", "-sseof", "-0.4", "-i"])
+            .arg(&clip_path)
+            .args(["-vf", "scale=640:360", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
+            .output()
+            .await
+            .expect("decode saved clip");
+        assert!(
+            decoded.status.success(),
+            "saved clip could not be decoded: {}",
+            String::from_utf8_lossy(&decoded.stderr)
+        );
+        let frame_len = ClockWindow::W * ClockWindow::H * 3;
+        let frames: Vec<&[u8]> = decoded.stdout.chunks_exact(frame_len).collect();
+        let last = frames.last().expect("decoded clip frames");
+        let (sx, sy) = ClockWindow::SAMPLE;
+        let at = (sy * ClockWindow::W + sx) * 3;
+        let (r, g, b) = (last[at], last[at + 1], last[at + 2]);
+        let tick = decode_clock_tick(r, g, b);
+        let cycle = 4096 * 10i64;
+        let mut last_ms = tick as i64 * 10;
+        last_ms += cycle * ((call_ms - last_ms + cycle / 2).div_euclid(cycle));
+        let lag_ms = call_ms - last_ms;
+        let lag_s = lag_ms as f64 / 1000.0;
+        let duration = clip.duration_sec.expect("clip duration");
+        let marker = clip
+            .events
+            .iter()
+            .find(|marker| marker.kind == "kill")
+            .expect("kill marker in the saved clip");
+        let event_age = (t_call - t_event).as_secs_f64();
+        let actual_offset = duration - (event_age - lag_s);
+        let error = marker.offset_s - actual_offset;
+
+        if let Some(parent) = out.parent() {
+            paths::ensure_dir(parent).await.unwrap();
+        }
+        tokio::fs::copy(&clip_path, &out).await.unwrap();
+        println!(
+            "clip_marker_alignment lag_ms={lag_ms} duration={duration:.3} event_age={event_age:.3} marker={:.3} actual={actual_offset:.3} error={error:+.3} rgb={r},{g},{b}",
+            marker.offset_s
+        );
+        clock.shutdown();
+        clear().await;
+
+        assert!(
+            (0.3..1.4).contains(&lag_s),
+            "test did not land on a stale GOP (lag={lag_s:.3}s)"
+        );
+        // The synthetic window redraws its clock block on a separate thread,
+        // so the tick read from a frame can lag x11grab's capture by tens of
+        // ms, and the clip end includes one 33 ms frame. A stale GOP anchor
+        // was >1.2 s off (pre-fix evidence), so 150 ms still proves the fix.
+        assert!(
+            error.abs() < 0.15,
+            "kill marker at {:.3}s is {error:+.3}s off the clip's own event frame ({actual_offset:.3}s); \
+             the replay buffer ended {lag_s:.3}s before the save call",
+            marker.offset_s
         );
     }
 }

@@ -306,9 +306,26 @@ async fn capture() -> Result<Clip> {
         ));
     }
 
-    let end = std::time::Instant::now();
-    let ended_utc = time::OffsetDateTime::now_utc();
-    let saved = recorder::save().await?;
+    let requested = std::time::Instant::now();
+    let requested_utc = time::OffsetDateTime::now_utc();
+    let (saved, captured_end) = recorder::save().await?;
+    // The Linux RAM replay buffer only saves closed one-second GOPs, so the
+    // clip's last frame can be up to a segment before the save call. Anchor
+    // event markers and clipStartUtc to the wall clock the saved frames end
+    // on when the backend reports it; OBS and other backends keep the call
+    // time.
+    let (end, ended_utc) = match captured_end {
+        Some(wall) => {
+            let ended_utc = time::OffsetDateTime::from(wall);
+            let behind = std::time::Duration::try_from(requested_utc - ended_utc)
+                .unwrap_or_default();
+            (
+                requested.checked_sub(behind).unwrap_or(requested),
+                ended_utc,
+            )
+        }
+        None => (requested, requested_utc),
+    };
     if !contained(&paths::obs_dir().join("inbox"), Path::new(&saved)).await {
         return Err(Error::Invalid("unexpected save path".into()));
     }
