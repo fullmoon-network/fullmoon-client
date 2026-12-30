@@ -12,12 +12,13 @@
 | --- | --- | --- |
 | **R1** | 안전한 ReplayMod 자동 탐색·ZIP 파싱·무손실 마커/카메라 프리셋 편집·IPC·Studio 연동 계약·검증 | **구현·검증 완료** |
 | **R2** | 배그 리플레이식 원클릭 리플레이 라이브러리 UI, 하이라이트 점프, 프리셋 카드, Studio 보내기 | **구현·검증 완료** |
-| **R3** | `.mcpr` 구간 영상화 → Studio 미디어 빈 → 타임라인 마커 → MP4 내보내기 완전 연동 | 설계 완료 / 구현 대기 |
-| **R4** | 대용량 성능, 버전/플랫폼 호환, 복구 시나리오, 접근성, 별도 릴리즈 승인 | 설계 완료 / 구현 대기 |
+| **R3** | 선택적 Fabric ReplayMod 브리지(하이라이트 마커·카메라 프리셋 로컬 이벤트 기록)와 ReplayMod 미설치 완전 무영향 검증 | **구현·검증 완료** |
+| **R4** | `.mcpr` 구간 영상화 → Studio 미디어 빈 → 타임라인 마커 → MP4 내보내기 완전 연동 | 설계 완료 / 구현 대기 |
+| **R5** | 대용량 성능, 버전/플랫폼 호환, 복구 시나리오, 접근성, 별도 릴리즈 승인 | 설계 완료 / 구현 대기 |
 
 ## R1 완료 범위
 
-- [x] `docs/REPLAYMOD_STUDIO.md`에 R1–R4 설계·UX 원칙·호환 메모 정리
+- [x] `docs/REPLAYMOD_STUDIO.md`에 R1–R5 설계·UX 원칙·호환 메모 정리
 - [x] `replay_recordings/*.mcpr` 및 `replay_videos/*.mp4` 자동 탐색
 - [x] ZIP 경로 탈출·중복 엔트리·심볼릭 링크·ZIP bomb 방어
 - [x] `metaData.json`, `markers.json`, `timelines.json`, 썸네일 안전 파싱
@@ -61,6 +62,34 @@
 - [x] 키보드 전용 흐름과 녹화/영상 양쪽 Studio 인계 자동화 검증
 - [x] headless Chromium 캡처 증거를 사용자 측 Gemini 멀티모달 시각 비평용으로 저장(외부 디자인 모델 호출·비평 문서 작성은 사용자 지침으로 생략)
 
+## R3 완료 범위
+
+- [x] 인게임 Fabric 모드 구조 파악: `PinionClient.onInitializeClient()` → `ReplayBridgeBootstrap.register()`
+- [x] **ReplayMod 미설치 완전 무영향** 게이트
+  - `FabricLoader.getInstance().isModLoaded("replaymod")`를 가장 먼저 확인하고 즉시 반환
+  - 키 바인딩 등록·틱 리스너·디렉터리 생성·클래스 탐색이 모두 일어나지 않음
+  - ReplayMod는 하드 의존성이 아니라 `fabric.mod.json`의 `suggests`에만 존재
+  - 소스 어디에도 `import com.replaymod` 없음. ReplayMod 클래스 이름은 `ReplayBridgeProbe`의 문자열 상수에만 존재하고 `Class.forName(name, false, loader)`로 탐색
+  - `ClassNotFoundException`·`LinkageError`·`SecurityException`·probe 예외는 모두 "없음"으로 저하(크래시 0)
+  - 브리지는 스레드·타이머·열린 핸들을 소유하지 않음
+- [x] 선택적 로컬 브리지 파일 계약(protocol 1)
+  - `<instance>/minecraft/pinion/replaymod-bridge/state.json`
+  - `<instance>/minecraft/pinion/replaymod-bridge/events.jsonl` (append-only NDJSON, 줄당 4 KiB, 최대 2000줄)
+  - 이벤트 타입: `bridge_ready`, `highlight`, `preset_request`
+  - `seq` 세션 간 이어쓰기, 손상된 줄 건너뛰기, `kind`/`label` 런처와 동일한 정규화
+- [x] 인게임 이벤트 기록
+  - ReplayMod가 있을 때만 `F9` 하이라이트 표시, `F10` 카메라 프리셋 순환 키를 등록
+  - 다른 모듈이 호출할 수 있는 `ReplayBridgeBootstrap.recordHighlight(...)` / `requestPreset(...)` 공개 API
+- [x] 런처 Rust(`replaymod.rs`) 연동
+  - `bridge_snapshot_in`: 크기 상한·심볼릭 링크 거부·꼬리 읽기·외부 protocol/손상 줄 무시, 브리지 미존재 시 `active: false`
+  - `apply_bridge_in`: `atMs − metaData.date`로 리플레이 구간 정렬(구간 밖 무시, `date` 없으면 `offsetMs` 사용), 하이라이트는 기존 무손실 마커 주입, 최신 프리셋 요청은 기존 무손실 프리셋 타임라인 경로로 적용
+  - `recording.tmcpr` raw copy·`.bak`·원자적 교체 불변식 재사용. 브리지가 없으면 아무것도 쓰지 않음
+  - Tauri IPC 2개 추가: `replaymod_bridge_status`, `replaymod_bridge_apply`
+- [x] TS 계약: `ReplayBridgeEvent`, `ReplayBridgeSnapshot`, `ReplayBridgeApplyResult` + `PinionCore`/`TauriCore`/`MockCore`
+- [x] 공유 픽스처(`tests/fixtures/replaymod-bridge-events.jsonl`, `replaymod-bridge-state.json`)를 Java와 Rust 테스트가 함께 파싱하는 교차 언어 계약
+- [x] Java 단위 테스트: 미설치 게이트(probe 0회·파일 0개·20만 회 no-op), probe 예외 저하, 실제 클래스패스에서 ReplayMod 없음 확인, 세션 재개, 손상 스풀, 읽기 전용 디렉터리
+- [x] 증거: `/mnt/ssd240/evidence/fullmoon-replay/r3/`
+
 ## R2 공개 계약
 
 R2에서 기존 6개 ReplayMod IPC에 아래 2개를 추가했다.
@@ -76,7 +105,7 @@ replaymod_reveal
 
 ## R1 공개 계약
 
-Tauri IPC(전체 8개):
+Tauri IPC(전체 10개):
 
 ```text
 replaymod_list
@@ -87,9 +116,11 @@ replaymod_inject_highlights
 replaymod_send_to_studio
 replaymod_restore_camera
 replaymod_reveal
+replaymod_bridge_status
+replaymod_bridge_apply
 ```
 
-TypeScript `PinionCore`와 `MockCore`도 같은 8개 메서드를 노출한다. `ReplayStudioHandoff`는 렌더 영상용 `mediaBin`과 Studio 타임라인 마커용 `markers`를 함께 반환한다.
+TypeScript `PinionCore`와 `MockCore`도 같은 10개 메서드를 노출한다. `ReplayStudioHandoff`는 렌더 영상용 `mediaBin`과 Studio 타임라인 마커용 `markers`를 함께 반환한다.
 
 ## 검증
 
@@ -98,11 +129,17 @@ cd launcher/src-tauri
 CARGO_TARGET_DIR=/mnt/ssd240/build/fullmoon-replay/cargo-target \
   cargo test --offline -j 2 replaymod
 
+cd pinion-mod
+./gradlew --offline test
+./gradlew --offline build
+
 cd launcher
 npm test
 npx tsc --noEmit
+npm run build
 ```
 
+- R3 브리지 검증 증거: `/mnt/ssd240/evidence/fullmoon-replay/r3/` (Java 테스트·모드 빌드, Rust replaymod 테스트, TS 계약, 의존성 스캔)
 - R2 스크린샷·브라우저 검증 증거: `/mnt/ssd240/evidence/fullmoon-replay/r2-ui/`
   - 포함: 1600×1000·1280×800 다크/라이트, 프리셋 적용, 구간 팝오버/적용, 영어, 클립 진입, 영상/녹화 Studio 인계, 명령 로그, 실측 JSON
 - 테스트 증거: `/mnt/ssd240/evidence/fullmoon-replay/`
@@ -111,7 +148,8 @@ npx tsc --noEmit
 
 ## R1 이후 제약
 
-- R1은 `.mcpr` 패킷 스트림을 해석하지 않으므로 플레이어 추적 카메라는 R3에서 엔티티/좌표 추출과 함께 정교화한다.
-- `.mcpr` 자체는 Studio가 직접 재생할 수 있는 미디어가 아니다. R1의 handoff는 마커와 계약을 준비하고, `.mp4`는 즉시 미디어 빈으로 가져온다. `.mcpr` 영상화는 R3 범위다.
-- R2는 리플레이 탐색·하이라이트 이동·카메라 프리셋·Studio 인계까지 완료했다. 녹화 리플레이를 실제 영상 자산으로 만드는 단계는 R3 범위다.
+- R1은 `.mcpr` 패킷 스트림을 해석하지 않으므로 플레이어 추적 카메라는 R4에서 엔티티/좌표 추출과 함께 정교화한다.
+- `.mcpr` 자체는 Studio가 직접 재생할 수 있는 미디어가 아니다. R1의 handoff는 마커와 계약을 준비하고, `.mp4`는 즉시 미디어 빈으로 가져온다. `.mcpr` 영상화는 R4 범위다.
+- R2는 리플레이 탐색·하이라이트 이동·카메라 프리셋·Studio 인계까지 완료했다.
+- R3은 인게임 Fabric 모드의 선택적 ReplayMod 브리지까지 완료했다. ReplayMod 미설치 환경에서는 `isModLoaded` 게이트에서 즉시 반환하는 단일 검사 외에 아무 부작용이 없다. 녹화 리플레이를 실제 영상 자산으로 만드는 단계는 R4 범위다.
 - 12/31 릴리즈 브랜치로의 이식/병합은 별도 승인 없이 수행하지 않는다.

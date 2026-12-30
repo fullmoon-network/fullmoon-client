@@ -61,6 +61,21 @@ const MAX_HIGHLIGHTS: usize = 1000;
 const DEFAULT_DURATION_MS: u64 = 15_000;
 const MAX_SCAN_INSTANCES: usize = 256;
 
+// In-game optional ReplayMod bridge (R3, protocol 1). Mirrored by
+// pinion-mod `ReplayBridgeProtocol.java` and launcher `bindings.ts`.
+const BRIDGE_PROTOCOL: u32 = 1;
+const BRIDGE_DIR: &str = "pinion/replaymod-bridge";
+const BRIDGE_STATE_FILE: &str = "state.json";
+const BRIDGE_EVENTS_FILE: &str = "events.jsonl";
+const BRIDGE_TYPE_BRIDGE_READY: &str = "bridge_ready";
+const BRIDGE_TYPE_HIGHLIGHT: &str = "highlight";
+const BRIDGE_TYPE_PRESET_REQUEST: &str = "preset_request";
+const MAX_BRIDGE_STATE_BYTES: u64 = 64 * 1024;
+const MAX_BRIDGE_EVENTS_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_BRIDGE_EVENTS: usize = 2000;
+const MAX_BRIDGE_LINE_BYTES: usize = 4096;
+const MAX_BRIDGE_LABEL_CHARS: usize = 80;
+
 static EDIT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 // ── wire types (mirror launcher/src/core/bindings.ts) ─────────
@@ -210,10 +225,82 @@ pub struct ReplayStudioRequest {
 pub struct ReplayStudioHandoff {
     pub item: ReplayMediaItem,
     /// Valid replay videos join Studio's local-media registry. A raw .mcpr has
-    /// no directly playable stream; R3 turns it into media before handoff.
+    /// no directly playable stream; R4 turns it into media before handoff.
     pub media_bin: StudioMediaImportResult,
     /// Highlight markers converted to the exact Studio timeline marker shape.
     pub markers: Vec<StudioMarker>,
+}
+
+/// One line of the optional in-game bridge spool (`pinion/replaymod-bridge/events.jsonl`).
+/// The mod writes these only when ReplayMod is installed; the launcher never
+/// requires the bridge to exist.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReplayBridgeEvent {
+    pub protocol: u32,
+    pub seq: u64,
+    #[serde(rename = "type")]
+    pub event_type: String,
+    pub at_ms: i64,
+    #[serde(default)]
+    pub offset_ms: Option<u64>,
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub preset: Option<String>,
+    #[serde(default)]
+    pub start_ms: Option<u64>,
+    #[serde(default)]
+    pub end_ms: Option<u64>,
+    #[serde(default)]
+    pub replaymod_version: Option<String>,
+}
+
+/// What the launcher sees of the in-game bridge. `active: false` with no
+/// events is the normal state on a machine without ReplayMod.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReplayBridgeSnapshot {
+    pub active: bool,
+    pub protocol: Option<u32>,
+    pub replaymod_version: Option<String>,
+    pub mod_version: Option<String>,
+    pub marker_api: bool,
+    pub updated_at_ms: Option<i64>,
+    pub events: Vec<ReplayBridgeEvent>,
+    /// Lines the reader skipped: malformed JSON, foreign protocol, oversize or over the cap.
+    pub discarded: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReplayBridgeApplyResult {
+    pub id: String,
+    pub bridge_active: bool,
+    pub highlights_requested: usize,
+    pub highlights_added: usize,
+    pub preset: Option<ReplayCameraPreset>,
+    pub camera_keyframes: usize,
+    pub backup_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BridgeStateFile {
+    #[serde(default)]
+    protocol: Option<u32>,
+    #[serde(default)]
+    active: Option<bool>,
+    #[serde(default)]
+    replaymod_version: Option<String>,
+    #[serde(default)]
+    mod_version: Option<String>,
+    #[serde(default)]
+    marker_api: Option<bool>,
+    #[serde(default)]
+    updated_at_ms: Option<i64>,
 }
 
 // ── discovery ─────────────────────────────────────────────────
@@ -1962,6 +2049,331 @@ pub async fn send_to_studio_in(
     })
 }
 
+// ── optional in-game ReplayMod bridge (R3) ────────────────────
+
+fn bridge_bases(root: &Path) -> Vec<PathBuf> {
+    let mut bases = vec![root.to_path_buf()];
+    let instances = root.join("instances");
+    if let Ok(entries) = std::fs::read_dir(&instances) {
+        let mut scanned = 0usize;
+        for entry in entries.flatten() {
+            if scanned >= MAX_SCAN_INSTANCES {
+                break;
+            }
+            let candidate = entry.path();
+            if candidate.is_dir() {
+                bases.push(candidate.join("minecraft"));
+                scanned += 1;
+            }
+        }
+    }
+    bases
+}
+
+/// Reads a whole regular file only when it fits the limit. Anything that is
+/// not a plain file (symlink, directory, device) is treated as absent.
+fn read_bridge_file(path: &Path, limit: u64) -> Option<Vec<u8>> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_file() || meta.len() > limit {
+        return None;
+    }
+    let file = File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    file.take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > limit {
+        return None;
+    }
+    Some(bytes)
+}
+
+/// Reads the newest `limit` bytes of a growing spool plus a flag that the
+/// first line may be partial and must be dropped.
+fn read_bridge_tail(path: &Path, limit: u64) -> Option<(Vec<u8>, bool)> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    let len = meta.len();
+    let truncated = len > limit;
+    let mut file = File::open(path).ok()?;
+    if truncated {
+        file.seek(std::io::SeekFrom::Start(len - limit)).ok()?;
+    }
+    let mut bytes = Vec::new();
+    file.take(limit).read_to_end(&mut bytes).ok()?;
+    Some((bytes, truncated))
+}
+
+fn parse_bridge_events(bytes: &[u8], truncated: bool) -> (Vec<ReplayBridgeEvent>, usize) {
+    let text = String::from_utf8_lossy(bytes);
+    let mut events = Vec::new();
+    let mut discarded = 0usize;
+    for (index, raw) in text.split('\n').enumerate() {
+        if truncated && index == 0 {
+            continue; // the tail read starts mid-line
+        }
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.len() > MAX_BRIDGE_LINE_BYTES {
+            discarded += 1;
+            continue;
+        }
+        match serde_json::from_str::<ReplayBridgeEvent>(line) {
+            Ok(event) if event.protocol == BRIDGE_PROTOCOL && event.seq >= 1 => events.push(event),
+            Ok(_) => discarded += 1,
+            Err(_) => discarded += 1,
+        }
+    }
+    (events, discarded)
+}
+
+fn bridge_snapshot_sync(root: &Path) -> ReplayBridgeSnapshot {
+    let mut snapshot = ReplayBridgeSnapshot::default();
+    for base in bridge_bases(root) {
+        let dir = base.join(BRIDGE_DIR);
+        if let Some(bytes) = read_bridge_file(&dir.join(BRIDGE_STATE_FILE), MAX_BRIDGE_STATE_BYTES) {
+            if let Ok(state) = serde_json::from_slice::<BridgeStateFile>(&bytes) {
+                if state.protocol == Some(BRIDGE_PROTOCOL) {
+                    snapshot.protocol = Some(BRIDGE_PROTOCOL);
+                    snapshot.active |= state.active.unwrap_or(false);
+                    snapshot.marker_api |= state.marker_api.unwrap_or(false);
+                    if snapshot.replaymod_version.is_none() {
+                        snapshot.replaymod_version = state.replaymod_version;
+                    }
+                    if snapshot.mod_version.is_none() {
+                        snapshot.mod_version = state.mod_version;
+                    }
+                    if snapshot.updated_at_ms.is_none() {
+                        snapshot.updated_at_ms = state.updated_at_ms;
+                    }
+                }
+            }
+        }
+        if let Some((bytes, truncated)) =
+            read_bridge_tail(&dir.join(BRIDGE_EVENTS_FILE), MAX_BRIDGE_EVENTS_BYTES)
+        {
+            let (mut events, discarded) = parse_bridge_events(&bytes, truncated);
+            snapshot.discarded += discarded;
+            snapshot.events.append(&mut events);
+        }
+    }
+    snapshot
+        .events
+        .sort_by_key(|event| (event.at_ms, event.seq));
+    if snapshot.events.len() > MAX_BRIDGE_EVENTS {
+        let overflow = snapshot.events.len() - MAX_BRIDGE_EVENTS;
+        snapshot.events.drain(..overflow);
+        snapshot.discarded += overflow;
+    }
+    snapshot
+}
+
+/// Reads the optional in-game bridge spool. Missing bridge is `active: false`
+/// with no error — ReplayMod may not be installed at all.
+pub async fn bridge_snapshot_in(root: &Path) -> ReplayBridgeSnapshot {
+    let root = root.to_path_buf();
+    tokio::task::spawn_blocking(move || bridge_snapshot_sync(&root))
+        .await
+        .unwrap_or_default()
+}
+
+/// Position of a bridge event inside one recording, or `None` when the event
+/// belongs to another session. The mod stamps `atMs` with the wall clock and
+/// ReplayMod writes the recording start into `metaData.date`, so the delta is
+/// the position in the replay; a recording without a date falls back to the
+/// mod's own session offset.
+fn bridge_event_offset_ms(event: &ReplayBridgeEvent, metadata: &ReplayMetadata) -> Option<u64> {
+    let duration = metadata.duration_ms;
+    match metadata.recorded_at_ms {
+        Some(recorded) => {
+            let delta = event.at_ms - recorded;
+            if delta < 0 {
+                return None;
+            }
+            let offset = delta as u64;
+            if duration > 0 && offset > duration {
+                return None;
+            }
+            Some(offset)
+        }
+        None => {
+            let offset = event.offset_ms?;
+            Some(if duration > 0 {
+                offset.min(duration)
+            } else {
+                offset
+            })
+        }
+    }
+}
+
+fn bridge_preset_range(
+    start_ms: Option<u64>,
+    end_ms: Option<u64>,
+    duration_ms: u64,
+) -> (Option<u64>, Option<u64>) {
+    let start = match start_ms {
+        Some(value) if value > 0 && (duration_ms == 0 || value < duration_ms) => Some(value),
+        _ => None,
+    };
+    let end = match end_ms {
+        Some(value) if value > 0 => Some(if duration_ms > 0 {
+            value.min(duration_ms)
+        } else {
+            value
+        }),
+        _ => None,
+    };
+    match (start, end) {
+        (Some(first), Some(last)) if last > first && last - first >= 100 => (Some(first), Some(last)),
+        (None, Some(last)) if last >= 100 => (None, Some(last)),
+        _ => (None, None),
+    }
+}
+
+struct BridgePlan {
+    highlights: Vec<ReplayHighlight>,
+    preset: Option<(ReplayCameraPreset, Option<u64>, Option<u64>)>,
+}
+
+fn bridge_plan(snapshot: &ReplayBridgeSnapshot, metadata: &ReplayMetadata) -> BridgePlan {
+    let mut plan = BridgePlan {
+        highlights: Vec::new(),
+        preset: None,
+    };
+    let mut seen: HashSet<(String, u64)> = HashSet::new();
+    let mut latest_at = i64::MIN;
+    for event in &snapshot.events {
+        let Some(offset_ms) = bridge_event_offset_ms(event, metadata) else {
+            continue;
+        };
+        match event.event_type.as_str() {
+            BRIDGE_TYPE_HIGHLIGHT => {
+                if plan.highlights.len() >= MAX_HIGHLIGHTS {
+                    continue;
+                }
+                let kind = event
+                    .kind
+                    .as_deref()
+                    .map(sanitize_kind)
+                    .unwrap_or_else(|| "highlight".into());
+                if !seen.insert((kind.clone(), offset_ms)) {
+                    continue;
+                }
+                let label = event
+                    .label
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|label| !label.is_empty())
+                    .map(|label| label.chars().take(MAX_BRIDGE_LABEL_CHARS).collect::<String>());
+                plan.highlights.push(ReplayHighlight {
+                    kind,
+                    offset_s: offset_ms as f64 / 1000.0,
+                    label,
+                    position: None,
+                });
+            }
+            BRIDGE_TYPE_PRESET_REQUEST => {
+                let Some(preset) = event.preset.as_deref().and_then(parse_preset_name) else {
+                    continue;
+                };
+                if event.at_ms < latest_at {
+                    continue;
+                }
+                latest_at = event.at_ms;
+                let (start, end) =
+                    bridge_preset_range(event.start_ms, event.end_ms, metadata.duration_ms);
+                plan.preset = Some((preset, start, end));
+            }
+            _ => {}
+        }
+    }
+    plan
+}
+
+fn parse_preset_name(raw: &str) -> Option<ReplayCameraPreset> {
+    serde_json::from_value(Value::String(raw.to_owned())).ok()
+}
+
+/// Applies recorded in-game events through the same lossless marker/preset
+/// editors the UI uses. With no bridge directory, or no event inside the
+/// recording window, nothing is written and the original stays untouched.
+pub async fn apply_bridge_in(root: &Path, id: &str) -> Result<ReplayBridgeApplyResult> {
+    let item = resolve_media_in(root, id).await?;
+    if item.kind != ReplayMediaKind::Recording || !item.readable {
+        return Err(Error::Invalid(
+            "only readable ReplayMod recordings can apply bridge events".into(),
+        ));
+    }
+    let snapshot = bridge_snapshot_in(root).await;
+    let path = PathBuf::from(&item.path);
+    let snapshot_path = path.clone();
+    let metadata = tokio::task::spawn_blocking(move || {
+        Ok::<_, Error>(snapshot_recording_sync(&snapshot_path)?.metadata)
+    })
+    .await
+    .map_err(|error| Error::Invalid(format!("replay bridge task failed: {error}")))??;
+
+    let plan = bridge_plan(&snapshot, &metadata);
+    let highlights_requested = plan.highlights.len();
+    let mut highlights_added = 0usize;
+    let mut camera_keyframes = 0usize;
+    let mut backup_path = None;
+
+    if highlights_requested > 0 {
+        let applied = inject_highlights_in(
+            root,
+            ReplayHighlightRequest {
+                id: item.id.clone(),
+                highlights: plan.highlights,
+                clip_offset_ms: 0,
+            },
+        )
+        .await?;
+        highlights_added = applied.markers_added;
+        camera_keyframes = applied.camera_keyframes;
+        backup_path = applied.backup_path;
+    }
+
+    let mut preset_applied = None;
+    if let Some((preset, start_ms, end_ms)) = plan.preset {
+        // Same floor as build_preset_timeline: a recording shorter than 100 ms
+        // cannot carry a camera path, so the preset is skipped, not an error.
+        if metadata.duration_ms == 0 || metadata.duration_ms >= 100 {
+            let applied = apply_preset_in(
+                root,
+                ReplayPresetRequest {
+                    id: item.id.clone(),
+                    preset,
+                    start_ms,
+                    end_ms,
+                    focus: None,
+                },
+            )
+            .await?;
+            preset_applied = applied.preset;
+            camera_keyframes = applied.camera_keyframes;
+            if applied.backup_path.is_some() {
+                backup_path = applied.backup_path;
+            }
+        }
+    }
+
+    Ok(ReplayBridgeApplyResult {
+        id: item.id,
+        bridge_active: snapshot.active,
+        highlights_requested,
+        highlights_added,
+        preset: preset_applied,
+        camera_keyframes,
+        backup_path,
+    })
+}
+
 // ── Tauri commands ────────────────────────────────────────────
 
 #[tauri::command]
@@ -2002,6 +2414,16 @@ pub async fn replaymod_restore_camera(id: String) -> Result<ReplayEditResult> {
 #[tauri::command]
 pub async fn replaymod_reveal(id: Option<String>) -> Result<()> {
     reveal_in(&crate::paths::root(), id.as_deref()).await
+}
+
+#[tauri::command]
+pub async fn replaymod_bridge_status() -> Result<ReplayBridgeSnapshot> {
+    Ok(bridge_snapshot_in(&crate::paths::root()).await)
+}
+
+#[tauri::command]
+pub async fn replaymod_bridge_apply(id: String) -> Result<ReplayBridgeApplyResult> {
+    apply_bridge_in(&crate::paths::root(), &id).await
 }
 
 // ── tests ─────────────────────────────────────────────────────
@@ -2466,5 +2888,198 @@ mod tests {
             .filter(|entry| entry.file_name().to_string_lossy().contains(".part"))
             .collect();
         assert!(leftovers.is_empty(), "restore temp file was not cleaned up");
+    }
+
+    // ── R3 optional in-game ReplayMod bridge ─────────────────
+
+    const BRIDGE_EVENTS_FIXTURE: &str =
+        include_str!("../tests/fixtures/replaymod-bridge-events.jsonl");
+    const BRIDGE_STATE_FIXTURE: &str = include_str!("../tests/fixtures/replaymod-bridge-state.json");
+
+    fn write_bridge(workspace: &TempWorkspace, events: &str, state: &str) {
+        let dir = workspace.root.join(BRIDGE_DIR);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(BRIDGE_EVENTS_FILE), events).unwrap();
+        std::fs::write(dir.join(BRIDGE_STATE_FILE), state).unwrap();
+    }
+
+    #[tokio::test]
+    async fn bridge_snapshot_reads_the_shared_protocol_one_fixture() {
+        let workspace = TempWorkspace::new("bridge-fixture");
+        write_bridge(&workspace, BRIDGE_EVENTS_FIXTURE, BRIDGE_STATE_FIXTURE);
+
+        let snapshot = bridge_snapshot_in(&workspace.root).await;
+        assert!(snapshot.active);
+        assert_eq!(snapshot.protocol, Some(BRIDGE_PROTOCOL));
+        assert_eq!(snapshot.replaymod_version.as_deref(), Some("2.6.11"));
+        assert_eq!(snapshot.mod_version.as_deref(), Some("1.0.0"));
+        assert!(snapshot.marker_api);
+        assert_eq!(snapshot.updated_at_ms, Some(1_798_598_409_000));
+        assert_eq!(snapshot.discarded, 0);
+        assert_eq!(snapshot.events.len(), 4);
+        assert_eq!(snapshot.events[0].event_type, BRIDGE_TYPE_BRIDGE_READY);
+        assert_eq!(snapshot.events[1].event_type, BRIDGE_TYPE_HIGHLIGHT);
+        assert_eq!(snapshot.events[1].kind.as_deref(), Some("kill"));
+        assert_eq!(snapshot.events[1].label.as_deref(), Some("보스 처치"));
+        assert_eq!(snapshot.events[2].event_type, BRIDGE_TYPE_PRESET_REQUEST);
+        assert_eq!(snapshot.events[2].preset.as_deref(), Some("follow"));
+        assert_eq!(snapshot.events[3].seq, 4);
+    }
+
+    #[tokio::test]
+    async fn bridge_snapshot_finds_instance_minecraft_directories() {
+        let workspace = TempWorkspace::new("bridge-instance");
+        let dir = workspace
+            .root
+            .join("instances")
+            .join("fullmoon")
+            .join("minecraft")
+            .join(BRIDGE_DIR);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(BRIDGE_EVENTS_FILE), BRIDGE_EVENTS_FIXTURE).unwrap();
+        std::fs::write(dir.join(BRIDGE_STATE_FILE), BRIDGE_STATE_FIXTURE).unwrap();
+
+        let snapshot = bridge_snapshot_in(&workspace.root).await;
+        assert!(snapshot.active);
+        assert_eq!(snapshot.events.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn bridge_snapshot_skips_malformed_foreign_and_oversized_lines() {
+        let workspace = TempWorkspace::new("bridge-junk");
+        let mut events = String::new();
+        events.push_str("not json\n");
+        events.push_str("{\"protocol\":2,\"seq\":1,\"type\":\"highlight\",\"atMs\":1}\n");
+        events.push_str(&format!(
+            "{{\"protocol\":1,\"seq\":2,\"type\":\"highlight\",\"atMs\":1,\"label\":\"{}\"}}\n",
+            "a".repeat(MAX_BRIDGE_LINE_BYTES)
+        ));
+        events.push_str(
+            "{\"protocol\":1,\"seq\":3,\"type\":\"highlight\",\"atMs\":1798598401000,\"kind\":\"manual\"}\n",
+        );
+        write_bridge(&workspace, &events, "{\"protocol\":2,\"active\":true}");
+
+        let snapshot = bridge_snapshot_in(&workspace.root).await;
+        assert!(!snapshot.active, "a future bridge state must not activate the bridge");
+        assert_eq!(snapshot.protocol, None);
+        assert_eq!(snapshot.events.len(), 1);
+        assert_eq!(snapshot.events[0].seq, 3);
+        assert!(snapshot.discarded >= 3);
+    }
+
+    #[test]
+    fn bridge_tail_parser_drops_the_partial_first_line() {
+        let bytes: &[u8] = b"{\"protocol\":1,\"seq\":1,\"type\":\"highlight\",\"atMs\":1,\"k\n\
+            {\"protocol\":1,\"seq\":2,\"type\":\"highlight\",\"atMs\":2}\n";
+        let (events, discarded) = parse_bridge_events(bytes, true);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].seq, 2);
+        assert_eq!(discarded, 0);
+
+        let (whole, discarded) = parse_bridge_events(bytes, false);
+        assert_eq!(whole.len(), 1);
+        assert_eq!(discarded, 1);
+    }
+
+    #[test]
+    fn bridge_preset_range_falls_back_to_the_whole_replay_when_invalid() {
+        assert_eq!(
+            bridge_preset_range(Some(1000), Some(11000), 12000),
+            (Some(1000), Some(11000))
+        );
+        assert_eq!(bridge_preset_range(Some(0), Some(0), 12000), (None, None));
+        assert_eq!(bridge_preset_range(Some(5000), Some(4000), 12000), (None, None));
+        assert_eq!(
+            bridge_preset_range(Some(20000), Some(30000), 12000),
+            (None, Some(12000))
+        );
+        assert_eq!(
+            bridge_preset_range(None, Some(12000), 12000),
+            (None, Some(12000))
+        );
+        assert_eq!(bridge_preset_range(None, Some(40), 12000), (None, None));
+    }
+
+    #[tokio::test]
+    async fn missing_bridge_is_inactive_and_apply_leaves_the_recording_untouched() {
+        let workspace = TempWorkspace::new("bridge-absent");
+        let recording = workspace.write_fixture("no-bridge.mcpr");
+        let original = std::fs::read(&recording).unwrap();
+        let item = discover_in(&workspace.root).await.remove(0);
+
+        let snapshot = bridge_snapshot_in(&workspace.root).await;
+        assert!(!snapshot.active);
+        assert!(snapshot.events.is_empty());
+        assert_eq!(snapshot.discarded, 0);
+
+        let result = apply_bridge_in(&workspace.root, &item.id).await.unwrap();
+        assert!(!result.bridge_active);
+        assert_eq!(result.highlights_requested, 0);
+        assert_eq!(result.highlights_added, 0);
+        assert!(result.preset.is_none());
+        assert!(result.backup_path.is_none());
+        assert_eq!(std::fs::read(&recording).unwrap(), original);
+        assert!(!backup_path(&recording).exists());
+    }
+
+    #[tokio::test]
+    async fn apply_bridge_injects_windowed_highlights_and_the_latest_preset_losslessly() {
+        let workspace = TempWorkspace::new("bridge-apply");
+        let recording = workspace.write_fixture("bridge.mcpr");
+        let original_entry = zip_entry_bytes(&recording, ENTRY_RECORDING);
+        write_bridge(&workspace, BRIDGE_EVENTS_FIXTURE, BRIDGE_STATE_FIXTURE);
+        let item = discover_in(&workspace.root).await.remove(0);
+
+        let applied = apply_bridge_in(&workspace.root, &item.id).await.unwrap();
+        assert!(applied.bridge_active);
+        assert_eq!(applied.highlights_requested, 2);
+        assert_eq!(applied.highlights_added, 2);
+        assert_eq!(applied.preset, Some(ReplayCameraPreset::Follow));
+        assert!(applied.camera_keyframes >= 2);
+        assert!(applied.backup_path.is_some());
+        assert_eq!(zip_entry_bytes(&recording, ENTRY_RECORDING), original_entry);
+
+        let inspected = inspect_in(&workspace.root, &item.id).await.unwrap();
+        let labels: Vec<_> = inspected
+            .markers
+            .iter()
+            .map(|marker| (marker.label.as_str(), marker.time_ms))
+            .collect();
+        assert!(labels.contains(&("보스 처치", 4000)));
+        assert!(labels.contains(&("마지막 클러치", 9000)));
+        assert_eq!(
+            inspected
+                .markers
+                .iter()
+                .filter(|marker| marker.label == "보스 처치")
+                .count(),
+            1
+        );
+        assert!(!inspected.camera_paths.is_empty());
+
+        // A second apply must not duplicate markers.
+        let again = apply_bridge_in(&workspace.root, &item.id).await.unwrap();
+        assert_eq!(again.highlights_added, 0);
+        let after = inspect_in(&workspace.root, &item.id).await.unwrap();
+        assert_eq!(after.markers.len(), inspected.markers.len());
+    }
+
+    #[tokio::test]
+    async fn bridge_events_outside_the_recording_window_are_ignored() {
+        let workspace = TempWorkspace::new("bridge-window");
+        workspace.write_fixture("window.mcpr");
+        // The fixture recording starts at 1_798_598_400_000 and lasts 12_000 ms.
+        let events = concat!(
+            "{\"protocol\":1,\"seq\":1,\"type\":\"highlight\",\"atMs\":1798598300000,\"kind\":\"kill\"}\n",
+            "{\"protocol\":1,\"seq\":2,\"type\":\"highlight\",\"atMs\":1798598415000,\"kind\":\"kill\"}\n",
+            "{\"protocol\":1,\"seq\":3,\"type\":\"highlight\",\"atMs\":1798598407000,\"kind\":\"kill\"}\n",
+        );
+        write_bridge(&workspace, events, BRIDGE_STATE_FIXTURE);
+        let item = discover_in(&workspace.root).await.remove(0);
+
+        let applied = apply_bridge_in(&workspace.root, &item.id).await.unwrap();
+        assert_eq!(applied.highlights_requested, 1);
+        assert_eq!(applied.highlights_added, 1);
+        assert!(applied.preset.is_none());
     }
 }

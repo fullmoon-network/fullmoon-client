@@ -32,6 +32,8 @@ import type {
   WalletInfo,
   WalletTx,
   PinionCore,
+  ReplayBridgeApplyResult,
+  ReplayBridgeSnapshot,
   ReplayEditResult,
   ReplayHighlightRequest,
   ReplayInspection,
@@ -206,6 +208,10 @@ export class TauriCore implements PinionCore {
     this.call<ReplayEditResult>("replaymod_restore_camera", { id });
   replaymod_reveal = (id?: string | null) =>
     this.call<void>("replaymod_reveal", { id: id ?? null });
+  replaymod_bridge_status = () =>
+    this.call<ReplayBridgeSnapshot>("replaymod_bridge_status");
+  replaymod_bridge_apply = (id: string) =>
+    this.call<ReplayBridgeApplyResult>("replaymod_bridge_apply", { id });
 
   // studio
   studio_project_save = (project: StudioProject) =>

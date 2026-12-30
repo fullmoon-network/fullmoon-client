@@ -165,6 +165,8 @@ fn main() {
             replaymod::replaymod_send_to_studio,
             replaymod::replaymod_restore_camera,
             replaymod::replaymod_reveal,
+            replaymod::replaymod_bridge_status,
+            replaymod::replaymod_bridge_apply,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Fullmoon")

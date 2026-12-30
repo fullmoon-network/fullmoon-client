@@ -1,6 +1,6 @@
 # Fullmoon Replay Studio — ReplayMod (.mcpr) / 클립 스튜디오 연동 설계
 
-- 상태: **R1·R2 구현·검증 완료**, R3–R4 설계 확정
+- 상태: **R1·R2·R3 구현·검증 완료**, R4–R5 설계 확정
 - 작업 레인: `/mnt/ssd240/lane-fullmoon-replay` · `feat/clips-replaymod-studio`
 - 릴리즈 격리: 이 문서와 구현은 **12/31 릴리즈(`release/client-1231-rc`)와 완전 별개**다. 메인 저장소, Oracle, 타 레인은 수정하지 않는다.
 - 목표: Minecraft ReplayMod 리플레이를 PUBG 리플레이처럼 직관적으로 탐색·카메라 연출·클립화하고, Fullmoon Clip Studio의 미디어 빈과 타임라인 마커로 원클릭 전달한다.
@@ -20,7 +20,7 @@
 
 UI 문구에는 `.mcpr`, `.tmcpr`, `JSON`, `markers.json`, `timelines.json`, `keyframe`, `quaternion` 같은 구현 용어를 노출하지 않는다. 오류도 안정적인 사용자 문장으로 매핑하고, 원본 파일 경로·ZIP 내부 구조·파서 예외는 네이티브 로그에만 남긴다.
 
-## 2. R1–R4 마일스톤
+## 2. R1–R5 마일스톤
 
 ### R1 — 안전한 로컬 기반 + 무손실 편집 코어 (이번 구현)
 
@@ -64,7 +64,7 @@ UI 문구에는 `.mcpr`, `.tmcpr`, `JSON`, `markers.json`, `timelines.json`, `ke
   - `ReplayStudioHandoff { item, mediaBin, markers }`
   - 렌더된 `.mp4`는 기존 Studio 미디어 가져오기 경로를 통해 미디어 빈에 등록한다.
   - `.mcpr`의 마커는 `StudioMarker`(`id`, `time`, `label`, `kind`)로 변환한다. `Fullmoon · kill` 형태의 이름은 Studio 마커 `kind = "kill"`로 복원한다.
-  - R1에서는 `.mcpr` 자체를 재생 가능한 미디어로 꾸며내지 않는다. 실제 영상화는 R3에서 다룬다.
+  - R1에서는 `.mcpr` 자체를 재생 가능한 미디어로 꾸며내지 않는다. 실제 영상화는 R4에서 다룬다.
 
 R1 완료 기준:
 
@@ -85,7 +85,7 @@ R1 완료 기준:
   - 네 가지 카메라 프리셋 카드 표시
   - "Fullmoon Clip Studio로 보내기" 주 버튼 표시
 - 프리셋 적용은 1클릭(확인 모달 없음)으로 수행하고, `.bak`이 있으면 "원래 카메라로 되돌리기"를 제공한다.
-- 렌더된 영상 카드는 미디어 빈과 첫 비디오 트랙에 바로 담고, 녹화 리플레이는 하이라이트 마커와 함께 Studio 프로젝트를 열어 R3 영상화 전 단계까지 이어 준다.
+- 렌더된 영상 카드는 미디어 빈과 첫 비디오 트랙에 바로 담고, 녹화 리플레이는 하이라이트 마커와 함께 Studio 프로젝트를 열어 R4 영상화 전 단계까지 이어 준다.
 - 파일 선택 대화상자 없이 자동 탐색 결과를 사용하며, 새로고침 버튼과 폴더 열기만 보조 동작으로 둔다.
 - 한국어/영어 i18n 키를 동시에 추가하고, 기술 용어가 노출되지 않는지 계약 테스트로 고정한다.
 
@@ -108,7 +108,45 @@ R2 구현 결과(2026-12-31):
 - 녹화 리플레이를 보내면 `1인칭 캠`·`3인칭 캠` 트랙과 하이라이트 마커가 같은 시간축에 정렬된 5트랙 프로젝트가 만들어진다.
 - headless Chromium 캡처(1600×1000·1280×800, 다크/라이트)는 `/mnt/ssd240/evidence/fullmoon-replay/r2-ui/`에 보관한다.
 
-### R3 — Clip Studio 완전 연동 (리플레이 → 영상 → 타임라인)
+### R3 — 선택적 Fabric ReplayMod 브리지 (완료)
+
+목표: 인게임 Fullmoon 모드가 ReplayMod와 **선택적으로만** 얇게 연결되어, 플레이 중 하이라이트 마커와 카메라 프리셋 요청을 로컬 브리지에 기록하고, 런처가 그 기록을 기존 무손실 편집기로 `.mcpr`에 반영한다. ReplayMod가 설치되지 않은 환경에서는 코드·클래스 로딩·파일·스레드·키 바인딩 어느 것도 추가되지 않는다.
+
+Fabric/모드 구조:
+
+- 진입점은 기존 `PinionClient.onInitializeClient()`이며, `PinionKeys.register()` 뒤에 `ReplayBridgeBootstrap.register()`를 한 줄로 호출한다.
+- `ReplayBridgeBootstrap`은 `FabricLoader.getInstance().isModLoaded("replaymod")`를 **가장 먼저** 확인한다. 거짓이면 즉시 반환: 키 바인딩 등록 없음, 틱 리스너 없음, 디렉터리 생성 없음, 클래스 탐색 없음.
+- ReplayMod가 있을 때만 `ReplayBridgeProbe`가 문자열 클래스 이름(`com.replaymod.replay.ReplayModReplay`, `com.replaymod.replaystudio.data.Marker`)을 `Class.forName(name, false, loader)`로 확인한다. `ClassNotFoundException`·`LinkageError`·`SecurityException`은 모두 "없음"으로 처리하며 예외를 밖으로 던지지 않는다.
+- `fabric.mod.json`에는 `depends`가 아니라 `suggests: { "replaymod": "*" }`만 둔다. 어떤 소스 파일도 `import com.replaymod...`를 하지 않는다(계약 테스트로 고정).
+- 브리지는 스레드·타이머·열린 핸들을 소유하지 않는다. 비활성 상태의 `recordHighlight`/`requestPreset`은 단일 불리언 검사 후 `false`를 반환한다.
+
+로컬 브리지 파일 계약 (protocol 1):
+
+- 위치: `<instance>/minecraft/pinion/replaymod-bridge/` (자동 탐색의 `root` 및 `root/instances/*/minecraft`와 같은 기준).
+- `state.json`: `{ protocol, active, replaymodVersion, modVersion, markerApi, updatedAtMs, lastSeq }`. 임시 파일에 쓴 뒤 원자적 이동으로 교체한다.
+- `events.jsonl`: append-only NDJSON. 한 줄 = 한 이벤트, 최대 4 KiB / 최대 2000줄(런처는 최신 4 MiB 꼬리만 읽는다).
+  - `{"protocol":1,"seq":1,"type":"bridge_ready","atMs":…,"replaymodVersion":"2.6.11"}`
+  - `{"protocol":1,"seq":2,"type":"highlight","atMs":…,"offsetMs":…,"kind":"kill","label":"보스 처치"}`
+  - `{"protocol":1,"seq":3,"type":"preset_request","atMs":…,"offsetMs":…,"preset":"follow","startMs":1000,"endMs":11000}`
+- `seq`는 세션을 넘어 이어지고, 손상된 줄은 읽을 때 건너뛴다. `kind`는 런처 `sanitize_kind`와 같은 규칙(ASCII `a-z0-9_-`, 40자)으로, `label`은 제어문자 제거·80자로 정규화한다.
+- 프리셋 값은 런처와 동일한 4종(`orbit`, `follow`, `cinematic-pan`, `dramatic-zoom`)만 허용한다.
+
+런처 연동 (`replaymod.rs`):
+
+- `bridge_snapshot_in(root)`은 `state.json`과 `events.jsonl`을 크기 제한·심볼릭 링크 거부·꼬리 읽기로 안전하게 해석한다. 다른 protocol(>1)이나 손상된 줄은 `discarded`로 세고 나머지는 계속 읽는다. 브리지 파일이 없으면 `active: false`가 정상 결과다.
+- 이벤트 시각 정렬: 모드가 찍은 `atMs`(벽시계)에서 기록의 `metaData.date`를 뺀 값이 리플레이 안 위치(ms)다. 기록에 `date`가 없으면 모드의 `offsetMs`(월드 진입 후 경과)를 사용한다. 기록 구간 밖 이벤트는 무시한다.
+- `apply_bridge_in(root, id)`는 창 안의 `highlight`를 기존 `replaymod_inject_highlights` 경로로(중복 멱등), 가장 최근 `preset_request`를 기존 `replaymod_apply_preset` 경로로 적용한다. 두 경로 모두 무손실 ZIP 재작성·`.bak`·`recording.tmcpr` raw copy 불변식을 그대로 따른다. 브리지가 없으면 아무것도 쓰지 않는다.
+- IPC 2개 추가: `replaymod_bridge_status`(스냅샷), `replaymod_bridge_apply(id)`(적용 결과). `PinionCore`·`TauriCore`·`MockCore`와 TS 타입 `ReplayBridgeSnapshot`/`ReplayBridgeEvent`/`ReplayBridgeApplyResult`를 같은 모양으로 둔다.
+- 공유 픽스처 `launcher/src-tauri/tests/fixtures/replaymod-bridge-events.jsonl`·`replaymod-bridge-state.json`을 Java 테스트와 Rust 테스트가 함께 파싱해 필드 이름·순서·protocol을 대조한다.
+
+무영향 검증 (ReplayMod 미설치):
+
+- Java 단위 테스트: 미설치 게이트에서 probe 호출 0회·디렉터리 미생성·20만 회 `record*` 호출이 단일 불리언 검사로 끝남(수 초 미만)을 확인하고, `NoClassDefFoundError`/런타임 예외/빈 버전 probe가 모두 비활성으로 저하됨을 확인한다. 실제 테스트 클래스패스(ReplayMod 없음)에서 `Class.forName` 기반 probe가 예외 없이 "없음"을 반환하는지도 검증한다.
+- Rust 테스트: 브리지 파일이 없는 워크스페이스에서 `active: false`, `apply`가 원본 `.mcpr`와 디렉터리를 그대로 둠을 확인한다.
+- 계약 테스트: `import com.replaymod` 0건, `com.replaymod.` 문자열은 probe 파일에만 존재, `fabric.mod.json`의 `depends`에 replaymod 없음, `isModLoaded` 게이트가 브리지 생성·키 바인딩·틱 등록보다 먼저 실행됨을 소스로 고정한다.
+- 증거: `/mnt/ssd240/evidence/fullmoon-replay/r3/` (Java/Rust/TS 테스트 로그, 모드 jar 목록, 소스 스캔 결과, 환경 기록).
+
+### R4 — Clip Studio 완전 연동 (리플레이 → 영상 → 타임라인)
 
 범위:
 
@@ -125,7 +163,7 @@ R2 구현 결과(2026-12-31):
 - 대용량 리플레이에서 메모리 사용 상한 유지, 취소 시 임시 파일 정리
 - Studio 프로젝트 재열기 시 미디어·마커·구간 왕복 일치
 
-### R4 — 완성도·성능·배포 검증
+### R5 — 완성도·성능·배포 검증
 
 범위:
 
@@ -143,7 +181,7 @@ R2 구현 결과(2026-12-31):
 - 대용량 파일에서 UI 응답성 유지
 - 별도 릴리즈 승인 없이는 메인/릴리즈 브랜치에 병합하지 않음
 
-## 3. R1–R2 데이터 흐름
+## 3. R1–R3 데이터 흐름
 
 ```text
 replay_recordings/*.mcpr ─┐
@@ -160,9 +198,15 @@ id ─> ReplayStudioHandoff { mediaBin, StudioMarker[] }
 
 restore_camera(id) ─> .bak 검증 ─> 임시 ZIP 검증 ─> 원자적 복구
 reveal(id|null) ─> 파일 또는 자동 탐색 폴더 열기
+
+[선택] ReplayMod 설치 시에만:
+pinion-mod ─> pinion/replaymod-bridge/{state.json, events.jsonl}
+        └─> bridge_snapshot_in ─> atMs − metaData.date 정렬 ─> apply_bridge_in
+                └─> markers.json 병합 / timelines.json "" 프리셋 (기존 무손실 경로 재사용)
+ReplayMod 미설치: 게이트 즉시 반환 ─> 파일·스레드·키 바인딩 0 ─> active: false
 ```
 
-## 4. IPC 계약 (전체 8개)
+## 4. IPC 계약 (전체 10개)
 
 | 명령 | 입력 | 출력 | 비고 |
 | --- | --- | --- | --- |
@@ -174,6 +218,8 @@ reveal(id|null) ─> 파일 또는 자동 탐색 폴더 열기
 | `replaymod_send_to_studio` | `ReplayStudioRequest` | `ReplayStudioHandoff` | 미디어 빈 + Studio 마커 계약 |
 | `replaymod_restore_camera` | `id` | `ReplayEditResult` | 첫 원본 `.bak`으로 원자적 복구 |
 | `replaymod_reveal` | `id?: string \| null` | 없음 | 파일 또는 자동 탐색 폴더를 연다 |
+| `replaymod_bridge_status` | 없음 | `ReplayBridgeSnapshot` | 선택적 인게임 브리지 스냅샷, ReplayMod 미설치 시 `active: false` |
+| `replaymod_bridge_apply` | `id` | `ReplayBridgeApplyResult` | 브리지의 하이라이트·프리셋을 무손실 편집 경로로 반영 |
 
 보안 불변식:
 
@@ -195,7 +241,7 @@ R1의 한계:
 
 - 패킷 스트림에서 플레이어/엔티티 좌표를 해석하지 않는다. 따라서 `follow`는 기존 마커 좌표가 2개 이상이면 그 경로를 따르고, 아니면 현재 카메라 기준의 부드러운 전진 추적 경로를 만든다.
 - 프리셋은 ReplayMod가 사용하는 메인 타임라인 `""`를 갱신한다. 원본 타임라인 전체는 `.bak`에 남고, 별도 타임라인 키는 보존된다.
-- `.mcpr`를 직접 Studio 영상으로 바꾸는 렌더 단계는 R3 범위다. R1은 미디어 빈/마커 계약과 `.mp4` 가져오기 경로를 준비한다.
+- `.mcpr`를 직접 Studio 영상으로 바꾸는 렌더 단계는 R4 범위다. R1은 미디어 빈/마커 계약과 `.mp4` 가져오기 경로를 준비한다.
 
 ## 6. 검증 명령
 
@@ -205,10 +251,16 @@ cd launcher/src-tauri
 CARGO_TARGET_DIR=/mnt/ssd240/build/fullmoon-replay/cargo-target \
   cargo test --offline -j 2 replaymod
 
+# 인게임 모드 브리지 단위 테스트 + 빌드 (JDK 25)
+cd pinion-mod
+./gradlew --offline test
+./gradlew --offline build
+
 # 프런트엔드 계약 + 타입
 cd launcher
 npm test
+npx tsc --noEmit
 npm run build
 ```
 
-증거는 `/mnt/ssd240/evidence/fullmoon-replay/r2-ui/`에 명령·환경·출력과 함께 저장한다. R2는 `r2-ui/` 아래 다크/라이트·1600×1000/1280×800 스크린샷, 구간/영어/Studio 인계 캡처, 명령 로그와 실측 JSON을 포함한다. 실제 빌드 산출물과 증거는 저장소에 커밋하지 않는다.
+증거는 `/mnt/ssd240/evidence/fullmoon-replay/`에 명령·환경·출력과 함께 저장한다. R2는 `r2-ui/` 아래 다크/라이트·1600×1000/1280×800 스크린샷, 구간/영어/Studio 인계 캡처, 명령 로그와 실측 JSON을 포함한다. R3은 `r3/` 아래 Java(`./gradlew test`·`build`)·Rust(`cargo test replaymod`)·TS(`npm test`·`tsc`) 로그, 모드 jar 엔트리, ReplayMod 미설치/의존성 스캔 결과를 포함한다. 실제 빌드 산출물과 증거는 저장소에 커밋하지 않는다.

@@ -430,11 +430,53 @@ export interface ReplayStudioRequest {
 }
 
 /** One-click Studio handoff. `.mp4` joins the media bin; `.mcpr` contributes
- *  its marker package now and becomes playable media in R3. */
+ *  its marker package now and becomes playable media in R4. */
 export interface ReplayStudioHandoff {
   item: ReplayMediaItem;
   mediaBin: StudioMediaImportResult;
   markers: StudioMarker[];
+}
+
+/* R3: optional in-game bridge (pinion-mod `ReplayBridgeProtocol.java`).
+   The Fabric mod writes `pinion/replaymod-bridge/{state.json,events.jsonl}`
+   only when ReplayMod is installed; without it this snapshot is simply
+   `active: false` with no events and nothing on disk. Protocol 1. */
+export type ReplayBridgeEventType = "bridge_ready" | "highlight" | "preset_request";
+
+export interface ReplayBridgeEvent {
+  protocol: number;
+  seq: number;
+  type: ReplayBridgeEventType;
+  atMs: number;
+  offsetMs?: number | null;
+  kind?: string | null;
+  label?: string | null;
+  preset?: ReplayCameraPreset | null;
+  startMs?: number | null;
+  endMs?: number | null;
+  replaymodVersion?: string | null;
+}
+
+export interface ReplayBridgeSnapshot {
+  active: boolean;
+  protocol: number | null;
+  replaymodVersion: string | null;
+  modVersion: string | null;
+  markerApi: boolean;
+  updatedAtMs: number | null;
+  events: ReplayBridgeEvent[];
+  /** Malformed, foreign-protocol, oversize or over-cap lines the reader skipped. */
+  discarded: number;
+}
+
+export interface ReplayBridgeApplyResult {
+  id: string;
+  bridgeActive: boolean;
+  highlightsRequested: number;
+  highlightsAdded: number;
+  preset: ReplayCameraPreset | null;
+  cameraKeyframes: number;
+  backupPath: string | null;
 }
 
 // ── events ────────────────────────────────────────────────────
@@ -561,6 +603,10 @@ export interface PinionCore {
   replaymod_restore_camera(id: string): Promise<ReplayEditResult>;
   /** Reveal a selected item, or the auto-discovered replay folder when omitted. */
   replaymod_reveal(id?: string | null): Promise<void>;
+  /** Optional in-game bridge snapshot. `active: false` when ReplayMod is absent. */
+  replaymod_bridge_status(): Promise<ReplayBridgeSnapshot>;
+  /** Apply recorded in-game highlight/preset events to one recording. */
+  replaymod_bridge_apply(id: string): Promise<ReplayBridgeApplyResult>;
 
   // studio — universal multi-track editor, media bin, projects and local FFmpeg render
   studio_project_save(project: StudioProject): Promise<StudioProjectSummary>;

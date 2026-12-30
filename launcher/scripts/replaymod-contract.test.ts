@@ -30,9 +30,11 @@ const REPLAY_COMMANDS = [
   "replaymod_send_to_studio",
   "replaymod_restore_camera",
   "replaymod_reveal",
+  "replaymod_bridge_status",
+  "replaymod_bridge_apply",
 ] as const;
 
-test("all eight ReplayMod commands are declared, mocked, bridged and registered", () => {
+test("all ten ReplayMod commands are declared, mocked, bridged and registered", () => {
   const bindingsSection = bindings.slice(
     bindings.indexOf("// replaymod"),
     bindings.indexOf("// studio —"),
@@ -75,6 +77,10 @@ test("ReplayMod types keep one-click presets and Studio handoff explicit", () =>
   assert.match(bindings, /hasBackup: boolean;/);
   assert.match(bindings, /replaymod_restore_camera\(id: string\)/);
   assert.match(bindings, /replaymod_reveal\(id\?: string \| null\)/);
+  assert.match(bindings, /export interface ReplayBridgeSnapshot \{/);
+  assert.match(bindings, /export interface ReplayBridgeEvent \{/);
+  assert.match(bindings, /replaymod_bridge_status\(\): Promise<ReplayBridgeSnapshot>/);
+  assert.match(bindings, /replaymod_bridge_apply\(id: string\): Promise<ReplayBridgeApplyResult>/);
   assert.match(bindings, /StudioMarker,/);
 });
 

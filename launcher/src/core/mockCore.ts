@@ -35,6 +35,8 @@ import type {
   WalletInfo,
   WalletTx,
   PinionCore,
+  ReplayBridgeApplyResult,
+  ReplayBridgeSnapshot,
   ReplayCameraPreset,
   ReplayEditResult,
   ReplayHighlightRequest,
@@ -1545,6 +1547,61 @@ export class MockCore implements PinionCore {
 
   async replaymod_reveal(_id?: string | null): Promise<void> {
     await sleep(10);
+  }
+
+  /* R3 optional in-game ReplayMod bridge. The mock behaves as if ReplayMod is
+     installed and the mod spooled two highlights plus one preset request. */
+  async replaymod_bridge_status(): Promise<ReplayBridgeSnapshot> {
+    await sleep(15);
+    const base = this.replayItems[0]?.recordedAtMs ?? Date.parse("2026-12-29T12:00:00.000Z");
+    return {
+      active: true,
+      protocol: 1,
+      replaymodVersion: "2.6.11",
+      modVersion: "1.0.0",
+      markerApi: true,
+      updatedAtMs: base + 9000,
+      discarded: 0,
+      events: [
+        { protocol: 1, seq: 1, type: "bridge_ready", atMs: base, replaymodVersion: "2.6.11" },
+        { protocol: 1, seq: 2, type: "highlight", atMs: base + 4000, offsetMs: 4000, kind: "kill", label: "결투 시작" },
+        { protocol: 1, seq: 3, type: "preset_request", atMs: base + 5000, offsetMs: 5000, preset: "follow", startMs: 1000, endMs: 11000 },
+        { protocol: 1, seq: 4, type: "highlight", atMs: base + 9000, offsetMs: 9000, kind: "manual", label: "마지막 일격" },
+      ],
+    };
+  }
+
+  async replaymod_bridge_apply(id: string): Promise<ReplayBridgeApplyResult> {
+    await sleep(25);
+    const item = this.replayItem(id);
+    if (item.kind !== "recording" || !item.readable) {
+      throw new Error("only readable ReplayMod recordings can apply bridge events");
+    }
+    const snapshot = await this.replaymod_bridge_status();
+    const highlights = snapshot.events.filter(
+      (event) => event.type === "highlight" && typeof event.label === "string" && event.label.length > 0,
+    );
+    const presetEvent = [...snapshot.events].reverse().find((event) => event.type === "preset_request");
+    const existing = this.replayMarkers[item.id] ?? (this.replayMarkers[item.id] = []);
+    let added = 0;
+    for (const event of highlights) {
+      const label = event.label as string;
+      if (existing.some((marker) => marker.label === label)) continue;
+      existing.push({ label, timeMs: event.offsetMs ?? 0, position: null });
+      added++;
+    }
+    if (added > 0) item.markerCount = existing.length;
+    const preset = presetEvent?.preset ?? null;
+    if (preset) item.cameraKeyframeCount = Math.max(item.cameraKeyframeCount, 5);
+    return {
+      id: item.id,
+      bridgeActive: snapshot.active,
+      highlightsRequested: highlights.length,
+      highlightsAdded: added,
+      preset,
+      cameraKeyframes: item.cameraKeyframeCount,
+      backupPath: added > 0 || preset ? `${item.path}.bak` : null,
+    };
   }
 
   async studio_project_save(project: StudioProject): Promise<StudioProjectSummary> {

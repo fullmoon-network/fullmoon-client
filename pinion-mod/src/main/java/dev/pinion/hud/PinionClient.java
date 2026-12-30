@@ -36,6 +36,9 @@ public final class PinionClient implements ClientModInitializer {
 
         PinionKeys.register();
         dev.pinion.bridge.FullmoonBridge.register();
+        /* Optional: stays completely dormant unless Fabric reports ReplayMod
+           as installed. See dev.pinion.bridge.replay.ReplayBridgeBootstrap. */
+        dev.pinion.bridge.replay.ReplayBridgeBootstrap.register();
         dev.pinion.bridge.CasinoResultCard.registerScreenLayer();
         /* UI rig: with -Dfullmoon.uiRig the panel opens over the title screen
            (PinionKeys.tick does the opening — CLIENT_STARTED is too early, the
