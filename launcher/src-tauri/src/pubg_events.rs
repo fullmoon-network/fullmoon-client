@@ -54,6 +54,20 @@ const STATIC_MOTION_MAX: f32 = 1.0;
 /// Consecutive moving frames that end a non-gameplay screen before a fresh
 /// baseline is learned.
 const ALIVE_SCREEN_FRAMES: u8 = 3;
+/// Whole-frame mean luma above `baseline * BRIGHT_SPIKE_SCALE + BRIGHT_SPIKE_OFFSET`
+/// is a bright transient (flashbang whiteout, explosion, muzzle flash), not a
+/// new scene brightness. Folding those frames into the quiet luma baseline
+/// would make the normal in-match frame that returns afterwards read as
+/// "darkened", so a kill banner during flash recovery is mistaken for the
+/// dark death overlay and arms the kill-attribution hold for the rest of the
+/// match.
+const BRIGHT_SPIKE_SCALE: f32 = 1.45;
+const BRIGHT_SPIKE_OFFSET: f32 = 16.0;
+/// Consecutive bright frames after which the scene really is brighter (for
+/// example moving out of a dark building) and the baseline re-anchors. A
+/// PUBG flashbang whiteout fades well before this, so it never pollutes the
+/// baseline.
+const BRIGHT_SPIKE_COMMIT_FRAMES: u8 = 24;
 /// A wholesale scene replacement (lobby, loading screen, map change): most
 /// visible samples change and the new frame keeps almost none of the previous
 /// scene's structure. The death overlay only darkens the same scene, so its
@@ -177,6 +191,9 @@ pub struct Vision {
     /// survival HUD (lobby menu, loading title + tip). Treat it as menu UI
     /// while it persists so rotating tips are not read as fresh banners.
     cut_menu: bool,
+    /// Consecutive whole-frame bright-spike frames held out of the luma
+    /// baseline (a flashbang whiteout or explosion).
+    bright_frames: u8,
     /// Consecutive moving frames while a non-gameplay screen is leaving.
     alive_frames: u8,
     /// True while the captured window is a recognised lobby/loading screen.
@@ -452,6 +469,7 @@ impl Vision {
             static_frames: 0,
             menu_frames: 0,
             cut_menu: false,
+            bright_frames: 0,
             alive_frames: 0,
             non_gameplay: false,
             cut_pending: false,
@@ -478,6 +496,7 @@ impl Vision {
             self.menu_frames = 0;
             self.cut_menu = false;
             self.alive_frames = 0;
+            self.bright_frames = 0;
         }
     }
 
@@ -494,6 +513,7 @@ impl Vision {
         self.menu_frames = 0;
         self.cut_menu = false;
         self.alive_frames = 0;
+        self.bright_frames = 0;
     }
 
     fn enter_non_gameplay(&mut self) {
@@ -579,6 +599,7 @@ impl Vision {
             self.menu_frames = 0;
             self.cut_menu = false;
             self.alive_frames = 0;
+            self.bright_frames = 0;
         }
     }
 
@@ -1000,6 +1021,7 @@ impl Vision {
                     self.menu_frames = 0;
                     self.cut_menu = false;
                     self.dead_until = None;
+                    self.bright_frames = 0;
                     self.reseat_warmup = RESEAT_WARMUP_FRAMES;
                     std::mem::swap(&mut self.previous, &mut self.luma);
                     self.frames += 1;
@@ -1173,8 +1195,25 @@ impl Vision {
             // frame, or `darkened` would clear while the overlay is still
             // shown and its red text could be read as a kill banner.
             if !death_visual && !center_present {
-                self.baseline.global_luma =
-                    self.baseline.global_luma * 0.97 + cur_luma * 0.03;
+                let spike = cur_luma
+                    > self.baseline.global_luma * BRIGHT_SPIKE_SCALE + BRIGHT_SPIKE_OFFSET;
+                if spike && self.bright_frames < BRIGHT_SPIKE_COMMIT_FRAMES {
+                    // Flashbang whiteout / explosion: keep the quiet model at
+                    // the scene brightness in play before the flash so the
+                    // return to normal does not read as a darkened death
+                    // overlay.
+                    self.bright_frames = self.bright_frames.saturating_add(1);
+                } else {
+                    if self.bright_frames >= BRIGHT_SPIKE_COMMIT_FRAMES {
+                        // Sustained new brightness: re-anchor once and follow
+                        // the scene from there.
+                        self.baseline.global_luma = cur_luma;
+                    } else {
+                        self.baseline.global_luma =
+                            self.baseline.global_luma * 0.97 + cur_luma * 0.03;
+                    }
+                    self.bright_frames = 0;
+                }
             }
         }
         // The current luma becomes the reference for the next frame.
@@ -7025,6 +7064,189 @@ mod tests {
             next_detected,
             restarts,
             elapsed_ms
+        );
+    }
+
+    fn sample_vision(
+        vision: &mut Vision,
+        clock_ms: &std::cell::Cell<u64>,
+        start: Instant,
+        w: usize,
+        h: usize,
+        bytes: &[u8],
+    ) -> Vec<EventKind> {
+        let now = clock_ms.get() + 333;
+        clock_ms.set(now);
+        vision
+            .analyze(
+                &Frame {
+                    width: w,
+                    height: h,
+                    rgb: bytes,
+                },
+                start + Duration::from_millis(now),
+            )
+            .into_iter()
+            .map(|d| d.kind)
+            .collect()
+    }
+
+    fn scale_rgb(bytes: &[u8], factor: f32) -> Vec<u8> {
+        bytes
+            .iter()
+            .map(|&v| (v as f32 * factor).min(255.0) as u8)
+            .collect()
+    }
+
+    fn draw_dead_text(frame: &mut [u8], w: usize) {
+        let s = w / CANON_W;
+        text(
+            frame,
+            w,
+            ((CANON_W - 12 * 6) / 2) * s,
+            76 * s,
+            s,
+            "YOU ARE DEAD",
+            [235, 70, 62],
+        );
+    }
+
+    /// Flashbang whiteout: the whole frame saturates for seconds and then
+    /// fades back to the in-match scene. The whiteout must never be averaged
+    /// into the moving luma baseline; otherwise the normal frame that returns
+    /// afterwards reads as "darkened", a red kill banner during flash recovery
+    /// is classified as the dark death overlay, and the armed death hold
+    /// silences every kill for the rest of the match.
+    #[test]
+    fn flashbang_whiteout_recovery_keeps_the_kill_and_never_arms_a_death_hold() {
+        let (w, h) = (1920, 1080);
+        let start = Instant::now();
+        let clock = std::cell::Cell::new(0u64);
+        let mut vision = Vision::new();
+        for i in 0..6u32 {
+            assert!(sample_vision(
+                &mut vision,
+                &clock,
+                start,
+                w,
+                h,
+                &world(w, h, i * 20)
+            )
+            .is_empty());
+        }
+        // 2 s of full whiteout.
+        let white = vec![250u8; w * h * 3];
+        for _ in 0..6 {
+            let seen = sample_vision(&mut vision, &clock, start, w, h, &white);
+            assert!(seen.is_empty(), "whiteout emitted a false event: {seen:?}");
+        }
+        // A 2 s fade back to the match scene.
+        for (i, alpha) in [0.9f32, 0.7, 0.5, 0.3, 0.15, 0.0].into_iter().enumerate() {
+            let scene = world(w, h, 120 + i as u32 * 10);
+            let frame: Vec<u8> = scene
+                .iter()
+                .map(|&v| (v as f32 * (1.0 - alpha) + 250.0 * alpha).min(255.0) as u8)
+                .collect();
+            let seen = sample_vision(&mut vision, &clock, start, w, h, &frame);
+            assert!(seen.is_empty(), "flash fade emitted a false event: {seen:?}");
+        }
+        // A kill right after the flash: the red banner is a Kill, not Death.
+        let banner = world_banner(w, h, 200, "YOU KILLED ENEMY", [240, 72, 62], 150);
+        let recovered = sample_vision(&mut vision, &clock, start, w, h, &banner);
+        assert!(
+            recovered.contains(&EventKind::Kill),
+            "flash recovery kill banner missed: {recovered:?}"
+        );
+        assert!(
+            !recovered.contains(&EventKind::Death),
+            "flash recovery kill banner was read as Death: {recovered:?}"
+        );
+        assert!(
+            vision.dead_until.is_none(),
+            "flash recovery armed the kill-attribution death hold"
+        );
+        // The kill feed after the flash must still be attributed.
+        let feed = world_feed(w, h, 220, "ALPHA/BETA/GAMMA/DELTA", false, true);
+        let mut next = Vec::new();
+        for _ in 0..3 {
+            next.extend(sample_vision(&mut vision, &clock, start, w, h, &feed));
+        }
+        assert!(
+            next.contains(&EventKind::Knock),
+            "kill feed after a flashbang was suppressed: {next:?}"
+        );
+    }
+
+    /// The defensive baseline freeze must not hide a real death during flash
+    /// recovery: the death overlay still darkens the scene and draws its red
+    /// banner.
+    #[test]
+    fn a_real_death_after_a_flashbang_whiteout_is_still_detected() {
+        let (w, h) = (1920, 1080);
+        let start = Instant::now();
+        let clock = std::cell::Cell::new(0u64);
+        let mut vision = Vision::new();
+        for i in 0..6u32 {
+            let _ = sample_vision(&mut vision, &clock, start, w, h, &world(w, h, i * 20));
+        }
+        let white = vec![250u8; w * h * 3];
+        for _ in 0..6 {
+            let _ = sample_vision(&mut vision, &clock, start, w, h, &white);
+        }
+        for i in 0..4u32 {
+            let _ = sample_vision(&mut vision, &clock, start, w, h, &world(w, h, 120 + i * 20));
+        }
+        let mut dead = Vec::new();
+        for _ in 0..3 {
+            dead.extend(sample_vision(
+                &mut vision,
+                &clock,
+                start,
+                w,
+                h,
+                &world_death(w, h, 200),
+            ));
+        }
+        assert!(
+            dead.contains(&EventKind::Death),
+            "a real death after the flashbang whiteout was missed: {dead:?}"
+        );
+    }
+
+    /// A real move into a brighter area (e.g. leaving a dark building) is not
+    /// a flash: after the commit window the baseline re-anchors, so a death
+    /// overlay on that brighter scene is still recognised as darkened.
+    #[test]
+    fn a_sustained_brighter_scene_reanchors_the_luma_baseline() {
+        let (w, h) = (1920, 1080);
+        let start = Instant::now();
+        let clock = std::cell::Cell::new(0u64);
+        let mut vision = Vision::new();
+        // Warm up on the same scene the brighter area is derived from, so the
+        // change is purely brightness (no scene cut re-seeds the baseline).
+        for _ in 0..6 {
+            let _ = sample_vision(&mut vision, &clock, start, w, h, &world(w, h, 140));
+        }
+        let bright = scale_rgb(&world(w, h, 140), 4.0);
+        // 24 is the production commit window; two extra frames past it.
+        for _ in 0..26 {
+            let _ = sample_vision(&mut vision, &clock, start, w, h, &bright);
+        }
+        let baseline = vision.baseline.global_luma;
+        assert!(
+            baseline > 80.0,
+            "the baseline stayed anchored to the dark scene: {baseline}"
+        );
+        // The dark death overlay on the bright scene is 0.6x of it.
+        let mut dead = scale_rgb(&backdrop(w, h, 140), 4.0 * 0.6);
+        draw_dead_text(&mut dead, w);
+        let mut seen = Vec::new();
+        for _ in 0..3 {
+            seen.extend(sample_vision(&mut vision, &clock, start, w, h, &dead));
+        }
+        assert!(
+            seen.contains(&EventKind::Death),
+            "death overlay after a sustained bright scene was missed: {seen:?}"
         );
     }
 
