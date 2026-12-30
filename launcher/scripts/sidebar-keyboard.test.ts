@@ -12,10 +12,11 @@ const sidebar = readFileSync(
 
 test("the sidebar account summary is a native keyboard-operable button", () => {
   const account =
-    sidebar.split("\n").find((line) => line.includes('className="sidebar-account"')) ?? "";
+    sidebar.split("\n").find((line) => line.includes('className="rail-account"')) ?? "";
   assert.ok(account.trimStart().startsWith("<button"), "sidebar account control must be a <button>");
   assert.match(account, /type="button"/);
-  assert.match(account, /onClick=\{\(\) => setScreen\("accounts"\)\}/);
+  assert.match(account, /onClick=\{\(\) => go\("accounts"\)\}/);
+  assert.match(sidebar, /const go = \(s: Screen\) => \{[\s\S]*?setScreen\(s\);/);
   assert.doesNotMatch(account, /role="button"/);
   assert.doesNotMatch(account, /tabIndex/);
 });

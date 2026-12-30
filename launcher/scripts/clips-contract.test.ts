@@ -102,7 +102,8 @@ test("the clips screen is wired into navigation and the store", () => {
   assert.match(screen, /core\.clips_save\(\)/);
   assert.match(screen, /clips:\/\/saved/);
   assert.match(screen, /clips:\/\/error/);
-  assert.match(sidebar, /\{ id: "clips", icon: "clips" \}/);
+  assert.match(sidebar, /items: \["cosmetics", "clips", "accounts"\]/);
+  assert.match(sidebar, /clips: \(\n\s+<>\n\s+<rect/);
   assert.match(palette, /\{ id: "clips", icon: "clips" \}/);
   assert.match(app, /clips: ClipsScreen/);
   assert.match(store, /"mods" \| "clips"/);
@@ -464,15 +465,15 @@ test("the publish fields submit on a plain Enter and leave a composing Enter to 
     /function onEnter\(e: ReactKeyboardEvent<HTMLInputElement>\)/,
   );
   assert.match(publish, /if \(composing\(e\) \|\| e\.key !== "Enter"\) return;/);
-  assert.match(publish, /const ready = !duplicate && Boolean\(server\.trim\(\) && world\.trim\(\)\);/);
+  assert.match(publish, /const ready =\n\s+!duplicate &&\n\s+\(pubg\n\s+\? map\.trim\(\)\.length > 0 && gameMode\.trim\(\)\.length > 0\n\s+: server\.trim\(\)\.length > 0 && world\.trim\(\)\.length > 0\);/);
   assert.match(publish, /if \(!ready\) return;/);
   assert.match(publish, /e\.preventDefault\(\);\n\s+submit\(\);/);
   assert.equal(
     publish.match(/onKeyDown=\{onEnter\}/g)?.length,
-    3,
-    "title, server and world all need the IME-safe Enter handler",
+    5,
+    "title, map, game mode, server and world all need the IME-safe Enter handler",
   );
-  assert.match(publish, /disabled=\{!ready\}/);
+  assert.match(publish, /disabled=\{duplicate \|\| !ready\}/);
   assert.doesNotMatch(publish, /onKeyDown=\{\(e\) => submit\(\)\}/);
 });
 
@@ -627,7 +628,7 @@ test("a clip list read failure offers a persistent retry instead of claiming the
 test("the clip editor's external-open fallback reports a failure instead of dropping it", () => {
   assert.match(
     editor,
-    /core\s*\.clips_open\(clip\.id\)\s*\.catch\(\(\) => toast\("error", t\("clips\.openError"\)\)\)/,
+    /core\s*\.clips_open\(clip\.id\)\s*\.catch\(\(\) => \{\s*toast\("error", t\("clips\.openError"\)\);\s*\}\)/,
   );
   assert.doesNotMatch(editor, /onClick=\{\(\) => void core\.clips_open\(clip\.id\)\}/);
 });
@@ -669,8 +670,8 @@ test("the clip docs describe the shipped capture, upload and Discord surface", (
   ].sort();
   assert.equal(
     registered.length,
-    16,
-    `expected 16 registered clip commands, found ${registered.join(", ")}`,
+    17,
+    `expected 17 registered clip commands, found ${registered.join(", ")}`,
   );
   for (const name of registered) {
     assert.match(doc, new RegExp(`\`${name}`), `docs/CLIPS.md does not document ${name}`);

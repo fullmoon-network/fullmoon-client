@@ -169,12 +169,13 @@ commands (implemented by the Rust core and by `MockCore` for browser builds):
 | `clips_settings_get()` / `clips_settings_set(patch)` | read and write clip settings |
 | `clips_thumbnail(id)` | the stored thumbnail as a `data:` URL, or `null` |
 
-Five desktop-only commands are invoked through `launcher/src/core/video.ts` rather than the
+Six desktop-only commands are invoked through `launcher/src/core/video.ts` rather than the
 mock contract, so a browser build never fakes an encode or an upload:
 
 | Command | Purpose |
 | --- | --- |
 | `clips_preview(id)` | allow exactly this master in the asset protocol and return its URL |
+| `clips_preview_proxy(id)` | serve the cached VP8/Opus preview as raw IPC bytes so WebKitGTK can play it as a Blob URL |
 | `clips_export(edit)` | encode a trimmed copy, register it in the library, return the new `Clip` |
 | `clips_connection(token?)` | read, replace, or clear the vault token; returns whether one is stored |
 | `clips_publish(job, publication, progress)` | encode and upload one job; streams 0–99 progress over a Tauri channel and resolves with the share URL |

@@ -23,7 +23,7 @@ test("title bar window controls announce localized accessible names", () => {
 
   assert.equal(ko.titlebar.minimize, "최소화");
   assert.equal(ko.titlebar.maximize, "최대화");
-  assert.equal(ko.titlebar.restore, "이전 크기로 복원");
+  assert.equal(ko.titlebar.restore, "이전 크기로");
   assert.equal(en.titlebar.minimize, "Minimize");
   assert.equal(en.titlebar.maximize, "Maximize");
   assert.equal(en.titlebar.restore, "Restore");

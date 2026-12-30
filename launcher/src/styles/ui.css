@@ -108,6 +108,9 @@ button.tile:hover, a.tile:hover, .tile.is-interactive:hover { background: var(--
 }
 .iconbtn:hover { background: var(--color-surface-raised); color: var(--color-ink-primary); }
 .iconbtn-danger:hover { color: var(--color-status-danger); }
+/* an aria-disabled icon stays focusable so a click can explain why it is held */
+.iconbtn[aria-disabled="true"] { opacity: 0.4; cursor: not-allowed; }
+.iconbtn[aria-disabled="true"]:hover { background: transparent; color: var(--color-ink-tertiary); }
 
 /* ── Toggle — round, because a switch is a mechanism, as it is in game ── */
 .toggle {

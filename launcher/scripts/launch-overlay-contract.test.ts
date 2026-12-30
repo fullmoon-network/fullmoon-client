@@ -14,7 +14,7 @@ const en = source("src/i18n/en.ts");
 
 test("a failed force-quit reports the core rejection instead of dropping it", () => {
   const start = store.indexOf("const killGame = useCallback(");
-  const end = store.indexOf("const clearLogs = useCallback(", start);
+  const end = store.indexOf("const equip = useCallback(", start);
   assert.ok(start > 0 && end > start, "killGame block is missing or not delimited");
   const body = store.slice(start, end);
   assert.match(

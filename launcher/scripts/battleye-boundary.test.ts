@@ -113,6 +113,7 @@ test("the native manifest never enables memory, threading or loader APIs", () =>
     .filter((feature) => feature.startsWith("Win32_"));
   const allowed = new Set([
     "Win32_Foundation",
+    "Win32_Storage_FileSystem",
     "Win32_System_SystemInformation",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_UI_WindowsAndMessaging",

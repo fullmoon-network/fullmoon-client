@@ -97,7 +97,7 @@ test("the 2-step editor entry is preserved: quick trim -> 고급 편집(Studio)"
   assert.match(clipEditor, /t\("studio\.open"\)/);
   assert.match(clipEditor, /<ClipStudio/);
   assert.match(clipEditor, /onShare=\{\(rendered\) =>/);
-  assert.match(clipEditor, /<PublishForm edit=\{publish\}/);
+  assert.match(clipEditor, /<PublishForm\s+edit=\{publish\}/);
   // The quick trim/upload flow is still the default branch.
   assert.match(clipEditor, /t\("clips\.edit"\)/);
   assert.match(clipEditor, /t\("clips\.share"\)/);
@@ -3993,7 +3993,9 @@ test("E4: audio meter shows the no-signal floor when stopped and live gain while
   assert.ok(preview.includes("data-audio-meter={meter.percent}"));
   assert.ok(preview.includes("data-audio-meter-db={dbText}"));
   assert.ok(preview.includes('title={`${meter.percent}% · ${dbText}`}'));
-  assert.ok(preview.includes("width: `${Math.min(100, meter.gain * 52)}%`"));
+  assert.ok(preview.includes("width: `${Math.min(92, Math.max(4, meter.gain * 46))}%`"));
+  assert.ok(preview.includes("width: `${Math.min(92, Math.max(4, meter.gain * 43))}%`"));
+  assert.ok(preview.includes('className="studio-meter-stereo"'));
   assert.ok(preview.includes("playing={playing}"));
   assert.ok(!preview.includes("const gain = audioGainAt(project, playhead, assets, assetPeaks);"));
 });

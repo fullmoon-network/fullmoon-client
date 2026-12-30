@@ -35,9 +35,10 @@ test("server add/remove writes report errors and do not optimistically diverge",
   assert.match(add, /return true;/);
   assert.match(add, /return false;/);
 
-  const formStart = home.indexOf('className="realm-add"');
+  const formStart = home.indexOf('className="srv-add"');
   const submitStart = home.indexOf("onSubmit={(e) => {", formStart);
   const submitEnd = home.indexOf("</form>", submitStart);
+  assert.ok(formStart > 0, "the server add form is missing");
   assert.ok(submitStart > 0 && submitEnd > submitStart);
   const submit = home.slice(submitStart, submitEnd);
   assert.match(submit, /if \(!draft\.address\.trim\(\) \|\| adding\) return;/);
@@ -46,7 +47,7 @@ test("server add/remove writes report errors and do not optimistically diverge",
   assert.match(submit, /if \(saved\) setDraft\(\{ name: "", address: "" \}\);/);
   assert.match(submit, /\.finally\(\(\) => setAdding\(false\)\)/);
   assert.doesNotMatch(submit, /void addServer\([^;]+\);\s*\n\s*setDraft\(/);
-  assert.match(home, /loading=\{adding\} disabled=\{!draft\.address\.trim\(\) \|\| adding\}/);
+  assert.match(home, /loading=\{adding\}\s+disabled=\{!draft\.address\.trim\(\) \|\| adding\}/);
 
   assert.match(ko, /serverSaveError:\s*"서버 목록을 저장하지 못했어요/);
   assert.match(en, /serverSaveError:\s*"Couldn’t save the server list/);

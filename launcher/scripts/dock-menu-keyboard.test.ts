@@ -8,12 +8,12 @@ import test from "node:test";
 const source = (path: string) =>
   readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
 
-const playDock = source("src/components/PlayDock.tsx");
+const playDock = source("src/components/Dock.tsx");
 const topbar = source("src/components/TopBar.tsx");
 
 test("the dock menu closes on Escape and tears down both document listeners", () => {
   const start = playDock.indexOf("function DockMenu(");
-  const end = playDock.indexOf("export function PlayDock", start);
+  const end = playDock.indexOf("export function PlayLabel", start);
   assert.ok(start > 0 && end > start, "DockMenu block is missing or not delimited");
   const body = playDock.slice(start, end);
 
