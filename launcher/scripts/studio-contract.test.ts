@@ -2350,6 +2350,47 @@ test("E3: a click without dragging leaves no undo step or dirty mutation", () =>
   assert.equal(clipStudio.split("if (next === current) return;").length - 1, 2);
 });
 
+test("E3: pointercancel aborts a clip drag/trim instead of committing transient geometry", () => {
+  const beginDrag = timeline.slice(
+    timeline.indexOf("const beginDrag = useCallback("),
+    timeline.indexOf("const handleDropAsset"),
+  );
+  assert.ok(beginDrag.length > 0, "beginDrag source slice missing");
+  const finishDrag = beginDrag.slice(
+    beginDrag.indexOf("const finishDrag = (commit: boolean) => {"),
+    beginDrag.indexOf("const onUp = () => finishDrag(true);"),
+  );
+  assert.ok(finishDrag.length > 0, "drag completion must take an explicit commit flag");
+
+  // Cancellation still removes every window listener and clears the transient
+  // drag state so a stray move cannot resume the gesture.
+  assert.match(finishDrag, /window\.removeEventListener\("pointermove", onMove\);/);
+  assert.match(finishDrag, /window\.removeEventListener\("pointerup", onUp\);/);
+  assert.match(finishDrag, /window\.removeEventListener\("pointercancel", onCancel\);/);
+  assert.match(finishDrag, /setDrag\(null\);/);
+  assert.match(finishDrag, /dragRef\.current = null;/);
+
+  // Only pointerup commits. The commit gate precedes every onMoveClip/onTrimClip
+  // call, so pointercancel cannot dirty history with the last transient frame.
+  const commitGate = finishDrag.indexOf("if (!commit || !final) return;");
+  assert.ok(commitGate > 0, "finishDrag must gate mutations on commit");
+  assert.ok(finishDrag.indexOf("setDrag(null);") < commitGate);
+  assert.ok(finishDrag.indexOf("dragRef.current = null;") < commitGate);
+  const moveCommit = finishDrag.indexOf("callbacks.onMoveClip(");
+  const trimStartCommit = finishDrag.indexOf('callbacks.onTrimClip(final.clipId, "start"');
+  const trimEndCommit = finishDrag.indexOf('callbacks.onTrimClip(final.clipId, "end"');
+  assert.ok(
+    moveCommit > commitGate && trimStartCommit > commitGate && trimEndCommit > commitGate,
+    "clip mutations must only run after the commit gate",
+  );
+
+  assert.match(beginDrag, /const onUp = \(\) => finishDrag\(true\);/);
+  assert.match(beginDrag, /const onCancel = \(\) => finishDrag\(false\);/);
+  assert.ok(beginDrag.includes('window.addEventListener("pointerup", onUp);'));
+  assert.ok(beginDrag.includes('window.addEventListener("pointercancel", onCancel);'));
+  assert.ok(!beginDrag.includes('window.addEventListener("pointercancel", onUp);'));
+});
+
 test("E3: inspector track selector keeps a locked current track instead of going blank", () => {
   let project = model.createBlankProject("locked-track-picker");
   const video = project.tracks.find((track) => track.kind === "video")!;

@@ -1054,3 +1054,27 @@ E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 �
   - 호스트의 공동 부하(loadavg ≈9.7)로 절대 프레임 타임은 흔들렸다. 전/후 순서를 교대한 3쌍 평균과 p95를 사용했으며, 수정 후에도 간헐적 100ms대 프레임이 남았다.
   - `core.studio_frame` 계약에는 요청 취소 핸들이 없어 이미 시작된 IPC/FFmpeg 1건은 중단하지 못한다. 이번 수정은 **아직 시작하지 않은 요청의 폐기**, 동시 2개 상한, 결과 무시(`live`), 뷰포트 게이트로 폭주를 막는다.
   - 가시 썸네일 준비율은 `useFrameThumb`가 URL을 확보해 `.studio-clip-thumb` 노드를 렌더한 비율로 측정했다. MockCore의 SVG data URL을 CSS 픽셀로 검증하지는 않았다.
+
+### 실결함 수정: 포인터가 취소된 타임라인 드래그가 편집을 커밋하던 문제 (2026-12-30)
+
+- **원인**:
+  - `StudioTimeline.tsx`의 `beginDrag()`가 `pointerup`과 `pointercancel`에 같은 `onUp` 핸들러를 등록했다. OS/터치 인터럽트, 스크롤 takeover 등으로 포인터가 취소되면 사용자는 드래그를 취소한 것인데도 마지막 transient `desiredStart`/`desiredDuration`을 `onMoveClip` 또는 `onTrimClip`으로 전달해 프로젝트와 Undo history를 영구 변경하고 dirty/autosave를 켰다.
+  - 클릭만 한 경우의 no-op 보호(`moveClip`/`trimClip`이 같은 프로젝트를 반환하면 `mutate` 생략)는 이미 있었지만, 중간까지 이동한 뒤 `pointercancel`이 온 경우는 같은 프로젝트가 아니므로 그 방어를 우회했다.
+  - 실측(수정 전): `?studio=stress`에서 클립을 120px 이동한 뒤 `pointercancel`하면 클립이 120px 이동한 상태로 남고 `dirty=true`, Undo 활성화됐다. 왼쪽 trim 핸들을 60px 이동한 뒤 `pointercancel`해도 시작점 +60px·폭 -60px가 커밋되고 dirty/Undo가 바뀌었다.
+- **수정(TS/UI 한정, Rust 무변경)**:
+  - `beginDrag()`의 종료 처리를 `finishDrag(commit: boolean)`로 통합하고, listener 제거·`setDrag(null)`·`dragRef.current = null`을 먼저 수행한 뒤 `if (!commit || !final) return;` 게이트를 통과할 때만 `onMoveClip`/`onTrimClip`을 호출한다.
+  - `pointerup`은 `finishDrag(true)`, `pointercancel`은 `finishDrag(false)`에 각각 분리 등록했다. 포인터가 취소되면 선택 상태만 남고 transient 이동/트림은 원복되며, 이후 stray `pointermove`도 listener가 제거돼 재개되지 않는다. 정상 `pointerup` 커밋 동작은 그대로다.
+  - `launcher/scripts/studio-contract.test.ts`: `E3: pointercancel aborts a clip drag/trim instead of committing transient geometry` 계약 테스트 추가. 모든 window listener 해제, transient state 초기화, `pointerup`/`pointercancel` 분리 배선, 모든 `onMoveClip`/`onTrimClip` 호출이 commit 게이트 뒤에 있음을 단언한다.
+- **실측 전/후** (`timeline-pointercancel-before-after.json`, `timeline-pointercancel-before-after.log`, `timeline-pointercancel-probe.mjs`):
+  - 환경: Intel i5-4460 4코어, Linux, Node v22.23.5, headless Chrome 160.0.8195.19, 1600×1000 dpr=1, 64트랙×4클립 `?studio=stress`, loadavg before 2.22 / after 1.96. 실제 UI 경로에 React `pointerdown` → window `pointermove` → window `pointercancel`을 dispatch하고 rAF 뒤 DOM·dirty·Undo 상태를 측정했다.
+  - 클립 이동 취소(+120px): before **120px 커밋**, dirty `false→true`, Undo `disabled true→false` → after **0px(원위치)**, dirty `false`, Undo `disabled`, aria-label 원복.
+  - 왼쪽 trim 취소(+60px): before **시작 +60px / 폭 -60px 커밋**, dirty `true`, Undo 활성 → after **이동 0px / 폭 변화 0px**, dirty `false`, Undo `disabled`.
+  - 취소 후 stray `pointermove`: 전/후 모두 추가 이동 0px. `pointerup` 정상 커밋 대조군: 전/후 모두 120px 이동·dirty·Undo 활성으로 정상 동작. 페이지/콘솔 오류 0.
+- **검증**:
+  - `npm test` → **165 passed / 0 failed** (`timeline-pointercancel-npm-test.log`).
+  - `npx tsc --noEmit` → 통과, 출력 0 (`timeline-pointercancel-tsc.log`).
+  - `CARGO_TARGET_DIR=/mnt/ssd120/build/fullmoon-studio/cargo-target FULLMOON_STUDIO_SCRATCH=/mnt/ssd120/build/fullmoon-studio/test-tmp cargo test --offline -j 2 studio` → **29 passed / 0 failed / 13 ignored** (`timeline-pointercancel-cargo-studio.log`, Rust 무변경).
+  - `git diff --check` → 통과. 테스트용 Vite/Chromium은 종료했다.
+- **한계(정직)**:
+  - 재현은 headless Chromium의 합성 `PointerEvent`로 React 위임 핸들러와 window listener 경로를 그대로 태웠다. OS 수준 터치/펜 취소나 Tauri WebKitGTK 엔진의 실제 이벤트 전달을 구동한 것은 아니지만, 수정 전후의 상태 전이·dirty·Undo·위치 차이는 동일 코드 경로에서 실측했다.
+  - trim-end는 같은 `finishDrag` commit 게이트 뒤의 세 번째 분기이며 계약 테스트로 커버했지만, 브라우저 실측은 move와 trim-start 두 경로를 수행했다.

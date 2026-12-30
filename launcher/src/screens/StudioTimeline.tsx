@@ -745,14 +745,14 @@ export function StudioTimeline(props: StudioTimelineProps) {
         setDrag(next);
         dragRef.current = next;
       };
-      const onUp = () => {
+      const finishDrag = (commit: boolean) => {
         window.removeEventListener("pointermove", onMove);
         window.removeEventListener("pointerup", onUp);
-        window.removeEventListener("pointercancel", onUp);
+        window.removeEventListener("pointercancel", onCancel);
         const final = dragRef.current;
         setDrag(null);
         dragRef.current = null;
-        if (!final) return;
+        if (!commit || !final) return;
         const callbacks = liveRef.current.props;
         if (final.mode === "move") {
           callbacks.onMoveClip(
@@ -766,9 +766,11 @@ export function StudioTimeline(props: StudioTimelineProps) {
           callbacks.onTrimClip(final.clipId, "end", final.desiredStart + final.desiredDuration);
         }
       };
+      const onUp = () => finishDrag(true);
+      const onCancel = () => finishDrag(false);
       window.addEventListener("pointermove", onMove);
       window.addEventListener("pointerup", onUp);
-      window.addEventListener("pointercancel", onUp);
+      window.addEventListener("pointercancel", onCancel);
     },
     [compatible, snapAt],
   );
