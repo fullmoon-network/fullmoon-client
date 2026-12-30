@@ -1202,3 +1202,27 @@ E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 �
 - **한계(정직)**:
   - 이번 실측은 `build_render_plan()`이 만든 FFmpeg export 그래프를 직접 렌더한 것으로, Tauri 앱에서 마우스로 트림하는 E2E는 기존 TS `trimClip` 계약 테스트로 상태를 재현했다.
   - 프리뷰 정지는 `sourceStart` 프레임 유지 계약이며, 컨테이너 keyframe 탐색에 따른 ±1프레임 차이는 이번 수정 범위 밖이다.
+
+### 실결함 수정: 클립 스플릿이 페이드·전환 엔벨로프를 복제해 컷 지점에 딥을 만들던 문제 (2026-12-31)
+
+- **원인**:
+  - `splitClipAt()`은 오른쪽 조각에 원본 클립을 그대로 복제한 뒤 `fadeOut`만 `duration/2`로 줄이고, 왼쪽에도 `fadeOut`을 남긴 채 `duration/2`로 줄였다. `fadeIn`과 원클릭 `transition`은 양쪽 모두에 복제됐다.
+  - 페이드/전환은 클립의 바깥 경계에 고정된 엔벨로프인데(시작의 `fadeIn`, 끝의 `fadeOut`·`transition`), 스플릿이 이를 안쪽 컷에까지 복사했다. 그래서 5초 클립(`fadeIn=1`, `fadeOut=0.5`, `transition=fade`, `transitionDuration=1`)을 2.5초에서 자르면 프리뷰 `transitionAlpha()`가 컷에서 `1 → 0`으로 떨어졌고, 같은 `clip_fades()`를 쓰는 FFmpeg 내보내기도 컷에 검은 프레임과 오디오 딥을 만들었다. 스플릿은 순수 절단이어야 하므로 편집 정밀도 결함이다.
+- **수정(TS 모델 + Rust 증거 테스트만, 프로덕션 Rust 무변경)**:
+  - `launcher/src/studio/model.ts` `splitClipAt()`: 오른쪽은 시작 경계가 새로 생기므로 `right.fadeIn = 0`으로 두고, 원래 끝 경계에 속하는 `fadeOut`·`transition`·`transitionDuration`은 오른쪽에 유지한다. 왼쪽은 원래 시작 경계의 `fadeIn`만 유지하고 `clip.fadeOut = 0`, `clip.transition = "none"`으로 컷에 새 페이드/전환이 생기지 않게 했다. `duration/2`로 페이드를 임의 축소하던 클램프도 제거했다(렌더 시 `duration` 클램프는 기존 그대로).
+  - `launcher/scripts/studio-contract.test.ts`: 회귀 테스트 `E3: split keeps fades on the original clip edges and preserves the seam envelope` 추가. 스플릿 전후 `transitionAlpha()`를 0·0.5·1·1.5·2.4·2.5·2.6·3.5·4·4.5·4.9초에서 대조하고, 경계 소유권(`left.fadeIn`, `right.fadeOut`/`transition`)과 `clipAudioGain()`의 컷 게인까지 단언한다.
+  - `launcher/src-tauri/src/studio.rs`: ignored 증거 테스트 `split_fade_render_evidence` 추가. TS 모델이 만든 `split-fade-{before,after}.project.json`을 그대로 읽어 `build_render_plan()`으로 실제 libx264/AAC MP4를 렌더하고, 스플릿 전 참조 클립 렌더와 프레임 RGB·오디오 피크를 비교한다.
+- **수정 전/후 실측** (`split-fade-probe.mjs`, `split-fade-{before,after}.preview.json`, `split-fade-{before,after}.ffmpeg.json`, `split-fade-rust-{before,after}.log`, `outputs/split-fade-*`):
+  - 환경: FFmpeg 7.1.5, `build_render_plan()` 전체 export 그래프, 320×180@30, 7초 타임라인, 6초 흰색 영상 + 440Hz 사인(리미터 니 이하) 원본, `fadeIn=1`, `fadeOut=0.5`, `transition=fade`, `transitionDuration=1`, 2.5초에서 스플릿.
+  - 프리뷰 모델: 수정 전 `seamAlphaBefore=1`, `seamAlphaAfter=0`(`envelopeMatch=false`); 수정 후 `1 → 1`(`envelopeMatch=true`). 2.4초 알파도 수정 전 `1 → 0.1`에서 수정 후 `1`로 복원됐다.
+  - 실제 FFmpeg 수정 전: 컷 직전 2.4초 중심 RGB `[255,255,255] → [31,35,48]`(`meanAbsRgbDiff=217.00`), 2.5초 `[255,255,255] → [6,10,25]`(`241.33`), 2.6초 `[255,255,255] → [29,33,46]`(`219.00`). 오디오 피크는 참조 `-21.1 dB` 대비 2.4/2.6초 `-37.6 dB`(16.5 dB 하락), 2.5초 `-47.2 dB`(26.1 dB 하락). 그래프에는 왼쪽 `fade=t=out:st=1.5000:d=1.0000`과 오른쪽 `fade=t=in:st=2.5000:d=1.0000`이 들어갔다. `pass=false`(최대 RGB 평균차 241.333, 최대 채널차 249, 최대 오디오차 26.10 dB).
+  - 실제 FFmpeg 수정 후: 10개 샘플 전부 프레임 RGB·오디오 피크가 참조 렌더와 **정확히 일치**(`maxMeanAbsRgbDiff=0.0`, `maxChannelDiff=0`, `maxAudioDiffDb=0.0`, `pass=true`). 그래프의 왼쪽은 `fade=t=in:st=0.0000:d=1.0000`만, 오른쪽은 `fade=t=out:st=4.0000:d=1.0000`만 갖는다.
+- **검증**:
+  - 수정 전 `npm test`: 신규 회귀 테스트 1건 실패(`split changed the fade envelope at 2.4s: 1 -> 0.10000000000000009`, `split-fade-npm-test-before.log`). 수정 후 **169 passed / 0 failed**(`split-fade-npm-test-after.log`).
+  - `npx tsc --noEmit` → 통과, 출력 0바이트(`split-fade-tsc.log`).
+  - `PATH=/opt/node22/bin:$PATH npm run build` → 통과, `index-Du2qiEpX.js` 496.99 kB / gzip 157.50 kB(`split-fade-build.log`).
+  - `CARGO_TARGET_DIR=/mnt/ssd120/build/fullmoon-studio/cargo-target FULLMOON_STUDIO_SCRATCH=/mnt/ssd120/build/fullmoon-studio/test-tmp cargo test --offline -j 2 studio` → **34 passed / 0 failed / 18 ignored**(`split-fade-cargo-studio.log`).
+  - `git diff --check` 통과. 본 레인에서 띄운 Vite/Chromium/FFmpeg 잔여 프로세스 0개(타 레인 `:5921`은 건드리지 않음).
+- **한계(정직)**:
+  - 페이드가 걸린 구간 한가운데를 자르는 경우(예: 2초 페이드아웃 중간에서 스플릿), 현재 클립 스키마는 클립 끝 기준 길이만 표현할 수 있어 원래의 부분 알파를 정확히 재현할 수 없다. 이번 수정은 컷에 새 페이드를 만들지 않고 바깥 경계 페이드를 원래 조각에 남기는 계약이며, 실측은 페이드가 컷과 겹치지 않는 2.5초 컷으로 검증했다.
+  - FFmpeg 실측은 `build_render_plan()`을 직접 렌더한 것이고 Tauri UI에서 마우스로 스플릿하는 E2E는 아니다. `split_fade_render_evidence`는 `split-fade-probe.mjs`가 만든 증거 디렉터리의 프로젝트 JSON을 입력으로 사용한다.

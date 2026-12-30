@@ -941,7 +941,11 @@ export function splitClipAt(
   right.start = at;
   right.duration = clip.duration - local;
   right.crossfade = 0;
-  right.fadeOut = Math.min(right.fadeOut, right.duration / 2);
+  // Fades are anchored to the clip's outer edges: fade-in belongs to the
+  // original start (left) and fade-out/one-click transition belong to the
+  // original end (right). Copying fade-in or a clamped fade-out onto the new
+  // seam introduced a dip to zero opacity/gain at every split.
+  right.fadeIn = 0;
   right.keyframes = clip.keyframes
     .filter((k) => k.at > local + eps)
     .map((k) => ({ ...k, id: uid("kf"), at: clamp(k.at - local, 0, right.duration) }));
@@ -950,7 +954,8 @@ export function splitClipAt(
 
   clip.duration = local;
   clip.crossfade = 0;
-  clip.fadeOut = Math.min(clip.fadeOut, local / 2);
+  clip.fadeOut = 0;
+  clip.transition = "none";
   clip.keyframes = clip.keyframes
     .filter((k) => k.at < local - eps)
     .map((k) => ({ ...k, at: clamp(k.at, 0, local) }));

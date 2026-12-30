@@ -2042,6 +2042,70 @@ test("E3: split accepts halves exactly at MIN_CLIP_SEC and rejects non-finite cu
   }
 });
 
+test("E3: split keeps fades on the original clip edges and preserves the seam envelope", () => {
+  let project = model.createBlankProject("split-fades");
+  project.width = 320;
+  project.height = 180;
+  project.fps = 30;
+  project.autoCrossfade = false;
+  const trackId = project.tracks.find((track) => track.kind === "video")!.id;
+  project = model.addClip(
+    project,
+    trackId,
+    model.blankClip({
+      id: "fade-split",
+      start: 0,
+      duration: 5,
+      fadeIn: 1,
+      fadeOut: 0.5,
+      transition: "fade",
+      transitionDuration: 1,
+    }),
+  );
+  // A non-overlapping sibling keeps the one-click transition active both
+  // before and after the split (transitionAlpha requires >= 2 track clips).
+  project = model.addClip(project, trackId, model.blankClip({ id: "fade-tail", start: 6, duration: 1 }));
+  const before = model.locateClip(project, "fade-split")!.clip;
+  const beforeClips = project.tracks.find((track) => track.id === trackId)!.clips;
+  const times = [0, 0.5, 1, 1.5, 2.4, 2.5, 2.6, 3.5, 4, 4.5, 4.9];
+  const beforeAlpha = times.map((time) => model.transitionAlpha(before, beforeClips, time));
+
+  const { project: split, rightId } = model.splitClipAt(project, "fade-split", 2.5);
+  assert.ok(rightId, "split did not produce a right half");
+  const left = model.locateClip(split, "fade-split")!.clip;
+  const right = model.locateClip(split, rightId!)!.clip;
+  const splitClips = split.tracks.find((track) => track.id === trackId)!.clips;
+
+  // Splitting is a pure cut: the preview/export envelope before and after the
+  // edit must agree at every sample, including the cut itself. Copying fadeIn
+  // onto the right half or keeping fadeOut/transition on the left created a
+  // spurious dip to zero opacity/gain at the seam.
+  for (let i = 0; i < times.length; i++) {
+    const time = times[i];
+    const afterAlpha =
+      time < 2.5
+        ? model.transitionAlpha(left, splitClips, time)
+        : model.transitionAlpha(right, splitClips, time - 2.5);
+    assert.ok(
+      Math.abs(afterAlpha - beforeAlpha[i]) < 1e-9,
+      `split changed the fade envelope at ${time}s: ${beforeAlpha[i]} -> ${afterAlpha}`,
+    );
+  }
+  // Fade-in is anchored to the original start edge (left); fade-out and the
+  // one-click out transition are anchored to the original end edge (right).
+  assert.equal(left.fadeIn, 1);
+  assert.equal(left.fadeOut, 0);
+  assert.equal(left.transition, "none");
+  assert.equal(right.fadeIn, 0);
+  assert.equal(right.fadeOut, 0.5);
+  assert.equal(right.transition, "fade");
+  assert.equal(right.transitionDuration, 1);
+  // Audio consumes the same envelope; the seam must stay at full gain.
+  const beforeSeamGain = model.clipAudioGain(before, 2.5, false, 0, beforeClips);
+  const afterSeamGain = model.clipAudioGain(right, 0, false, 0, splitClips);
+  assert.ok(Math.abs(afterSeamGain - beforeSeamGain) < 1e-9, "split introduced an audio gain dip at the cut");
+});
+
 test("E1: marker times are sanitized at the non-finite/negative boundary", () => {
   let project = model.createBlankProject("markers");
   project = model.addClip(project, project.tracks[0].id, model.blankClip({ id: "m1", start: 0, duration: 4 }));

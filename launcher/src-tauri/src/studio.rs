@@ -11425,4 +11425,311 @@ mod tests {
         let _ = std::fs::remove_dir_all(&outputs);
     }
 
+    fn read_split_fade_project(path: &Path) -> StudioProject {
+        let text = std::fs::read_to_string(path)
+            .unwrap_or_else(|error| panic!("could not read {}: {error}", path.display()));
+        serde_json::from_str(&text)
+            .unwrap_or_else(|error| panic!("could not parse {}: {error}", path.display()))
+    }
+
+    fn render_split_fade_project(
+        project: &StudioProject,
+        job: &Path,
+        outputs: &Path,
+        name: &str,
+        resolved: &HashMap<String, ResolvedMedia>,
+    ) -> PathBuf {
+        std::fs::create_dir_all(job).unwrap();
+        let plan = build_render_plan(project, resolved, job, 320, 180, 30, 7.0).unwrap();
+        let filter_path = outputs.join(format!("{name}.filter.txt"));
+        std::fs::write(&filter_path, &plan.script).unwrap();
+        let input_text = input_args(&plan.inputs, 30)
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let mp4 = outputs.join(format!("{name}.mp4"));
+        let _ = std::fs::remove_file(&mp4);
+        std::fs::write(
+            outputs.join(format!("{name}.cmd")),
+            format!(
+                "ffmpeg {input_text} -filter_complex_script {} -map [vout] -map [aout] -c:v libx264 -preset ultrafast -crf 18 -pix_fmt yuv420p -c:a aac -b:a 128k -ar 48000 -ac 2 -t 7.0000 -movflags +faststart -f mp4 {}\n",
+                filter_path.display(),
+                mp4.display()
+            ),
+        )
+        .unwrap();
+        let render = std::process::Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-nostdin",
+                "-y",
+                "-threads",
+                "1",
+                "-filter_threads",
+                "1",
+            ])
+            .args(input_args(&plan.inputs, 30))
+            .arg("-filter_complex_script")
+            .arg(&filter_path)
+            .args([
+                "-map",
+                "[vout]",
+                "-map",
+                "[aout]",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-crf",
+                "18",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-aac_pns",
+                "0",
+                "-aac_tns",
+                "0",
+                "-b:a",
+                "128k",
+                "-ar",
+                "48000",
+                "-ac",
+                "2",
+                "-t",
+                "7.0000",
+                "-movflags",
+                "+faststart",
+                "-f",
+                "mp4",
+            ])
+            .arg(&mp4)
+            .current_dir(job)
+            .output()
+            .expect("ffmpeg split-fade render failed to start");
+        assert!(
+            render.status.success(),
+            "ffmpeg split-fade render failed for {name}: {}",
+            String::from_utf8_lossy(&render.stderr)
+        );
+        mp4
+    }
+
+    /// Renders the real TS-split project through build_render_plan() and
+    /// compares it with the unsplit reference clip. Split is a pure cut: once
+    /// fades stay on their original clip edges, every rendered frame and audio
+    /// window must match the unsplit clip. Writes evidence before asserting.
+    #[test]
+    #[ignore = "runs a real FFmpeg split-fade render and writes evidence"]
+    fn split_fade_render_evidence() {
+        let phase = std::env::var("FULLMOON_SPLIT_FADE_PHASE").unwrap_or_else(|_| "before".into());
+        assert!(
+            phase == "before" || phase == "after",
+            "FULLMOON_SPLIT_FADE_PHASE must be before or after, got {phase}"
+        );
+        let evidence = evidence_dir();
+        let outputs = evidence.join("outputs");
+        std::fs::create_dir_all(&outputs).unwrap();
+        let fixture = outputs.join("split-fade-source.mp4");
+
+        // 6s white frame + quiet 440Hz sine. White over the #070B1A canvas
+        // makes the fade envelope visible directly in the center pixel; the
+        // quiet sine stays below the shared limiter knee so afade is linear.
+        let status = std::process::Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-nostdin",
+                "-y",
+                "-threads",
+                "1",
+                "-filter_threads",
+                "1",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=white:s=320x180:r=30:d=6",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000:duration=6",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "128k",
+                "-shortest",
+                "-movflags",
+                "+faststart",
+            ])
+            .arg(&fixture)
+            .status()
+            .expect("ffmpeg split-fade fixture failed to start");
+        assert!(status.success(), "could not create split-fade fixture");
+
+        let reference = read_split_fade_project(&outputs.join("split-fade-reference.project.json"));
+        let split = read_split_fade_project(&outputs.join(format!("split-fade-{phase}.project.json")));
+        let mut resolved = HashMap::new();
+        resolved.insert(
+            "src".into(),
+            ResolvedMedia {
+                path: fixture.clone(),
+                kind: StudioAssetKind::Video,
+                duration_sec: 6.0,
+                has_audio: true,
+                peak: 0.125,
+            },
+        );
+        let root = scratch_dir("split-fade-evidence");
+        let reference_mp4 = render_split_fade_project(
+            &reference,
+            &root.join("reference"),
+            &outputs,
+            "split-fade-reference-render",
+            &resolved,
+        );
+        let split_name = format!("split-fade-{phase}");
+        let split_mp4 = render_split_fade_project(
+            &split,
+            &root.join("split"),
+            &outputs,
+            &split_name,
+            &resolved,
+        );
+
+        // 30 fps sample points: inside fade-in, before/at/after the 2.5s cut,
+        // full-opacity body, fade-out, and near the end. The seam samples are
+        // the ones where the pre-fix split inserted a spurious dip.
+        let frame_samples = [
+            (15u32, 0.5_f64),
+            (30, 1.0),
+            (45, 1.5),
+            (72, 2.4),
+            (75, 2.5),
+            (78, 2.6),
+            (105, 3.5),
+            (120, 4.0),
+            (135, 4.5),
+            (147, 4.9),
+        ];
+        let center = |frame: &[u8]| -> [u8; 3] {
+            let offset = (90 * 320 + 160) * 3;
+            [frame[offset], frame[offset + 1], frame[offset + 2]]
+        };
+        let mut rows = Vec::new();
+        let mut max_mean_abs_diff = 0.0_f64;
+        let mut max_channel_diff = 0i32;
+        let mut max_audio_diff_db = 0.0_f64;
+        let mut max_seam_mean_abs_diff = 0.0_f64;
+        for (frame_index, time) in frame_samples {
+            let reference_frame = rgb_frame_from_mp4(&reference_mp4, frame_index, 320, 180);
+            let split_frame = rgb_frame_from_mp4(&split_mp4, frame_index, 320, 180);
+            let mean_abs_diff = reference_frame
+                .iter()
+                .zip(split_frame.iter())
+                .map(|(a, b)| (*a as i32 - *b as i32).abs())
+                .sum::<i32>() as f64
+                / (reference_frame.len().max(1) as f64);
+            let channel_diff = reference_frame
+                .iter()
+                .zip(split_frame.iter())
+                .map(|(a, b)| (*a as i32 - *b as i32).abs())
+                .max()
+                .unwrap_or(0);
+            max_mean_abs_diff = max_mean_abs_diff.max(mean_abs_diff);
+            max_channel_diff = max_channel_diff.max(channel_diff);
+            if (time - 2.5).abs() <= 0.11 {
+                max_seam_mean_abs_diff = max_seam_mean_abs_diff.max(mean_abs_diff);
+            }
+            let window_start = (time - 0.05).max(0.0);
+            let peak = |path: &Path| -> f64 {
+                let db = ffmpeg_segment_peak_db(path, window_start, 0.1);
+                if db.is_finite() { db } else { -120.0 }
+            };
+            let reference_peak_db = peak(&reference_mp4);
+            let split_peak_db = peak(&split_mp4);
+            let audio_diff_db = (reference_peak_db - split_peak_db).abs();
+            if audio_diff_db.is_finite() {
+                max_audio_diff_db = max_audio_diff_db.max(audio_diff_db);
+            }
+            rows.push(serde_json::json!({
+                "time": time,
+                "frame": frame_index,
+                "referenceCenterRgb": center(&reference_frame),
+                "splitCenterRgb": center(&split_frame),
+                "meanAbsRgbDiff": mean_abs_diff,
+                "maxChannelDiff": channel_diff,
+                "referenceAudioPeakDb": reference_peak_db,
+                "splitAudioPeakDb": split_peak_db,
+                "audioDiffDb": audio_diff_db
+            }));
+        }
+
+        for (label, path) in [("reference", &reference_mp4), ("split", &split_mp4)] {
+            for (time, frame) in [("2.4s", 72u32), ("2.5s", 75), ("2.6s", 78)] {
+                let png = outputs.join(format!("split-fade-{phase}-{label}-{time}.png"));
+                save_mp4_frame_png(path, frame, &png);
+            }
+        }
+        let reference_filter = outputs.join("split-fade-reference-render.filter.txt");
+        let split_filter = outputs.join(format!("{split_name}.filter.txt"));
+        let split_script = std::fs::read_to_string(&split_filter).unwrap_or_default();
+        let reference_script = std::fs::read_to_string(&reference_filter).unwrap_or_default();
+        let graph = serde_json::json!({
+            "referenceFilter": reference_filter.to_string_lossy(),
+            "splitFilter": split_filter.to_string_lossy(),
+            "referenceFadeOut": reference_script.lines().filter(|line| line.contains("fade=t=out")).collect::<Vec<_>>(),
+            "splitFadeOut": split_script.lines().filter(|line| line.contains("fade=t=out")).collect::<Vec<_>>(),
+            "referenceFades": reference_script.lines().filter(|line| line.contains("fade=")).count(),
+            "splitFades": split_script.lines().filter(|line| line.contains("fade=")).count()
+        });
+
+        // Thresholds allow only H.264/AAC codec noise. Before the fix the
+        // 2.4/2.5/2.6s seam frames diverge by >100 RGB levels and >20 dB.
+        let pass = max_mean_abs_diff <= 4.0 && max_channel_diff <= 16 && max_audio_diff_db <= 2.5;
+        let summary = serde_json::json!({
+            "at": now_iso(),
+            "phase": phase,
+            "renderer": "ffmpeg 7.1.5 build_render_plan() full export graph",
+            "fixture": fixture.to_string_lossy(),
+            "splitAt": 2.5,
+            "outputs": {
+                "referenceMp4": reference_mp4.to_string_lossy(),
+                "splitMp4": split_mp4.to_string_lossy()
+            },
+            "graph": graph,
+            "tolerances": {
+                "maxMeanAbsRgbDiff": 4.0,
+                "maxChannelDiff": 16,
+                "maxAudioDiffDb": 2.5
+            },
+            "measurement": {
+                "samples": rows,
+                "maxMeanAbsRgbDiff": max_mean_abs_diff,
+                "maxChannelDiff": max_channel_diff,
+                "maxSeamMeanAbsRgbDiff": max_seam_mean_abs_diff,
+                "maxAudioDiffDb": max_audio_diff_db
+            },
+            "pass": pass
+        });
+        std::fs::write(
+            evidence.join(format!("split-fade-{phase}.ffmpeg.json")),
+            serde_json::to_vec_pretty(&summary).unwrap(),
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(
+            pass,
+            "split render diverged from the unsplit reference: maxMeanAbsRgbDiff={max_mean_abs_diff:.3}, maxChannelDiff={max_channel_diff}, maxSeamMeanAbsRgbDiff={max_seam_mean_abs_diff:.3}, maxAudioDiffDb={max_audio_diff_db:.2}\n{split_script}"
+        );
+    }
 }
