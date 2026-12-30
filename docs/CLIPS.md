@@ -13,6 +13,8 @@ machine only when the player explicitly publishes it.
 2. **Save.** **지금 클립 저장** (or the global hotkey, `F8` by default) writes a clip and a
    thumbnail into the library. The hotkey works from any screen; the mod side shows a toast
    acknowledgement in-game, and the launcher toasts when the save came from another screen.
+   When the capture-status poll is stale, the save button re-reads `clips_status` first and
+   never calls `clips_save` from the last-known replay flag alone.
 3. **Browse.** Cards show the stored thumbnail (or a generated cover), duration, local
    timestamp, size, and the first event kind. Actions are edit/trim, reveal in the folder,
    and delete. Delete is held while an upload for that clip is still in the queue.

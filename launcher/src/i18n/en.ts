@@ -364,6 +364,7 @@ const en: Dict = {
     wayland: "Wayland screen capture did not start. Approve the screen-sharing prompt from your desktop portal, or run the game from an X11 (XWayland) session.",
     waylandCancelled: "Screen sharing was cancelled. Press Resume capture to ask your desktop portal again.",
     failed: "Couldn’t save the clip. Check capture status and available space.",
+    notReady: "Capture isn’t running. Start capture and try again.",
     invalid: "Try another shortcut.",
     automatic: "Save highlights automatically",
     loadError: "Couldn’t load your clips. Try again in a moment.",

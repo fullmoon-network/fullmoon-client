@@ -706,6 +706,45 @@ test("a failed capture-status poll marks the last-known badges stale instead of 
   );
 });
 
+test("a stale capture-status badge re-reads status before saving instead of trusting last-known state", () => {
+  const start = screen.indexOf("const saveNow = async () => {");
+  assert.ok(start > 0, "saveNow is missing");
+  const end = screen.indexOf("const toggleReplay", start);
+  assert.ok(end > start, "saveNow block is not delimited");
+  const body = screen.slice(start, end);
+
+  assert.match(body, /if \(statusStale\) \{/);
+  assert.match(
+    body,
+    /const live = await core\.clips_status\(\)\.catch\(\(\) => null\);/,
+  );
+  assert.match(
+    body,
+    /if \(!live\) \{[\s\S]*?toast\("error", t\("clips\.statusUnknown"\)\);[\s\S]*?return;[\s\S]*?\}/,
+  );
+  assert.match(
+    body,
+    /if \(!live\.replayBufferActive\) \{[\s\S]*?toast\("error", t\("clips\.notReady"\)\);[\s\S]*?return;[\s\S]*?\}/,
+  );
+  assert.match(body, /setStatus\(live\);/);
+  assert.match(body, /setStatusStale\(false\);/);
+
+  const statusAt = body.indexOf("await core.clips_status()");
+  const saveAt = body.indexOf("await core.clips_save()");
+  assert.ok(statusAt > 0, "a stale save must re-read capture status");
+  assert.ok(saveAt > statusAt, "the status re-check must precede clips_save");
+  assert.ok(
+    body.indexOf('t("clips.statusUnknown")') < saveAt &&
+      body.indexOf('t("clips.notReady")') < saveAt,
+    "an unverified or inactive capture must not reach clips_save",
+  );
+
+  for (const dict of [ko.clips, en.clips]) {
+    assert.ok(dict.notReady, "both dictionaries need the capture-not-running copy");
+  }
+  assert.match(repoFile("docs/CLIPS.md"), /re-reads `clips_status` first/);
+});
+
 test("a metadata rejection can be corrected and retried in place without dismissing the row", async () => {
   const calls: Array<{ server: string; world: string; title: string }> = [];
   let accept = false;

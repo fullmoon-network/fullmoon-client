@@ -238,6 +238,22 @@ export function ClipsScreen() {
   const saveNow = async () => {
     setSaving(true);
     try {
+      /* A stale badge means the last poll failed, so its replay flag must not
+         authorize a blind save. Re-read status once and only save when the
+         capture is actually active. */
+      if (statusStale) {
+        const live = await core.clips_status().catch(() => null);
+        if (!live) {
+          toast("error", t("clips.statusUnknown"));
+          return;
+        }
+        setStatus(live);
+        setStatusStale(false);
+        if (!live.replayBufferActive) {
+          toast("error", t("clips.notReady"));
+          return;
+        }
+      }
       const clip = await core.clips_save();
       setClips((prev) => [clip, ...prev.filter((c) => c.id !== clip.id)]);
       toast("success", t("clips.savedToast"));
