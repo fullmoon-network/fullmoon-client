@@ -162,6 +162,9 @@ pub struct Vision {
     /// Horizontal squeeze of the window's HUD axes in the canonical grid
     /// (see `hud_squeeze_for_size`). 1.0 for 16:9 and narrower windows.
     hud_squeeze: f32,
+    /// Last physical window size reported by the capture geometry. Any size
+    /// change re-seats the HUD model even when the clamped squeeze is equal.
+    window_size: Option<(u32, u32)>,
     /// Frames left to re-learn the background model after the ROI mapping was
     /// re-anchored mid-session. Detections are held while this is non-zero.
     reseat_warmup: u8,
@@ -444,6 +447,7 @@ impl Vision {
             dead_until: None,
             content,
             hud_squeeze: 1.0,
+            window_size: None,
             reseat_warmup: 0,
             static_frames: 0,
             menu_frames: 0,
@@ -557,9 +561,25 @@ impl Vision {
     }
 
     /// Record the physical size of the captured game window so ultrawide HUD
-    /// geometry is normalised back to the 16:9 calibration.
+    /// geometry is normalised back to the 16:9 calibration. Changing the
+    /// aspect changes the normalised feature scale, so re-learn the quiet
+    /// model over the same short warm-up used for a content re-seat while
+    /// keeping session state such as the death hold intact.
     fn set_window_size(&mut self, width: u32, height: u32) {
-        self.hud_squeeze = hud_squeeze_for_size(width, height);
+        let size = Some((width, height));
+        let squeeze = hud_squeeze_for_size(width, height);
+        if self.window_size == size && (self.hud_squeeze - squeeze).abs() <= f32::EPSILON {
+            return;
+        }
+        self.window_size = size;
+        self.hud_squeeze = squeeze;
+        if self.frames > 0 {
+            self.reseat_warmup = RESEAT_WARMUP_FRAMES;
+            self.static_frames = 0;
+            self.menu_frames = 0;
+            self.cut_menu = false;
+            self.alive_frames = 0;
+        }
     }
 
     fn sample_canonical(&mut self, frame: &Frame) -> Option<()> {
@@ -1614,8 +1634,8 @@ struct CaptureGeometry {
 async fn analyse_stream(
     stdout: &mut tokio::process::ChildStdout,
     geometry: Option<Arc<Mutex<CaptureGeometry>>>,
+    vision: &mut Vision,
 ) {
-    let mut vision = Vision::new();
     let mut frame = vec![0u8; FRAME_BYTES];
     loop {
         let read = tokio::time::timeout(
@@ -1728,6 +1748,10 @@ async fn run_screen_target(exe: &Path, target: &CaptureTarget, pid: u32) -> Resu
     let mut target = target.clone();
     let mut window = x11_window_id(&target);
     let mut failures = 0u32;
+    // The detector model belongs to the game session. A capture-reader
+    // restart after a resize, unmap or window replacement must not forget a
+    // death hold and start attributing the spectated player's kills.
+    let mut vision = Vision::new();
     loop {
         // Wait for the replay buffer to be recording before reading screen
         // frames; a paused capture must not keep a screen reader alive.
@@ -1803,18 +1827,18 @@ async fn run_screen_target(exe: &Path, target: &CaptureTarget, pid: u32) -> Resu
         #[cfg(target_os = "linux")]
         let changed = match (window, initial) {
             (Some(window), Some(state)) => tokio::select! {
-                _ = analyse_stream(&mut stdout, screen_geometry.clone()) => false,
+                _ = analyse_stream(&mut stdout, screen_geometry.clone(), &mut vision) => false,
                 _ = wait_x11_window_change(window, state) => true,
             },
             _ => {
-                analyse_stream(&mut stdout, screen_geometry).await;
+                analyse_stream(&mut stdout, screen_geometry, &mut vision).await;
                 false
             }
         };
         #[cfg(not(target_os = "linux"))]
         let changed = {
             let _ = initial;
-            analyse_stream(&mut stdout, screen_geometry).await;
+            analyse_stream(&mut stdout, screen_geometry, &mut vision).await;
             false
         };
         let _ = child.kill().await;
@@ -1891,6 +1915,9 @@ async fn run_wayland_target(
         return Err(Error::Invalid("Wayland capture target expected".into()));
     }
     let mut failures = 0u32;
+    // Keep one detector across output-mode/connection rebuilds so a resize or
+    // output change cannot silently release the PUBG death hold.
+    let mut vision = Vision::new();
     loop {
         while crate::recorder::playing()
             && crate::recorder::game_kind() == Some(GameKind::Pubg)
@@ -2074,7 +2101,7 @@ async fn run_wayland_target(
                 }
                 Ok(None)
             });
-        analyse_stream(&mut stdout, Some(geometry.clone())).await;
+        analyse_stream(&mut stdout, Some(geometry.clone()), &mut vision).await;
         stop.store(true, Ordering::Relaxed);
         let _ = child.kill().await;
         let _ = child.wait().await;
@@ -4707,6 +4734,34 @@ mod tests {
     }
 
     #[test]
+    fn vision_window_resize_reseats_features_without_clearing_death_hold() {
+        let content = plain_content(0, 0, 320, 180);
+        let warm = with_window_background(320, 180, content);
+        let mut vision = Vision::with_content(Some(content));
+        vision.set_window_size(1920, 1080);
+        assert_eq!(vision.reseat_warmup, 0, "initial geometry must not warm up");
+        let now = Instant::now();
+        for _ in 0..3 {
+            let _ = vision.analyze(
+                &Frame {
+                    width: 320,
+                    height: 180,
+                    rgb: &warm,
+                },
+                now,
+            );
+        }
+        let hold = now + DEATH_KILL_HOLD;
+        vision.dead_until = Some(hold);
+        // 16:9 and 4:3 both clamp to a 1.0 squeeze, but the HUD is stretched
+        // by the aspect change and its quiet model must still be re-learned.
+        vision.set_window_size(1024, 768);
+        assert_eq!(vision.reseat_warmup, RESEAT_WARMUP_FRAMES);
+        assert_eq!(vision.dead_until, Some(hold));
+        assert_eq!(vision.hud_squeeze, 1.0);
+    }
+
+    #[test]
     fn vision_reseat_keeps_in_flight_state_and_detects_new_events() {
         let full = plain_content(0, 0, 320, 180);
         let moved = plain_content(40, 45, 240, 135);
@@ -5703,6 +5758,166 @@ mod tests {
         println!(
             "wayland_disable_event alive_disabled={alive_disabled} alive_resumed={alive_resumed} restarts={} output={output}",
             restarts - before
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs Xvfb and CAPTURE_EVENT_BIN, a screen-reading PUBG fixture window"]
+    async fn real_x11_window_resize_preserves_pubg_death_hold() {
+        assert!(std::env::var_os("FULLMOON_DATA_ROOT").is_some());
+        assert!(std::env::var_os("DISPLAY").is_some());
+        let helper = std::env::var("CAPTURE_EVENT_BIN").expect("CAPTURE_EVENT_BIN");
+        let phase = std::env::temp_dir().join(format!(
+            "fullmoon-pubg-event-phase-{}-{}.txt",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::write(&phase, "world").expect("seed fixture phase");
+        let settings = serde_json::json!({
+            "automatic": false,
+            "enabled": true,
+            "obs_url": "ws://127.0.0.1:4455",
+            "obs_password": "",
+            "hotkey": "F8",
+            "ffmpeg_path": null
+        });
+        crate::paths::ensure_dir(&crate::paths::clips_dir())
+            .await
+            .expect("clips dir");
+        std::fs::write(
+            crate::paths::clips_settings_file(),
+            serde_json::to_vec_pretty(&settings).expect("settings json"),
+        )
+        .expect("write clip settings");
+
+        let mut client = tokio::process::Command::new(&helper)
+            .arg(&phase)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("PUBG fixture window");
+        let pid = client.id().unwrap_or(0);
+        let mut window = None;
+        for _ in 0..80 {
+            window = tokio::task::spawn_blocking(move || {
+                crate::recorder::xreplay_window(pid, GameKind::Pubg)
+            })
+            .await
+            .unwrap();
+            if window.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let window = window.expect("PUBG fixture window did not map");
+        let win = format!("{window}");
+        let ffmpeg = clips::tool_for(&clips::load_settings().await, "ffmpeg");
+        crate::recorder::set_test_session(true, Some(GameKind::Pubg), 2);
+        reset_session();
+        let (target, _) = select_linux_target(pid, GameKind::Pubg)
+            .await
+            .expect("X11 event target");
+        let CaptureTarget::X11 { window_id, .. } = target else {
+            panic!("expected X11 event target, got {}", target.label());
+        };
+        let before = X11_READER_RESTARTS.load(std::sync::atomic::Ordering::Relaxed);
+        let task = tokio::spawn(async move { run_screen_target(&ffmpeg, &target, pid).await });
+
+        let event_kinds = || -> Vec<EventKind> {
+            TRACK
+                .lock()
+                .unwrap()
+                .events
+                .iter()
+                .map(|event| event.kind)
+                .collect()
+        };
+        let write_phase = |value: &str| {
+            let tmp = phase.with_extension("tmp");
+            std::fs::write(&tmp, value).expect("write fixture phase temp");
+            std::fs::rename(&tmp, &phase).expect("publish fixture phase");
+        };
+
+        // Seed the live baseline, then show the PUBG death overlay. The hold
+        // must suppress the spectated player's kill feed that follows.
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        write_phase("death");
+        let mut death_seen = false;
+        for _ in 0..50 {
+            if event_kinds().contains(&EventKind::Death) {
+                death_seen = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(death_seen, "death overlay was not detected: {:?}", event_kinds());
+
+        write_phase("spectator");
+        tokio::time::sleep(Duration::from_millis(1400)).await;
+        let before_resize = event_kinds();
+        assert!(
+            !before_resize.iter().any(|kind| matches!(
+                kind,
+                EventKind::Kill | EventKind::Knock | EventKind::Headshot
+            )),
+            "spectator feed was attributed before the resize: {before_resize:?}"
+        );
+
+        // A window resize/aspect change makes the capture reader restart. The
+        // death hold belongs to the game session, not to one ffmpeg process.
+        let status = tokio::process::Command::new("xdotool")
+            .args(["windowsize", &win, "800", "600"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await
+            .expect("xdotool windowsize");
+        assert!(status.success(), "xdotool windowsize failed");
+        let mut restarted = before;
+        for _ in 0..60 {
+            restarted = X11_READER_RESTARTS.load(std::sync::atomic::Ordering::Relaxed);
+            if restarted > before {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(
+            restarted > before,
+            "event reader did not restart after the resize"
+        );
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+
+        write_phase("feed");
+        tokio::time::sleep(Duration::from_millis(2400)).await;
+        let after_resize = event_kinds();
+
+        crate::recorder::set_test_session(false, None, 0);
+        let stopped = tokio::time::timeout(Duration::from_secs(5), task).await;
+        let _ = client.kill().await;
+        let _ = client.wait().await;
+        let _ = std::fs::remove_file(&phase);
+        reset_session();
+        match stopped {
+            Ok(Ok(Ok(()))) => {}
+            other => panic!("event detector did not stop cleanly after resize: {other:?}"),
+        }
+        println!(
+            "x11_resize_death_hold window={window_id:#x} restarts={} events_after={after_resize:?}",
+            restarted - before
+        );
+        assert!(
+            !after_resize.iter().any(|kind| matches!(
+                kind,
+                EventKind::Kill | EventKind::Knock | EventKind::Headshot
+            )),
+            "window reader restart dropped the PUBG death hold and attributed the spectated kill feed: {after_resize:?}"
         );
     }
 
