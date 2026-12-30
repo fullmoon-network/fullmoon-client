@@ -65,6 +65,18 @@ impl Timeline {
             })
             .collect()
     }
+
+    /// A save only supersedes the automatic save for events its captured
+    /// frames actually reach. A clip that started before a burst cannot
+    /// acknowledge that burst.
+    fn finish(&mut self, saved: bool, end: Instant) {
+        if saved {
+            if self.pending.is_some_and(|at| at <= end) {
+                self.pending = None;
+            }
+            self.last = Some(Instant::now());
+        }
+    }
 }
 
 pub fn markers(end: Instant, duration: f64) -> Vec<Marker> {
@@ -73,12 +85,9 @@ pub fn markers(end: Instant, duration: f64) -> Vec<Marker> {
 pub fn reset() {
     *TRACK.lock().unwrap() = Timeline::default();
 }
-pub fn notify(saved: bool) {
+pub fn notify(saved: bool, end: Instant) {
     let mut track = TRACK.lock().unwrap();
-    if saved {
-        track.pending = None;
-        track.last = Some(Instant::now());
-    }
+    track.finish(saved, end);
     if let Some((socket, peer)) = &track.reply {
         let _ = socket.try_send_to(if saved { b"saved" } else { b"failed" }, *peer);
     }
@@ -140,9 +149,11 @@ pub async fn listen_with<F: Fn(Outcome) + Send + 'static>(channel: (UdpSocket, S
             _=tokio::time::sleep_until(deadline.into()),if due.is_some()=>{
                 let expected=due.take();
                 if TRACK.lock().unwrap().pending.take()!=expected || recorder::state()!=2{continue;}
+                let Some(event_at)=expected else {continue;};
                 if !clips::load_settings().await.automatic {continue;}
-                match clips::save_clip().await {
-                    Ok(clip)=>on(Outcome::Saved(clip)),
+                match clips::save_clip_for_event(event_at).await {
+                    Ok(Some(clip))=>on(Outcome::Saved(clip)),
+                    Ok(None)=>{},
                     Err(_)=>on(Outcome::Failed),
                 }
             }
@@ -152,6 +163,32 @@ pub async fn listen_with<F: Fn(Outcome) + Send + 'static>(channel: (UdpSocket, S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_save_only_supersedes_pending_events_it_actually_covered() {
+        let mut track = Timeline::default();
+        let event = Instant::now();
+        assert!(track.push(event, "kill"));
+
+        track.finish(true, event - Duration::from_millis(50));
+        assert_eq!(
+            track.pending,
+            Some(event),
+            "a clip that started before the event cannot suppress its save"
+        );
+        assert!(track.last.is_some());
+
+        track.finish(true, event + Duration::from_secs(3));
+        assert_eq!(track.pending, None);
+
+        track.pending = Some(event);
+        track.finish(false, event + Duration::from_secs(4));
+        assert!(
+            track.pending.is_some(),
+            "a failed save leaves the pending event intact"
+        );
+    }
+
     #[test]
     fn coalesces_and_rebases_without_wall_clock() {
         let mut t = Timeline::default();

@@ -58,6 +58,10 @@ machine only when the player explicitly publishes it.
   retrying, explains what happened, and waits for the next game start or an explicit
   **캡처 시작** press. A Wayland-only session without a portal points at the portal prompt or
   an X11 session instead of blaming the network.
+- Manual and automatic saves share one in-flight boundary. A manual save that overlaps an
+  automatic burst save joins the in-flight capture instead of failing as busy, while an
+  automatic burst save only coalesces with a clip whose captured end reaches the event. A
+  save that started before the event therefore cannot suppress its clip.
 - The Clips screen polls `clips_status` every 2.5 s and updates the engine/buffer/hotkey
   badges and the status message (`idle`, `preparing`, `wayland`, `wayland-cancelled`,
   `retry`).

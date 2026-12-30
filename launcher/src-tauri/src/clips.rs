@@ -159,6 +159,12 @@ pub async fn update_settings(patch: ClipSettingsPatch) -> Result<ClipSettings> {
 
 static INDEX: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static SAVE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+#[derive(Clone)]
+struct SavedClip {
+    end: std::time::Instant,
+    clip: Clip,
+}
+static LAST_SAVED: tokio::sync::Mutex<Option<SavedClip>> = tokio::sync::Mutex::const_new(None);
 pub async fn load_index() -> Vec<Clip> {
     let _guard = INDEX.lock().await;
     load_index_from(&paths::clips_dir()).await
@@ -278,15 +284,69 @@ pub async fn checked_path(raw: &str) -> Result<PathBuf> {
 
 // ── save / import ─────────────────────────────────────────────
 
-pub async fn save_clip() -> Result<Clip> {
-    let _guard = SAVE
-        .try_lock()
-        .map_err(|_| Error::Invalid("save busy".into()))?;
-    let result = capture().await;
-    crate::highlights::notify(result.is_ok());
-    result
+enum Saved {
+    Fresh(Clip),
+    Coalesced(Clip),
 }
-async fn capture() -> Result<Clip> {
+
+fn coalesces(previous_end: std::time::Instant, trigger: Option<std::time::Instant>) -> bool {
+    trigger.map_or(true, |at| previous_end >= at)
+}
+
+async fn save_after(trigger: Option<std::time::Instant>) -> Result<Saved> {
+    let (guard, waited) = match SAVE.try_lock() {
+        Ok(guard) => (guard, false),
+        Err(_) => (SAVE.lock().await, true),
+    };
+    let _guard = guard;
+
+    if waited {
+        if let Some(previous) = LAST_SAVED.lock().await.clone() {
+            if coalesces(previous.end, trigger) {
+                return Ok(Saved::Coalesced(previous.clip));
+            }
+        }
+    }
+    *LAST_SAVED.lock().await = None;
+
+    let end = std::time::Instant::now();
+    let result = capture(end).await;
+    if let Ok(clip) = &result {
+        *LAST_SAVED.lock().await = Some(SavedClip {
+            end,
+            clip: clip.clone(),
+        });
+    }
+    crate::highlights::notify(result.is_ok(), end);
+    result.map(Saved::Fresh)
+}
+
+/// Coalesces a manual save with any capture already in flight rather than
+/// returning "busy" and making a successful save look like a failure.
+pub async fn save_clip() -> Result<Clip> {
+    match save_after(None).await? {
+        Saved::Fresh(clip) | Saved::Coalesced(clip) => Ok(clip),
+    }
+}
+
+/// `Some` only when this call performed the capture. `None` means an in-flight
+/// save already covered the request and reported its own outcome.
+pub async fn save_clip_outcome() -> Result<Option<Clip>> {
+    Ok(match save_after(None).await? {
+        Saved::Fresh(clip) => Some(clip),
+        Saved::Coalesced(_) => None,
+    })
+}
+
+/// A burst event only coalesces with an in-flight save whose captured frames
+/// reach the event; a save started before the event still gets its own clip.
+pub async fn save_clip_for_event(event: std::time::Instant) -> Result<Option<Clip>> {
+    Ok(match save_after(Some(event)).await? {
+        Saved::Fresh(clip) => Some(clip),
+        Saved::Coalesced(_) => None,
+    })
+}
+async fn capture(end: std::time::Instant) -> Result<Clip> {
     let settings = load_settings().await;
     if !settings.enabled {
         return Err(Error::Invalid(
@@ -294,7 +354,6 @@ async fn capture() -> Result<Clip> {
         ));
     }
 
-    let end = std::time::Instant::now();
     let saved = recorder::save().await?;
     if !contained(&paths::obs_dir().join("inbox"), Path::new(&saved)).await {
         return Err(Error::Invalid("unexpected save path".into()));
@@ -643,10 +702,11 @@ pub async fn install_hotkey(app: &AppHandle) -> bool {
         }
         let app = app.clone();
         tauri::async_runtime::spawn(async move {
-            match save_clip().await {
-                Ok(clip) => {
+            match save_clip_outcome().await {
+                Ok(Some(clip)) => {
                     let _ = app.emit("clips://saved", clip);
                 }
+                Ok(None) => {}
                 Err(e) => {
                     /* the webview only maps a stable code; the detailed reason
                        (endpoint, port, auth) stays in the native log */
@@ -943,6 +1003,14 @@ mod tests {
         assert!(matches!(error, obs::Error::Transport(_)));
         let surfaced = Error::from(error).to_string();
         assert!(surfaced.contains("127.0.0.1:1"), "{surfaced}");
+    }
+
+    #[tokio::test]
+    async fn concurrent_saves_coalesce_only_when_the_inflight_clip_covers_the_trigger() {
+        let event = std::time::Instant::now();
+        assert!(coalesces(event + Duration::from_secs(3), Some(event)));
+        assert!(!coalesces(event - Duration::from_millis(1), Some(event)));
+        assert!(coalesces(event - Duration::from_millis(1), None));
     }
 
     #[test]
