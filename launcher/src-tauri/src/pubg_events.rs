@@ -40,8 +40,27 @@ const RESEAT_WARMUP_FRAMES: u8 = 2;
 /// Kill-attribution hold once the death overlay is seen. Killcam and
 /// spectator frames keep showing other players' kill-feed rows and centre
 /// banners; those must not be reported as the local player's Kill/Knock/
-/// Headshot until the hold elapses.
+/// Headshot. The hold is renewed while in-match frames keep arriving and
+/// only ends at a recognised lobby/loading screen (or once the capture
+/// stops), so spectating for minutes cannot resume kill attribution.
 const DEATH_KILL_HOLD: Duration = Duration::from_secs(30);
+/// Frames a lobby or loading screen must stay still (with UI text inside a
+/// sampled ROI) before it is treated as a non-gameplay screen. At 3 Hz this
+/// is two seconds.
+const STATIC_SCREEN_FRAMES: u8 = 6;
+/// Mean absolute luma difference (0-255) between consecutive visible samples
+/// below which the captured game window counts as still.
+const STATIC_MOTION_MAX: f32 = 1.0;
+/// Consecutive moving frames that end a non-gameplay screen before a fresh
+/// baseline is learned.
+const ALIVE_SCREEN_FRAMES: u8 = 3;
+/// A wholesale scene replacement (lobby, loading screen, map change): most
+/// visible samples change and the new frame keeps almost none of the previous
+/// scene's structure. The death overlay only darkens the same scene, so its
+/// correlation stays high and it is never mistaken for a scene cut.
+const SCENE_CUT_CHANGE_MIN: f32 = 0.65;
+const SCENE_CUT_CORR_MAX: f32 = 0.30;
+const SCENE_CUT_VAR_MIN: f32 = 40.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -134,8 +153,8 @@ pub struct Vision {
     feed_last_emit: Option<Instant>,
     center_state: Option<EventKind>,
     center_quiet: u8,
-    /// Kill attribution is held until this instant after the death overlay
-    /// (killcam / spectator flow). Not extended by feed or banner frames.
+    /// Kill attribution is held after the death overlay (killcam / spectator
+    /// flow) until a recognised lobby/loading screen clears it.
     dead_until: Option<Instant>,
     /// Placement of the game window inside the captured frame. `None` means
     /// the frame is the window itself (X11) or the mapping is unknown.
@@ -146,6 +165,15 @@ pub struct Vision {
     /// Frames left to re-learn the background model after the ROI mapping was
     /// re-anchored mid-session. Detections are held while this is non-zero.
     reseat_warmup: u8,
+    /// Consecutive still frames whose sampled ROIs contain UI text.
+    static_frames: u8,
+    /// Consecutive moving frames while a non-gameplay screen is leaving.
+    alive_frames: u8,
+    /// True while the captured window is a recognised lobby/loading screen.
+    non_gameplay: bool,
+    /// A scene cut was seen; classify the replacement screen once its short
+    /// warm-up ends.
+    cut_pending: bool,
 }
 
 impl Default for Vision {
@@ -384,6 +412,10 @@ impl Vision {
             content,
             hud_squeeze: 1.0,
             reseat_warmup: 0,
+            static_frames: 0,
+            alive_frames: 0,
+            non_gameplay: false,
+            cut_pending: false,
         }
     }
 
@@ -403,7 +435,86 @@ impl Vision {
     fn reseat_content(&mut self, content: Option<ContentMap>) {
         if self.set_content(content) {
             self.reseat_warmup = RESEAT_WARMUP_FRAMES;
+            self.static_frames = 0;
+            self.alive_frames = 0;
         }
+    }
+
+    /// Drop in-flight HUD state when a different screen takes over (menu,
+    /// loading screen, map change). A geometric ROI re-seat deliberately
+    /// keeps this state; a scene replacement must not.
+    fn reset_hud_state(&mut self) {
+        self.feed_active = false;
+        self.feed_quiet = 0;
+        self.feed_last_emit = None;
+        self.center_state = None;
+        self.center_quiet = 0;
+        self.static_frames = 0;
+        self.alive_frames = 0;
+    }
+
+    fn enter_non_gameplay(&mut self) {
+        self.non_gameplay = true;
+        self.dead_until = None;
+        self.reset_hud_state();
+    }
+
+    /// Whole-frame change statistics between the current and previous
+    /// canonical luma grids over the visible game content:
+    /// (fraction changed by >= 18, Pearson correlation, mean absolute
+    /// difference, current luma variance).
+    fn frame_delta(&self, content: Option<ContentMap>) -> Option<(f32, f32, f32, f32)> {
+        let (mut n, mut changed) = (0usize, 0usize);
+        let (mut sum_a, mut sum_b) = (0.0f64, 0.0f64);
+        let (mut sum_a2, mut sum_b2, mut sum_ab) = (0.0f64, 0.0f64, 0.0f64);
+        let mut abs_diff = 0.0f64;
+        for y in (0..CANON_H).step_by(2) {
+            for x in (0..CANON_W).step_by(2) {
+                if let Some(content) = content {
+                    if !content.covers_output_point(x as f64 + 0.5, y as f64 + 0.5) {
+                        continue;
+                    }
+                }
+                let i = y * CANON_W + x;
+                let a = self.previous[i] as f64;
+                let b = self.luma[i] as f64;
+                let d = (a - b).abs();
+                if d >= 18.0 {
+                    changed += 1;
+                }
+                abs_diff += d;
+                sum_a += a;
+                sum_b += b;
+                sum_a2 += a * a;
+                sum_b2 += b * b;
+                sum_ab += a * b;
+                n += 1;
+            }
+        }
+        if n == 0 {
+            return None;
+        }
+        let nf = n as f64;
+        let mean_a = sum_a / nf;
+        let mean_b = sum_b / nf;
+        let var_a = (sum_a2 / nf - mean_a * mean_a).max(0.0);
+        let var_b = (sum_b2 / nf - mean_b * mean_b).max(0.0);
+        let cov = sum_ab / nf - mean_a * mean_b;
+        let corr = if var_a > 1.0 && var_b > 1.0 {
+            (cov / (var_a.sqrt() * var_b.sqrt())) as f32
+        } else if mean_b < mean_a * 0.85 {
+            // A flat prior screen (solid background) darkened into an
+            // overlay keeps its (trivial) structure; it is not a new scene.
+            1.0
+        } else {
+            0.0
+        };
+        Some((
+            changed as f32 / n as f32,
+            corr,
+            (abs_diff / nf) as f32,
+            var_b as f32,
+        ))
     }
 
     /// Record the physical size of the captured game window so ultrawide HUD
@@ -424,21 +535,6 @@ impl Vision {
                 self.luma[y * CANON_W + x] =
                     luma(frame.rgb[src], frame.rgb[src + 1], frame.rgb[src + 2]);
             }
-        }
-        let global_luma = self.visible_luma();
-        if self.frames == 0 {
-            // Conservative seed; the moving model learns the real HUD scene
-            // after two neutral frames.
-            self.baseline = Baseline {
-                feed_fg: 0.04,
-                feed_edge: 0.035,
-                center_fg: 0.018,
-                center_edge: 0.035,
-                center_gold: 0.002,
-                center_red: 0.002,
-                center_white: 0.006,
-                global_luma,
-            };
         }
         Some(())
     }
@@ -669,8 +765,9 @@ impl Vision {
         if self.sample_canonical(frame).is_none() {
             return Vec::new();
         }
+        let first = self.frames == 0;
         let reseating = self.reseat_warmup > 0;
-        let previous_same = self.frames > 0 && !reseating;
+        let previous_same = !first && !reseating;
         let (feed, center) = match self.content {
             Some(content) => (
                 self.feature(frame, FEED_ROI, Some(content), previous_same),
@@ -682,6 +779,24 @@ impl Vision {
             ),
         };
         let cur_luma = self.visible_luma();
+        if first {
+            // Seed the quiet model from the first real frame so a lobby or
+            // loading screen already on screen at launch is its own baseline
+            // instead of a fixed guess.
+            self.baseline = Baseline {
+                feed_fg: feed.fg,
+                feed_edge: feed.edge,
+                center_fg: center.fg,
+                center_edge: center.edge,
+                center_gold: center.gold,
+                center_red: center.red,
+                center_white: center.white,
+                global_luma: cur_luma,
+            };
+            std::mem::swap(&mut self.previous, &mut self.luma);
+            self.frames += 1;
+            return Vec::new();
+        }
         if reseating {
             // The ROI mapping just moved: the rendered frame can still trail
             // the new rect for a frame, and the HUD ratios differ from the old
@@ -704,8 +819,61 @@ impl Vision {
             return Vec::new();
         }
         let global_delta = cur_luma - self.baseline.global_luma;
-        let mut detections = Vec::new();
         let baseline_ready = self.frames >= 2;
+        let darkened =
+            baseline_ready && cur_luma < self.baseline.global_luma * 0.76 && global_delta < -16.0;
+
+        // ── screen context: scene cuts and non-gameplay screens ─────────
+        if let Some((changed, corr, motion, cur_var)) = self.frame_delta(self.content) {
+            if changed >= SCENE_CUT_CHANGE_MIN
+                && corr < SCENE_CUT_CORR_MAX
+                && cur_var >= SCENE_CUT_VAR_MIN
+            {
+                // A lobby, loading screen or map change replaced the screen.
+                // The old background model and in-flight HUD state describe a
+                // different scene, so re-learn before attributing anything.
+                // The death hold is kept: the killcam/spectator view begins
+                // with the same kind of cut.
+                self.reset_hud_state();
+                self.non_gameplay = false;
+                self.cut_pending = true;
+                self.reseat_warmup = RESEAT_WARMUP_FRAMES;
+                std::mem::swap(&mut self.previous, &mut self.luma);
+                self.frames += 1;
+                return Vec::new();
+            }
+            let still = motion < STATIC_MOTION_MAX;
+            let ui_text = feed.bands > 0 || center.bands > 0;
+            if self.cut_pending {
+                self.cut_pending = false;
+                if still && ui_text && !darkened {
+                    self.enter_non_gameplay();
+                }
+            }
+            if !self.non_gameplay {
+                if still && ui_text && !darkened {
+                    self.static_frames = self.static_frames.saturating_add(1);
+                    if self.static_frames >= STATIC_SCREEN_FRAMES {
+                        self.enter_non_gameplay();
+                    }
+                } else {
+                    self.static_frames = 0;
+                }
+            } else if still {
+                self.alive_frames = 0;
+            } else {
+                self.alive_frames = self.alive_frames.saturating_add(1);
+                if self.alive_frames >= ALIVE_SCREEN_FRAMES {
+                    self.non_gameplay = false;
+                    self.alive_frames = 0;
+                    self.reseat_warmup = RESEAT_WARMUP_FRAMES;
+                    std::mem::swap(&mut self.previous, &mut self.luma);
+                    self.frames += 1;
+                    return Vec::new();
+                }
+            }
+        }
+        let mut detections = Vec::new();
 
         // ── centre banner: chicken / death / kill / knock ────────────────
         let center_energy = center.fg * 2.0 + center.edge;
@@ -717,7 +885,6 @@ impl Vision {
             && center.edge >= 0.012
             && center.span_x >= 0.20
             && ((center_energy - center_bg) > 0.024 || center.changed > 0.018);
-        let darkened = cur_luma < self.baseline.global_luma * 0.76 && global_delta < -16.0;
         // A clipped center ROI can expose only a sliver of a death banner.
         // Keep the full-ROI thresholds for normal/X11 captures, but accept the
         // same darkening plus red/white text evidence at lower foreground and
@@ -726,6 +893,7 @@ impl Vision {
         let center_fg_min = if clipped_center { 0.003 } else { 0.012 };
         let center_edge_min = if clipped_center { 0.004 } else { 0.010 };
         let death_visual = baseline_ready
+            && !self.non_gameplay
             && darkened
             && center.bands >= 1
             && center.edge >= center_edge_min
@@ -736,9 +904,17 @@ impl Vision {
             // The player is dead. Hold kill attribution across the killcam and
             // spectator flow even after the dark overlay itself fades out.
             self.dead_until = Some(now + DEATH_KILL_HOLD);
+        } else if self.dead_until.is_some() && !self.non_gameplay {
+            // Extend the hold while in-match killcam/spectator frames keep
+            // arriving. The 30 s window only expires after the player leaves
+            // the match screen; a recognised lobby/loading screen (above)
+            // drops the hold so the next match is attributed again.
+            self.dead_until = Some(now + DEATH_KILL_HOLD);
         }
         let dead_hold = self.dead_until.is_some_and(|until| now < until);
-        let center_kind = if death_visual {
+        let center_kind = if self.non_gameplay {
+            None
+        } else if death_visual {
             Some((EventKind::Death, (0.62 + (-global_delta / 100.0)).min(0.97), "visibility"))
         } else if center_present && center.gold > 0.010 && center.fg > 0.045 && center.span_x > 0.42 {
             Some((
@@ -803,7 +979,7 @@ impl Vision {
                 .feed_last_emit
                 .is_none_or(|last| now.duration_since(last) >= Duration::from_millis(650));
             // Rows shown while dead belong to the killer / spectated player.
-            if new_row && spacing_ok && !dead_hold {
+            if new_row && spacing_ok && !dead_hold && !self.non_gameplay {
                 let (kind, confidence) = if feed.gold > 0.0016 {
                     (EventKind::Headshot, (0.55 + feed.gold * 80.0).min(0.98))
                 } else if feed.cyan > 0.0016 {
@@ -2047,6 +2223,158 @@ mod tests {
         f
     }
 
+    /// Panning 3D-world stand-in for in-match frames: `phase` shifts the
+    /// gradient so consecutive captured frames keep moving like a live
+    /// camera instead of freezing like a lobby/loading screen.
+    fn world(w: usize, h: usize, phase: u32) -> Vec<u8> {
+        let mut out = vec![0u8; w * h * 3];
+        let sx = (w / CANON_W).max(1);
+        let sy = (h / CANON_H).max(1);
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y * w + x) * 3;
+                let gx = (x / sx) as u32 + phase;
+                let gy = (y / sy) as u32 + phase / 2;
+                out[i] = 18u8.saturating_add(((gx / 3) % 45) as u8);
+                out[i + 1] = 24u8.saturating_add(((gy / 2) % 55) as u8);
+                out[i + 2] = 34u8.saturating_add((((gx + gy) / 4) % 45) as u8);
+            }
+        }
+        out
+    }
+
+    fn world_feed(
+        w: usize,
+        h: usize,
+        phase: u32,
+        names: &str,
+        headshot: bool,
+        knock: bool,
+    ) -> Vec<u8> {
+        let mut f = world(w, h, phase);
+        let s = w / CANON_W;
+        let part: Vec<&str> = names.split('/').collect();
+        fill(&mut f, w, 208 * s, 4 * s, 108 * s, 42 * s, [8, 12, 18]);
+        text(&mut f, w, 216 * s, 9 * s, s, part[0], [245, 245, 245]);
+        text(&mut f, w, 268 * s, 9 * s, s, part[1], [245, 245, 245]);
+        if headshot {
+            fill(&mut f, w, 252 * s, 8 * s, 5 * s, 8 * s, [255, 190, 55]);
+        } else if knock {
+            fill(&mut f, w, 252 * s, 8 * s, 5 * s, 8 * s, [75, 195, 255]);
+        }
+        text(&mut f, w, 222 * s, 23 * s, s, part[2], [245, 245, 245]);
+        text(&mut f, w, 276 * s, 23 * s, s, part[3], [245, 245, 245]);
+        f
+    }
+
+    /// A fresh kill-feed row pushed in at the top while the older rows shift
+    /// down (PUBG's feed layout). Unlike a name swap in place, this changes
+    /// most of the feed pill, which is what a new row looks like on screen.
+    fn world_feed_shifted(
+        w: usize,
+        h: usize,
+        phase: u32,
+        names: &str,
+        headshot: bool,
+        knock: bool,
+    ) -> Vec<u8> {
+        let mut f = world(w, h, phase);
+        let s = w / CANON_W;
+        let part: Vec<&str> = names.split('/').collect();
+        fill(&mut f, w, 208 * s, 2 * s, 108 * s, 44 * s, [8, 12, 18]);
+        text(&mut f, w, 216 * s, 5 * s, s, part[0], [245, 245, 245]);
+        text(&mut f, w, 268 * s, 5 * s, s, part[1], [245, 245, 245]);
+        if headshot {
+            fill(&mut f, w, 252 * s, 4 * s, 5 * s, 8 * s, [255, 190, 55]);
+        } else if knock {
+            fill(&mut f, w, 252 * s, 4 * s, 5 * s, 8 * s, [75, 195, 255]);
+        }
+        text(&mut f, w, 222 * s, 19 * s, s, part[2], [245, 245, 245]);
+        text(&mut f, w, 276 * s, 19 * s, s, part[3], [245, 245, 245]);
+        text(&mut f, w, 222 * s, 33 * s, s, part[4], [245, 245, 245]);
+        text(&mut f, w, 276 * s, 33 * s, s, part[5], [245, 245, 245]);
+        f
+    }
+
+    fn world_banner(
+        w: usize,
+        h: usize,
+        phase: u32,
+        value: &str,
+        color: [u8; 3],
+        box_w: usize,
+    ) -> Vec<u8> {
+        let mut f = world(w, h, phase);
+        let s = w / CANON_W;
+        let tw = value.chars().count() * 6 * s;
+        let x = w.saturating_sub(tw) / 2;
+        fill(
+            &mut f,
+            w,
+            (w - box_w * s) / 2,
+            66 * s,
+            box_w * s,
+            34 * s,
+            [7, 10, 14],
+        );
+        text(&mut f, w, x, 72 * s, s, value, color);
+        f
+    }
+
+    fn world_death(w: usize, h: usize, phase: u32) -> Vec<u8> {
+        let mut f = world(w, h, phase);
+        // PUBG's death overlay darkens the same scene; scale every channel so
+        // the frame keeps its structure (a high frame-delta correlation) and
+        // is not mistaken for a scene cut.
+        for i in (0..f.len()).step_by(3) {
+            f[i] = (u16::from(f[i]) * 3 / 5) as u8;
+            f[i + 1] = (u16::from(f[i + 1]) * 3 / 5) as u8;
+            f[i + 2] = (u16::from(f[i + 2]) * 3 / 5) as u8;
+        }
+        let s = w / CANON_W;
+        text(
+            &mut f,
+            w,
+            ((CANON_W - 12 * 6) / 2) * s,
+            76 * s,
+            s,
+            "YOU ARE DEAD",
+            [235, 70, 62],
+        );
+        f
+    }
+
+    /// Static PUBG lobby screen: opaque menu panels, a centre menu title and
+    /// a top-right friends/clan list that would otherwise read as a centre
+    /// Knock banner and kill-feed rows.
+    fn lobby(w: usize, h: usize, pulse: bool) -> Vec<u8> {
+        let mut f = vec![0u8; w * h * 3];
+        let s = w / CANON_W;
+        fill(&mut f, w, 0, 0, w, h, [70, 76, 92]);
+        fill(&mut f, w, 82 * s, 62 * s, 156 * s, 40 * s, [52, 58, 74]);
+        text(&mut f, w, 96 * s, 69 * s, s, "START MATCH", [242, 242, 242]);
+        text(&mut f, w, 102 * s, 80 * s, s, "PUBG LOBBY", [238, 238, 238]);
+        fill(&mut f, w, 206 * s, 2 * s, 112 * s, 46 * s, [56, 62, 78]);
+        text(&mut f, w, 214 * s, 7 * s, s, "FRIENDS", [238, 238, 238]);
+        text(&mut f, w, 214 * s, 17 * s, s, "MISSIONS", [238, 238, 238]);
+        text(&mut f, w, 214 * s, 27 * s, s, "CLAN LIST", [238, 238, 238]);
+        if pulse {
+            fill(&mut f, w, 278 * s, 14 * s, 12 * s, 12 * s, [224, 70, 64]);
+        }
+        f
+    }
+
+    /// Static dark loading screen with a white map title and tip: the shape
+    /// that used to read as a darkened Death overlay and a white Knock banner.
+    fn loading(w: usize, h: usize, tip: &str) -> Vec<u8> {
+        let mut f = vec![0u8; w * h * 3];
+        let s = w / CANON_W;
+        fill(&mut f, w, 0, 0, w, h, [8, 10, 14]);
+        text(&mut f, w, 122 * s, 70 * s, s, "ERANGEL", [242, 242, 242]);
+        text(&mut f, w, 98 * s, 82 * s, s, tip, [238, 238, 238]);
+        f
+    }
+
     fn analyze_once(w: usize, h: usize, warm: &[Vec<u8>], event: Option<&[u8]>) -> Vec<EventKind> {
         let mut vision = Vision::new();
         let now = Instant::now();
@@ -2054,7 +2382,7 @@ mod tests {
             let _ = vision.analyze(&Frame { width: w, height: h, rgb: f }, now);
         }
         let Some(bytes) = event else {
-            let f = neutral(w, h, 9);
+            let f = scene(w, h);
             return vision
                 .analyze(&Frame { width: w, height: h, rgb: &f }, now)
                 .into_iter()
@@ -2076,7 +2404,7 @@ mod tests {
     #[test]
     fn all_five_pubg_events_are_detected_at_1080p_and_1440p() {
         for (w, h) in [(1920, 1080), (2560, 1440)] {
-            let warm: Vec<Vec<u8>> = (0..4).map(|i| neutral(w, h, i as u8)).collect();
+            let warm: Vec<Vec<u8>> = (0..4).map(|_| scene(w, h)).collect();
             let kill = with_banner(w, h, "YOU KILLED ENEMY", [240, 72, 62], 150);
             assert!(analyze_once(w, h, &warm, Some(&kill)).contains(&EventKind::Kill), "{w}x{h} kill");
             let knock = with_banner(w, h, "ENEMY KNOCKED OUT", [238, 242, 246], 160);
@@ -2092,7 +2420,7 @@ mod tests {
             assert!(analyze_once(w, h, &warm, Some(&win)).contains(&EventKind::ChickenDinner), "{w}x{h} chicken");
             let dead = death(w, h);
             assert!(analyze_once(w, h, &warm, Some(&dead)).contains(&EventKind::Death), "{w}x{h} death");
-            let quiet = neutral(w, h, 9);
+            let quiet = scene(w, h);
             assert!(analyze_once(w, h, &warm, Some(&quiet)).is_empty(), "{w}x{h} neutral scene must stay quiet");
         }
     }
@@ -3095,7 +3423,7 @@ mod tests {
             // horizontal HUD axis in the captured 320x180 canonical grid.
             let qy = hud;
             let qx = ((16.0 / 9.0) / (ww as f32 / wh as f32)) * hud;
-            let warm: Vec<Vec<u8>> = (0..4).map(|i| neutral(fw, fh, i as u8)).collect();
+            let warm: Vec<Vec<u8>> = (0..4).map(|_| scene(fw, fh)).collect();
             let tag = format!("{label} {ww}x{wh}@{fw}x{fh} qx={qx:.3} qy={qy:.3}");
             let kill = ui_banner(fw, fh, qx, qy, "YOU KILLED ENEMY", [240, 72, 62], 150.0);
             assert!(
@@ -3149,7 +3477,7 @@ mod tests {
         // the knock and chicken-dinner banners were dropped.
         let (ww, wh, fw, fh) = (5120u32, 1440u32, 640usize, 360usize);
         let q = hud_squeeze_for_size(ww, wh);
-        let warm: Vec<Vec<u8>> = (0..4).map(|i| neutral(fw, fh, i as u8)).collect();
+        let warm: Vec<Vec<u8>> = (0..4).map(|_| scene(fw, fh)).collect();
         let kill = ui_banner(fw, fh, q, 1.0, "YOU KILLED ENEMY", [240, 72, 62], 150.0);
         assert!(
             analyze_window_frame((ww, wh), fw, fh, &warm, Some(&kill)).contains(&EventKind::Kill),
@@ -3189,51 +3517,74 @@ mod tests {
     }
 
     #[test]
-    fn vision_ignores_killcam_feed_and_banner_after_death_and_recovers() {
-        // After the death overlay the player is in the killcam / spectator
-        // flow. Other players' kill-feed rows and white centre banners keep
-        // appearing there and must not be attributed to the player, while a
-        // fresh kill feed after the hold elapses is reported again.
+    fn vision_holds_kill_attribution_through_long_spectating_until_a_menu() {
+        // After death the player can spectate for minutes. Other players'
+        // kill-feed rows and centre banners keep arriving while the in-match
+        // camera keeps panning, so the hold must last well past the old 30 s
+        // window. A lobby/loading screen ends it so the next match counts.
         let (w, h) = (2560, 1440);
-        fn frame(bytes: &[u8], w: usize, h: usize) -> Frame<'_> {
-            Frame {
-                width: w,
-                height: h,
-                rgb: bytes,
-            }
-        }
-        let warm: Vec<Vec<u8>> = (0..4).map(|i| neutral(w, h, i as u8)).collect();
-        let dead = death(w, h);
-        let feed = with_killfeed(w, h, true, false);
-        let banner = with_banner(w, h, "ENEMY KNOCKED OUT", [238, 242, 246], 160);
-        let quiet = neutral(w, h, 9);
-        let fresh_feed = with_killfeed(w, h, false, true);
         let start = Instant::now();
         let mut vision = Vision::new();
-        for f in &warm {
-            let _ = vision.analyze(&frame(f, w, h), start);
+        let at_ms = std::cell::Cell::new(0u64);
+        // Two prebuilt panning world frames cycled in order stand in for a
+        // live camera: consecutive frames keep moving without paying for a
+        // fresh 2560x1440 fixture on every 333 ms tick of a 180 s spectate.
+        let phases = [20u32, 40u32];
+        let worlds: Vec<Vec<u8>> = phases.iter().map(|&p| world(w, h, p)).collect();
+        let mut tick = 0usize;
+        let step = |vision: &mut Vision, bytes: &[u8]| -> Vec<EventKind> {
+            let now = at_ms.get() + 333;
+            at_ms.set(now);
+            vision
+                .analyze(
+                    &Frame {
+                        width: w,
+                        height: h,
+                        rgb: bytes,
+                    },
+                    start + Duration::from_millis(now),
+                )
+                .into_iter()
+                .map(|d| d.kind)
+                .collect()
+        };
+        let advance = |vision: &mut Vision, tick: &mut usize| -> Vec<EventKind> {
+            let frame = &worlds[*tick % worlds.len()];
+            *tick += 1;
+            step(vision, frame)
+        };
+        for _ in 0..6 {
+            assert!(advance(&mut vision, &mut tick).is_empty());
         }
+        let dead = world_death(w, h, phases[1]);
         let mut death_seen = Vec::new();
         for _ in 0..3 {
-            for d in vision.analyze(&frame(&dead, w, h), start) {
-                death_seen.push(d.kind);
-            }
+            death_seen.extend(step(&mut vision, &dead));
         }
         assert!(
             death_seen.contains(&EventKind::Death),
             "death overlay was not detected: {death_seen:?}"
         );
 
+        // Killcam + spectator: the camera keeps moving while other players'
+        // kills arrive at 5 s, 35 s, 65 s, 120 s and 180 s.
         let mut suppressed = Vec::new();
-        for (offset, bytes) in [(3u64, &feed), (5, &banner), (7, &feed)] {
-            let at = start + Duration::from_secs(offset);
-            for _ in 0..3 {
-                for d in vision.analyze(&frame(bytes, w, h), at) {
-                    if !suppressed.contains(&d.kind) {
-                        suppressed.push(d.kind);
-                    }
-                }
+        for offset_s in [5u64, 35, 65, 120, 180] {
+            while at_ms.get() < offset_s * 1000 {
+                suppressed.extend(advance(&mut vision, &mut tick));
             }
+            let feed_phase = phases[tick % phases.len()];
+            tick += 1;
+            suppressed.extend(step(
+                &mut vision,
+                &world_feed(w, h, feed_phase, "ALPHA/BETA/GAMMA/DELTA", true, false),
+            ));
+            let banner_phase = phases[tick % phases.len()];
+            tick += 1;
+            suppressed.extend(step(
+                &mut vision,
+                &world_banner(w, h, banner_phase, "ENEMY KNOCKED OUT", [238, 242, 246], 160),
+            ));
         }
         assert!(
             !suppressed.iter().any(|k| matches!(
@@ -3243,23 +3594,241 @@ mod tests {
             "killcam/spectator feed and banners were attributed as player kills: {suppressed:?}"
         );
 
-        // Settle the scene, then confirm the hold is bounded and kill
-        // attribution resumes afterwards.
-        for _ in 0..3 {
-            let _ = vision.analyze(&frame(&quiet, w, h), start + Duration::from_secs(20));
+        // Returning to the lobby ends the hold; the next match is attributed.
+        let menu = lobby(w, h, false);
+        for _ in 0..4 {
+            let _ = step(&mut vision, &menu);
         }
+        let mut live = Vec::new();
+        for _ in 0..8 {
+            live.extend(advance(&mut vision, &mut tick));
+        }
+        assert!(
+            live.is_empty(),
+            "quiet match start after the lobby must stay quiet: {live:?}"
+        );
+        let feed = world_feed(
+            w,
+            h,
+            phases[tick % phases.len()],
+            "ALPHA/BETA/GAMMA/DELTA",
+            false,
+            true,
+        );
         let mut recovered = Vec::new();
-        let after = start + Duration::from_secs(45);
         for _ in 0..3 {
-            for d in vision.analyze(&frame(&fresh_feed, w, h), after) {
-                if !recovered.contains(&d.kind) {
-                    recovered.push(d.kind);
+            recovered.extend(step(&mut vision, &feed));
+        }
+        assert!(
+            recovered.contains(&EventKind::Knock),
+            "kill feed stayed suppressed after the lobby and a new match: {recovered:?}"
+        );
+    }
+
+    #[test]
+    fn vision_suppresses_lobby_and_loading_ui_until_the_match_starts() {
+        // A match ends into the lobby, the lobby animates a badge inside the
+        // kill-feed ROI, then a dark loading screen shows a white tip, and a
+        // tip swap animates again. None of that is a match event; the first
+        // kill feed of the next match still has to be detected.
+        let (w, h) = (1920, 1080);
+        let start = Instant::now();
+        let mut vision = Vision::new();
+        let at_ms = std::cell::Cell::new(0u64);
+        let mut phase = 0u32;
+        let step = |vision: &mut Vision, bytes: &[u8]| -> Vec<EventKind> {
+            let now = at_ms.get() + 333;
+            at_ms.set(now);
+            vision
+                .analyze(
+                    &Frame {
+                        width: w,
+                        height: h,
+                        rgb: bytes,
+                    },
+                    start + Duration::from_millis(now),
+                )
+                .into_iter()
+                .map(|d| d.kind)
+                .collect()
+        };
+        for _ in 0..6 {
+            phase += 20;
+            assert!(step(&mut vision, &world(w, h, phase)).is_empty());
+        }
+        let mut stray = Vec::new();
+        let menu = lobby(w, h, false);
+        for _ in 0..8 {
+            stray.extend(step(&mut vision, &menu));
+        }
+        let pulsed = lobby(w, h, true);
+        for _ in 0..8 {
+            stray.extend(step(&mut vision, &pulsed));
+        }
+        assert!(
+            stray.is_empty(),
+            "lobby UI was attributed as a match event: {stray:?}"
+        );
+        let tip = loading(w, h, "ERANGEL LOADING TIP");
+        for _ in 0..8 {
+            stray.extend(step(&mut vision, &tip));
+        }
+        let next_tip = loading(w, h, "PUBG LOADING TIP");
+        for _ in 0..8 {
+            stray.extend(step(&mut vision, &next_tip));
+        }
+        assert!(
+            stray.is_empty(),
+            "loading screen text was attributed as a match event: {stray:?}"
+        );
+        let mut live = Vec::new();
+        for _ in 0..8 {
+            phase += 20;
+            live.extend(step(&mut vision, &world(w, h, phase)));
+        }
+        assert!(
+            live.is_empty(),
+            "quiet match start after loading must stay quiet: {live:?}"
+        );
+        let feed = world_feed(w, h, phase, "ALPHA/BETA/GAMMA/DELTA", true, false);
+        let mut found = Vec::new();
+        for _ in 0..3 {
+            for k in step(&mut vision, &feed) {
+                if !found.contains(&k) {
+                    found.push(k);
                 }
             }
         }
         assert!(
-            recovered.contains(&EventKind::Knock),
-            "kill feed stayed suppressed after the death hold elapsed: {recovered:?}"
+            found.contains(&EventKind::Headshot) && found.contains(&EventKind::Kill),
+            "first kill feed after lobby/loading was missed: {found:?}"
+        );
+    }
+
+    #[test]
+    fn vision_starts_quiet_when_launched_on_a_lobby_or_loading_screen() {
+        // The detector can start while PUBG is already sitting in the lobby
+        // or on the dark loading screen. Seeding the background model from
+        // the first real frame must keep that screen's menu/tip text from
+        // reading as a Knock banner or kill-feed rows, and the first feed of
+        // the match must still be detected once gameplay starts.
+        let (w, h) = (1920, 1080);
+        for (label, start_screen) in [
+            ("lobby", lobby(w, h, false)),
+            ("loading", loading(w, h, "ERANGEL LOADING TIP")),
+        ] {
+            let start = Instant::now();
+            let mut vision = Vision::new();
+            let at_ms = std::cell::Cell::new(0u64);
+            let mut phase = 0u32;
+            let step = |vision: &mut Vision, bytes: &[u8]| -> Vec<EventKind> {
+                let now = at_ms.get() + 333;
+                at_ms.set(now);
+                vision
+                    .analyze(
+                        &Frame {
+                            width: w,
+                            height: h,
+                            rgb: bytes,
+                        },
+                        start + Duration::from_millis(now),
+                    )
+                    .into_iter()
+                    .map(|d| d.kind)
+                    .collect()
+            };
+            let mut stray = Vec::new();
+            for _ in 0..8 {
+                stray.extend(step(&mut vision, &start_screen));
+            }
+            assert!(
+                stray.is_empty(),
+                "{label} at launch was attributed as a match event: {stray:?}"
+            );
+            let mut live = Vec::new();
+            for _ in 0..8 {
+                phase += 20;
+                live.extend(step(&mut vision, &world(w, h, phase)));
+            }
+            assert!(
+                live.is_empty(),
+                "quiet match start after {label} at launch must stay quiet: {live:?}"
+            );
+            let feed = world_feed(w, h, phase, "ALPHA/BETA/GAMMA/DELTA", true, false);
+            let mut found = Vec::new();
+            for _ in 0..3 {
+                for k in step(&mut vision, &feed) {
+                    if !found.contains(&k) {
+                        found.push(k);
+                    }
+                }
+            }
+            assert!(
+                found.contains(&EventKind::Headshot) && found.contains(&EventKind::Kill),
+                "first kill feed after {label} at launch was missed: {found:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn vision_keeps_detecting_new_rows_during_a_short_still_pause() {
+        // Boundary: standing still for a little over a second with a
+        // kill-feed row on screen must not latch the lobby state. The next
+        // fresh row is still a new event.
+        let (w, h) = (1920, 1080);
+        let start = Instant::now();
+        let mut vision = Vision::new();
+        let at_ms = std::cell::Cell::new(0u64);
+        let step = |vision: &mut Vision, bytes: &[u8]| -> Vec<EventKind> {
+            let now = at_ms.get() + 333;
+            at_ms.set(now);
+            vision
+                .analyze(
+                    &Frame {
+                        width: w,
+                        height: h,
+                        rgb: bytes,
+                    },
+                    start + Duration::from_millis(now),
+                )
+                .into_iter()
+                .map(|d| d.kind)
+                .collect()
+        };
+        let still = world(w, h, 0);
+        for _ in 0..4 {
+            assert!(step(&mut vision, &still).is_empty());
+        }
+        let first = world_feed(w, h, 0, "ALPHA/BETA/GAMMA/DELTA", true, false);
+        let mut seen = Vec::new();
+        seen.extend(step(&mut vision, &first));
+        assert!(
+            seen.contains(&EventKind::Headshot) && seen.contains(&EventKind::Kill),
+            "first feed row while still was missed: {seen:?}"
+        );
+        // Hold the same row well below STATIC_SCREEN_FRAMES of stillness.
+        for _ in 0..4 {
+            let _ = step(&mut vision, &first);
+        }
+        let next = world_feed_shifted(
+            w,
+            h,
+            0,
+            "OMEGA/SIGMA/THETA/DELTA/ALPHA/BETA",
+            false,
+            false,
+        );
+        let mut fresh = Vec::new();
+        for _ in 0..2 {
+            fresh.extend(step(&mut vision, &next));
+        }
+        assert!(
+            fresh.contains(&EventKind::Kill),
+            "a fresh kill-feed row after a short still pause was suppressed: {fresh:?}"
+        );
+        assert!(
+            !vision.non_gameplay,
+            "a still in-match frame with a changing kill feed latched the lobby state"
         );
     }
 
@@ -3535,7 +4104,7 @@ mod tests {
             );
         }
         let Some(bytes) = event else {
-            let quiet = neutral(fw, fh, 9);
+            let quiet = scene(fw, fh);
             return vision
                 .analyze(
                     &Frame {
@@ -3582,7 +4151,7 @@ mod tests {
         ];
         for (ww, wh, fw, fh) in cases {
             let q = hud_squeeze_for_size(ww, wh);
-            let warm: Vec<Vec<u8>> = (0..4).map(|i| neutral(fw, fh, i as u8)).collect();
+            let warm: Vec<Vec<u8>> = (0..4).map(|_| scene(fw, fh)).collect();
             let tag = format!("{ww}x{wh}@{fw}x{fh}");
             let kill = ui_banner(fw, fh, q, 1.0, "YOU KILLED ENEMY", [240, 72, 62], 150.0);
             assert!(
@@ -3687,7 +4256,7 @@ mod tests {
     #[ignore = "benchmark: prints accuracy and CPU measurements as JSON"]
     fn measure_accuracy_and_cpu() {
         for (w, h) in [(1920, 1080), (2560, 1440)] {
-            let warm: Vec<Vec<u8>> = (0..4).map(|i| neutral(w, h, i as u8)).collect();
+            let warm: Vec<Vec<u8>> = (0..4).map(|_| scene(w, h)).collect();
             let cases: Vec<(&str, Vec<u8>)> = vec![
                 ("kill", with_banner(w, h, "YOU KILLED ENEMY", [240, 72, 62], 150)),
                 ("knock", with_banner(w, h, "ENEMY KNOCKED OUT", [238, 242, 246], 160)),
@@ -3718,7 +4287,7 @@ mod tests {
                 let _ = vision.analyze(&Frame { width: w, height: h, rgb: f }, now);
             }
             for i in 2..62u16 {
-                let frame = neutral(w, h, (i % 200) as u8);
+                let frame = world(w, h, u32::from(i) * 20);
                 if !vision
                     .analyze(&Frame { width: w, height: h, rgb: &frame }, now)
                     .is_empty()
