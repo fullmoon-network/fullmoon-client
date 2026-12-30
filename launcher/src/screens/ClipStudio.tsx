@@ -7,10 +7,11 @@ import {
   type CSSProperties,
   type DragEvent as ReactDragEvent,
 } from "react";
+import { createPortal } from "react-dom";
 import { Icon, type IconName } from "../components/Icon";
 import { Button, Empty, ProgressBar } from "../components/ui";
 import { core, errText, isRealCore } from "../core/client";
-import type { Clip } from "../core/bindings";
+import type { Clip, ReplayStudioHandoff } from "../core/bindings";
 import { useT } from "../i18n";
 import {
   chooseProxyHeight,
@@ -40,6 +41,7 @@ import {
   advancePlayhead,
   clampPlayhead,
   createProjectFromClip,
+  createProjectFromReplayHandoff,
   createStressProject,
   historyFlags,
   locateClip,
@@ -101,6 +103,7 @@ import { StudioLibraryPanel, LIBRARY_CAPTION_PRESETS, type LibraryCaptionPreset,
 import { BUILTIN_AUDIO_ITEMS, buildBuiltinAudioAsset, type BuiltinAudioSpec } from "../studio/builtinAudio";
 import { StudioPreview, formatPreciseTime } from "./StudioPreview";
 import { StudioInspector } from "./StudioInspector";
+import { useStore } from "../state/store";
 
 type HistoryState = StudioHistory<StudioProject> & { limit?: number };
 
@@ -154,8 +157,13 @@ function isStressStudioFixture(): boolean {
   return new URLSearchParams(window.location.search).get("studio") === "stress";
 }
 
-function initialProjectFor(clip: Clip): StudioProject {
+function initialProjectFor(
+  clip: Clip,
+  replayHandoff?: ReplayStudioHandoff | null,
+  replayLabels?: { firstPerson?: string; thirdPerson?: string },
+): StudioProject {
   if (isStressStudioFixture()) return createStressProject(64, 4);
+  if (replayHandoff) return createProjectFromReplayHandoff(replayHandoff, replayLabels);
   return createProjectFromClip(clip);
 }
 
@@ -700,14 +708,24 @@ export function ClipStudio({
   close,
   refresh,
   onShare,
+  replayHandoff,
 }: {
   clip: Clip;
   close: () => void;
   refresh: () => void;
   onShare?: (clip: Clip) => void;
+  replayHandoff?: ReplayStudioHandoff | null;
 }) {
   const { t, lang } = useT();
-  const initial = useMemo(() => initialProjectFor(clip), [clip]);
+  const { setScreen } = useStore();
+  const initial = useMemo(
+    () =>
+      initialProjectFor(clip, replayHandoff, {
+        firstPerson: t("replay.camFirstPerson"),
+        thirdPerson: t("replay.camThirdPerson"),
+      }),
+    [clip, replayHandoff, t],
+  );
   const [history, setHistory] = useState<HistoryState>(() => createHistory(initial) as HistoryState);
   const project = history.present;
   const [dirty, setDirty] = useState(false);
@@ -767,6 +785,18 @@ export function ClipStudio({
     setNotices((prev) => [...prev.slice(-3), { id, tone, text }]);
     window.setTimeout(() => setNotices((prev) => prev.filter((n) => n.id !== id)), 4200);
   }, []);
+  const handoffNotified = useRef(false);
+  useEffect(() => {
+    if (!replayHandoff || handoffNotified.current) return;
+    handoffNotified.current = true;
+    const count = replayHandoff.markers.length;
+    notify(
+      replayHandoff.item.kind === "video"
+        ? t("replay.studioHandoffVideo")
+        : t("replay.studioHandoffRecording", { n: count }),
+      "success",
+    );
+  }, [notify, replayHandoff, t]);
 
   const flags = historyFlags(history);
   const totalDuration = useMemo(() => Math.max(1, projectDuration(project)), [project]);
@@ -1955,7 +1985,7 @@ export function ClipStudio({
         : t("studio.unsaved")
       : t("studio.saved");
 
-  return (
+  return createPortal(
     <div className="studio-shell" data-studio-root data-studio-project={project.id} data-studio-low-spec={project.lowSpec ? "true" : "false"}>
       <header className="studio-topbar">
         <div className="studio-brand">
@@ -1998,7 +2028,8 @@ export function ClipStudio({
           </button>
           <span className="studio-tool-sep" />
           <button className={`studio-icon-btn studio-tutorial-btn ${tutorialOpen ? "is-active" : ""}`} title={t("studio.tutorial")} aria-label={t("studio.tutorial")} aria-pressed={tutorialOpen} onClick={() => setTutorialOpen((v) => !v)} data-studio-tutorial><Icon name="info" size={14} /></button>
-                    <Button size="sm" variant="ghost" icon="folder" onClick={() => setProjectsOpen(true)} data-studio-projects>{t("studio.projects")}</Button>
+          <Button size="sm" variant="ghost" icon="replay" onClick={() => { close(); setScreen("replay"); }} data-studio-replay-open>{t("nav.replay")}</Button>
+          <Button size="sm" variant="ghost" icon="folder" onClick={() => setProjectsOpen(true)} data-studio-projects>{t("studio.projects")}</Button>
           <Button size="sm" variant="soft" icon="save" loading={saving} onClick={() => void saveProject()} data-studio-save>{t("studio.save")}</Button>
           <Button size="sm" variant="primary" icon="upload" onClick={() => setExportOpen(true)} data-studio-export>{t("studio.export")}</Button>
           <button className="studio-icon-btn studio-close-btn" title={t("studio.close")} aria-label={t("studio.close")} onClick={close}><Icon name="x" size={18} /></button>
@@ -2265,6 +2296,7 @@ export function ClipStudio({
         <span>{t("studio.dropHint")}</span>
       </div>
       <StudioTutorial open={tutorialOpen} onClose={() => setTutorialOpen(false)} />
-    </div>
+    </div>,
+    document.body,
   );
 }

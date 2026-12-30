@@ -28,9 +28,11 @@ const REPLAY_COMMANDS = [
   "replaymod_apply_preset",
   "replaymod_inject_highlights",
   "replaymod_send_to_studio",
+  "replaymod_restore_camera",
+  "replaymod_reveal",
 ] as const;
 
-test("all six ReplayMod commands are declared, mocked, bridged and registered", () => {
+test("all eight ReplayMod commands are declared, mocked, bridged and registered", () => {
   const bindingsSection = bindings.slice(
     bindings.indexOf("// replaymod"),
     bindings.indexOf("// studio —"),
@@ -70,6 +72,9 @@ test("ReplayMod types keep one-click presets and Studio handoff explicit", () =>
   assert.match(bindings, /ReplayHighlightRequest/);
   assert.match(bindings, /clipOffsetMs\?: number;/);
   assert.match(bindings, /focus\?: \[number, number, number\] \| null;/);
+  assert.match(bindings, /hasBackup: boolean;/);
+  assert.match(bindings, /replaymod_restore_camera\(id: string\)/);
+  assert.match(bindings, /replaymod_reveal\(id\?: string \| null\)/);
   assert.match(bindings, /StudioMarker,/);
 });
 
@@ -95,6 +100,10 @@ test("Rust core implements safe parsing, lossless rewriting and all four presets
     "studio::import_media_in",
     "ReplayStudioHandoff",
     "StudioMarker",
+    "restore_camera_in",
+    "has_backup",
+    "reveal_in",
+    "replay_reveal_command",
   ]) {
     assert.ok(replayRs.includes(required), `replaymod.rs is missing ${required}`);
   }
@@ -116,6 +125,9 @@ test("mock core mirrors presets, marker injection and media-bin handoff", () => 
   }
   assert.match(mock, /async replaymod_apply_preset/);
   assert.match(mock, /async replaymod_inject_highlights/);
+  assert.match(mock, /async replaymod_restore_camera/);
+  assert.match(mock, /async replaymod_reveal/);
+  assert.match(mock, /hasBackup/);
   assert.match(mock, /mediaBin,/);
   assert.match(mock, /[`"]Fullmoon · \$\{kind\}[`"]/);
   assert.match(mock, /StudioMarker\[\]/);
@@ -126,7 +138,7 @@ test("R1–R4 design and status documents carry the PUBG-replay-style UX", () =>
     assert.ok(design.includes(milestone), `design missing ${milestone}`);
     assert.ok(status.includes(milestone), `status missing ${milestone}`);
   }
-  for (const label of ["3인칭 궤도", "팔로우", "시네마틱 팬", "슬로우 줌", "클립 스튜디오로 보내기"]) {
+  for (const label of ["3인칭 궤도", "팔로우", "시네마틱 팬", "슬로우 줌", "Fullmoon Clip Studio로 보내기"]) {
     assert.ok(design.includes(label), `design missing UX label ${label}`);
   }
   assert.match(design, /\.tmcpr/);
@@ -137,6 +149,88 @@ test("R1–R4 design and status documents carry the PUBG-replay-style UX", () =>
   assert.match(design, /12\/31 릴리즈/);
   assert.match(status, /구현·검증 완료/);
   assert.match(status, /replaymod_send_to_studio/);
+});
+
+test("R2 exposes the Replay browser from Clips and Studio with jargon-free one-click controls", () => {
+  const replayUi = source("src/screens/Replay.tsx");
+  const app = source("src/App.tsx");
+  const store = source("src/state/store.tsx");
+  const sidebar = source("src/components/Sidebar.tsx");
+  const palette = source("src/components/CommandPalette.tsx");
+  const clips = source("src/screens/Clips.tsx");
+  const studio = source("src/screens/ClipStudio.tsx");
+  const studioModel = source("src/studio/model.ts");
+  const koText = source("src/i18n/ko.ts");
+  const enText = source("src/i18n/en.ts");
+
+  assert.match(replayUi, /export function ReplayScreen/);
+  for (const method of [
+    "replaymod_list",
+    "replaymod_inspect",
+    "replaymod_apply_preset",
+    "replaymod_restore_camera",
+    "replaymod_send_to_studio",
+  ]) {
+    assert.ok(replayUi.includes(`${method}(`), `Replay UI does not call ${method}`);
+  }
+  for (const preset of ["orbit", "follow", "cinematic-pan", "dramatic-zoom"]) {
+    assert.ok(replayUi.includes(`id: "${preset}"`), `Replay UI misses preset ${preset}`);
+  }
+  assert.match(replayUi, /data-replay-marker=/);
+  assert.match(replayUi, /data-replay-jump=/);
+  assert.match(replayUi, /data-replay-preset=/);
+  assert.match(replayUi, /data-replay-restore/);
+  assert.match(replayUi, /data-replay-send/);
+  assert.match(replayUi, /data-replay-range-open/);
+  assert.match(replayUi, /data-replay-range-set/);
+  assert.match(replayUi, /startMs: rangeStartMs/);
+  assert.match(replayUi, /endMs: rangeEndMs/);
+  assert.match(replayUi, /<ClipStudio[\s\S]*replayHandoff=/);
+  for (const state of ["replay-state-panel", "inspectionError", "!viewItem.readable", "friendlyError"]) {
+    assert.ok(replayUi.includes(state), `Replay UI misses state branch ${state}`);
+  }
+
+  assert.match(app, /replay: ReplayScreen/);
+  assert.match(store, /"clips" \| "replay"/);
+  assert.match(sidebar, /"clips", "replay"/);
+  assert.match(palette, /\{ id: "replay", icon: "replay" \}/);
+  assert.match(clips, /data-clips-open-replay/);
+  assert.match(studio, /data-studio-replay-open/);
+  assert.match(studio, /replay\.camFirstPerson/);
+  assert.match(studio, /replay\.camThirdPerson/);
+  assert.match(studioModel, /firstPerson/);
+  assert.match(studioModel, /thirdPerson/);
+
+  for (const [name, text] of [["ko", koText], ["en", enText]] as const) {
+    const start = text.indexOf("  replay: {");
+    const end = text.indexOf("  studio: {", start);
+    assert.ok(start >= 0 && end > start, `${name} replay dictionary missing`);
+    const block = text.slice(start, end);
+    assert.doesNotMatch(
+      block,
+      /\.mcpr|\.tmcpr|json|keyframe|quaternion|timeline|키프레임|쿼터니언|타임라인/i,
+      `${name} replay copy exposes a technical term`,
+    );
+    for (const label of ["3인칭 궤도", "팔로우", "시네마틱 팬", "슬로우 줌", "Fullmoon Clip Studio로 보내기"]) {
+      if (name === "ko") assert.ok(block.includes(label), `ko replay copy misses ${label}`);
+    }
+    for (const state of [
+      "loadError",
+      "emptyTitle",
+      "unreadable",
+      "readOnly",
+      "restore",
+      "finishedVideoNote",
+      "videoBarHint",
+      "rangeTitle",
+      "rangeSet",
+      "appliedRange",
+      "camFirstPerson",
+      "camThirdPerson",
+    ]) {
+      assert.match(block, new RegExp(`\\b${state}:`), `${name} replay copy misses ${state}`);
+    }
+  }
 });
 
 test("the committed .mcpr fixture is a real ZIP and the test command is wired", () => {

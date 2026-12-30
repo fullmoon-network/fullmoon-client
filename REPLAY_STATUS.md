@@ -1,6 +1,6 @@
 # Replay Studio Status
 
-- 기준일: 2026-12-30
+- 기준일: 2026-12-31
 - 레인: `/mnt/ssd240/lane-fullmoon-replay`
 - 브랜치: `feat/clips-replaymod-studio`
 - 릴리즈 격리: **12/31 릴리즈(`release/client-1231-rc`)와 완전 별개.** 메인 저장소, Oracle, 타 레인 수정 없음.
@@ -11,7 +11,7 @@
 | 단계 | 내용 | 상태 |
 | --- | --- | --- |
 | **R1** | 안전한 ReplayMod 자동 탐색·ZIP 파싱·무손실 마커/카메라 프리셋 편집·IPC·Studio 연동 계약·검증 | **구현·검증 완료** |
-| **R2** | 배그 리플레이식 원클릭 리플레이 라이브러리 UI, 하이라이트 점프, 프리셋 카드, Studio 보내기 | 설계 완료 / 구현 대기 |
+| **R2** | 배그 리플레이식 원클릭 리플레이 라이브러리 UI, 하이라이트 점프, 프리셋 카드, Studio 보내기 | **구현·검증 완료** |
 | **R3** | `.mcpr` 구간 영상화 → Studio 미디어 빈 → 타임라인 마커 → MP4 내보내기 완전 연동 | 설계 완료 / 구현 대기 |
 | **R4** | 대용량 성능, 버전/플랫폼 호환, 복구 시나리오, 접근성, 별도 릴리즈 승인 | 설계 완료 / 구현 대기 |
 
@@ -35,9 +35,48 @@
 - [x] 실제 유효 `.mcpr` ZIP 픽스처: `launcher/src-tauri/tests/fixtures/replaymod-valid.mcpr`
 - [x] Rust 단위·왕복 테스트, Node 계약 테스트, TypeScript 검사
 
+## R2 완료 범위
+
+- [x] 왼쪽 레일·클립 화면·Fullmoon Clip Studio 상단에서 **리플레이** 화면으로 바로 이동
+  - 커맨드 팔레트에도 `리플레이` 화면 등록
+  - Studio는 `document.body` 포털로 열어 레일·상단바·독 위에 전체 화면으로 표시
+- [x] 자동 탐색 카드 라이브러리: 실제/생성 썸네일, 제목, 길이, 서버/출처, 하이라이트 개수
+- [x] 선택 리플레이 덱: 큰 미리보기, 현재 장면 표시, 하이라이트 타임바, 점프 칩
+  - 포인터 드래그/클릭과 Arrow/Home/End 키보드 이동
+  - 마커와 점프 칩의 선택 상태 동기화
+- [x] 원클릭 카메라 프리셋 4종: 3인칭 궤도, 팔로우, 시네마틱 팬, 슬로우 줌
+  - 확인 모달 없이 즉시 적용, 활성 카드·완료 문구 표시
+  - 원본 백업이 있으면 `원래 카메라로 되돌리기` 제공
+- [x] 구간 지정: 타임바의 `전체 구간` 팝오버에서 시작/끝 슬라이더로 구간 선택
+  - 선택 구간을 타임바 위에 표시하고, 적용한 프리셋을 해당 구간에만 반영
+  - `전체 구간으로` 되돌리기, 적용 완료 문구에 구간(00:08–00:19) 표시
+- [x] `Fullmoon Clip Studio로 보내기` 원클릭 연동
+  - 완성 영상: 미디어 빈 자산 1개 + 첫 비디오 트랙 클립 1개로 프로젝트 생성
+  - 녹화 리플레이: `1인칭 캠`·`3인칭 캠` 멀티캠 트랙과 하이라이트 마커가 같은 시간축에 정렬된 5트랙 Studio 프로젝트 생성(가짜 미디어 생성 없음)
+  - 마커가 클립보다 긴 녹화 프로젝트에서도 프리뷰 총 길이가 프로젝트 길이와 일치
+  - Studio 진입 시 성공 안내와 `리플레이` 복귀 버튼 제공
+- [x] 빈 상태·불러오기 실패·열 수 없는 리플레이·읽기 전용/권한 오류·재시도·폴더 열기 문구
+- [x] 한국어/영어 레이아웃 문구에서 파일 확장자·JSON·키프레임·쿼터니언·타임라인 같은 구현 용어 0건
+- [x] 1600×1000·1280×800, 다크/라이트 4개 조합 headless Chromium 캡처에서 가로 넘침 0건
+- [x] 키보드 전용 흐름과 녹화/영상 양쪽 Studio 인계 자동화 검증
+- [x] headless Chromium 캡처 증거를 사용자 측 Gemini 멀티모달 시각 비평용으로 저장(외부 디자인 모델 호출·비평 문서 작성은 사용자 지침으로 생략)
+
+## R2 공개 계약
+
+R2에서 기존 6개 ReplayMod IPC에 아래 2개를 추가했다.
+
+```text
+replaymod_restore_camera
+replaymod_reveal
+```
+
+- `ReplayMediaItem.hasBackup`으로 복원 버튼 노출 여부를 판단한다.
+- `restore_camera_in`은 원본 `.bak`을 검증한 뒤 임시 파일 검증·원자적 교체로 복구한다.
+- `reveal_in`은 선택한 리플레이 파일이 있으면 그 파일을, 없으면 자동 탐색 폴더를 연다.
+
 ## R1 공개 계약
 
-Tauri IPC:
+Tauri IPC(전체 8개):
 
 ```text
 replaymod_list
@@ -46,9 +85,11 @@ replaymod_thumbnail
 replaymod_apply_preset
 replaymod_inject_highlights
 replaymod_send_to_studio
+replaymod_restore_camera
+replaymod_reveal
 ```
 
-TypeScript `PinionCore`와 `MockCore`도 같은 6개 메서드를 노출한다. `ReplayStudioHandoff`는 렌더 영상용 `mediaBin`과 Studio 타임라인 마커용 `markers`를 함께 반환한다.
+TypeScript `PinionCore`와 `MockCore`도 같은 8개 메서드를 노출한다. `ReplayStudioHandoff`는 렌더 영상용 `mediaBin`과 Studio 타임라인 마커용 `markers`를 함께 반환한다.
 
 ## 검증
 
@@ -62,6 +103,8 @@ npm test
 npx tsc --noEmit
 ```
 
+- R2 스크린샷·브라우저 검증 증거: `/mnt/ssd240/evidence/fullmoon-replay/r2-ui/`
+  - 포함: 1600×1000·1280×800 다크/라이트, 프리셋 적용, 구간 팝오버/적용, 영어, 클립 진입, 영상/녹화 Studio 인계, 명령 로그, 실측 JSON
 - 테스트 증거: `/mnt/ssd240/evidence/fullmoon-replay/`
 - 빌드 타깃: `/mnt/ssd240/build/fullmoon-replay/cargo-target`
 - 픽스처 검증: `unzip -t launcher/src-tauri/tests/fixtures/replaymod-valid.mcpr`
@@ -70,5 +113,5 @@ npx tsc --noEmit
 
 - R1은 `.mcpr` 패킷 스트림을 해석하지 않으므로 플레이어 추적 카메라는 R3에서 엔티티/좌표 추출과 함께 정교화한다.
 - `.mcpr` 자체는 Studio가 직접 재생할 수 있는 미디어가 아니다. R1의 handoff는 마커와 계약을 준비하고, `.mp4`는 즉시 미디어 빈으로 가져온다. `.mcpr` 영상화는 R3 범위다.
-- R2 UI는 아직 추가하지 않았다. R1은 UI가 바로 붙을 수 있는 IPC·mock·타입 계약과 무손실 코어를 제공한다.
+- R2는 리플레이 탐색·하이라이트 이동·카메라 프리셋·Studio 인계까지 완료했다. 녹화 리플레이를 실제 영상 자산으로 만드는 단계는 R3 범위다.
 - 12/31 릴리즈 브랜치로의 이식/병합은 별도 승인 없이 수행하지 않는다.

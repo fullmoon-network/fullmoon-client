@@ -16,6 +16,13 @@ const GLYPH: Record<string, ReactNode> = {
       <path d="M5 4v8M11 4v8" />
     </>
   ),
+  replay: (
+    <>
+      <path d="M3.2 8a4.8 4.8 0 1 1 1.25 3.25" />
+      <path d="M3 3.9v4.2h4.2" />
+      <path d="M6.8 8h.01" strokeWidth="2.2" />
+    </>
+  ),
   cosmetics: <path d="M13 3c-4 0-8 3-9 8l-2 2 2-1 1-2c5-1 8-4 8-7z" />,
   accounts: (
     <>
@@ -42,7 +49,7 @@ function RailGlyph({ id }: { id: string }) {
 /* The first group has no label; the mock names only 꾸미기 and 기타. */
 const GROUPS: Array<{ labelKey: string | null; items: Screen[] }> = [
   { labelKey: null, items: ["play", "dashboard", "mods"] },
-  { labelKey: "nav.group2", items: ["cosmetics", "clips", "accounts"] },
+  { labelKey: "nav.group2", items: ["cosmetics", "clips", "replay", "accounts"] },
   { labelKey: "nav.group3", items: ["settings"] },
 ];
 

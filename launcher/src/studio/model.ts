@@ -640,6 +640,50 @@ export function createProjectFromClip(
   return normalizeProject(base);
 }
 
+/** Build a ready-to-edit Studio project from the one-click replay handoff.
+ *  A rendered replay video joins both the media bin and the first video lane;
+ *  a recording reserves aligned first-/third-person camera lanes and contributes
+ *  its highlight markers to the shared timeline until native rendering lands. */
+export function createProjectFromReplayHandoff(
+  handoff: {
+    item: { id: string; name: string; durationMs: number | null; kind?: string };
+    mediaBin: { assets: StudioAsset[] };
+    markers: StudioMarker[];
+  },
+  labels?: { firstPerson?: string; thirdPerson?: string },
+): StudioProject {
+  const project = createBlankProject(handoff.item.name.trim() || "Replay");
+  project.sourceClipId = `replay:${handoff.item.id}`;
+  project.assets = handoff.mediaBin.assets.map((asset) => ({
+    ...asset,
+    sourceClipId: asset.sourceClipId ?? handoff.item.id,
+  }));
+  const isRecording = handoff.item.kind === "recording";
+  const firstVideo = project.assets.find((asset) => asset.kind === "video");
+  const videoTrack = makeTrack("video", isRecording ? labels?.firstPerson ?? "1인칭 캠" : "Video 1");
+  if (firstVideo) {
+    const media = mediaClipFromAsset(firstVideo, "video", 0, `clip-${handoff.item.id}`);
+    media.name = handoff.item.name.trim() || media.name;
+    videoTrack.clips = [media];
+  }
+  project.tracks = [
+    videoTrack,
+    makeTrack("overlay", isRecording ? labels?.thirdPerson ?? "3인칭 캠" : "Overlay 1"),
+    makeTrack("text", "Captions"),
+    makeTrack("sticker", "Stickers"),
+    makeTrack("audio", "Music / SFX"),
+  ];
+  project.markers = handoff.markers
+    .map((marker, index) => ({
+      id: marker.id || `replay-marker-${index}`,
+      time: Math.max(0, Number.isFinite(marker.time) ? marker.time : 0),
+      label: marker.label.trim() || "Highlight",
+      kind: marker.kind.trim() || "replay",
+    }))
+    .sort((a, b) => a.time - b.time);
+  return normalizeProject(project);
+}
+
 export function createBlankProjectForSource(builtInAsset: StudioAsset, name = "New project"): StudioProject {
   const project = createBlankProject(name);
   project.assets = [builtInAsset];

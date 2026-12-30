@@ -202,6 +202,10 @@ export class TauriCore implements PinionCore {
     this.call<ReplayEditResult>("replaymod_inject_highlights", { req });
   replaymod_send_to_studio = (req: ReplayStudioRequest) =>
     this.call<ReplayStudioHandoff>("replaymod_send_to_studio", { req });
+  replaymod_restore_camera = (id: string) =>
+    this.call<ReplayEditResult>("replaymod_restore_camera", { id });
+  replaymod_reveal = (id?: string | null) =>
+    this.call<void>("replaymod_reveal", { id: id ?? null });
 
   // studio
   studio_project_save = (project: StudioProject) =>

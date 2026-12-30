@@ -13,6 +13,9 @@
 
 .studio-shell {
   color-scheme: light;
+  /* Studio is an editor surface, not a launcher panel: it must paint above the rail, masthead and dock
+     even when mounted inside .content (which carries a view-transition stacking context). */
+  --z-modal: 1000;
 
   /* ── Studio Alabaster (light) ─────────────────────────── */
   --bg: #E8E8EA;

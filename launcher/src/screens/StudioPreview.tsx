@@ -22,6 +22,7 @@ import {
   peakFromBuckets,
   previewAudioSignature,
   previewMediaRate,
+  projectDuration,
   projectHasAudio,
   STUDIO_LIMITER_OVERSAMPLE,
   stereoDownmixTaps,
@@ -998,11 +999,7 @@ export function StudioPreview(props: StudioPreviewProps) {
   useEffect(() => () => {
     setPreviewMixTrim(1);
   }, []);
-  const total = useMemo(() => {
-    let end = 0;
-    for (const track of project.tracks) for (const clip of track.clips) end = Math.max(end, clip.start + clip.duration);
-    return Math.max(1, end);
-  }, [project]);
+  const total = useMemo(() => Math.max(1, projectDuration(project)), [project]);
   const shorts = project.aspect === "9:16";
   const shuttleLabel = shuttleRate === 0 ? "K" : shuttleRate > 0 ? `${shuttleRate}× ▶` : `${Math.abs(shuttleRate)}× ◀`;
 

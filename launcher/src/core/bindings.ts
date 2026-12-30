@@ -356,6 +356,8 @@ export interface ReplayMediaItem {
   markerCount: number;
   cameraKeyframeCount: number;
   hasThumbnail: boolean;
+  /** A first-edit backup exists, so the original camera can be restored. */
+  hasBackup: boolean;
   sizeBytes: number;
   readable: boolean;
 }
@@ -555,6 +557,10 @@ export interface PinionCore {
   replaymod_apply_preset(req: ReplayPresetRequest): Promise<ReplayEditResult>;
   replaymod_inject_highlights(req: ReplayHighlightRequest): Promise<ReplayEditResult>;
   replaymod_send_to_studio(req: ReplayStudioRequest): Promise<ReplayStudioHandoff>;
+  /** Atomically restore the first-edit original camera from its backup. */
+  replaymod_restore_camera(id: string): Promise<ReplayEditResult>;
+  /** Reveal a selected item, or the auto-discovered replay folder when omitted. */
+  replaymod_reveal(id?: string | null): Promise<void>;
 
   // studio — universal multi-track editor, media bin, projects and local FFmpeg render
   studio_project_save(project: StudioProject): Promise<StudioProjectSummary>;

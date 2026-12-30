@@ -619,6 +619,7 @@ export class MockCore implements PinionCore {
       markerCount: 2,
       cameraKeyframeCount: 3,
       hasThumbnail: false,
+      hasBackup: false,
       sizeBytes: 28_400_000,
       readable: true,
     },
@@ -634,6 +635,7 @@ export class MockCore implements PinionCore {
       markerCount: 0,
       cameraKeyframeCount: 0,
       hasThumbnail: false,
+      hasBackup: false,
       sizeBytes: 22_100_000,
       readable: true,
     },
@@ -1432,6 +1434,7 @@ export class MockCore implements PinionCore {
     };
     const cameraKeyframes = counts[req.preset];
     item.cameraKeyframeCount = cameraKeyframes;
+    item.hasBackup = true;
     return {
       id: item.id,
       backupPath: `${item.path}.bak`,
@@ -1519,6 +1522,29 @@ export class MockCore implements PinionCore {
           }
         : { assets: [], rejected: [] };
     return { item: { ...item }, mediaBin, markers };
+  }
+
+  async replaymod_restore_camera(id: string): Promise<ReplayEditResult> {
+    await sleep(25);
+    const item = this.replayItem(id);
+    if (item.kind !== "recording" || !item.readable) {
+      throw new Error("only readable ReplayMod recordings can restore the original camera");
+    }
+    if (!item.hasBackup) {
+      throw new Error("no original camera backup is available");
+    }
+    item.cameraKeyframeCount = 0;
+    return {
+      id: item.id,
+      backupPath: `${item.path}.bak`,
+      markersAdded: 0,
+      preset: null,
+      cameraKeyframes: 0,
+    };
+  }
+
+  async replaymod_reveal(_id?: string | null): Promise<void> {
+    await sleep(10);
   }
 
   async studio_project_save(project: StudioProject): Promise<StudioProjectSummary> {

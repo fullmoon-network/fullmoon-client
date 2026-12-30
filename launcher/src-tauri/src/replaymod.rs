@@ -109,6 +109,9 @@ pub struct ReplayMediaItem {
     pub marker_count: usize,
     pub camera_keyframe_count: usize,
     pub has_thumbnail: bool,
+    /// True when a first-edit backup is available for “restore original camera”.
+    #[serde(default)]
+    pub has_backup: bool,
     pub size_bytes: u64,
     pub readable: bool,
 }
@@ -337,6 +340,7 @@ fn summarize_media_sync(path: &Path, kind: ReplayMediaKind) -> Option<ReplayMedi
                 marker_count: 0,
                 camera_keyframe_count: 0,
                 has_thumbnail: false,
+                has_backup: backup_path(&canonical).is_file(),
                 size_bytes,
                 readable: false,
             };
@@ -364,6 +368,7 @@ fn summarize_media_sync(path: &Path, kind: ReplayMediaKind) -> Option<ReplayMedi
             marker_count: 0,
             camera_keyframe_count: 0,
             has_thumbnail: false,
+            has_backup: false,
             size_bytes,
             readable: size_bytes > 0,
         }),
@@ -1805,6 +1810,110 @@ pub async fn apply_preset_in(
     })
 }
 
+pub async fn restore_camera_in(root: &Path, id: &str) -> Result<ReplayEditResult> {
+    let _guard = EDIT_LOCK.lock().await;
+    let item = resolve_media_in(root, id).await?;
+    if item.kind != ReplayMediaKind::Recording || !item.readable {
+        return Err(Error::Invalid(
+            "only readable ReplayMod recordings can restore the original camera".into(),
+        ));
+    }
+    let original = PathBuf::from(&item.path);
+    let backup = backup_path(&original);
+    let backup_meta = tokio::fs::symlink_metadata(&backup).await.map_err(|_| {
+        Error::Invalid("no original camera backup is available".into())
+    })?;
+    if !backup_meta.file_type().is_file() {
+        return Err(Error::Invalid(
+            "original camera backup is not a regular file".into(),
+        ));
+    }
+
+    // Copy to an exclusively-created sibling, validate it with the same safe
+    // ZIP rules as every other write, then atomically replace the recording.
+    let temp = temp_path(&original);
+    let copied = async {
+        let mut source = tokio::fs::File::open(&backup).await?;
+        let mut target = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)
+            .await?;
+        tokio::io::copy(&mut source, &mut target).await?;
+        target.flush().await?;
+        target.sync_all().await?;
+        Ok::<_, Error>(())
+    }
+    .await;
+    if let Err(error) = copied {
+        let _ = tokio::fs::remove_file(&temp).await;
+        return Err(error);
+    }
+
+    let check_path = temp.clone();
+    let validated = tokio::task::spawn_blocking(move || {
+        let mut archive = open_archive(&check_path)?;
+        validate_archive(&mut archive)?;
+        ensure_recording_entry(&mut archive)?;
+        Ok::<_, Error>(())
+    })
+    .await
+    .map_err(|error| Error::Invalid(format!("replay restore task failed: {error}")))?;
+    if let Err(error) = validated {
+        let _ = tokio::fs::remove_file(&temp).await;
+        return Err(error);
+    }
+    if let Err(error) = atomic::replace_prepared(&temp, &original).await {
+        let _ = tokio::fs::remove_file(&temp).await;
+        return Err(error);
+    }
+
+    let snapshot_path = original.clone();
+    let camera_keyframes = tokio::task::spawn_blocking(move || {
+        snapshot_recording_sync(&snapshot_path).map(|snapshot| snapshot.camera_keyframe_count)
+    })
+    .await
+    .map_err(|error| Error::Invalid(format!("replay restore task failed: {error}")))??;
+
+    Ok(ReplayEditResult {
+        id: item.id,
+        backup_path: Some(backup.to_string_lossy().into_owned()),
+        markers_added: 0,
+        preset: None,
+        camera_keyframes,
+    })
+}
+
+fn replay_reveal_command(path: &Path) -> tokio::process::Command {
+    let mut command;
+    if cfg!(windows) {
+        command = tokio::process::Command::new("explorer");
+        command.arg(format!("/select,{}", path.display()));
+    } else if cfg!(target_os = "macos") {
+        command = tokio::process::Command::new("open");
+        command.arg("-R").arg(path);
+    } else {
+        command = tokio::process::Command::new("xdg-open");
+        command.arg(path.parent().unwrap_or(path));
+    }
+    command
+}
+
+pub async fn reveal_in(root: &Path, id: Option<&str>) -> Result<()> {
+    let target = if let Some(id) = id.map(str::trim).filter(|id| !id.is_empty()) {
+        PathBuf::from(resolve_media_in(root, id).await?.path)
+    } else {
+        let recordings = root.join(REPLAY_RECORDINGS_DIR);
+        if recordings.is_dir() {
+            recordings
+        } else {
+            root.to_path_buf()
+        }
+    };
+    let mut command = replay_reveal_command(&target);
+    command.spawn().map(|_| ()).map_err(Error::from)
+}
+
 fn replay_marker_to_studio(item_id: &str, index: usize, marker: &ReplayMarker) -> StudioMarker {
     let kind = marker
         .label
@@ -1883,6 +1992,16 @@ pub async fn replaymod_inject_highlights(req: ReplayHighlightRequest) -> Result<
 #[tauri::command]
 pub async fn replaymod_send_to_studio(req: ReplayStudioRequest) -> Result<ReplayStudioHandoff> {
     send_to_studio_in(&crate::paths::root(), req).await
+}
+
+#[tauri::command]
+pub async fn replaymod_restore_camera(id: String) -> Result<ReplayEditResult> {
+    restore_camera_in(&crate::paths::root(), &id).await
+}
+
+#[tauri::command]
+pub async fn replaymod_reveal(id: Option<String>) -> Result<()> {
+    reveal_in(&crate::paths::root(), id.as_deref()).await
 }
 
 // ── tests ─────────────────────────────────────────────────────
@@ -2307,5 +2426,45 @@ mod tests {
         assert_eq!(handoff.markers[0].label, "Existing marker");
         assert_eq!(handoff.markers[1].kind, "kill");
         assert_eq!(handoff.item.path, recording.to_string_lossy());
+    }
+
+    #[tokio::test]
+    async fn restore_camera_returns_to_the_first_original_without_losing_data() {
+        let workspace = TempWorkspace::new("restore");
+        let recording = workspace.write_fixture("restore.mcpr");
+        let original = std::fs::read(&recording).unwrap();
+        let original_recording = zip_entry_bytes(&recording, ENTRY_RECORDING);
+        let item = discover_in(&workspace.root).await.remove(0);
+        assert!(!item.has_backup);
+
+        let applied = apply_preset_in(
+            &workspace.root,
+            ReplayPresetRequest {
+                id: item.id.clone(),
+                preset: ReplayCameraPreset::Orbit,
+                start_ms: None,
+                end_ms: None,
+                focus: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(applied.backup_path.is_some());
+        let after_apply = discover_in(&workspace.root).await;
+        assert!(after_apply[0].has_backup, "a backup enables restore in the UI");
+
+        let restored = restore_camera_in(&workspace.root, &item.id).await.unwrap();
+        assert!(restored.preset.is_none());
+        assert_eq!(std::fs::read(&recording).unwrap(), original);
+        assert_eq!(
+            zip_entry_bytes(&recording, ENTRY_RECORDING),
+            original_recording
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(workspace.root.join(REPLAY_RECORDINGS_DIR))
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".part"))
+            .collect();
+        assert!(leftovers.is_empty(), "restore temp file was not cleaned up");
     }
 }

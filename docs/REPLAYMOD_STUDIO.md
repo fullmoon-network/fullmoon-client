@@ -1,6 +1,6 @@
 # Fullmoon Replay Studio — ReplayMod (.mcpr) / 클립 스튜디오 연동 설계
 
-- 상태: **R1 구현·검증 완료**, R2–R4 설계 확정
+- 상태: **R1·R2 구현·검증 완료**, R3–R4 설계 확정
 - 작업 레인: `/mnt/ssd240/lane-fullmoon-replay` · `feat/clips-replaymod-studio`
 - 릴리즈 격리: 이 문서와 구현은 **12/31 릴리즈(`release/client-1231-rc`)와 완전 별개**다. 메인 저장소, Oracle, 타 레인은 수정하지 않는다.
 - 목표: Minecraft ReplayMod 리플레이를 PUBG 리플레이처럼 직관적으로 탐색·카메라 연출·클립화하고, Fullmoon Clip Studio의 미디어 빈과 타임라인 마커로 원클릭 전달한다.
@@ -59,6 +59,7 @@ UI 문구에는 `.mcpr`, `.tmcpr`, `JSON`, `markers.json`, `timelines.json`, `ke
   - `replaymod_inject_highlights`
   - `replaymod_send_to_studio`
   - `PinionCore`, `TauriCore`, `MockCore`에 동일 계약을 추가한다.
+  - R2에서 `replaymod_restore_camera`, `replaymod_reveal`을 추가해 전체 8개 계약이 된다.
 - Studio 연동 계약
   - `ReplayStudioHandoff { item, mediaBin, markers }`
   - 렌더된 `.mp4`는 기존 Studio 미디어 가져오기 경로를 통해 미디어 빈에 등록한다.
@@ -74,26 +75,38 @@ R1 완료 기준:
 - `cargo test --offline -j 2 replaymod`, `npm test`, `npx tsc --noEmit` 통과
 - 증거 저장: `/mnt/ssd240/evidence/fullmoon-replay/`
 
-### R2 — ReplayMod 라이브러리 화면 (원클릭 UX)
+### R2 — ReplayMod 라이브러리 화면 (원클릭 UX, 완료)
 
 범위:
 
-- 사이드바/클립 영역에 **리플레이** 화면 추가. 카드에는 이름, 길이, 서버/버전 대신 사용자 친화적 설명, 썸네일, 하이라이트 개수만 표시한다.
+- 사이드바/클립 스튜디오 영역에 **리플레이** 화면 추가. 카드에는 이름, 길이, 서버/버전 대신 사용자 친화적 설명, 썸네일, 하이라이트 개수만 표시한다.
 - 카드 클릭 시:
   - 하이라이트 타임라인과 점프 칩 표시
   - 네 가지 카메라 프리셋 카드 표시
-  - "클립 스튜디오로 보내기" 주 버튼 표시
+  - "Fullmoon Clip Studio로 보내기" 주 버튼 표시
 - 프리셋 적용은 1클릭(확인 모달 없음)으로 수행하고, `.bak`이 있으면 "원래 카메라로 되돌리기"를 제공한다.
-- 렌더된 영상 카드는 바로 미디어 빈으로 보내고, 리플레이 카드는 R3 전까지 "스튜디오에서 영상 만들기"로 안내한다.
+- 렌더된 영상 카드는 미디어 빈과 첫 비디오 트랙에 바로 담고, 녹화 리플레이는 하이라이트 마커와 함께 Studio 프로젝트를 열어 R3 영상화 전 단계까지 이어 준다.
 - 파일 선택 대화상자 없이 자동 탐색 결과를 사용하며, 새로고침 버튼과 폴더 열기만 보조 동작으로 둔다.
 - 한국어/영어 i18n 키를 동시에 추가하고, 기술 용어가 노출되지 않는지 계약 테스트로 고정한다.
 
 완료 기준:
 
 - 키보드만으로 카드 선택 → 하이라이트 점프 → 프리셋 → Studio 보내기 가능
-- 1366×768과 1920×1080에서 레이아웃 깨짐 없음
+- 1600×1000과 1280×800, 다크/라이트에서 가로 넘침·잘림 없음
 - 빈 상태·손상된 파일·읽기 전용 파일·백업 존재 상태의 사용자 문구 명확
 - 스크린샷/접근성 증거 저장
+
+R2 구현 결과(2026-12-31):
+
+- 레일·클립 헤더·Studio 상단바·커맨드 팔레트에서 리플레이로 진입한다.
+- 1600×1000 실측: 좌측 라이브러리 336px, 상세 덱 896px, 미리보기 360px. 레일·상단바·독을 제외한 본문은 908px이며 가로 넘침이 없다.
+- 1280×800 실측: 라이브러리 307px, 상세 덱 605px, 미리보기 216px. CTA까지 한 화면에 들어오고 가로 넘침이 없다.
+- 카메라 프리셋은 활성 카드, 적용 완료 문구, 원본 복원 버튼으로 상태를 피드백한다.
+- Studio는 `document.body` 포털과 전용 z-index로 열어 기존 레일·상단바·독이 편집기 위로 겹치지 않는다.
+- 실제/생성 썸네일, 하이라이트 타임바, 점프 칩, 빈/오류/읽기 전용 상태를 제공한다.
+- 구간 지정 팝오버로 시작/끝을 고르고, 적용한 프리셋을 그 구간에만 반영한다.
+- 녹화 리플레이를 보내면 `1인칭 캠`·`3인칭 캠` 트랙과 하이라이트 마커가 같은 시간축에 정렬된 5트랙 프로젝트가 만들어진다.
+- headless Chromium 캡처(1600×1000·1280×800, 다크/라이트)는 `/mnt/ssd240/evidence/fullmoon-replay/r2-ui/`에 보관한다.
 
 ### R3 — Clip Studio 완전 연동 (리플레이 → 영상 → 타임라인)
 
@@ -130,7 +143,7 @@ R1 완료 기준:
 - 대용량 파일에서 UI 응답성 유지
 - 별도 릴리즈 승인 없이는 메인/릴리즈 브랜치에 병합하지 않음
 
-## 3. R1 데이터 흐름
+## 3. R1–R2 데이터 흐름
 
 ```text
 replay_recordings/*.mcpr ─┐
@@ -144,9 +157,12 @@ Fullmoon 하이라이트(offsetS) + clipOffsetMs
         └─> timelines.json ""  ┘
 
 id ─> ReplayStudioHandoff { mediaBin, StudioMarker[] }
+
+restore_camera(id) ─> .bak 검증 ─> 임시 ZIP 검증 ─> 원자적 복구
+reveal(id|null) ─> 파일 또는 자동 탐색 폴더 열기
 ```
 
-## 4. R1 IPC 계약
+## 4. IPC 계약 (전체 8개)
 
 | 명령 | 입력 | 출력 | 비고 |
 | --- | --- | --- | --- |
@@ -156,6 +172,8 @@ id ─> ReplayStudioHandoff { mediaBin, StudioMarker[] }
 | `replaymod_apply_preset` | `ReplayPresetRequest` | `ReplayEditResult` | `orbit`/`follow`/`cinematic-pan`/`dramatic-zoom` |
 | `replaymod_inject_highlights` | `ReplayHighlightRequest` | `ReplayEditResult` | 중복은 멱등하게 무시 |
 | `replaymod_send_to_studio` | `ReplayStudioRequest` | `ReplayStudioHandoff` | 미디어 빈 + Studio 마커 계약 |
+| `replaymod_restore_camera` | `id` | `ReplayEditResult` | 첫 원본 `.bak`으로 원자적 복구 |
+| `replaymod_reveal` | `id?: string \| null` | 없음 | 파일 또는 자동 탐색 폴더를 연다 |
 
 보안 불변식:
 
@@ -190,7 +208,7 @@ CARGO_TARGET_DIR=/mnt/ssd240/build/fullmoon-replay/cargo-target \
 # 프런트엔드 계약 + 타입
 cd launcher
 npm test
-npx tsc --noEmit
+npm run build
 ```
 
-증거는 `/mnt/ssd240/evidence/fullmoon-replay/`에 명령·환경·출력과 함께 저장한다. 실제 빌드 산출물과 증거는 저장소에 커밋하지 않는다.
+증거는 `/mnt/ssd240/evidence/fullmoon-replay/r2-ui/`에 명령·환경·출력과 함께 저장한다. R2는 `r2-ui/` 아래 다크/라이트·1600×1000/1280×800 스크린샷, 구간/영어/Studio 인계 캡처, 명령 로그와 실측 JSON을 포함한다. 실제 빌드 산출물과 증거는 저장소에 커밋하지 않는다.

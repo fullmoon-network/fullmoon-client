@@ -21,6 +21,7 @@ import { useT } from "./i18n";
 const DashboardScreen = lazyComponent(() => import("./screens/Dashboard").then((m) => ({ default: m.DashboardScreen })));
 const ModsScreen = lazyComponent(() => import("./screens/Mods").then((m) => ({ default: m.ModsScreen })));
 const ClipsScreen = lazyComponent(() => import("./screens/Clips").then((m) => ({ default: m.ClipsScreen })));
+const ReplayScreen = lazyComponent(() => import("./screens/Replay").then((m) => ({ default: m.ReplayScreen })));
 const CosmeticsScreen = lazyComponent(() => import("./screens/Cosmetics").then((m) => ({ default: m.CosmeticsScreen })));
 const AccountsScreen = lazyComponent(() => import("./screens/Accounts").then((m) => ({ default: m.AccountsScreen })));
 const SettingsScreen = lazyComponent(() => import("./screens/Settings").then((m) => ({ default: m.SettingsScreen })));
@@ -31,13 +32,14 @@ const SCREENS = {
   home: PlayScreen,
   mods: ModsScreen,
   clips: ClipsScreen,
+  replay: ReplayScreen,
   cosmetics: CosmeticsScreen,
   accounts: AccountsScreen,
   settings: SettingsScreen,
 } as const;
 
 function preloadChunks() {
-  const chunks = [DashboardScreen, ModsScreen, ClipsScreen, CosmeticsScreen, AccountsScreen, SettingsScreen, Skin3D];
+  const chunks = [DashboardScreen, ModsScreen, ClipsScreen, ReplayScreen, CosmeticsScreen, AccountsScreen, SettingsScreen, Skin3D];
   let i = 0;
   const next = () => {
     if (i < chunks.length) chunks[i++].preload().then(() => idle(next), () => idle(next));

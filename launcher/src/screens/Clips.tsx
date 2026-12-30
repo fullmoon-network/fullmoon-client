@@ -158,7 +158,7 @@ function ClipCard({
 }
 
 export function ClipsScreen() {
-  const { toast } = useStore();
+  const { setScreen, toast } = useStore();
   const { t, lang } = useT();
   const jobs = useUploads();
   const [connect, setConnect] = useState(false);
@@ -368,6 +368,9 @@ export function ClipsScreen() {
           <p className="clip-sub">{t("clips.subtitle")}</p>
         </div>
         <div className="clip-head-actions">
+          <Button variant="outline" icon="replay" onClick={() => setScreen("replay")} data-clips-open-replay>
+            {t("clips.openReplays")}
+          </Button>
           <Button variant="ghost" onClick={() => setConnect(true)}>
             {t("clips.connectTitle")}
           </Button>

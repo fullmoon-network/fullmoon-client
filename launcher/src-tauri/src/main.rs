@@ -163,6 +163,8 @@ fn main() {
             replaymod::replaymod_apply_preset,
             replaymod::replaymod_inject_highlights,
             replaymod::replaymod_send_to_studio,
+            replaymod::replaymod_restore_camera,
+            replaymod::replaymod_reveal,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Fullmoon")

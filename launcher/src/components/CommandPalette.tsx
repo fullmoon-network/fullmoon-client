@@ -20,6 +20,7 @@ const NAV: Array<{ id: Screen; icon: IconName }> = [
   { id: "dashboard", icon: "home" },
   { id: "mods", icon: "puzzle" },
   { id: "clips", icon: "clips" },
+  { id: "replay", icon: "replay" },
   { id: "cosmetics", icon: "feather" },
   { id: "accounts", icon: "users" },
   { id: "settings", icon: "gear" },

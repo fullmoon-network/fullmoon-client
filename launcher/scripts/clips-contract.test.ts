@@ -102,7 +102,7 @@ test("the clips screen is wired into navigation and the store", () => {
   assert.match(screen, /core\.clips_save\(\)/);
   assert.match(screen, /clips:\/\/saved/);
   assert.match(screen, /clips:\/\/error/);
-  assert.match(sidebar, /items: \["cosmetics", "clips", "accounts"\]/);
+  assert.match(sidebar, /items: \["cosmetics", "clips", "replay", "accounts"\]/);
   assert.match(sidebar, /clips: \(\n\s+<>\n\s+<rect/);
   assert.match(palette, /\{ id: "clips", icon: "clips" \}/);
   assert.match(app, /clips: ClipsScreen/);

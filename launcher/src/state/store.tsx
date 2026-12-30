@@ -75,7 +75,7 @@ function momentChime(kind: string) {
   }
 }
 
-export type Screen = "play" | "dashboard" | "home" | "mods" | "clips" | "cosmetics" | "accounts" | "settings";
+export type Screen = "play" | "dashboard" | "home" | "mods" | "clips" | "replay" | "cosmetics" | "accounts" | "settings";
 export type SettingsTab = "java" | "perf" | "look" | "hud" | "privacy" | "about";
 
 export interface Toast {
