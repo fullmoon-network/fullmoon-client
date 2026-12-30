@@ -389,6 +389,118 @@ fn map_roi(roi: Rect, content: ContentMap) -> Option<Rect> {
     })
 }
 
+/// Per-cell ROI mask flags. The low bits hold the 2x2 sub-sample foreground
+/// count; `PROTECTED` keeps saturated red/gold HUD accents from being
+/// mistaken for a bright scene background, and `BACKGROUND` marks the broad
+/// border-connected scene region excluded from glyph statistics.
+const CELL_FG_MASK: u8 = 0x07;
+const CELL_PROTECTED: u8 = 0x20;
+const CELL_BACKGROUND: u8 = 0x80;
+
+/// Foreground cells connected to an ROI border are scene background rather
+/// than HUD glyphs. On a bright snowfield or sky the background itself exceeds
+/// the absolute foreground luminance floor; excluding the border-connected
+/// region prevents it from inflating `fg`/`solid` and masking thin glyphs
+/// inside the dark kill-feed pill or banner box. Enclosed smoke banks do not
+/// touch the ROI border and stay in the mask, so the solidity gate still
+/// rejects them.
+fn mask_boundary_background(mask: &mut [u8], width: usize, height: usize, bit: u8) {
+    if width == 0 || height == 0 {
+        return;
+    }
+    let visited = bit >> 1;
+    let foreground = |value: u8| value & CELL_FG_MASK != 0;
+    let mut stack = Vec::new();
+    let mut component = Vec::new();
+    let mut seeds = Vec::with_capacity((width + height) * 2);
+    for x in 0..width {
+        seeds.push((x, 0));
+        seeds.push((x, height - 1));
+    }
+    for y in 1..height.saturating_sub(1) {
+        seeds.push((0, y));
+        seeds.push((width - 1, y));
+    }
+    for (sx, sy) in seeds {
+        let start = sy * width + sx;
+        if !foreground(mask[start]) || mask[start] & visited != 0 {
+            continue;
+        }
+        stack.clear();
+        component.clear();
+        mask[start] |= visited;
+        stack.push((sx, sy));
+        let mut broad = false;
+        while let Some((x, y)) = stack.pop() {
+            let idx = y * width + x;
+            component.push(idx);
+            let left = x > 0 && foreground(mask[idx - 1]);
+            let right = x + 1 < width && foreground(mask[idx + 1]);
+            let up = y > 0 && foreground(mask[idx - width]);
+            let down = y + 1 < height && foreground(mask[idx + width]);
+            // Only a broad scene region is background. A one-cell glyph
+            // stroke can have a four-neighbour junction, and a thin HUD
+            // accent bar can reach the ROI border, but neither contains a
+            // solid 3x3 block; those must remain part of the banner.
+            if left
+                && right
+                && up
+                && down
+                && x > 0
+                && x + 1 < width
+                && y > 0
+                && y + 1 < height
+                && foreground(mask[idx - width - 1])
+                && foreground(mask[idx - width + 1])
+                && foreground(mask[idx + width - 1])
+                && foreground(mask[idx + width + 1])
+            {
+                broad = true;
+            }
+            if left && mask[idx - 1] & visited == 0 {
+                mask[idx - 1] |= visited;
+                stack.push((x - 1, y));
+            }
+            if right && mask[idx + 1] & visited == 0 {
+                mask[idx + 1] |= visited;
+                stack.push((x + 1, y));
+            }
+            if up && mask[idx - width] & visited == 0 {
+                mask[idx - width] |= visited;
+                stack.push((x, y - 1));
+            }
+            if down && mask[idx + width] & visited == 0 {
+                mask[idx + width] |= visited;
+                stack.push((x, y + 1));
+            }
+        }
+        if broad {
+            let protected = component
+                .iter()
+                .filter(|&&idx| mask[idx] & CELL_PROTECTED != 0)
+                .count();
+            if protected * 2 >= component.len() {
+                // A broad saturated sky/sunset is background as a whole.
+                for idx in component.drain(..) {
+                    mask[idx] |= bit;
+                }
+            } else {
+                // A neutral bright scene can enclose a thin coloured HUD
+                // glyph (for example red death text during snow-map
+                // darkening). Drop the scene cells but keep that glyph.
+                for idx in component.drain(..) {
+                    if mask[idx] & CELL_PROTECTED == 0 {
+                        mask[idx] |= bit;
+                    }
+                }
+            }
+        }
+    }
+    for value in mask.iter_mut() {
+        *value &= !visited;
+    }
+}
+
 /// Convert the buffer-oriented window fraction (see
 /// `wayland_capture::buffer_fraction`) into the detector's canonical 320x180
 /// frame. Keep the unclipped window geometry so ROI sampling follows the
@@ -738,6 +850,7 @@ impl Vision {
         // than a cell is hit or missed depending on its phase.
         const SUB: usize = 2;
         const SUB_SQ: usize = SUB * SUB;
+        const BACKGROUND: u8 = CELL_BACKGROUND;
         let mut sampled = 0usize;
         let mut min_col = roi.w;
         let mut max_col = 0usize;
@@ -756,64 +869,70 @@ impl Vision {
         // captured frame, so mask/rows/span_x stay in the window's upright
         // canonical axes for 90/180/270-degree and flipped outputs.
         let mut mask = [0u8; CANON_W * CANON_H];
+
+        let sample_pixel =
+            |xx: usize, yy: usize, sub_x: usize, sub_y: usize| -> Option<(u8, u8, u8, usize)> {
+                let u = (roi.x + xx) as f64 + (sub_x as f64 + 0.5) / SUB as f64;
+                let v = (roi.y + yy) as f64 + (sub_y as f64 + 0.5) / SUB as f64;
+                let (sx, sy, ci) = match content {
+                    Some(content) => {
+                        let (x, y) = content.point(u, v);
+                        if x < 0.0
+                            || y < 0.0
+                            || x >= CANON_W as f64
+                            || y >= CANON_H as f64
+                        {
+                            return None;
+                        }
+                        let sx = (x * frame.width as f64 / CANON_W as f64).floor() as usize;
+                        let sy = (y * frame.height as f64 / CANON_H as f64).floor() as usize;
+                        if sx >= frame.width || sy >= frame.height {
+                            return None;
+                        }
+                        let cx = x.floor() as usize;
+                        let cy = y.floor() as usize;
+                        (sx, sy, cy * CANON_W + cx)
+                    }
+                    None => {
+                        let sx = (u * frame.width as f64 / CANON_W as f64).floor() as usize;
+                        let sy = (v * frame.height as f64 / CANON_H as f64).floor() as usize;
+                        if sx >= frame.width || sy >= frame.height {
+                            return None;
+                        }
+                        let cx = u.floor() as usize;
+                        let cy = v.floor() as usize;
+                        (sx, sy, cy * CANON_W + cx)
+                    }
+                };
+                let src = (sy * frame.width + sx) * 3;
+                Some((
+                    frame.rgb[src],
+                    frame.rgb[src + 1],
+                    frame.rgb[src + 2],
+                    ci,
+                ))
+            };
+
+        // First pass: build the foreground cell mask. A qualifying bright
+        // snow/sky region is hard to tell from glyph foreground from luma
+        // alone, so connectivity to the ROI border is resolved before the
+        // colour and stroke statistics are accumulated.
         for yy in 0..roi.h {
             for xx in 0..roi.w {
                 let mut cell_samples = 0usize;
                 let mut cell_fg = 0usize;
-                let mut cell_white = 0usize;
-                let mut cell_gold = 0usize;
-                let mut cell_red = 0usize;
-                let mut cell_cyan = 0usize;
-                let mut cell_changed = 0usize;
+                let mut cell_protected = false;
                 for sub_y in 0..SUB {
                     for sub_x in 0..SUB {
-                        let u = (roi.x + xx) as f64 + (sub_x as f64 + 0.5) / SUB as f64;
-                        let v = (roi.y + yy) as f64 + (sub_y as f64 + 0.5) / SUB as f64;
-                        let (sx, sy, ci) = match content {
-                            Some(content) => {
-                                let (x, y) = content.point(u, v);
-                                if x < 0.0
-                                    || y < 0.0
-                                    || x >= CANON_W as f64
-                                    || y >= CANON_H as f64
-                                {
-                                    continue;
-                                }
-                                let sx =
-                                    (x * frame.width as f64 / CANON_W as f64).floor() as usize;
-                                let sy =
-                                    (y * frame.height as f64 / CANON_H as f64).floor() as usize;
-                                if sx >= frame.width || sy >= frame.height {
-                                    continue;
-                                }
-                                let cx = x.floor() as usize;
-                                let cy = y.floor() as usize;
-                                (sx, sy, cy * CANON_W + cx)
-                            }
-                            None => {
-                                let sx =
-                                    (u * frame.width as f64 / CANON_W as f64).floor() as usize;
-                                let sy =
-                                    (v * frame.height as f64 / CANON_H as f64).floor() as usize;
-                                if sx >= frame.width || sy >= frame.height {
-                                    continue;
-                                }
-                                let cx = u.floor() as usize;
-                                let cy = v.floor() as usize;
-                                (sx, sy, cy * CANON_W + cx)
-                            }
+                        let Some((r, g, b, ci)) = sample_pixel(xx, yy, sub_x, sub_y) else {
+                            continue;
                         };
                         cell_samples += 1;
-                        let src = (sy * frame.width + sx) * 3;
-                        let (r, g, b) = (frame.rgb[src], frame.rgb[src + 1], frame.rgb[src + 2]);
-                        let (f, w, go, re, cya) = classify(r, g, b, fg_floor);
-                        cell_fg += f as usize;
-                        cell_white += w as usize;
-                        cell_gold += go as usize;
-                        cell_red += re as usize;
-                        cell_cyan += cya as usize;
+                        let (is_fg, _, is_gold, is_red, _) = classify(r, g, b, fg_floor);
+                        cell_fg += is_fg as usize;
+                        cell_protected |= is_gold || is_red;
                         if previous_same && self.luma[ci].abs_diff(self.previous[ci]) >= 18 {
-                            cell_changed += 1;
+                            changed += 1;
                         }
                     }
                 }
@@ -823,54 +942,94 @@ impl Vision {
                 sampled += cell_samples;
                 min_col = min_col.min(xx);
                 max_col = max_col.max(xx);
-                let idx = yy * roi.w + xx;
-                mask[idx] = cell_fg as u8;
-                if cell_fg > 0 {
-                    fg += cell_fg;
-                    min_x = min_x.min(xx);
-                    max_x = max_x.max(xx);
-                    rows[yy] = rows[yy].saturating_add(cell_fg as u16);
+                let mut cell = cell_fg as u8;
+                if cell_protected {
+                    cell |= CELL_PROTECTED;
                 }
-                white += cell_white;
-                gold += cell_gold;
-                red += cell_red;
-                cyan += cell_cyan;
-                changed += cell_changed;
+                mask[yy * roi.w + xx] = cell;
             }
         }
         if sampled == 0 {
             return Features::default();
         }
+        mask_boundary_background(&mut mask[..roi.w * roi.h], roi.w, roi.h, BACKGROUND);
+
+        // Second pass: accumulate glyph colour and extent only from
+        // foreground not belonging to the border-connected scene background.
+        // Pixel change stays scene-wide so a darkened death overlay or a
+        // shifted feed row still registers even when its dark backing is not
+        // foreground.
+        for yy in 0..roi.h {
+            for xx in 0..roi.w {
+                let idx = yy * roi.w + xx;
+                let cell = mask[idx];
+                let cell_fg = cell & CELL_FG_MASK;
+                if cell_fg == 0 || cell & BACKGROUND != 0 {
+                    continue;
+                }
+                let cell_fg = cell_fg as usize;
+                fg += cell_fg;
+                min_x = min_x.min(xx);
+                max_x = max_x.max(xx);
+                rows[yy] = rows[yy].saturating_add(cell_fg as u16);
+                for sub_y in 0..SUB {
+                    for sub_x in 0..SUB {
+                        let Some((r, g, b, _)) = sample_pixel(xx, yy, sub_x, sub_y) else {
+                            continue;
+                        };
+                        let (_, w, go, re, cya) = classify(r, g, b, fg_floor);
+                        white += w as usize;
+                        gold += go as usize;
+                        red += re as usize;
+                        cyan += cya as usize;
+                    }
+                }
+            }
+        }
+
         // A window that spills past the output only exposes part of the ROI.
         // Normalise by the sampled (visible) pixels so the off-screen rest
         // does not dilute fg/edge/red or shrink the text span.
         let count = sampled as f32;
         let visible_w = max_col.saturating_sub(min_col) + 1;
+        let retained = |nx: usize, ny: usize| -> u8 {
+            let value = mask[ny * roi.w + nx];
+            if value & BACKGROUND == 0 {
+                value & CELL_FG_MASK
+            } else {
+                0
+            }
+        };
         let mut fg_cells = 0usize;
         let mut solid_cells = 0usize;
         for yy in 0..roi.h {
             for xx in 0..roi.w {
                 let idx = yy * roi.w + xx;
-                if mask[idx] == 0 {
+                let cell = mask[idx] & CELL_FG_MASK;
+                if cell == 0 || mask[idx] & BACKGROUND != 0 {
                     continue;
                 }
                 fg_cells += 1;
-                if xx > 0
-                    && xx + 1 < roi.w
-                    && yy > 0
-                    && yy + 1 < roi.h
-                    && mask[idx - 1] > 0
-                    && mask[idx + 1] > 0
-                    && mask[idx - roi.w] > 0
-                    && mask[idx + roi.w] > 0
-                {
+                let left = if xx > 0 { retained(xx - 1, yy) } else { 0 };
+                let right = if xx + 1 < roi.w {
+                    retained(xx + 1, yy)
+                } else {
+                    0
+                };
+                let up = if yy > 0 { retained(xx, yy - 1) } else { 0 };
+                let down = if yy + 1 < roi.h {
+                    retained(xx, yy + 1)
+                } else {
+                    0
+                };
+                if left > 0 && right > 0 && up > 0 && down > 0 {
                     solid_cells += 1;
                 }
-                if xx + 1 < roi.w && mask[idx + 1] > 0 {
-                    edges += mask[idx].min(mask[idx + 1]) as usize;
+                if right > 0 {
+                    edges += cell.min(right) as usize;
                 }
-                if yy + 1 < roi.h && mask[idx + roi.w] > 0 {
-                    edges += mask[idx].min(mask[idx + roi.w]) as usize;
+                if down > 0 {
+                    edges += cell.min(down) as usize;
                 }
             }
         }
@@ -2623,6 +2782,50 @@ mod tests {
         text(&mut f, w, 276 * s, 19 * s, s, part[3], [245, 245, 245]);
         text(&mut f, w, 222 * s, 33 * s, s, part[4], [245, 245, 245]);
         text(&mut f, w, 276 * s, 33 * s, s, part[5], [245, 245, 245]);
+        f
+    }
+
+    /// Bright sunlit snowfield / sky in-match frame. The white-blue background
+    /// exceeds the absolute HUD foreground floor, just like a Vikendi snow
+    /// field or bright sky, while the survival HUD keeps it in-match.
+    fn bright_world(w: usize, h: usize, phase: u32) -> Vec<u8> {
+        let mut f = vec![0u8; w * h * 3];
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y * w + x) * 3;
+                let wave = (((x / 24 + y / 30 + phase as usize) % 7) as u8) * 2;
+                f[i] = 178 + wave;
+                f[i + 1] = 190 + wave;
+                f[i + 2] = 204 + wave;
+            }
+        }
+        draw_alive_hud(&mut f, w);
+        f
+    }
+
+    /// One top-right kill-feed row. PUBG draws the dark pill only around the
+    /// rows that are present, so a single row leaves most of the canonical
+    /// FEED_ROI showing the bright world behind it.
+    fn bright_single_feed(w: usize, h: usize, phase: u32, headshot: bool) -> Vec<u8> {
+        let mut f = bright_world(w, h, phase);
+        let s = w / CANON_W;
+        fill(&mut f, w, 208 * s, 4 * s, 108 * s, 18 * s, [8, 12, 18]);
+        text(&mut f, w, 216 * s, 9 * s, s, "ALPHA", [245, 245, 245]);
+        text(&mut f, w, 268 * s, 9 * s, s, "BETA", [245, 245, 245]);
+        if headshot {
+            fill(&mut f, w, 252 * s, 8 * s, 5 * s, 8 * s, [255, 190, 55]);
+        }
+        f
+    }
+
+    /// Centred red kill banner over the same bright background.
+    fn bright_kill_banner(w: usize, h: usize, phase: u32) -> Vec<u8> {
+        let mut f = bright_world(w, h, phase);
+        let s = w / CANON_W;
+        let msg = "YOU KILLED ENEMY";
+        let tw = msg.chars().count() * 6 * s;
+        fill(&mut f, w, (w - 150 * s) / 2, 66 * s, 150 * s, 34 * s, [7, 10, 14]);
+        text(&mut f, w, (w - tw) / 2, 72 * s, s, msg, [240, 72, 62]);
         f
     }
 
@@ -4637,6 +4840,51 @@ mod tests {
         assert!(
             !vision.non_gameplay,
             "a changing kill-feed row was latched as a menu"
+        );
+    }
+
+    #[test]
+    fn bright_snow_background_does_not_mask_single_feed_or_kill_banner() {
+        // Regression: on a sunlit Vikendi snowfield or bright sky the world
+        // behind the HUD already exceeds the absolute foreground luminance
+        // floor. Treating that connected bright scene as a HUD glyph inflated
+        // `fg`/`solid` and rejected both a single-row kill feed and a red kill
+        // banner before they could be classified.
+        let (w, h) = (1920, 1080);
+        let start = Instant::now();
+        let detect = |event: &[u8]| -> Vec<EventKind> {
+            let clock = std::cell::Cell::new(0u64);
+            let mut vision = Vision::new();
+            for phase in 100..106 {
+                let quiet = sample_vision(
+                    &mut vision,
+                    &clock,
+                    start,
+                    w,
+                    h,
+                    &bright_world(w, h, phase),
+                );
+                assert!(
+                    quiet.is_empty(),
+                    "quiet bright background emitted a false event: {quiet:?}"
+                );
+            }
+            let mut events = Vec::new();
+            for _ in 0..3 {
+                events.extend(sample_vision(&mut vision, &clock, start, w, h, event));
+            }
+            events
+        };
+
+        let feed_events = detect(&bright_single_feed(w, h, 140, true));
+        let banner_events = detect(&bright_kill_banner(w, h, 140));
+        let feed_ok =
+            feed_events.contains(&EventKind::Headshot) && feed_events.contains(&EventKind::Kill);
+        let banner_ok =
+            banner_events.contains(&EventKind::Kill) && !banner_events.contains(&EventKind::Death);
+        assert!(
+            feed_ok && banner_ok,
+            "bright snow/sky background masked HUD events: feed={feed_events:?}, banner={banner_events:?}"
         );
     }
 
@@ -7826,5 +8074,10 @@ mod tests {
             "the next match's kill feed stayed suppressed: {recovered:?}"
         );
     }
+
+
+
+
+
 
 }

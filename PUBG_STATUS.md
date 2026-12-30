@@ -1,6 +1,7 @@
 # Fullmoon PUBG 클립 지원 — 최종 검증 및 마감 상태
 
 - 작성 시각: 2026-12-27 KST
+- 최종 갱신: 2026-12-31 KST (3.40 설원·밝은 하늘 배경 미탐 수정)
 - 워크트리: `/mnt/ssd120/lane-fullmoon-pubg` (branch `feat/clips-pubg`)
 - 빌드 타겟: `launch.sh` 미지정으로 `CARGO_TARGET_DIR=/mnt/ssd240/build/cargo-target/fullmoon-pubg`
 - 작업 영역: `launcher/src-tauri` (Rust core), `launcher/src` (Tauri webview UI)
@@ -461,6 +462,15 @@
 - 증거: `/mnt/ssd120/evidence/fullmoon-pubg/wayland-triple-crop/`(약 1.3 MB) 및 `/mnt/ssd120/evidence/fullmoon-pubg/right-top-bottom-death-crop/`(약 12 KB), 레포 밖.
 - 한계(정직): sway headless 2출력의 합성 helper 창 1개로 normal transform의 우측+상하 동시 crop death overlay 1건과 경계·transform 회귀만 실측했다. 회전/flipped 출력과 우측+상하 동시 crop의 결합, 90% 이상 오프스크린 창, 다중 crop 동시성, 물리 모니터 회전·hotplug, XWayland/Xorg 다중 모니터, GNOME/KDE 포털, 실제 PUBG/Proton/BattlEye Wayland는 미검증이다.
 
+### 3.40 설원·밝은 하늘 배경에서 단일 킬피드 행·킬 배너 미탐
+
+- 발견: `FEED_ROI`·`CENTER_ROI`의 `classify()`는 절대 휘도(`mx >= 145`)로 전경을 판정하고, `solid`는 4방향 이웃이 모두 전경인 셀 비율로 연기·배경을 걸러낸다. 설원(Vikendi)이나 밝은 하늘처럼 ROI 배경 자체가 145를 넘으면, 킬피드의 어두운 행 배경 밖이나 킬 배너의 어두운 박스 밖 밝은 장면이 전경·white로 집계된다. 그 결과 단일 행 킬피드(행 높이만큼만 어두운 배경)와 중앙 킬 배너가 `fg` 상한 0.55와 `solid < 0.65` 게이트에서 수정 전 모두 `[]`로 누락됐다. 합성 1920×1080 밝은 장면 `[178..204]` + 생존 HUD에서 단일 행 킬피드와 빨간 킬 배너 모두 미탐이었다.
+- 수정: `Vision::feature`를 2패스로 나눠 2×2 서브샘플 전경 마스크를 먼저 만들고, ROI 경계에 연결되면서 3×3 고형 내부를 가진 넓은 배경 성분만 장면 배경으로 제거한 뒤 `fg`/`white`/`gold`/`red`/`cyan`/`edge`/`solid`/`span_x`/`bands`를 계산한다. 1셀 두께 글리프 획·얇은 금색 배너 장식은 3×3 고형 내부가 없어 보존되고, 넓은 중성 밝은 배경 안에 놓인 빨간 사망 문구는 배경 셀만 제거하고 빨간 글리프는 보존한다. `changed`는 기존처럼 ROI 전체 장면 변화에서 계산해 사망 오버레이의 어두워짐과 시프트된 킬피드 행 변화 신호를 유지했다. 경계에 닿지 않는 연기 구름은 마스크에 남아 기존 `solid` 게이트로 계속 억제된다.
+- 회귀 테스트: `bright_snow_background_does_not_mask_single_feed_or_kill_banner` — 밝은 장면 6프레임으로 조용한 베이스라인을 학습한 뒤 단일 행 헤드샷 킬피드(`Headshot`+`Kill`)와 빨간 킬 배너(`Kill`, `Death` 아님)를 각각 검증하고, 조용한 밝은 프레임이 오탐을 내지 않는지 확인한다.
+- fix-first 실측: `pre-fix-bright-background.log` **0 passed / 1 failed** — `bright snow/sky background masked HUD events: feed=[], banner=[]`; `post-fix-bright-background.log` **1 passed / 0 failed**.
+- 전체 게이트: `cargo-test.log` **207 passed / 0 failed / 54 ignored**(64.49 s; `pubg_events::tests` 41 passed / 20 ignored), `npm-test.log` **65 passed / 0 failed**, `tsc-exit.txt` **exit 0**(`tsc.log` 0 B), `invasive-scan.txt` Rust 41 + web 43 파일 프로덕션 매치 **0**·변경 파일 전체 매치 **0**, `measure.log` 정확도 **7/7·오탐 0**(1080p/1440p, debug profile). 정적 스캔은 OS X11/Wayland 화면 캡처·HUD 픽셀 분석 외에 PUBG 프로세스 메모리 읽기·인젝션·후킹·패킷 변조가 없음을 확인했다.
+- 한계(정직): 1920×1080 합성 밝은 장면만 단위 검증했다. 실제 PUBG Vikendi 설원/하늘의 반투명 킬피드 배경·HDR/톤매핑·실기 4K 소스 픽셀과 실제 경기 프레임은 이 호스트에 PUBG/Steam/Proton/BattlEye가 없어 미검증이다.
+
 ## 4. 최종 테스트/빌드 게이트
 
 | 게이트 | 결과 | 증거 |
@@ -473,7 +483,8 @@
 - 빌드 산출물: `dist/index.html` 1.25 kB(gzip 0.70), CSS 92.45 kB(15.77), JS 본번들 327.95 kB(106.36), 부가 청크 0.13/1.41/13.35 kB.
 - 참고: `npm test`는 `--experimental-strip-types`를 사용하므로 Node ≥22가 필요하다. 이 환경의 기본 `/usr/bin/node`는 v20.19.2여서 실패하며, `/opt/node22/bin` (v22.16.0)을 PATH 앞에 두고 실행해 통과시켰다.
 - `cargo test`의 51개 ignored는 기존의 실기/네트워크/키링 opt-in 테스트와 PUBG 벤치마크·E2E, 미리보기 프록시·Linux 오디오·Wayland 실클립 테스트다. 그중 PUBG 관련 `measure_accuracy_and_cpu`와 `real_pubg_multipart`는 위 3.1/3.3, `real_preview_proxy`는 위 3.6, `real_linux_audio_capture`는 위 3.7, `real_wayland_capture`/`real_wayland_event_frames`는 위 3.8, `real_wayland_delayed_window`는 3.9, `real_wayland_delayed_event_target`는 3.10, `real_xwayland_window_without_pid`/`real_xwayland_event_target_without_pid`는 3.12, `real_xwayland_duplicate_title_window`/`real_xwayland_duplicate_title_event_target`는 3.13, `real_wayland_output_resize_keeps_recording`/`real_wayland_output_resize_keeps_event_detection`은 3.14, `real_x11_window_resize_keeps_recording`/`real_x11_window_resize_keeps_event_detection`은 3.15, `real_x11_window_unmap_resume_keeps_recording`/`real_x11_window_unmap_keeps_event_detection`은 3.16, `real_wayland_output_disable_resume_keeps_recording`/`real_wayland_output_disable_keeps_event_detection`은 3.17, `real_x11_window_recreate_resume_keeps_recording`/`real_x11_window_recreate_keeps_event_detection`은 3.18, `real_wayland_output_move_keeps_recording`/`real_wayland_output_move_keeps_event_detection`은 3.19, `real_x11_multi_window_records_main`/`real_x11_multi_window_event_targets_main`은 3.20, `real_wayland_multi_window_records_main`/`real_wayland_multi_window_event_targets_main`은 3.21, `real_linux_audio_capture_follows_default_sink_change`는 `linux-audio-pipewire-sink/`, `real_wayland_audio_capture_follows_default_sink_change`는 3.22, `real_linux_audio_monitor_reacts_to_default_sink_change`는 3.23, `real_linux_audio_capture_resumes_after_default_sink_recreate`는 3.24, `real_linux_audio_monitor_recovers_after_pulse_server_restart`는 3.25, `real_x11_minimized_larger_window_records_viewable_main`은 3.26, `real_x11_pidless_minimized_duplicate_selects_viewable`은 3.27, `real_xwayland_cross_pid_duplicate_selects_sway_window`/`real_xwayland_cross_pid_duplicate_event_targets_sway_window`는 3.28, `real_xwayland_multi_window_cross_pid_decoy_selects_own_main`/`real_xwayland_multi_window_cross_pid_decoy_event_targets_own_main`은 3.29, `real_wayland_offset_scaled_window_roi_detects_kill`은 3.30/3.31/3.32/3.33/3.34/3.35 증거로, `real_wayland_mid_session_roi_reseed_keeps_event_detection`은 3.36, `real_wayland_rotated_mid_session_roi_reseed_keeps_event_detection`은 3.37, `real_wayland_cropped_window_death_overlay_is_detected`는 3.38/3.39 증거로 별도 실행 검증했다.
-- 초기 56-test 로그(`final-npm-*`, `final-npm-gate.log`)는 select 회귀 테스트 추가 전 기록이고, 57-test 로그(`native-theme-npm-gate.log`/`native-theme-cargo-gate.log`)는 미리보기 프록시 회귀 테스트 추가 전 기록이다. 현재 기준은 `npm test` 58개·`cargo test` 154개(51 ignored)이며 `wayland-triple-crop/head-cargo-test.log`/`head-npm-test.log`/`head-npm-build.log` 및 위 3.5~3.39가 최종이다. 3.39에서 Node 22 `npm test` 58/58(1006.2 ms)과 Vite build(2.11 s)를 재확인했다.
+- **3.40 최신 게이트(2026-12-31):** `cargo test` **207 passed / 0 failed / 54 ignored**(64.49 s), Node 22 `npm test` **65 passed / 0 failed**, `npx tsc --noEmit` **exit 0**, 비침투 스캔 **0/0**. 증거는 `pubg-bright-background/{cargo-test.log,npm-test.log,tsc.log,tsc-exit.txt,invasive-scan.txt,gate.txt,measure.log}`이며, `gate.txt`에서 load1=0.54·io some avg10=1.26·MemAvailable=14021480 kB를 기록했다.
+- 초기 56-test 로그(`final-npm-*`, `final-npm-gate.log`)는 select 회귀 테스트 추가 전 기록이고, 57-test 로그(`native-theme-npm-gate.log`/`native-theme-cargo-gate.log`)는 미리보기 프록시 회귀 테스트 추가 전 기록이다. 58-test `wayland-triple-crop` 기록은 3.39 기준이고, 3.40 후속 수정 이후 최신 기준은 `cargo test` 207개(54 ignored)·`npm test` 65개다. 3.39에서 Node 22 `npm test` 58/58(1006.2 ms)과 Vite build(2.11 s)를 재확인했다.
 
 ## 5. 증거 파일 목록 (`/mnt/ssd120/evidence/fullmoon-pubg/`)
 
@@ -528,10 +539,12 @@
 - `tauri-app/run9/{probe_preview.sh,probe.log,cache-cold.txt,cold-analysis.json,warm-analysis.json,cold-settled-analysis.json,warm-settled-analysis.json,cold-loaded.png,warm-loaded.png}` — 최종 Tauri WebKitGTK 미리보기 cold/warm 픽셀 통계 실측
 - `tauri-app/run4/editor-settled.png` — 미리보기 수정 전 프레임 미렌더링 기준 캡처
 - `final-cargo-test.log`, `final-npm-test.log`, `final-npm-gate.log`, `cargo-test.log`, `npm-test.log`, `npm-build.log`, `check.log` — 이전 회차 로그(현재 기준 수치는 위 최종 로그 사용)
+- `pubg-bright-background/{pre-fix-bright-background.log,post-fix-bright-background.log,pubg-events-tests.log,cargo-test.log,cargo-exit.txt,npm-test.log,npm-exit.txt,node-version.txt,tsc.log,tsc-exit.txt,invasive-scan.txt,measure.log,gate.txt,summary.md,commit.txt,diff-stat.txt,git-status.txt,sha256.txt}` — 설원·밝은 하늘 배경에서 단일 킬피드 행·킬 배너 미탐(pre 0/1→post 1/0), 전체 cargo/npm/tsc/비침투 게이트
 
 ## 6. 남은 한계 (미검증으로 명시)
 
 - 실제 PUBG + BattlEye 라이브 경기에서의 프로세스 감지/화면 캡처/이벤트 감지/자동 저장은 이 호스트에서 실행하지 못했다.
+- 3.40의 밝은 배경 마스킹은 합성 1920×1080 프레임 기준이다. 실제 Vikendi 설원/하늘의 반투명 HUD 배경·HDR/톤매핑·실기 4K 소스에서의 동작은 미검증이다.
 - Windows/macOS 실기 런타임, Windows NSIS 패키지, 실제 GPU 인코더 경로는 미검증이다.
 - 실제 Oracle `fullmoon.ink` 업로드, DB 저장, 실제 Discord webhook 전송은 미검증이다(순수 v2 검증기 + 로컬 HTTP E2E까지만 검증).
 - UI E2E 40화면은 headless Chromium + MockCore다. 패키징 Tauri WebKitGTK 실창은 클립 편집기 select 닫힘·팝업 테마와 캐시 Blob 프록시 미리보기 재생의 두 경계만 검증했으며, 오디오 청취·시킹 프레임 정확도·전체 화면·Windows/macOS WebView 실측은 아니다.
