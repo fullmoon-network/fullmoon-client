@@ -1175,3 +1175,30 @@ E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 �
 - **한계(정직)**:
   - FFmpeg 실측은 AAC 인코딩 전 `[aout]` WAV(48kHz stereo f32)와 `audio_only=true` 프로덕션 플래너 경로다. 합성 톤 합이 리미터 knee(0.88) 아래라 리미터 비선형 구간은 포함하지 않는다.
   - 2초 상한과 `max(명시적 fade, 겹침/전환)` 의미는 기존 프리뷰·영상 계약을 그대로 따랐으며, 2초를 넘는 겹침에서 페이드 창을 재설계하지는 않았다.
+
+### 실결함 수정: 꼬리 프리즈만 남긴 클립이 FFmpeg에서 이동 영상·오디오로 내보내지던 문제 (2026-12-31)
+
+- **원인**:
+  - TS `trimClip()`은 10초 원본 + 2초 tail freeze 클립의 in-point를 마지막까지 당기면 `sourceStart=10`, `sourceSpan=0`, `freeze=2`, `duration=2`인 상태를 만든다(기존 계약 테스트 `E3: trimming the in-point into a tail freeze preserves the real source end`). 프리뷰 `PreviewMedia`/`PreviewAudio`는 `baseDuration = sourceSpan / speed = 0`이므로 클립 내내 `sourceStart`의 프레임을 유지하고 오디오를 일시정지한다.
+  - 반면 Rust `effective_source_range()`는 `source_span <= 0.01`을 "source_span 미기록" 레거시 값으로 간주해 `remaining.min(30)`으로 바꿨다. 그래서 `sourceSpan=0`인 정상 프리즈 클립도 export에서는 `trim=start=0:duration=20.0000`과 `atrim=start=0:duration=20.0000`으로 계획되어, 프리뷰가 멈춘 프레임 대신 원본 영상과 오디오를 계속 재생했다.
+  - 수정 전 실측(30초 `320x180@30` 색상 사이클 + 440Hz 원본, `sourceStart=10/sourceSpan=0/freeze=2` 2초 클립): 0.5초와 1.5초 프레임 중심 RGB가 `[0,175,0]`(초록)에서 `[36,45,254]`(파랑)로 바뀌어 `meanAbsRgbDiff=139.993`(프리뷰 기대 `0.0`), 오디오 `max_volume=-8.5 dB`(프리뷰 기대 무음)였다.
+- **수정(Rust `studio.rs`)**:
+  - `effective_source_range()`: 편집기 정규화 불변식 `duration = source_span / speed + freeze`를 이용해 `source_span≈0 && freeze>0 && duration<=freeze+0.06`을 명시적 전체 프리즈 홀드로 판별한다. 양수 `source_span`은 0.01초 미만이어도 그대로 사용하고, `freeze`가 없는 0만 레거시 `remaining.min(30)` 폴백으로 남겼다.
+  - `build_media_layer()`: 전체 프리즈 클립은 `trim=end_frame=1,tpad=stop_mode=clone:stop_duration={duration},fps={fps}`로 `sourceStart`의 한 프레임을 클립 길이만큼 복제한다. `setpts`를 `tpad` 앞에 두면 duration 0 프레임이 되어 clone이 비므로 `tpad` 뒤의 공통 `setpts=PTS-STARTPTS`에 맡긴다.
+  - `build_audio_node()`: `source_span≈0`이면 원본 오디오를 읽지 않고 `anullsrc=r=48000:cl=stereo,atrim=duration={duration}`으로 무음을 만든다. `AudioMixEntry`/ducking 윈도우 등록은 그대로 유지해 프리뷰 `audioMixAt()`의 활성 클립 계약과 맞췄다.
+  - 회귀 테스트: Rust `fully_frozen_head_trim_exports_held_frame_and_silence`, `tiny_positive_source_span_and_legacy_zero_are_distinguished`; 실제 FFmpeg 증거 테스트 `freeze_hold_render_evidence`(ignored).
+- **수정 전/후 실측** (`freeze-hold-{before,after}.json`, `outputs/freeze-hold-{before,after}.{mp4,filter.txt,cmd}`, `outputs/freeze-hold-{before,after}-{0.5,1.5}s.png`, `freeze-hold-source.mp4`):
+  - `build_render_plan()`의 실제 export 그래프를 `-ss 10.0000` 입력으로 libx264/AAC 렌더해 0.5초·1.5초 프레임과 오디오 피크를 측정했다. 프리뷰가 붙드는 소스 10.0초 프레임은 `[0,177,0]`이다.
+  - 수정 전: `graph.freezesFirstFrame=false`, `graph.audioSilenceSource=false`, 중심 RGB `[0,175,0]`→`[36,45,254]`, `meanAbsRgbDiff=139.993`, `audioMaxDb=-8.5`, `pass=false`.
+  - 수정 후: 그래프에 `trim=end_frame=1,tpad=stop_mode=clone:stop_duration=2.0000`과 `anullsrc`가 들어갔고, 0.5초·1.5초 중심 RGB 모두 `[0,175,0]`, `meanAbsRgbDiff=0.0`, `audioMaxDb=-91.0`(FFmpeg digital-silence floor), `pass=true`.
+- **검증**:
+  - 수정 전 단위 테스트: 두 신규 Rust 테스트가 `duration=20.0000`/`26.0000` 폴백과 `trim=end_frame=1` 부재로 실패(`freeze-hold-rust-unit-before.log`). 수정 후 통과(`freeze-hold-rust-unit-after.log`).
+  - 실제 FFmpeg 증거: 수정 전 `freeze-hold-ffmpeg-before.log`는 기대 위반으로 assert 실패(JSON·MP4 선저장), 수정 후 `freeze-hold-ffmpeg-after.log` 통과.
+  - `PATH=/opt/node22/bin:$PATH npm test` → **168 passed / 0 failed** (`freeze-hold-npm-test.log`).
+  - `npx tsc --noEmit` → 통과, 출력 0바이트 (`freeze-hold-tsc.log`).
+  - `PATH=/opt/node22/bin:$PATH npm run build` → 통과, `index-B4Pz3UIt.js` 497.02 kB / gzip 157.51 kB (`freeze-hold-build.log`).
+  - `CARGO_TARGET_DIR=/mnt/ssd120/build/fullmoon-studio/cargo-target FULLMOON_STUDIO_SCRATCH=/mnt/ssd120/build/fullmoon-studio/test-tmp cargo test --offline -j 2 studio` → **34 passed / 0 failed / 17 ignored** (`freeze-hold-cargo-studio.log`).
+  - `git diff --check` 통과. 이번 레인에서 띄운 Vite/Chromium/FFmpeg 잔여 프로세스 0개(타 레인 `:5921` 프로세스는 건드리지 않음).
+- **한계(정직)**:
+  - 이번 실측은 `build_render_plan()`이 만든 FFmpeg export 그래프를 직접 렌더한 것으로, Tauri 앱에서 마우스로 트림하는 E2E는 기존 TS `trimClip` 계약 테스트로 상태를 재현했다.
+  - 프리뷰 정지는 `sourceStart` 프레임 유지 계약이며, 컨테이너 keyframe 탐색에 따른 ±1프레임 차이는 이번 수정 범위 밖이다.

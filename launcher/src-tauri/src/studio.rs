@@ -3084,8 +3084,19 @@ fn effective_source_range(clip: &StudioClip, asset: &ResolvedMedia) -> (f64, f64
     let max_start = (asset.duration_sec - 0.05).max(0.0);
     let start = clamp(clip.source_start, 0.0, max_start);
     let remaining = (asset.duration_sec - start).max(0.04);
-    let span = if clip.source_span > 0.01 {
-        clamp(clip.source_span, 0.04, remaining)
+    // The editor normalizes every media/audio clip to
+    // duration = source_span / speed + freeze. A zero span with a matching
+    // freeze hold is therefore a deliberate "head trim consumed the source,
+    // only the held tail remains" state, not the legacy sentinel for a
+    // missing source_span. Keep the remaining.min(30s) fallback only for the
+    // legacy shape (zero span with no freeze hold behind it).
+    let freeze_only = clip.source_span <= 0.0001
+        && clip.freeze > 0.002
+        && clip.duration <= clip.freeze + 0.06;
+    let span = if freeze_only {
+        0.0
+    } else if clip.source_span > 0.0001 {
+        clip.source_span.clamp(0.0, remaining)
     } else {
         remaining.min(30.0)
     };
@@ -3393,13 +3404,24 @@ impl<'a> RenderGraph<'a> {
         }
         let (_, source_span) = effective_source_range(clip, asset);
         let clip_duration = clip.duration.max(0.05);
-        let mut chain = format!(
-            "[{input_index}:a]atrim=start=0:duration={source_span:.4},asetpts=PTS-STARTPTS{}",
-            atempo_chain(clip.speed)
-        );
-        chain.push_str(&format!(
-            ",apad=whole_dur={clip_duration:.4},atrim=duration={clip_duration:.4},asetpts=PTS-STARTPTS"
-        ));
+        let mut chain = if source_span <= 0.0001 && clip.freeze > 0.002 {
+            // The preview pauses the element at the start of a fully held
+            // freeze, so export must emit silence instead of reading the rest
+            // of the asset. The clip still registers its ducking window below,
+            // matching audioMixAt()'s active-clip contract.
+            format!(
+                "anullsrc=r=48000:cl=stereo,atrim=duration={clip_duration:.4},asetpts=PTS-STARTPTS"
+            )
+        } else {
+            let mut chain = format!(
+                "[{input_index}:a]atrim=start=0:duration={source_span:.4},asetpts=PTS-STARTPTS{}",
+                atempo_chain(clip.speed)
+            );
+            chain.push_str(&format!(
+                ",apad=whole_dur={clip_duration:.4},atrim=duration={clip_duration:.4},asetpts=PTS-STARTPTS"
+            ));
+            chain
+        };
         // Preview `clipAudioGain()` applies the same peak-derived normalize
         // gain; fold it into this volume step so a clip with both normalize
         // and ducking lands on volume*normalize*0.28 in both renderers.
@@ -3575,16 +3597,27 @@ impl<'a> RenderGraph<'a> {
         } else {
             let (_, source_span) = effective_source_range(clip, asset);
             let speed = clamp(clip.speed, 0.25, 4.0);
-            let mut chain = format!(
-                "[{input_index}:v]trim=start=0:duration={source_span:.4},setpts=(PTS-STARTPTS)/{speed:.4},fps={}",
-                self.fps
-            );
-            if clip.freeze > 0.002 {
-                chain.push_str(&format!(
-                    ",tpad=stop_mode=clone:stop_duration={:.4}",
-                    clip.freeze.min(30.0)
-                ));
-            }
+            let mut chain = if source_span <= 0.0001 && clip.freeze > 0.002 {
+                // Preview baseDuration() is zero for a fully held freeze, so it
+                // keeps the frame at source_start for the whole clip. Trim to
+                // that single frame and clone it across the clip duration.
+                format!(
+                    "[{input_index}:v]trim=end_frame=1,tpad=stop_mode=clone:stop_duration={clip_duration:.4},fps={}",
+                    self.fps
+                )
+            } else {
+                let mut chain = format!(
+                    "[{input_index}:v]trim=start=0:duration={source_span:.4},setpts=(PTS-STARTPTS)/{speed:.4},fps={}",
+                    self.fps
+                );
+                if clip.freeze > 0.002 {
+                    chain.push_str(&format!(
+                        ",tpad=stop_mode=clone:stop_duration={:.4}",
+                        clip.freeze.min(30.0)
+                    ));
+                }
+                chain
+            };
             chain.push_str(&format!(
                 ",trim=duration={clip_duration:.4},setpts=PTS-STARTPTS,format=rgba"
             ));
@@ -6917,6 +6950,112 @@ mod tests {
     }
 
     #[test]
+    fn fully_frozen_head_trim_exports_held_frame_and_silence() {
+        // Trimming the head of a 10s base + 2s freeze clip into the held tail
+        // leaves an editor-normalized clip with sourceSpan = 0, freeze = 2 and
+        // duration = 2. Preview baseDuration() is then 0, so the video holds
+        // the frame at sourceStart and the audio stays paused for the clip.
+        let mut clip = video_clip("freeze-only", Some("vid"), 0.0, 2.0);
+        clip.source_start = 10.0;
+        clip.source_span = 0.0;
+        clip.freeze = 2.0;
+        let mut project = base_project("freeze-only", 320, 180, 30);
+        project.tracks.push(StudioTrack {
+            id: "video".into(),
+            kind: StudioTrackKind::Video,
+            name: "Video".into(),
+            clips: vec![clip],
+            ..StudioTrack::default()
+        });
+        normalize_project(&mut project);
+        let job = scratch_dir("freeze-only-plan");
+        let mut resolved = HashMap::new();
+        resolved.insert(
+            "vid".into(),
+            ResolvedMedia {
+                path: PathBuf::from("/tmp/freeze-only.mp4"),
+                kind: StudioAssetKind::Video,
+                duration_sec: 30.0,
+                has_audio: true,
+                peak: 0.25,
+            },
+        );
+        let plan = build_render_plan(&project, &resolved, &job, 320, 180, 30, 2.0).unwrap();
+        let script = &plan.script;
+        assert!(
+            script.contains("trim=end_frame=1,tpad=stop_mode=clone:stop_duration=2.0000"),
+            "a fully held freeze clip must clone its first frame across the clip duration (setpts before tpad would leave a zero-duration frame):\n{script}"
+        );
+        assert!(
+            !script.contains("trim=start=0:duration=20.0000"),
+            "source_span=0 must not fall back to the un-trimmed remainder of the asset:\n{script}"
+        );
+        assert!(
+            script.contains("anullsrc=r=48000:cl=stereo,atrim=duration=2.0000"),
+            "the preview pauses audio for a fully held freeze, so export must emit silence:\n{script}"
+        );
+        let _ = std::fs::remove_dir_all(&job);
+    }
+
+    #[test]
+    fn tiny_positive_source_span_and_legacy_zero_are_distinguished() {
+        let job = scratch_dir("freeze-span-contract");
+        let mut resolved = HashMap::new();
+        resolved.insert(
+            "vid".into(),
+            ResolvedMedia {
+                path: PathBuf::from("/tmp/freeze-span.mp4"),
+                kind: StudioAssetKind::Video,
+                duration_sec: 30.0,
+                has_audio: true,
+                peak: 0.25,
+            },
+        );
+
+        // Editor-normalized clip: 5ms of source followed by a 2s freeze hold.
+        // Even a sub-frame span is explicit, not the legacy "unset" sentinel.
+        let mut tiny = video_clip("tiny", Some("vid"), 0.0, 2.005);
+        tiny.source_start = 4.0;
+        tiny.source_span = 0.005;
+        tiny.freeze = 2.0;
+        let mut project = base_project("tiny-span", 320, 180, 30);
+        project.tracks.push(StudioTrack {
+            id: "video".into(),
+            kind: StudioTrackKind::Video,
+            name: "Video".into(),
+            clips: vec![tiny],
+            ..StudioTrack::default()
+        });
+        let plan = build_render_plan(&project, &resolved, &job, 320, 180, 30, 2.005).unwrap();
+        assert!(
+            plan.script.contains("trim=start=0:duration=0.0050"),
+            "a tiny explicit source span must not be replaced by the legacy fallback:\n{}",
+            plan.script
+        );
+
+        // Legacy projects with no recorded source span (0) and no freeze keep
+        // the historical remaining.min(30s) fallback.
+        let mut legacy = video_clip("legacy", Some("vid"), 0.0, 5.0);
+        legacy.source_span = 0.0;
+        legacy.freeze = 0.0;
+        let mut project = base_project("legacy-span", 320, 180, 30);
+        project.tracks.push(StudioTrack {
+            id: "video".into(),
+            kind: StudioTrackKind::Video,
+            name: "Video".into(),
+            clips: vec![legacy],
+            ..StudioTrack::default()
+        });
+        let plan = build_render_plan(&project, &resolved, &job, 320, 180, 30, 5.0).unwrap();
+        assert!(
+            plan.script.contains("trim=start=0:duration=30.0000"),
+            "legacy unset source spans must keep the remaining-source fallback:\n{}",
+            plan.script
+        );
+        let _ = std::fs::remove_dir_all(&job);
+    }
+
+    #[test]
     fn filter_graph_plan_exercises_every_effect_path() {
         let job = scratch_dir("plan-job");
         let mut project = base_project("plan", 1280, 720, 30);
@@ -10083,6 +10222,272 @@ mod tests {
             plan.script
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    #[ignore = "runs a real FFmpeg freeze-hold render and writes evidence"]
+    async fn freeze_hold_render_evidence() {
+        let phase = std::env::var("FULLMOON_FREEZE_HOLD_PHASE")
+            .unwrap_or_else(|_| "latest".into());
+        assert!(
+            phase
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_'),
+            "invalid evidence phase: {phase}"
+        );
+        let evidence = evidence_dir();
+        let outputs = evidence.join("outputs");
+        std::fs::create_dir_all(&outputs).unwrap();
+        let root = scratch_dir("freeze-hold-evidence");
+        let job = root.join("job");
+        std::fs::create_dir_all(&job).unwrap();
+        let fixture = outputs.join("freeze-hold-source.mp4");
+
+        // 30s solid color cycling red/green/blue each second plus a 440Hz tone.
+        // At source 10.5s the frame is green; at 11.5s it is blue. A frozen
+        // hold at sourceStart=10 must keep the green frame for the whole clip
+        // and emit silence where the preview pauses the audio element.
+        let source = "color=c=red:s=320x180:r=30:d=30,hue=h='mod(floor(t),3)*120'";
+        let status = std::process::Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-nostdin",
+                "-y",
+                "-threads",
+                "1",
+                "-filter_threads",
+                "1",
+                "-f",
+                "lavfi",
+                "-i",
+                source,
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000:duration=30",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "128k",
+                "-af",
+                "volume=4",
+                "-shortest",
+                "-movflags",
+                "+faststart",
+            ])
+            .arg(&fixture)
+            .status()
+            .expect("ffmpeg freeze-hold fixture failed to start");
+        assert!(status.success(), "could not create freeze-hold fixture");
+
+        let mut clip = video_clip("hold", Some("src"), 0.0, 2.0);
+        clip.source_start = 10.0;
+        clip.source_span = 0.0;
+        clip.freeze = 2.0;
+        let mut project = base_project("freeze-hold-evidence", 320, 180, 30);
+        project.tracks.push(StudioTrack {
+            id: "video".into(),
+            kind: StudioTrackKind::Video,
+            name: "Video".into(),
+            clips: vec![clip],
+            ..StudioTrack::default()
+        });
+        normalize_project(&mut project);
+
+        let mut resolved = HashMap::new();
+        resolved.insert(
+            "src".into(),
+            ResolvedMedia {
+                path: fixture.clone(),
+                kind: StudioAssetKind::Video,
+                duration_sec: 30.0,
+                has_audio: true,
+                peak: 0.5,
+            },
+        );
+        let plan = build_render_plan(&project, &resolved, &job, 320, 180, 30, 2.0).unwrap();
+        let filter_path = outputs.join(format!("freeze-hold-{phase}.filter.txt"));
+        std::fs::write(&filter_path, &plan.script).unwrap();
+        let cmd_path = outputs.join(format!("freeze-hold-{phase}.cmd"));
+        std::fs::write(
+            &cmd_path,
+            format!(
+                "ffmpeg -ss {:.4} -i {} -filter_complex_script {} -map [vout] -map [aout] -c:v libx264 -pix_fmt yuv420p -c:a aac -t 2.0000 {}\n",
+                plan.inputs[0].start_sec.unwrap_or(0.0),
+                fixture.display(),
+                filter_path.display(),
+                outputs.join(format!("freeze-hold-{phase}.mp4")).display(),
+            ),
+        )
+        .unwrap();
+
+        let mp4 = outputs.join(format!("freeze-hold-{phase}.mp4"));
+        let _ = std::fs::remove_file(&mp4);
+        let render = std::process::Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-nostdin",
+                "-y",
+                "-threads",
+                "1",
+                "-filter_threads",
+                "1",
+            ])
+            .args(input_args(&plan.inputs, 30))
+            .arg("-filter_complex_script")
+            .arg(&filter_path)
+            .args([
+                "-map",
+                "[vout]",
+                "-map",
+                "[aout]",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-crf",
+                "18",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-aac_pns",
+                "0",
+                "-aac_tns",
+                "0",
+                "-b:a",
+                "128k",
+                "-ar",
+                "48000",
+                "-ac",
+                "2",
+                "-t",
+                "2.0000",
+                "-movflags",
+                "+faststart",
+                "-f",
+                "mp4",
+            ])
+            .arg(&mp4)
+            .current_dir(&job)
+            .output()
+            .expect("ffmpeg freeze-hold render failed to start");
+        assert!(
+            render.status.success(),
+            "ffmpeg freeze-hold render failed: {}",
+            String::from_utf8_lossy(&render.stderr)
+        );
+
+        // 30 fps: frame 15 = 0.5s and frame 45 = 1.5s inside the 2s hold.
+        let frame_a = rgb_frame_from_mp4(&mp4, 15, 320, 180);
+        let frame_b = rgb_frame_from_mp4(&mp4, 45, 320, 180);
+        let mean_abs_diff = frame_a
+            .iter()
+            .zip(frame_b.iter())
+            .map(|(a, b)| (*a as i32 - *b as i32).abs())
+            .sum::<i32>() as f64
+            / (frame_a.len().max(1) as f64);
+        let center = |frame: &[u8]| -> [u8; 3] {
+            let offset = (90 * 320 + 160) * 3;
+            [frame[offset], frame[offset + 1], frame[offset + 2]]
+        };
+        let png_a = outputs.join(format!("freeze-hold-{phase}-0.5s.png"));
+        let png_b = outputs.join(format!("freeze-hold-{phase}-1.5s.png"));
+        save_mp4_frame_png(&mp4, 15, &png_a);
+        save_mp4_frame_png(&mp4, 45, &png_b);
+
+        // The 440Hz tone in the source makes any leak into the hold obvious.
+        let (mean_db, max_db) = ffmpeg_mean_max_db(&mp4);
+        // Preview holds the frame at sourceStart=10, which is green in the
+        // fixture. Compare the rendered hold against that source frame so a
+        // missing overlay layer (canvas-only background) cannot pass as frozen.
+        let preview_rgb = rgb_at_from_mp4(&fixture, "10.0", 160, 90);
+        let center_a = center(&frame_a);
+        let center_b = center(&frame_b);
+        let matches_preview = |rgb: [u8; 3]| -> bool {
+            rgb.iter()
+                .zip(preview_rgb.iter())
+                .all(|(a, b)| (*a as i32 - *b as i32).abs() <= 20)
+        };
+        let preview_frame_visible = matches_preview(center_a) && matches_preview(center_b);
+        let graph_freezes = plan.script.contains("trim=end_frame=1")
+            && plan.script.contains("tpad=stop_mode=clone");
+        let graph_silence = plan.script.contains("anullsrc=");
+        let frame_frozen = mean_abs_diff <= 1.0;
+        let audio_silent = max_db <= -60.0;
+        let pass =
+            graph_freezes && graph_silence && frame_frozen && audio_silent && preview_frame_visible;
+
+        let summary = serde_json::json!({
+            "at": now_iso(),
+            "phase": phase,
+            "renderer": "ffmpeg 7.1.5 build_render_plan() full export graph",
+            "fixture": fixture.to_string_lossy(),
+            "clip": {
+                "sourceStart": 10.0,
+                "sourceSpan": 0.0,
+                "freeze": 2.0,
+                "duration": 2.0,
+                "speed": 1.0,
+                "previewBaseDuration": 0.0,
+                "previewHeldSourceTime": 10.0
+            },
+            "graph": {
+                "filterPath": filter_path.to_string_lossy(),
+                "outputMp4": mp4.to_string_lossy(),
+                "freezesFirstFrame": graph_freezes,
+                "audioSilenceSource": graph_silence
+            },
+            "measurement": {
+                "frameA": {
+                    "frame": 15,
+                    "time": 0.5,
+                    "centerRgb": center_a,
+                    "png": png_a.to_string_lossy()
+                },
+                "frameB": {
+                    "frame": 45,
+                    "time": 1.5,
+                    "centerRgb": center_b,
+                    "png": png_b.to_string_lossy()
+                },
+                "previewSourceFrame": {
+                    "sourceTime": 10.0,
+                    "centerRgb": preview_rgb
+                },
+                "previewFrameVisible": preview_frame_visible,
+                "meanAbsRgbDiff": mean_abs_diff,
+                "audioMeanDb": mean_db,
+                "audioMaxDb": max_db
+            },
+            "expectation": {
+                "frameDiffMax": 1.0,
+                "audioMaxDbMax": -60.0,
+                "preview": "sourceStart=10 (green) held for the full 2s with paused audio"
+            },
+            "pass": pass
+        });
+        std::fs::write(
+            evidence.join(format!("freeze-hold-{phase}.json")),
+            serde_json::to_vec_pretty(&summary).unwrap(),
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(
+            pass,
+            "freeze-hold export diverged from preview: frozen={frame_frozen} (diff {mean_abs_diff:.3}), visible={preview_frame_visible} (A={center_a:?} B={center_b:?} expected={preview_rgb:?}), silent={audio_silent} (max {max_db:.1} dB), graphFreezes={graph_freezes}, graphSilence={graph_silence}\n{}",
+            plan.script
+        );
     }
 
     #[tokio::test]
