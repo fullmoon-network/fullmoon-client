@@ -8,6 +8,7 @@ import type { Clip } from "../core/bindings";
 import { exportCopy, preview, previewProxy, type Edit } from "../core/video";
 import { useStore } from "../state/store";
 import BRAND from "../brand";
+import { ClipStudio } from "./ClipStudio";
 
 type PreviewPhase = "native" | "proxy" | "failed";
 
@@ -32,7 +33,8 @@ export function ClipEditor({
   const [end, setEnd] = useState(length);
   const [cap, setCap] = useState(10);
   const [codec, setCodec] = useState<Edit["codec"]>("h264");
-  const [publish, setPublish] = useState(false);
+  const [publish, setPublish] = useState<Edit | null>(null);
+  const [studio, setStudio] = useState(false);
   const [busy, setBusy] = useState(false);
   const playing = ["starting", "running"].includes(game.state);
   const edit = { id: clip.id, start, end, cap, codec };
@@ -90,13 +92,32 @@ export function ClipEditor({
           : "",
       ].filter(Boolean)
     : [];
+  if (studio)
+    return (
+      <ClipStudio
+        clip={clip}
+        close={() => setStudio(false)}
+        refresh={refresh}
+        onShare={(rendered) => {
+          refresh();
+          setStudio(false);
+          setPublish({
+            id: rendered.id,
+            start: 0,
+            end: rendered.durationSec ?? length ?? 1,
+            cap: 300,
+            codec: "h264",
+          });
+        }}
+      />
+    );
   if (publish)
     return (
       <Modal open onClose={close} title={t("clips.share")} width={520}>
         <PublishForm
+          edit={publish}
           clip={clip}
-          edit={edit}
-          back={() => setPublish(false)}
+          back={() => setPublish(null)}
           close={close}
         />
       </Modal>
@@ -281,9 +302,23 @@ export function ClipEditor({
           <Button
             variant="primary"
             disabled={busy || !isRealCore || !validRange}
-            onClick={() => setPublish(true)}
+            onClick={() => setPublish(edit)}
           >
             {t("clips.share")}
+          </Button>
+        </div>
+        <div className="clip-studio-entry">
+          <div>
+            <strong>{t("studio.title")}</strong>
+            <span>{t("studio.openHint")}</span>
+          </div>
+          <Button
+            variant="soft"
+            icon="clips"
+            onClick={() => setStudio(true)}
+            data-clip-studio-open
+          >
+            {t("studio.open")}
           </Button>
         </div>
         <p className="clip-sub" role="status">

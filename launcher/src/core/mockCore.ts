@@ -42,10 +42,24 @@ import type {
   VersionSummary,
 } from "./bindings";
 import { clipSettingsView } from "./clipView";
+import type {
+  StudioAsset,
+  StudioMediaImportResult,
+  StudioPeaks,
+  StudioPreviewTrimRequest,
+  StudioPreviewTrimResult,
+  StudioProject,
+  StudioProjectSummary,
+  StudioProxy,
+  StudioRenderRequest,
+  StudioRenderResult,
+} from "../studio/types";
 import { isAnchor } from "./hud";
 import { levelOf } from "./logLevel";
 import { loadState, saveState } from "./persistence";
 import BRAND from "../brand";
+import { assetKindForMime, stereoDownmixPeak } from "../studio/model";
+import { decodeProjectFile, decodeProjectValue, encodeProjectFile, snapshotProjectForRecovery } from "../studio/projectFile";
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
@@ -68,6 +82,58 @@ const uid = () =>
     return (c === "x" ? r : (r & 0x3) | 0x8).toString(16);
   });
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
+
+/** Decode a browser blob URL with WebAudio so the MockCore path gets the same
+ *  full-bandwidth peak and 160-bucket waveform the Rust `studio_peaks`
+ *  command computes. Returns null for video/unsupported containers. */
+async function decodedAudioPeaks(
+  url: string | undefined,
+  bucketCount = 160,
+): Promise<{ peak: number; buckets: number[]; channels: number } | null> {
+  if (!url || typeof window === "undefined" || typeof fetch !== "function") return null;
+  const w = window as typeof window & {
+    webkitOfflineAudioContext?: typeof OfflineAudioContext;
+    webkitAudioContext?: typeof AudioContext;
+  };
+  const Offline = w.OfflineAudioContext ?? w.webkitOfflineAudioContext;
+  const Audio = w.AudioContext ?? w.webkitAudioContext;
+  if (!Offline && !Audio) return null;
+  const ctx: OfflineAudioContext | AudioContext = Offline
+    ? new Offline(1, 1, 48000)
+    : new Audio();
+  try {
+    const response = await fetch(url);
+    if (!response.ok) return null;
+    const bytes = await response.arrayBuffer();
+    const decoded = await ctx.decodeAudioData(bytes.slice(0));
+    if (!decoded.length) return null;
+    const channels = Array.from({ length: decoded.numberOfChannels }, (_, index) =>
+      decoded.getChannelData(index),
+    );
+    const peak = stereoDownmixPeak(channels);
+    /* Keep the 160-bucket waveform mono-compatible like Rust's -ac 1 peaks
+     * extraction, but normalize must use the stereo-downmix peak above so
+     * quad/5.1/7.1 assets match `analyze_audio_peak()` in studio.rs. */
+    const buckets = new Array<number>(bucketCount).fill(0);
+    const scale = channels.length ? 1 / channels.length : 0;
+    for (let frame = 0; frame < decoded.length; frame++) {
+      let sample = 0;
+      for (const channel of channels) sample += channel[frame] * scale;
+      const level = Math.abs(sample);
+      const bucket = Math.min(bucketCount - 1, Math.floor((frame * bucketCount) / decoded.length));
+      if (level > buckets[bucket]) buckets[bucket] = level;
+    }
+    return {
+      peak: Number.isFinite(peak) ? Math.max(0, peak) : 0,
+      buckets: buckets.map((value) => Math.round(Math.min(1, value) * 1000) / 1000),
+      channels: decoded.numberOfChannels,
+    };
+  } catch {
+    return null;
+  } finally {
+    if (!Offline) void (ctx as AudioContext).close().catch(() => {});
+  }
+}
 
 /* ── seed data ─────────────────────────────────────────────── */
 
@@ -530,6 +596,7 @@ export class MockCore implements PinionCore {
   private handlers = new Map<CoreEventName, Set<Handler<CoreEventName>>>();
   private timers = new Set<ReturnType<typeof setTimeout>>();
   private authPolls = new Map<string, number>();
+  private studioRenderCancels = new Map<string, boolean>();
 
   constructor() {
     const saved = loadState();
@@ -1196,5 +1263,285 @@ export class MockCore implements PinionCore {
     void id;
     await sleep(20);
     return null;
+  }
+
+  /* ── studio: browser-safe persistence, demo media and honest simulated renders ── */
+
+  /** The map holds legacy bare project objects and new `.fmproj` strings
+   *  side-by-side so upgrading does not orphan existing browser projects. */
+  private studioProjectMap(): Record<string, unknown> {
+    if (typeof localStorage === "undefined") return {};
+    const raw = localStorage.getItem("pinion.studio.projects.v1");
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error("studio project store is corrupt");
+    }
+    return parsed as Record<string, unknown>;
+  }
+
+  private decodeStudioProject(value: unknown): StudioProject | null {
+    const decoded = typeof value === "string" ? decodeProjectFile(value) : decodeProjectValue(value);
+    return decoded.ok ? decoded.project : null;
+  }
+
+  private writeStudioProjects(map: Record<string, unknown>) {
+    if (typeof localStorage === "undefined") return;
+    // Let quota/storage errors reject the caller instead of clearing recovery
+    // after a save that never reached storage.
+    localStorage.setItem("pinion.studio.projects.v1", JSON.stringify(map));
+  }
+
+  private studioSummary(project: StudioProject): StudioProjectSummary {
+    const clipCount = project.tracks.reduce((n, t) => n + t.clips.length, 0);
+    return {
+      id: project.id,
+      name: project.name,
+      updatedAt: project.updatedAt,
+      sourceClipId: project.sourceClipId,
+      trackCount: project.tracks.length,
+      clipCount,
+      sizeBytes: new Blob([JSON.stringify(project)]).size,
+    };
+  }
+
+  async studio_project_save(project: StudioProject): Promise<StudioProjectSummary> {
+    await sleep(30);
+    const encoded = encodeProjectFile(project);
+    const decoded = decodeProjectFile(encoded);
+    if (!decoded.ok) throw new Error(`invalid project (${decoded.code}): ${decoded.message}`);
+    const copy = decoded.project;
+    const map = this.studioProjectMap();
+    map[copy.id] = encoded;
+    this.writeStudioProjects(map);
+    return this.studioSummary(copy);
+  }
+
+  async studio_project_list(): Promise<StudioProjectSummary[]> {
+    await sleep(20);
+    return Object.values(this.studioProjectMap())
+      .map((raw) => this.decodeStudioProject(raw))
+      .filter((project): project is StudioProject => project !== null)
+      .map((project) => this.studioSummary(project))
+      .sort((a, b) => {
+        /* Match the Rust list: order by parsed instants so mixed UTC offsets
+         * or variable fractional digits cannot reorder the project list. */
+        const at = Date.parse(a.updatedAt);
+        const bt = Date.parse(b.updatedAt);
+        if (Number.isFinite(at) && Number.isFinite(bt)) return bt - at;
+        return b.updatedAt.localeCompare(a.updatedAt);
+      });
+  }
+
+  async studio_project_load(id: string): Promise<StudioProject> {
+    await sleep(20);
+    const map = this.studioProjectMap();
+    if (!(id in map)) throw new Error(`project ${id} not found`);
+    const stored = map[id];
+    const decoded = typeof stored === "string" ? decodeProjectFile(stored) : decodeProjectValue(stored);
+    if (!decoded.ok) {
+      throw new Error(`project ${id} is corrupt (${decoded.code}): ${decoded.message}`);
+    }
+    return decoded.project;
+  }
+
+  async studio_project_delete(id: string): Promise<void> {
+    await sleep(15);
+    const map = this.studioProjectMap();
+    delete map[id];
+    this.writeStudioProjects(map);
+  }
+
+  async studio_recovery_save(project: StudioProject): Promise<void> {
+    if (typeof localStorage === "undefined") return;
+    const snapshot = snapshotProjectForRecovery(project);
+    localStorage.setItem("pinion.studio.recovery.v1", encodeProjectFile(snapshot));
+  }
+
+  async studio_recovery_load(): Promise<StudioProject | null> {
+    if (typeof localStorage === "undefined") return null;
+    const raw = localStorage.getItem("pinion.studio.recovery.v1");
+    if (!raw) return null;
+    const decoded = decodeProjectFile(raw);
+    return decoded.ok ? decoded.project : null;
+  }
+
+  async studio_recovery_clear(): Promise<void> {
+    if (typeof localStorage !== "undefined") localStorage.removeItem("pinion.studio.recovery.v1");
+  }
+
+  async studio_media_import(paths: string[]): Promise<StudioMediaImportResult> {
+    await sleep(30);
+    const result: StudioMediaImportResult = { assets: [], rejected: [] };
+    for (const raw of paths) {
+      const path = raw.trim();
+      if (!path) continue;
+      const name = path.split(/[\\/]/).pop() || path;
+      const kind = assetKindForMime(name);
+      if (!kind) {
+        result.rejected.push({ name, path, reason: "unsupported" });
+        continue;
+      }
+      result.assets.push({
+        id: uid(),
+        name,
+        kind,
+        path,
+        durationSec: kind === "image" ? 5 : 12,
+        width: kind === "audio" ? 0 : 1920,
+        height: kind === "audio" ? 0 : 1080,
+        fps: kind === "image" ? 0 : 30,
+        hasAudio: kind !== "image",
+        sizeBytes: 0,
+      });
+    }
+    return result;
+  }
+
+  async studio_media_preview(asset: StudioAsset): Promise<string> {
+    return asset.url ?? asset.path;
+  }
+
+  async studio_proxy(asset: StudioAsset, height: 480 | 720): Promise<StudioProxy> {
+    await sleep(10);
+    return { path: asset.path, url: asset.url, height, cached: true };
+  }
+
+  async studio_peaks(asset: StudioAsset): Promise<StudioPeaks> {
+    await sleep(12);
+    const duration = Math.max(1, asset.durationSec || 12);
+    const decoded = await decodedAudioPeaks(asset.url);
+    if (decoded) {
+      return {
+        assetId: asset.id,
+        durationSec: duration,
+        sampleRate: 8000,
+        buckets: decoded.buckets,
+        peak: decoded.peak,
+        channels: asset.channels && asset.channels > 0 ? asset.channels : decoded.channels,
+        cached: true,
+      };
+    }
+    const buckets = Array.from({ length: 160 }, (_, i) => {
+      const a = Math.abs(Math.sin(i * 0.37 + asset.name.length)) * 0.62;
+      const b = Math.abs(Math.sin(i * 0.11 + 1.7)) * 0.28;
+      const envelope = Math.sin((i / 159) * Math.PI * 0.9 + 0.12);
+      return Math.min(1, (a + b + 0.08) * Math.max(0.18, envelope));
+    });
+    const peak = Math.max(...buckets);
+    return {
+      assetId: asset.id,
+      durationSec: duration,
+      sampleRate: 8000,
+      buckets,
+      peak,
+      channels: asset.channels ?? 0,
+      cached: true,
+    };
+  }
+
+  async studio_frame(asset: StudioAsset, atSec: number, width: number): Promise<string | null> {
+    const hue = [...asset.id].reduce((n, c) => (n * 31 + c.charCodeAt(0)) % 360, 0);
+    const tone = asset.kind === "audio" ? 154 : asset.kind === "image" ? 42 : hue;
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${Math.max(64, width)}" height="90" viewBox="0 0 320 180"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop stop-color="hsl(${tone} 38% 38%)"/><stop offset="1" stop-color="hsl(${tone + 24} 34% 15%)"/></linearGradient></defs><rect width="320" height="180" fill="url(#g)"/><circle cx="${120 + ((atSec * 17) % 80)}" cy="72" r="46" fill="rgba(255,255,255,.12)"/><path d="M0 142 Q90 112 180 142 T320 136 V180 H0Z" fill="rgba(5,8,22,.4)"/></svg>`;
+    return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+  }
+
+  async studio_render(
+    req: StudioRenderRequest,
+    progress: (pct: number) => void,
+    _destination?: string | null,
+    renderId?: string,
+  ): Promise<StudioRenderResult> {
+    const cancelId = renderId?.trim() || `mock-${uid()}`;
+    this.studioRenderCancels.set(cancelId, false);
+    try {
+      for (let i = 1; i <= 5; i++) {
+        await sleep(110);
+        if (this.studioRenderCancels.get(cancelId)) throw new Error("render cancelled");
+        progress(i * 20);
+      }
+      if (this.studioRenderCancels.get(cancelId)) throw new Error("render cancelled");
+      let duration = 0;
+      for (const track of req.project.tracks) {
+        for (const clip of track.clips) duration = Math.max(duration, clip.start + clip.duration);
+      }
+      duration = Math.max(duration, 1);
+      const destination = req.destination;
+      let clip: StudioRenderResult["clip"] = null;
+      if (!destination) {
+        const id = `studio-${uid()}`;
+        clip = {
+          id,
+          path: `/mock/studio/${id}.mp4`,
+          thumbnailPath: null,
+          createdAt: new Date().toISOString(),
+          durationSec: duration,
+          sizeBytes: Math.round(duration * req.bitrateKbps * 125),
+        };
+        this.clips = [clip, ...this.clips];
+        this.emit("clips://saved", clip as Clip);
+      }
+      return {
+        projectId: req.project.id,
+        clip,
+        outputPath: destination ?? clip?.path ?? null,
+        sizeBytes: clip?.sizeBytes ?? Math.round(duration * req.bitrateKbps * 125),
+        durationSec: duration,
+        width: req.width,
+        height: req.height,
+        fps: req.fps,
+        codec: req.codec,
+        encoder: "browser-demo",
+        gpu: false,
+        passes: req.capMb ? 2 : 1,
+        filterGraphPath: "",
+        audioTrim: 1,
+        simulated: true,
+      };
+    } finally {
+      this.studioRenderCancels.delete(cancelId);
+    }
+  }
+
+  async studio_render_cancel(renderId: string): Promise<void> {
+    const id = renderId.trim();
+    if (this.studioRenderCancels.has(id)) this.studioRenderCancels.set(id, true);
+  }
+
+  /* The browser demo has no FFmpeg AAC encoder, so it cannot measure codec
+   * reconstruction overshoot on its own. The preview still consumes the trim
+   * through the same `studio_preview_trim` call as Tauri; a deterministic
+   * harness can seed a real FFmpeg-measured trim in localStorage
+   * (`pinion.studio.previewTrim`) to exercise the post-limiter gain path.
+   * Without a seed the demo stays at unity. */
+  async studio_preview_trim(req: StudioPreviewTrimRequest): Promise<StudioPreviewTrimResult> {
+    await sleep(20);
+    const soloAny = req.project.tracks.some((track) => track.solo);
+    const hasAudio = req.project.tracks.some(
+      (track) =>
+        !track.muted &&
+        (!soloAny || track.solo) &&
+        track.clips.some((clip) => {
+          if (clip.volume <= 0.0001 || clip.kind === "text" || clip.kind === "sticker") return false;
+          if (clip.kind === "audio") return true;
+          return req.project.assets.find((asset) => asset.id === clip.assetId)?.hasAudio === true;
+        }),
+    );
+    let seeded = Number.NaN;
+    try {
+      const raw = localStorage.getItem("pinion.studio.previewTrim");
+      seeded = raw === null || raw.trim() === "" ? Number.NaN : Number(raw);
+    } catch {
+      /* storage unavailable */
+    }
+    const audioTrim = Number.isFinite(seeded) ? clamp(seeded, 0.25, 1) : 1;
+    return {
+      audioTrim,
+      capped: req.capped,
+      hasAudio,
+      probed: Number.isFinite(seeded) && hasAudio,
+      simulated: true,
+    };
   }
 }

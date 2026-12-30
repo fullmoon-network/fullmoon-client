@@ -16,6 +16,9 @@ pub enum Error {
 
     #[error("{0}")]
     Invalid(String),
+
+    #[error("render cancelled")]
+    Cancelled,
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

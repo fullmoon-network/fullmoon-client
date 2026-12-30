@@ -43,6 +43,7 @@ mod social;
 mod spec;
 mod state;
 mod store;
+mod studio;
 #[cfg(test)]
 mod test_support;
 mod version;
@@ -140,6 +141,21 @@ fn main() {
             commands::clips_settings_get,
             commands::clips_settings_set,
             commands::clips_thumbnail,
+            studio::studio_project_save,
+            studio::studio_project_list,
+            studio::studio_project_load,
+            studio::studio_project_delete,
+            studio::studio_recovery_save,
+            studio::studio_recovery_load,
+            studio::studio_recovery_clear,
+            studio::studio_media_import,
+            studio::studio_media_preview,
+            studio::studio_proxy,
+            studio::studio_peaks,
+            studio::studio_frame,
+            studio::studio_render,
+            studio::studio_render_cancel,
+            studio::studio_preview_trim,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Fullmoon")

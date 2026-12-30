@@ -1422,3 +1422,7 @@
 
 ## PUBG 클립 지원
 - 별도 상태·실측 기록은 [PUBG_STATUS.md](PUBG_STATUS.md)를 참고한다.
+
+## 후속: Fullmoon Clip Studio Undo/Redo 경계 수정 (2026-12-29)
+- 키프레임·속도·크로마키·오디오 더킹의 무변경 편집이 죽은 Undo 단계/Redo 초기화·dirty 오염을 만들던 경계를 수정(모델 `documentUnchanged`·속도 길이 재계산, `mutate`·`undo`/`redo` 가드). 상세: `STUDIO_STATUS.md` 동일 날짜 절.
+- 검증: `PATH=/opt/node22/bin:$PATH npm test` 155/155 pass, `npx tsc --noEmit` 통과. 증적: `/mnt/ssd120/evidence/fullmoon-studio/undo-boundary-npm-test.log`, `undo-boundary-tsc.log`.

@@ -10,6 +10,7 @@ import "./styles/base.css";
 import "./styles/ui.css";
 import "./styles/shell.css";
 import "./styles/screens.css";
+import "./styles/studio.css";
 
 document.title = BRAND.name;
 
