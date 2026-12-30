@@ -1554,6 +1554,18 @@ export class MockCore implements PinionCore {
   async replaymod_bridge_status(): Promise<ReplayBridgeSnapshot> {
     await sleep(15);
     const base = this.replayItems[0]?.recordedAtMs ?? Date.parse("2026-12-29T12:00:00.000Z");
+    if (typeof localStorage !== "undefined" && localStorage.getItem("pinion.mock.replay-bridge") === "off") {
+      return {
+        active: false,
+        protocol: null,
+        replaymodVersion: null,
+        modVersion: null,
+        markerApi: false,
+        updatedAtMs: null,
+        events: [],
+        discarded: 0,
+      };
+    }
     return {
       active: true,
       protocol: 1,

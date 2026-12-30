@@ -276,3 +276,28 @@ test("R3 design and status documents describe the optional bridge", () => {
   assert.ok(status.includes("replaymod_bridge_status"));
   assert.ok(status.includes("replaymod_bridge_apply"));
 });
+test("R4 Replay UI loads in-game highlights only when there are marks to bring in", () => {
+  const replayUi = source("src/screens/Replay.tsx");
+  assert.match(replayUi, /\.replaymod_bridge_status\(\)/);
+  assert.match(replayUi, /core\.replaymod_bridge_apply\(viewItem\.id\)/);
+  assert.match(replayUi, /event\.type === "highlight"/);
+  assert.match(replayUi, /bridgeHighlights > 0/);
+  assert.match(replayUi, /data-replay-bridge-load/);
+  assert.match(replayUi, /setCameraNotice\(\{\s*tone: "success"/);
+
+  for (const [name, path] of [
+    ["ko", "src/i18n/ko.ts"],
+    ["en", "src/i18n/en.ts"],
+  ] as const) {
+    const text = source(path);
+    const start = text.indexOf("  replay: {");
+    const end = text.indexOf("  studio: {", start);
+    const block = text.slice(start, end);
+    assert.doesNotMatch(
+      block,
+      /브리지|이벤트|\bIPC\b|\bJSON\b|키프레임|쿼터니언|타임라인/i,
+      `${name} replay copy exposes an implementation term`,
+    );
+    assert.match(block, /bridgeApply:/, `${name} replay copy misses the one-click label`);
+  }
+});

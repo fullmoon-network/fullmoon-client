@@ -354,6 +354,35 @@
   font: 600 11px/16px var(--font-body);
   backdrop-filter: blur(8px);
 }
+.replay-stage-action {
+  margin-left: auto;
+  border: 0;
+  background: rgb(222 177 98 / 0.94);
+  box-shadow: inset 0 0 0 1px rgb(255 255 255 / 0.28);
+  color: #17120a;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color var(--dur-fast) var(--ease-out), transform var(--dur-fast) var(--ease-out);
+}
+.replay-stage-action:hover:not(:disabled) {
+  background: #f3d18a;
+  transform: translateY(-1px);
+}
+.replay-stage-action:disabled { opacity: 0.62; cursor: default; }
+.replay-stage-action .spinner { width: 11px; height: 11px; }
+.replay-stage-action-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 17px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 8px;
+  background: rgb(23 18 10 / 0.16);
+  font-size: 10px;
+  line-height: 1;
+  letter-spacing: 0;
+}
 .replay-stage-copy {
   position: absolute;
   z-index: 3;

@@ -2431,6 +2431,7 @@ pub async fn replaymod_bridge_apply(id: String) -> Result<ReplayBridgeApplyResul
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha2::{Digest, Sha256};
     use std::io::Cursor;
 
     const VALID_FIXTURE: &[u8] = include_bytes!("../tests/fixtures/replaymod-valid.mcpr");
@@ -3062,6 +3063,50 @@ mod tests {
         assert_eq!(again.highlights_added, 0);
         let after = inspect_in(&workspace.root, &item.id).await.unwrap();
         assert_eq!(after.markers.len(), inspected.markers.len());
+    }
+
+    fn sha256_hex(bytes: &[u8]) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(bytes);
+        hex::encode(hasher.finalize())
+    }
+
+    #[tokio::test]
+    async fn r4_bridge_roundtrip_restores_original_mcpr_bytes_and_sha256() {
+        let workspace = TempWorkspace::new("r4-sha-roundtrip");
+        let recording = workspace.write_fixture("r4-roundtrip.mcpr");
+        let original = std::fs::read(&recording).unwrap();
+        let original_sha = sha256_hex(&original);
+        write_bridge(&workspace, BRIDGE_EVENTS_FIXTURE, BRIDGE_STATE_FIXTURE);
+        let item = discover_in(&workspace.root).await.remove(0);
+
+        let applied = apply_bridge_in(&workspace.root, &item.id).await.unwrap();
+        assert!(applied.bridge_active);
+        assert_eq!(applied.highlights_added, 2);
+        assert_eq!(applied.preset, Some(ReplayCameraPreset::Follow));
+        let backup = PathBuf::from(applied.backup_path.as_deref().unwrap());
+        assert!(backup.is_file());
+        let backup_bytes = std::fs::read(&backup).unwrap();
+        assert_eq!(backup_bytes, original, "the first backup must be the exact original");
+        assert_eq!(sha256_hex(&backup_bytes), original_sha);
+
+        let injected = std::fs::read(&recording).unwrap();
+        let injected_sha = sha256_hex(&injected);
+        println!("R4_MCPR_SHA256_BEFORE={original_sha}");
+        println!("R4_MCPR_SHA256_INJECTED={injected_sha}");
+        assert_ne!(injected_sha, original_sha);
+        let inspected = inspect_in(&workspace.root, &item.id).await.unwrap();
+        assert!(inspected.markers.iter().any(|marker| marker.label == "보스 처치"));
+        assert!(inspected.markers.iter().any(|marker| marker.label == "마지막 클러치"));
+        assert!(!inspected.camera_paths.is_empty());
+
+        let restored = restore_camera_in(&workspace.root, &item.id).await.unwrap();
+        assert_eq!(restored.camera_keyframes, 3);
+        let after = std::fs::read(&recording).unwrap();
+        let after_sha = sha256_hex(&after);
+        println!("R4_MCPR_SHA256_AFTER={after_sha}");
+        assert_eq!(after, original, "restore must return 100% of the original bytes");
+        assert_eq!(after_sha, original_sha);
     }
 
     #[tokio::test]

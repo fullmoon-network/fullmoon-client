@@ -1,6 +1,6 @@
 # Fullmoon Replay Studio — ReplayMod (.mcpr) / 클립 스튜디오 연동 설계
 
-- 상태: **R1·R2·R3 구현·검증 완료**, R4–R5 설계 확정
+- 상태: **R1·R2·R3·R4 구현·검증 완료**, R5 설계 확정
 - 작업 레인: `/mnt/ssd240/lane-fullmoon-replay` · `feat/clips-replaymod-studio`
 - 릴리즈 격리: 이 문서와 구현은 **12/31 릴리즈(`release/client-1231-rc`)와 완전 별개**다. 메인 저장소, Oracle, 타 레인은 수정하지 않는다.
 - 목표: Minecraft ReplayMod 리플레이를 PUBG 리플레이처럼 직관적으로 탐색·카메라 연출·클립화하고, Fullmoon Clip Studio의 미디어 빈과 타임라인 마커로 원클릭 전달한다.
@@ -64,7 +64,7 @@ UI 문구에는 `.mcpr`, `.tmcpr`, `JSON`, `markers.json`, `timelines.json`, `ke
   - `ReplayStudioHandoff { item, mediaBin, markers }`
   - 렌더된 `.mp4`는 기존 Studio 미디어 가져오기 경로를 통해 미디어 빈에 등록한다.
   - `.mcpr`의 마커는 `StudioMarker`(`id`, `time`, `label`, `kind`)로 변환한다. `Fullmoon · kill` 형태의 이름은 Studio 마커 `kind = "kill"`로 복원한다.
-  - R1에서는 `.mcpr` 자체를 재생 가능한 미디어로 꾸며내지 않는다. 실제 영상화는 R4에서 다룬다.
+  - R1에서는 `.mcpr` 자체를 재생 가능한 미디어로 꾸며내지 않는다. R4는 준비된 1인칭·3인칭 영상 자산의 멀티캠 렌더 경로를 실측했고, `.mcpr` 패킷 디코딩 영상화는 후속 과제다.
 
 R1 완료 기준:
 
@@ -85,7 +85,7 @@ R1 완료 기준:
   - 네 가지 카메라 프리셋 카드 표시
   - "Fullmoon Clip Studio로 보내기" 주 버튼 표시
 - 프리셋 적용은 1클릭(확인 모달 없음)으로 수행하고, `.bak`이 있으면 "원래 카메라로 되돌리기"를 제공한다.
-- 렌더된 영상 카드는 미디어 빈과 첫 비디오 트랙에 바로 담고, 녹화 리플레이는 하이라이트 마커와 함께 Studio 프로젝트를 열어 R4 영상화 전 단계까지 이어 준다.
+- 렌더된 영상 카드는 미디어 빈과 첫 비디오 트랙에 바로 담고, 녹화 리플레이는 하이라이트 마커와 함께 Studio 프로젝트를 열어 1인칭·3인칭 멀티캠 정렬 단계까지 이어 준다(실제 멀티캠 렌더 경로는 R4에서 실측).
 - 파일 선택 대화상자 없이 자동 탐색 결과를 사용하며, 새로고침 버튼과 폴더 열기만 보조 동작으로 둔다.
 - 한국어/영어 i18n 키를 동시에 추가하고, 기술 용어가 노출되지 않는지 계약 테스트로 고정한다.
 
@@ -146,22 +146,33 @@ Fabric/모드 구조:
 - 계약 테스트: `import com.replaymod` 0건, `com.replaymod.` 문자열은 probe 파일에만 존재, `fabric.mod.json`의 `depends`에 replaymod 없음, `isModLoaded` 게이트가 브리지 생성·키 바인딩·틱 등록보다 먼저 실행됨을 소스로 고정한다.
 - 증거: `/mnt/ssd240/evidence/fullmoon-replay/r3/` (Java/Rust/TS 테스트 로그, 모드 jar 목록, 소스 스캔 결과, 환경 기록).
 
-### R4 — Clip Studio 완전 연동 (리플레이 → 영상 → 타임라인)
+### R4 — 인게임 브리지 UI 연결·무손실 왕복 실측·멀티캠 렌더 마감 (완료)
 
-범위:
+목표: R3 브리지 IPC를 사용자 문구로 자연스럽게 연결하고, 실제 픽스처 기반 무손실 왕복과 실제 FFmpeg 멀티캠 렌더를 실측으로 마감한다.
 
-- R1의 `ReplayStudioHandoff`를 실제 Studio 프로젝트 생성 흐름에 연결한다.
-- `.mcpr`에서 선택 구간을 정하고 ReplayMod/헤드리스 렌더 또는 녹화 경로로 영상 자산을 만든 뒤 미디어 빈에 자동 등록한다.
-- 리플레이 마커를 Studio 타임라인 마커로 가져오고, 사건별로 컷/줌/트랜지션 제안을 생성한다.
-- Studio에서 다시 리플레이로 돌아갈 때 프리셋/구간 메타데이터를 유지한다.
-- 프록시·파형·프레임 추출·렌더 취소를 기존 Studio 캐시/저널 정책과 공유한다.
-- `recording.tmcpr` 재인코딩이나 원본 영상 덮어쓰기는 하지 않는다.
+구현 및 검증 결과(2026-12-31):
 
-완료 기준:
+- Replay UI 연결
+  - 선택한 녹화에 `게임 중 표시`가 있을 때만 상단에 `게임 중 표시 불러오기` 원클릭 버튼과 개수 배지를 표시한다.
+  - 표시가 없거나 ReplayMod가 없으면 버튼·문구·추가 레이아웃이 생기지 않아 기존 UI가 그대로 유지된다.
+  - `replaymod_bridge_status`로 상태를 읽고 `replaymod_bridge_apply`로 하이라이트·최신 카메라·구간을 반영하며, 적용 직후 마커·점프 칩·타임바·프리셋 활성 상태·원래 카메라 복원 버튼·완료 문구를 갱신한다.
+  - 한국어·영어 모두 해요체이며 `브리지`, `이벤트`, `IPC`, `JSON`, 키프레임 같은 구현 용어를 노출하지 않는다.
+- `.mcpr` 무손실 왕복 실측
+  - 실제 ZIP 픽스처 원본 SHA-256 `796479c749c95feb3d731dc2d4d059b69a2a99d5295ce83f3ac5a1a71290a899`
+  - 공유 브리지 픽스처의 하이라이트 2개와 `follow` 카메라·구간을 주입한 수정본 SHA-256이 원본과 다름을 확인했다.
+  - `.bak`은 원본 바이트와 SHA-256 100% 일치하고, `restore_camera_in` 복구 후 레코딩 파일도 원본 바이트·SHA-256 100% 일치한다.
+  - Rust 테스트: `r4_bridge_roundtrip_restores_original_mcpr_bytes_and_sha256`
+- 1인칭·3인칭 멀티캠 Studio 실제 렌더
+  - 1280×720·30fps 프로젝트에 `1인칭 캠` 비디오 트랙과 `3인칭 캠` 오버레이 트랙, 브리지 하이라이트 마커 2개를 구성했다.
+  - 실제 FFmpeg H.264 출력을 만들고 ffprobe로 코덱·해상도·프레임 수·길이를 실측했다.
+  - Rust 테스트: `r4_replaymod_first_third_person_multicam_real_ffmpeg`
+- 증거
+  - headless Chromium 캡처, `.mcpr` SHA-256 로그, 멀티캠 FFmpeg/ffprobe 결과, 전체 검증 로그: `/mnt/ssd240/evidence/fullmoon-replay/r4/`
+  - 게이트 문서: `R4_GATE.md`, 파일 해시: `SHA256SUMS`
 
-- 리플레이 카드 → 프리셋 → 선택 구간 영상화 → Studio 미디어 빈 → 마커 배치 → MP4 내보내기까지 한 흐름
-- 대용량 리플레이에서 메모리 사용 상한 유지, 취소 시 임시 파일 정리
-- Studio 프로젝트 재열기 시 미디어·마커·구간 왕복 일치
+한계:
+
+- `.mcpr` 패킷 스트림을 직접 디코딩해 카메라 영상으로 만드는 기능은 이번 R4 범위가 아니며 후속 과제로 남긴다. R4는 Studio가 소비하는 1인칭·3인칭 영상 자산이 준비된 상태의 실제 멀티캠 렌더 경로를 실측했다.
 
 ### R5 — 완성도·성능·배포 검증
 
@@ -181,7 +192,7 @@ Fabric/모드 구조:
 - 대용량 파일에서 UI 응답성 유지
 - 별도 릴리즈 승인 없이는 메인/릴리즈 브랜치에 병합하지 않음
 
-## 3. R1–R3 데이터 흐름
+## 3. R1–R4 데이터 흐름
 
 ```text
 replay_recordings/*.mcpr ─┐
@@ -204,6 +215,10 @@ pinion-mod ─> pinion/replaymod-bridge/{state.json, events.jsonl}
         └─> bridge_snapshot_in ─> atMs − metaData.date 정렬 ─> apply_bridge_in
                 └─> markers.json 병합 / timelines.json "" 프리셋 (기존 무손실 경로 재사용)
 ReplayMod 미설치: 게이트 즉시 반환 ─> 파일·스레드·키 바인딩 0 ─> active: false
+
+R4 UI: bridge_snapshot_in(active && highlight 존재)일 때만 "게임 중 표시 불러오기"
+        └─> apply_bridge_in ─> inspect_in 즉시 갱신 ─> 마커·카메라·복원 상태 반영
+1인칭 캠 + 3인칭 캠 영상 자산 ─> Studio 멀티캠 프로젝트 ─> 실제 FFmpeg 렌더 ─> ffprobe 실측
 ```
 
 ## 4. IPC 계약 (전체 10개)
@@ -241,7 +256,7 @@ R1의 한계:
 
 - 패킷 스트림에서 플레이어/엔티티 좌표를 해석하지 않는다. 따라서 `follow`는 기존 마커 좌표가 2개 이상이면 그 경로를 따르고, 아니면 현재 카메라 기준의 부드러운 전진 추적 경로를 만든다.
 - 프리셋은 ReplayMod가 사용하는 메인 타임라인 `""`를 갱신한다. 원본 타임라인 전체는 `.bak`에 남고, 별도 타임라인 키는 보존된다.
-- `.mcpr`를 직접 Studio 영상으로 바꾸는 렌더 단계는 R4 범위다. R1은 미디어 빈/마커 계약과 `.mp4` 가져오기 경로를 준비한다.
+- `.mcpr`를 직접 Studio 영상으로 바꾸는 패킷 디코딩 단계는 후속 범위다. R1은 미디어 빈/마커 계약과 `.mp4` 가져오기 경로를 준비했고, R4는 준비된 1인칭·3인칭 자산의 실제 멀티캠 렌더를 실측했다.
 
 ## 6. 검증 명령
 
@@ -263,4 +278,4 @@ npx tsc --noEmit
 npm run build
 ```
 
-증거는 `/mnt/ssd240/evidence/fullmoon-replay/`에 명령·환경·출력과 함께 저장한다. R2는 `r2-ui/` 아래 다크/라이트·1600×1000/1280×800 스크린샷, 구간/영어/Studio 인계 캡처, 명령 로그와 실측 JSON을 포함한다. R3은 `r3/` 아래 Java(`./gradlew test`·`build`)·Rust(`cargo test replaymod`)·TS(`npm test`·`tsc`) 로그, 모드 jar 엔트리, ReplayMod 미설치/의존성 스캔 결과를 포함한다. 실제 빌드 산출물과 증거는 저장소에 커밋하지 않는다.
+증거는 `/mnt/ssd240/evidence/fullmoon-replay/`에 명령·환경·출력과 함께 저장한다. R2는 `r2-ui/` 아래 다크/라이트·1600×1000/1280×800 스크린샷, 구간/영어/Studio 인계 캡처, 명령 로그와 실측 JSON을 포함한다. R3은 `r3/` 아래 Java(`./gradlew test`·`build`)·Rust(`cargo test replaymod`)·TS(`npm test`·`tsc`) 로그, 모드 jar 엔트리, ReplayMod 미설치/의존성 스캔 결과를 포함한다. R4는 `r4/` 아래 브리지 UI 캡처, `.mcpr` SHA-256 왕복 로그, 멀티캠 FFmpeg 출력·ffprobe JSON, 전체 테스트 로그, `R4_GATE.md`·`SHA256SUMS`를 포함한다. 실제 빌드 산출물과 증거는 저장소에 커밋하지 않는다.

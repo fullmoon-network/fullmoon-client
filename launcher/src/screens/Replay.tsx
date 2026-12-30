@@ -259,12 +259,15 @@ export function ReplayScreen() {
   const [studioBusy, setStudioBusy] = useState(false);
   const [revealing, setRevealing] = useState(false);
   const [studioSession, setStudioSession] = useState<StudioSession | null>(null);
+  const [bridgeHighlights, setBridgeHighlights] = useState(0);
+  const [bridgeBusy, setBridgeBusy] = useState(false);
   const [rangeStartMs, setRangeStartMs] = useState<number | null>(null);
   const [rangeEndMs, setRangeEndMs] = useState<number | null>(null);
   const [rangeOpen, setRangeOpen] = useState(false);
   const [rangeDraftStartMs, setRangeDraftStartMs] = useState(0);
   const [rangeDraftEndMs, setRangeDraftEndMs] = useState(0);
   const inspectSeq = useRef(0);
+  const bridgeSeq = useRef(0);
   const listRef = useRef<HTMLDivElement>(null);
   const rangeRef = useRef<HTMLSpanElement>(null);
   const rangeTriggerRef = useRef<HTMLButtonElement>(null);
@@ -371,6 +374,24 @@ export function ReplayScreen() {
         if (seq === inspectSeq.current) setInspectionLoading(false);
       });
   }, [selectedItem?.id, selectedItem?.readable, inspectionNonce]);
+
+  useEffect(() => {
+    const seq = ++bridgeSeq.current;
+    setBridgeHighlights(0);
+    if (!selectedItem || selectedItem.kind !== "recording" || !selectedItem.readable) return;
+    void core
+      .replaymod_bridge_status()
+      .then((snapshot) => {
+        if (seq !== bridgeSeq.current) return;
+        const count = snapshot.active
+          ? snapshot.events.filter((event) => event.type === "highlight").length
+          : 0;
+        setBridgeHighlights(count);
+      })
+      .catch(() => {
+        if (seq === bridgeSeq.current) setBridgeHighlights(0);
+      });
+  }, [inspectionNonce, selectedItem?.id, selectedItem?.kind, selectedItem?.readable]);
 
   useEffect(() => {
     if (!rangeOpen) return;
@@ -508,7 +529,7 @@ export function ReplayScreen() {
 
   const applyPreset = useCallback(
     async (preset: ReplayCameraPreset) => {
-      if (!viewItem || viewItem.kind !== "recording" || !viewItem.readable || presetBusy || restoring) return;
+      if (!viewItem || viewItem.kind !== "recording" || !viewItem.readable || presetBusy || restoring || bridgeBusy) return;
       cue("confirm");
       setPresetBusy(preset);
       setRangeOpen(false);
@@ -545,6 +566,7 @@ export function ReplayScreen() {
       }
     },
     [
+      bridgeBusy,
       patchItem,
       presetBusy,
       rangeActive,
@@ -559,7 +581,7 @@ export function ReplayScreen() {
   );
 
   const restoreCamera = useCallback(async () => {
-    if (!viewItem || viewItem.kind !== "recording" || !viewItem.readable || restoring || presetBusy) return;
+    if (!viewItem || viewItem.kind !== "recording" || !viewItem.readable || restoring || presetBusy || bridgeBusy) return;
     cue("confirm");
     setRestoring(true);
     setCameraNotice({ tone: "info", text: t("replay.restoring") });
@@ -573,7 +595,52 @@ export function ReplayScreen() {
     } finally {
       setRestoring(false);
     }
-  }, [patchItem, presetBusy, restoring, t, viewItem]);
+  }, [bridgeBusy, patchItem, presetBusy, restoring, t, viewItem]);
+
+  const loadBridgeHighlights = useCallback(async () => {
+    if (
+      !viewItem ||
+      viewItem.kind !== "recording" ||
+      !viewItem.readable ||
+      bridgeBusy ||
+      presetBusy ||
+      restoring
+    ) {
+      return;
+    }
+    cue("confirm");
+    setBridgeBusy(true);
+    setCameraNotice({ tone: "info", text: t("replay.bridgeApplying") });
+    try {
+      const result = await core.replaymod_bridge_apply(viewItem.id);
+      patchItem(viewItem.id, {
+        hasBackup: viewItem.hasBackup || result.backupPath !== null,
+        markerCount: viewItem.markerCount + result.highlightsAdded,
+        ...(result.preset ? { cameraKeyframeCount: result.cameraKeyframes } : {}),
+      });
+      if (result.preset) setAppliedPreset(result.preset);
+      const refreshed = await core.replaymod_inspect(viewItem.id);
+      setInspection(refreshed);
+      const firstMarker = refreshed.markers[0];
+      setActiveMarkerIndex(firstMarker ? 0 : -1);
+      setPlayheadMs(firstMarker?.timeMs ?? 0);
+      setCameraNotice({
+        tone: "success",
+        text:
+          result.highlightsAdded > 0 && result.preset
+            ? t("replay.bridgeAppliedCamera", { n: result.highlightsAdded })
+            : result.highlightsAdded > 0
+              ? t("replay.bridgeApplied", { n: result.highlightsAdded })
+              : result.preset
+                ? t("replay.bridgeAppliedCameraOnly")
+                : t("replay.bridgeAppliedAll"),
+      });
+    } catch (error) {
+      setCameraNotice({ tone: "error", text: friendlyError(error, "replay.bridgeError", t) });
+    } finally {
+      setBridgeBusy(false);
+    }
+  }, [bridgeBusy, patchItem, presetBusy, restoring, t, viewItem]);
 
   const openFolder = useCallback(async () => {
     if (revealing) return;
@@ -741,6 +808,26 @@ export function ReplayScreen() {
                       <Icon name="star" size={12} />
                       {t("replay.highlightCount", { n: markers.length })}
                     </span>
+                    {bridgeHighlights > 0 && (
+                      <button
+                        type="button"
+                        className="replay-stage-pill replay-stage-action"
+                        data-replay-bridge
+                        data-replay-bridge-load
+                        title={t("replay.bridgeHint", { n: bridgeHighlights })}
+                        aria-busy={bridgeBusy || undefined}
+                        disabled={Boolean(presetBusy || restoring || bridgeBusy)}
+                        onClick={() => void loadBridgeHighlights()}
+                      >
+                        {bridgeBusy ? (
+                          <span className="spinner" />
+                        ) : (
+                          <Icon name="download" size={12} />
+                        )}
+                        <span>{t("replay.bridgeApply")}</span>
+                        <span className="replay-stage-action-count num">{bridgeHighlights}</span>
+                      </button>
+                    )}
                   </div>
                   <div className="replay-stage-copy">
                     <div className="replay-stage-title-wrap">
@@ -966,7 +1053,7 @@ export function ReplayScreen() {
                           variant="ghost"
                           icon="restore"
                           loading={restoring}
-                          disabled={Boolean(presetBusy)}
+                          disabled={Boolean(presetBusy || bridgeBusy)}
                           title={t("replay.restoreHint")}
                           onClick={() => void restoreCamera()}
                           data-replay-restore
@@ -986,7 +1073,7 @@ export function ReplayScreen() {
                             data-replay-preset={preset.id}
                             aria-pressed={active}
                             aria-busy={presetBusy === preset.id || undefined}
-                            disabled={Boolean(presetBusy || restoring)}
+                            disabled={Boolean(presetBusy || restoring || bridgeBusy)}
                             onClick={() => void applyPreset(preset.id)}
                           >
                             <span className="replay-preset-art"><PresetGlyph id={preset.id} /></span>

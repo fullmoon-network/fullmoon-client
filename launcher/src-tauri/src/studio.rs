@@ -7989,6 +7989,219 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn r4_replaymod_first_third_person_multicam_real_ffmpeg() {
+        let root = scratch_dir("r4-replaymod-multicam");
+        let fixtures = root.join("fixtures");
+        std::fs::create_dir_all(&fixtures).unwrap();
+        let first = fixtures.join("first-person.mp4");
+        let third = fixtures.join("third-person.mp4");
+        for (path, source) in [
+            (&first, "testsrc2=s=1280x720:r=30:d=2.5"),
+            (&third, "smptebars=s=1280x720:r=30:d=2.5"),
+        ] {
+            let status = std::process::Command::new("ffmpeg")
+                .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i"])
+                .arg(source)
+                .args([
+                    "-an",
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "ultrafast",
+                    "-crf",
+                    "30",
+                    "-pix_fmt",
+                    "yuv420p",
+                ])
+                .arg(path)
+                .status()
+                .expect("ffmpeg multicam fixture generation failed to start");
+            assert!(status.success(), "multicam fixture generation failed");
+        }
+
+        let imported = import_media_in(
+            &root,
+            &[
+                first.to_string_lossy().into_owned(),
+                third.to_string_lossy().into_owned(),
+            ],
+        )
+        .await
+        .unwrap()
+        .assets;
+        assert_eq!(imported.len(), 2);
+        let first_asset = asset_by_name(&imported, "first-person.mp4");
+        let third_asset = asset_by_name(&imported, "third-person.mp4");
+
+        let mut first_person = video_clip("cam-1p", Some(&first_asset.id), 0.0, 2.5);
+        first_person.name = "1인칭 캠".into();
+        first_person.source_span = 2.5;
+        first_person.fit = StudioFit::Cover;
+
+        let mut third_person = video_clip("cam-3p", Some(&third_asset.id), 0.0, 2.5);
+        third_person.name = "3인칭 캠".into();
+        third_person.source_span = 2.5;
+        third_person.fit = StudioFit::Cover;
+        third_person.scale = 0.34;
+        third_person.pos_x = 0.64;
+        third_person.pos_y = -0.64;
+        third_person.opacity = 0.96;
+
+        let mut project = StudioProject {
+            id: "r4-replaymod-multicam".into(),
+            name: "R4 1인칭·3인칭 멀티캠".into(),
+            width: 1280,
+            height: 720,
+            fps: 30,
+            assets: imported.clone(),
+            tracks: vec![
+                StudioTrack {
+                    id: "track-third".into(),
+                    kind: StudioTrackKind::Overlay,
+                    name: "3인칭 캠".into(),
+                    clips: vec![third_person],
+                    ..StudioTrack::default()
+                },
+                StudioTrack {
+                    id: "track-first".into(),
+                    kind: StudioTrackKind::Video,
+                    name: "1인칭 캠".into(),
+                    clips: vec![first_person],
+                    ..StudioTrack::default()
+                },
+            ],
+            markers: vec![
+                StudioMarker {
+                    id: "bridge-m1".into(),
+                    time: 0.8,
+                    label: "보스 처치".into(),
+                    kind: "kill".into(),
+                },
+                StudioMarker {
+                    id: "bridge-m2".into(),
+                    time: 1.9,
+                    label: "마지막 클러치".into(),
+                    kind: "clutch".into(),
+                },
+            ],
+            ..StudioProject::default()
+        };
+        normalize_project(&mut project);
+
+        let evidence = std::env::var_os("FULLMOON_R4_EVIDENCE").map(PathBuf::from);
+        let output_dir = evidence
+            .as_deref()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| root.join("output"));
+        std::fs::create_dir_all(&output_dir).unwrap();
+        let destination = output_dir.join("studio-multicam.mp4");
+        let _ = std::fs::remove_file(&destination);
+
+        let req = StudioRenderRequest {
+            project: project.clone(),
+            preset: "local".into(),
+            codec: StudioCodec::H264,
+            width: 1280,
+            height: 720,
+            fps: 30,
+            cap_mb: None,
+            bitrate_kbps: 4000,
+            destination: Some(destination.to_string_lossy().into_owned()),
+        };
+        let result = render_core(&req, &root, |_| {})
+            .await
+            .expect("multicam render failed");
+        assert_eq!(
+            result.output_path.as_deref(),
+            Some(destination.to_string_lossy().as_ref())
+        );
+        assert_eq!(result.width, 1280);
+        assert_eq!(result.height, 720);
+        assert_eq!(result.fps, 30);
+        assert!(destination.is_file());
+        assert!(result.size_bytes > 10_000);
+
+        let graph = std::fs::read_to_string(&result.filter_graph_path).unwrap();
+        assert!(
+            graph.contains("overlay="),
+            "multicam overlay missing from filter graph"
+        );
+        assert!(
+            graph.contains("scale="),
+            "third-person camera overlay was not scaled"
+        );
+
+        let probe = ffprobe_info(&destination);
+        let video = probe["streams"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|stream| stream["codec_type"] == "video")
+            .expect("rendered mp4 has no video stream");
+        assert_eq!(video["codec_name"], "h264");
+        assert_eq!(video["width"], 1280);
+        assert_eq!(video["height"], 720);
+        let duration: f64 = video["duration"].as_str().unwrap().parse().unwrap();
+        assert!(
+            (duration - 2.5).abs() < 0.25,
+            "unexpected render duration {duration}"
+        );
+        let frames: u64 = video["nb_frames"].as_str().unwrap().parse().unwrap();
+        assert!(frames >= 65, "expected at least 65 rendered frames, got {frames}");
+        assert_eq!(
+            project
+                .tracks
+                .iter()
+                .filter(|track| track.name.contains("인칭 캠"))
+                .count(),
+            2
+        );
+        assert_eq!(project.markers.len(), 2);
+
+        if let Some(dir) = evidence {
+            std::fs::write(
+                dir.join("studio-multicam-project.json"),
+                serde_json::to_vec_pretty(&project).unwrap(),
+            )
+            .unwrap();
+            std::fs::write(
+                dir.join("studio-multicam-ffprobe.json"),
+                serde_json::to_vec_pretty(&probe).unwrap(),
+            )
+            .unwrap();
+            std::fs::write(
+                dir.join("studio-multicam-result.json"),
+                serde_json::to_vec_pretty(&serde_json::json!({
+                    "projectId": result.project_id,
+                    "outputPath": result.output_path,
+                    "width": result.width,
+                    "height": result.height,
+                    "fps": result.fps,
+                    "codec": format!("{:?}", result.codec).to_lowercase(),
+                    "encoder": result.encoder,
+                    "gpu": result.gpu,
+                    "passes": result.passes,
+                    "durationSec": result.duration_sec,
+                    "sizeBytes": result.size_bytes,
+                    "tracks": project.tracks.iter().map(|track| serde_json::json!({
+                        "name": track.name,
+                        "kind": format!("{:?}", track.kind).to_lowercase(),
+                        "clips": track.clips.len(),
+                    })).collect::<Vec<_>>(),
+                    "markers": project.markers.len(),
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            std::fs::copy(
+                &result.filter_graph_path,
+                dir.join("studio-multicam-filter.txt"),
+            )
+            .unwrap();
+        }
+    }
+
+    #[tokio::test]
     #[ignore = "runs real FFmpeg renders and writes evidence"]
     async fn real_multitrack_render_evidence() {
         let evidence = evidence_dir();

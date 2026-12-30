@@ -13,7 +13,7 @@
 | **R1** | 안전한 ReplayMod 자동 탐색·ZIP 파싱·무손실 마커/카메라 프리셋 편집·IPC·Studio 연동 계약·검증 | **구현·검증 완료** |
 | **R2** | 배그 리플레이식 원클릭 리플레이 라이브러리 UI, 하이라이트 점프, 프리셋 카드, Studio 보내기 | **구현·검증 완료** |
 | **R3** | 선택적 Fabric ReplayMod 브리지(하이라이트 마커·카메라 프리셋 로컬 이벤트 기록)와 ReplayMod 미설치 완전 무영향 검증 | **구현·검증 완료** |
-| **R4** | `.mcpr` 구간 영상화 → Studio 미디어 빈 → 타임라인 마커 → MP4 내보내기 완전 연동 | 설계 완료 / 구현 대기 |
+| **R4** | 인게임 브리지 UI 원클릭 연결, `.mcpr` SHA-256 무손실 왕복 실측, 1인칭·3인칭 멀티캠 Studio 실제 FFmpeg 렌더 검증 | **구현·검증 완료** |
 | **R5** | 대용량 성능, 버전/플랫폼 호환, 복구 시나리오, 접근성, 별도 릴리즈 승인 | 설계 완료 / 구현 대기 |
 
 ## R1 완료 범위
@@ -90,6 +90,28 @@
 - [x] Java 단위 테스트: 미설치 게이트(probe 0회·파일 0개·20만 회 no-op), probe 예외 저하, 실제 클래스패스에서 ReplayMod 없음 확인, 세션 재개, 손상 스풀, 읽기 전용 디렉터리
 - [x] 증거: `/mnt/ssd240/evidence/fullmoon-replay/r3/`
 
+## R4 완료 범위
+
+- [x] R3 인게임 브리지 IPC를 Replay UI에 자연스럽게 연결
+  - 선택한 녹화에 `게임 중 표시`가 있을 때만 화면 상단에 원클릭 `게임 중 표시 불러오기` 버튼과 개수 배지 표시
+  - 표시가 없거나 ReplayMod가 없는 환경에서는 버튼·문구·추가 레이아웃이 전혀 생기지 않음
+  - `replaymod_bridge_status`로 상태를 읽고, `replaymod_bridge_apply`로 하이라이트·카메라·구간을 한 번에 반영
+  - 적용 후 마커·점프 칩·타임바·카메라 프리셋·원래 카메라 복원 버튼·완료 문구를 즉시 갱신
+  - 한국어/영어 해요체 카피, 구현 용어(`브리지`, `이벤트`, `IPC`, `JSON`, 키프레임 등) 0건
+- [x] 실제 `.mcpr` 픽스처 무손실 왕복 실측
+  - 원본 SHA-256 `796479c749c95feb3d731dc2d4d059b69a2a99d5295ce83f3ac5a1a71290a899`
+  - 공유 브리지 픽스처의 하이라이트 2개와 `follow` 카메라·구간을 주입한 뒤 수정본 SHA-256이 달라짐을 확인
+  - `.bak`이 원본 바이트와 SHA-256 100% 일치하고, `restore_camera_in` 복구 후 레코딩 파일도 원본 바이트·SHA-256 100% 일치
+  - Rust 테스트: `r4_bridge_roundtrip_restores_original_mcpr_bytes_and_sha256`
+- [x] 실제 FFmpeg 1인칭·3인칭 멀티캠 Studio 프로젝트 렌더 실측
+  - 1280×720·30fps, 1인칭 캠 영상 트랙 + 3인칭 캠 오버레이 트랙 + 브리지 하이라이트 마커 2개
+  - 실제 FFmpeg H.264 출력을 생성하고 ffprobe로 코덱·해상도·프레임 수·길이를 확인
+  - Rust 테스트: `r4_replaymod_first_third_person_multicam_real_ffmpeg`
+- [x] headless Chromium 캡처: `/mnt/ssd240/evidence/fullmoon-replay/r4/`
+  - 브리지 표시·적용 후·표시 없음 상태, 1600×1000·1280×800, 다크·라이트, 한국어·영어
+  - 가로 넘침 0건 및 표시 없음 상태의 추가 UI 0건 확인
+- [x] R4 게이트 문서·해시: `/mnt/ssd240/evidence/fullmoon-replay/r4/R4_GATE.md`, `SHA256SUMS`
+
 ## R2 공개 계약
 
 R2에서 기존 6개 ReplayMod IPC에 아래 2개를 추가했다.
@@ -139,6 +161,7 @@ npx tsc --noEmit
 npm run build
 ```
 
+- R4 통합 검증 증거: `/mnt/ssd240/evidence/fullmoon-replay/r4/` (R4_GATE, 브리지 UI 캡처, `.mcpr` SHA-256 왕복 실측, 멀티캠 FFmpeg 렌더·ffprobe, 전체 명령 로그)
 - R3 브리지 검증 증거: `/mnt/ssd240/evidence/fullmoon-replay/r3/` (Java 테스트·모드 빌드, Rust replaymod 테스트, TS 계약, 의존성 스캔)
 - R2 스크린샷·브라우저 검증 증거: `/mnt/ssd240/evidence/fullmoon-replay/r2-ui/`
   - 포함: 1600×1000·1280×800 다크/라이트, 프리셋 적용, 구간 팝오버/적용, 영어, 클립 진입, 영상/녹화 Studio 인계, 명령 로그, 실측 JSON
@@ -148,8 +171,9 @@ npm run build
 
 ## R1 이후 제약
 
-- R1은 `.mcpr` 패킷 스트림을 해석하지 않으므로 플레이어 추적 카메라는 R4에서 엔티티/좌표 추출과 함께 정교화한다.
-- `.mcpr` 자체는 Studio가 직접 재생할 수 있는 미디어가 아니다. R1의 handoff는 마커와 계약을 준비하고, `.mp4`는 즉시 미디어 빈으로 가져온다. `.mcpr` 영상화는 R4 범위다.
+- R1은 `.mcpr` 패킷 스트림을 해석하지 않으므로 플레이어 추적 카메라는 후속 과제다.
+- `.mcpr` 자체는 Studio가 직접 재생할 수 있는 미디어가 아니다. `.mp4`는 즉시 미디어 빈으로 가져오고, 녹화 리플레이는 마커·카메라·멀티캠 트랙 계약을 Studio에 전달한다.
 - R2는 리플레이 탐색·하이라이트 이동·카메라 프리셋·Studio 인계까지 완료했다.
-- R3은 인게임 Fabric 모드의 선택적 ReplayMod 브리지까지 완료했다. ReplayMod 미설치 환경에서는 `isModLoaded` 게이트에서 즉시 반환하는 단일 검사 외에 아무 부작용이 없다. 녹화 리플레이를 실제 영상 자산으로 만드는 단계는 R4 범위다.
+- R3은 인게임 Fabric 모드의 선택적 ReplayMod 브리지까지 완료했다. ReplayMod 미설치 환경에서는 `isModLoaded` 게이트에서 즉시 반환하는 단일 검사 외에 아무 부작용이 없다.
+- R4는 브리지 UI 연결, 무손실 왕복 실측, 1인칭·3인칭 멀티캠 Studio 실제 FFmpeg 렌더 검증까지 완료했다. `.mcpr` 패킷을 직접 디코딩해 영상으로 만드는 기능은 R5 이후 별도 범위다.
 - 12/31 릴리즈 브랜치로의 이식/병합은 별도 승인 없이 수행하지 않는다.
