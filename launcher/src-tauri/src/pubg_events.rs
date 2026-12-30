@@ -27,6 +27,13 @@ use tokio::io::AsyncReadExt;
 pub const SAMPLE_HZ: u32 = 3;
 pub const POST_ROLL: Duration = Duration::from_secs(3);
 const AUTO_SAVE_COOLDOWN: Duration = Duration::from_secs(10);
+/// Minimum gap between two distinct rows of the same kill-feed kind. Vision
+/// already holds a new row for 650 ms, which becomes 666 ms at the 3 Hz
+/// sample cadence; this shorter tracker guard preserves that distinct second
+/// kill/headshot while still merging same-frame or adjacent duplicate cues.
+const KILLFEED_EVENT_COOLDOWN: Duration = Duration::from_millis(600);
+/// Detection.roi value used for top-right kill-feed classifications.
+const KILLFEED_SOURCE: &str = "killfeed";
 const FRAME_W: usize = 640;
 const FRAME_H: usize = 360;
 const FRAME_BYTES: usize = FRAME_W * FRAME_H * 3;
@@ -1515,10 +1522,16 @@ struct TimedEvent {
     kind: EventKind,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct LastDetection {
+    at: Instant,
+    source: &'static str,
+}
+
 #[derive(Default)]
 pub struct Tracker {
     events: VecDeque<TimedEvent>,
-    last_kind: HashMap<EventKind, Instant>,
+    last_kind: HashMap<EventKind, LastDetection>,
     due: Option<Instant>,
     first_due: Option<Instant>,
     last_save: Option<Instant>,
@@ -1531,13 +1544,40 @@ pub enum Push {
 }
 
 impl Tracker {
+    /// Compatibility wrapper for callers/tests that only know the event kind.
+    /// Production passes the detection ROI through `push_from` so rows from
+    /// the same kill feed keep their 650 ms cadence while a banner and its
+    /// matching feed row still collapse into one event.
     pub fn push(&mut self, now: Instant, kind: EventKind) -> Push {
-        if let Some(last) = self.last_kind.get(&kind) {
-            if now.duration_since(*last) < kind.cooldown() {
+        self.push_from(now, kind, "")
+    }
+
+    pub fn push_from(&mut self, now: Instant, kind: EventKind, source: &'static str) -> Push {
+        let same_source_cooldown = if source == KILLFEED_SOURCE
+            && matches!(kind, EventKind::Kill | EventKind::Knock | EventKind::Headshot)
+        {
+            KILLFEED_EVENT_COOLDOWN
+        } else {
+            kind.cooldown()
+        };
+        if let Some(last) = self.last_kind.get_mut(&kind) {
+            let elapsed = now.duration_since(last.at);
+            if last.source != source {
+                // The centre banner and its kill-feed row can classify the
+                // same kill from two ROIs one sample apart. Keep the longer
+                // cross-source duplicate guard, but remember the feed as the
+                // active observer so a genuinely distinct following feed row
+                // is not rejected as a cross-source duplicate.
+                if elapsed < kind.cooldown() {
+                    last.source = source;
+                    return Push::Duplicate;
+                }
+            } else if elapsed < same_source_cooldown {
                 return Push::Duplicate;
             }
         }
-        self.last_kind.insert(kind, now);
+        self.last_kind
+            .insert(kind, LastDetection { at: now, source });
         if self.events.len() >= 100 {
             self.events.pop_front();
         }
@@ -1647,7 +1687,10 @@ fn emit_event(kind: &str, confidence: f32) {
 }
 
 pub fn push_detection(now: Instant, detection: &Detection) -> Push {
-    let outcome = TRACK.lock().unwrap().push(now, detection.kind);
+    let outcome = TRACK
+        .lock()
+        .unwrap()
+        .push_from(now, detection.kind, detection.roi);
     if outcome == Push::Added {
         emit_event(detection.kind.as_str(), detection.confidence);
     }
@@ -4844,6 +4887,122 @@ mod tests {
     }
 
     #[test]
+    fn rapid_multi_kill_rows_are_not_merged_by_tracker_cooldown() {
+        // Regression: the 650 ms feed spacing can hold a second distinct kill
+        // row for one sample and emit it 666 ms after the first. A 1.4 s
+        // per-kind Tracker cooldown then discarded the delayed row anyway, so
+        // a double-kill / double-headshot burst was merged into one marker and
+        // the second event never reached the timeline or auto-save.
+        let (w, h) = (1920, 1080);
+        let start = Instant::now();
+        let clock = std::cell::Cell::new(0u64);
+        let mut vision = Vision::new();
+        let mut tracker = Tracker::default();
+        let step = |vision: &mut Vision, tracker: &mut Tracker, bytes: &[u8]| -> Vec<EventKind> {
+            let ms = clock.get() + 333;
+            clock.set(ms);
+            let now = start + Duration::from_millis(ms);
+            let mut accepted = Vec::new();
+            for detection in vision.analyze(
+                &Frame {
+                    width: w,
+                    height: h,
+                    rgb: bytes,
+                },
+                now,
+            ) {
+                if tracker.push_from(now, detection.kind, detection.roi) == Push::Added {
+                    accepted.push(detection.kind);
+                }
+            }
+            accepted
+        };
+
+        for phase in 100..106 {
+            assert!(
+                step(&mut vision, &mut tracker, &world(w, h, phase)).is_empty(),
+                "quiet pre-feed baseline must not emit"
+            );
+        }
+
+        let first = world_feed(w, h, 140, "ALPHA/BETA/GAMMA/DELTA", false, false);
+        assert!(
+            step(&mut vision, &mut tracker, &first).contains(&EventKind::Kill),
+            "first kill-feed row was not tracked"
+        );
+
+        // A second distinct kill row lands inside the 650 ms feed spacing and
+        // is emitted once that spacing opens, 666 ms after the first kill.
+        let second = world_feed_shifted(
+            w,
+            h,
+            140,
+            "OMEGA/SIGMA/THETA/PHI/CHI/PSI",
+            false,
+            false,
+        );
+        assert!(
+            step(&mut vision, &mut tracker, &second).is_empty(),
+            "second row must still be held by the 650 ms feed spacing"
+        );
+        let second_added = step(&mut vision, &mut tracker, &second);
+        assert!(
+            second_added.contains(&EventKind::Kill),
+            "rapid second kill was merged by the tracker cooldown: {second_added:?}"
+        );
+
+        // Two headshot rows at the same 3 Hz cadence exercise the shorter
+        // Headshot cooldown too: each gold marker carries Headshot + Kill.
+        let third = world_feed_shifted(
+            w,
+            h,
+            140,
+            "KILO/LIMA/MIKE/NOVEMBER/OSCAR/PAPA",
+            true,
+            false,
+        );
+        assert!(step(&mut vision, &mut tracker, &third).is_empty());
+        let third_added = step(&mut vision, &mut tracker, &third);
+        assert!(
+            third_added.contains(&EventKind::Headshot)
+                && third_added.contains(&EventKind::Kill),
+            "first rapid headshot kill was not tracked: {third_added:?}"
+        );
+
+        let fourth = world_feed_shifted(
+            w,
+            h,
+            140,
+            "QUEBEC/ROMEO/SIERRA/TANGO/UNIFORM/VICTOR",
+            true,
+            false,
+        );
+        assert!(step(&mut vision, &mut tracker, &fourth).is_empty());
+        let fourth_added = step(&mut vision, &mut tracker, &fourth);
+        assert!(
+            fourth_added.contains(&EventKind::Headshot)
+                && fourth_added.contains(&EventKind::Kill),
+            "second headshot kill in the burst was merged: {fourth_added:?}"
+        );
+        let last_at = start + Duration::from_millis(clock.get());
+        let markers = tracker.markers(last_at, 30.0);
+        assert!(
+            markers.iter().filter(|m| m.kind == "kill").count() == 4
+                && markers.iter().filter(|m| m.kind == "headshot").count() == 2,
+            "rapid multi-kill burst lost markers: {markers:?}"
+        );
+        assert_eq!(
+            tracker.pending_due(),
+            Some(last_at + POST_ROLL),
+            "the post-roll did not follow the last kill in the burst"
+        );
+        assert!(
+            !vision.non_gameplay,
+            "a rapid multi-kill feed burst was latched as a menu"
+        );
+    }
+
+    #[test]
     fn bright_snow_background_does_not_mask_single_feed_or_kill_banner() {
         // Regression: on a sunlit Vikendi snowfield or bright sky the world
         // behind the HUD already exceeds the absolute foreground luminance
@@ -5615,6 +5774,70 @@ mod tests {
         // A save cools down auto-saving, but still records the marker.
         assert_eq!(t.push(start + Duration::from_secs(8), EventKind::Kill), Push::Added);
         assert!(t.pending_due().is_none());
+    }
+
+    #[test]
+    fn tracker_keeps_rapid_feed_rows_but_merges_cross_roi_duplicates() {
+        let start = Instant::now();
+        let mut t = Tracker::default();
+        // Two distinct kill-feed rows exactly one held 3 Hz sample apart.
+        assert_eq!(
+            t.push_from(start, EventKind::Kill, KILLFEED_SOURCE),
+            Push::Added
+        );
+        assert_eq!(
+            t.push_from(
+                start + Duration::from_millis(666),
+                EventKind::Kill,
+                KILLFEED_SOURCE
+            ),
+            Push::Added
+        );
+        // A banner and its matching feed row within one sample are one event.
+        let mut cross = Tracker::default();
+        assert_eq!(
+            cross.push_from(start, EventKind::Kill, "banner"),
+            Push::Added
+        );
+        assert_eq!(
+            cross.push_from(
+                start + Duration::from_millis(333),
+                EventKind::Kill,
+                KILLFEED_SOURCE
+            ),
+            Push::Duplicate
+        );
+        // The promoted feed observer still accepts the next distinct row.
+        assert_eq!(
+            cross.push_from(
+                start + Duration::from_millis(666),
+                EventKind::Kill,
+                KILLFEED_SOURCE
+            ),
+            Push::Added
+        );
+        // Non-feed duplicate protection stays at the longer per-kind window.
+        let mut banner = Tracker::default();
+        assert_eq!(
+            banner.push_from(start, EventKind::Knock, "banner"),
+            Push::Added
+        );
+        assert_eq!(
+            banner.push_from(
+                start + Duration::from_millis(1000),
+                EventKind::Knock,
+                "banner"
+            ),
+            Push::Duplicate
+        );
+        assert_eq!(
+            banner.push_from(
+                start + Duration::from_millis(1400),
+                EventKind::Knock,
+                "banner"
+            ),
+            Push::Added
+        );
     }
 
     #[test]

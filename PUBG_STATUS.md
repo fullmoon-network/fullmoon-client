@@ -1,7 +1,7 @@
 # Fullmoon PUBG 클립 지원 — 최종 검증 및 마감 상태
 
 - 작성 시각: 2026-12-27 KST
-- 최종 갱신: 2026-12-31 KST (3.40 설원·밝은 하늘 배경 미탐 수정)
+- 최종 갱신: 2026-12-31 KST (3.41 다중 킬·헤드샷 버스트 Tracker 이벤트 병합 수정)
 - 워크트리: `/mnt/ssd120/lane-fullmoon-pubg` (branch `feat/clips-pubg`)
 - 빌드 타겟: `launch.sh` 미지정으로 `CARGO_TARGET_DIR=/mnt/ssd240/build/cargo-target/fullmoon-pubg`
 - 작업 영역: `launcher/src-tauri` (Rust core), `launcher/src` (Tauri webview UI)
@@ -471,6 +471,15 @@
 - 전체 게이트: `cargo-test.log` **207 passed / 0 failed / 54 ignored**(64.49 s; `pubg_events::tests` 41 passed / 20 ignored), `npm-test.log` **65 passed / 0 failed**, `tsc-exit.txt` **exit 0**(`tsc.log` 0 B), `invasive-scan.txt` Rust 41 + web 43 파일 프로덕션 매치 **0**·변경 파일 전체 매치 **0**, `measure.log` 정확도 **7/7·오탐 0**(1080p/1440p, debug profile). 정적 스캔은 OS X11/Wayland 화면 캡처·HUD 픽셀 분석 외에 PUBG 프로세스 메모리 읽기·인젝션·후킹·패킷 변조가 없음을 확인했다.
 - 한계(정직): 1920×1080 합성 밝은 장면만 단위 검증했다. 실제 PUBG Vikendi 설원/하늘의 반투명 킬피드 배경·HDR/톤매핑·실기 4K 소스 픽셀과 실제 경기 프레임은 이 호스트에 PUBG/Steam/Proton/BattlEye가 없어 미검증이다.
 
+### 3.41 3 Hz 다중 킬·헤드샷 버스트에서 Tracker 쿨다운 이벤트 병합
+
+- 발견: `Vision`은 새 킬피드 행을 650 ms 간격으로 보류했다가 다음 3 Hz 샘플에서 방출한다(실효 666 ms). 그러나 `Tracker::push`는 `Kill`/`Knock`에 1.4 s, `Headshot`에 0.9 s의 종류별 전역 쿨다운을 적용해, 이 간격을 통과한 두 번째 `Kill`/`Headshot`을 이전 이벤트의 중복으로 버렸다. 그 결과 연속 킬 버스트가 클립 마커 타임라인과 자동 저장 트리거에서 1건으로 병합된다. 합성 1920×1080 킬피드 버스트에서 두 번째 `Kill`이 `second_added=[]`로 누락됐다.
+- 수정: `Tracker`가 `Detection.roi`를 소스로 추적하는 `push_from`을 사용하고 `push_detection`이 ROI를 전달한다. 같은 `killfeed` 소스의 `Kill`/`Knock`/`Headshot`은 600 ms 가드만 적용해 666 ms 간격의 별도 행을 수용한다. `banner`↔`killfeed`처럼 서로 다른 ROI가 1.4 s/0.9 s 안에 같은 종류를 보고하면 기존처럼 중복으로 합치되, 중복 판정 시 활성 소스를 `killfeed`로 승격해 바로 뒤의 별도 행이 교차 소스 중복으로 오인되지 않게 했다. `Death`/`ChickenDinner`, 비-feed 쿨다운, 자동 저장 post-roll 계산은 유지한다.
+- 회귀 테스트: `rapid_multi_kill_rows_are_not_merged_by_tracker_cooldown` — 합성 1920×1080 `world_feed`/`world_feed_shifted` 프레임에서 `Kill` 2건과 헤드샷 행 2건(각 `Headshot`+`Kill`)을 `Vision`→`Tracker` 경로로 3 Hz 스텝으로 흘려 marker `kill=4`·`headshot=2`와 마지막 이벤트 +3 s post-roll `pending_due`를 검증한다. `tracker_keeps_rapid_feed_rows_but_merges_cross_roi_duplicates`로 배너↔킬피드 중복, 비-feed 1.4 s 가드, feed 666 ms 행 허용을 검증했다.
+- fix-first 실측: `pre-fix-multikill.log` **0 passed / 1 failed**(`rapid second kill was merged by the tracker cooldown: []`), `post-fix-multikill.log` 회귀 **1 passed / 0 failed** + Tracker 단위 **1 passed / 0 failed**.
+- 전체 게이트: `cargo-test.log` **209 passed / 0 failed / 54 ignored**(20.44 s; `pubg_events::tests` 43 passed / 20 ignored), `npm-test.log` **65 passed / 0 failed**, `tsc-exit.txt` **exit 0**(`tsc.log` 0 B), `invasive-scan.txt` Rust 41 + web 43 파일 프로덕션 매치 **0**·변경 파일 전체 매치 **0**, `measure.log` 합성 1080p/1440p 정확도 **7/7·오탐 0**(debug profile, analyze avg 12.11–12.31 ms). `gate.txt`에서 테스트 직후 load=4.00, io some avg10=0.04, MemAvailable=13331224 kB를 기록했다.
+- 한계(정직): 합성 1920×1080 킬피드 프레임과 단위 시계만 검증했다. 실제 PUBG의 애니메이션 킬피드 페이드·서로 다른 ROI의 비동기 감지 지연·HDR/톤매핑·실기 4K 소스·라이브 세션은 이 호스트에 PUBG/Steam/Proton/BattlEye가 없어 미검증이며, 교차 ROI 중복 억제는 시간 기반 1.4 s/0.9 s 가드라는 한계를 유지한다.
+
 ## 4. 최종 테스트/빌드 게이트
 
 | 게이트 | 결과 | 증거 |
@@ -483,8 +492,9 @@
 - 빌드 산출물: `dist/index.html` 1.25 kB(gzip 0.70), CSS 92.45 kB(15.77), JS 본번들 327.95 kB(106.36), 부가 청크 0.13/1.41/13.35 kB.
 - 참고: `npm test`는 `--experimental-strip-types`를 사용하므로 Node ≥22가 필요하다. 이 환경의 기본 `/usr/bin/node`는 v20.19.2여서 실패하며, `/opt/node22/bin` (v22.16.0)을 PATH 앞에 두고 실행해 통과시켰다.
 - `cargo test`의 51개 ignored는 기존의 실기/네트워크/키링 opt-in 테스트와 PUBG 벤치마크·E2E, 미리보기 프록시·Linux 오디오·Wayland 실클립 테스트다. 그중 PUBG 관련 `measure_accuracy_and_cpu`와 `real_pubg_multipart`는 위 3.1/3.3, `real_preview_proxy`는 위 3.6, `real_linux_audio_capture`는 위 3.7, `real_wayland_capture`/`real_wayland_event_frames`는 위 3.8, `real_wayland_delayed_window`는 3.9, `real_wayland_delayed_event_target`는 3.10, `real_xwayland_window_without_pid`/`real_xwayland_event_target_without_pid`는 3.12, `real_xwayland_duplicate_title_window`/`real_xwayland_duplicate_title_event_target`는 3.13, `real_wayland_output_resize_keeps_recording`/`real_wayland_output_resize_keeps_event_detection`은 3.14, `real_x11_window_resize_keeps_recording`/`real_x11_window_resize_keeps_event_detection`은 3.15, `real_x11_window_unmap_resume_keeps_recording`/`real_x11_window_unmap_keeps_event_detection`은 3.16, `real_wayland_output_disable_resume_keeps_recording`/`real_wayland_output_disable_keeps_event_detection`은 3.17, `real_x11_window_recreate_resume_keeps_recording`/`real_x11_window_recreate_keeps_event_detection`은 3.18, `real_wayland_output_move_keeps_recording`/`real_wayland_output_move_keeps_event_detection`은 3.19, `real_x11_multi_window_records_main`/`real_x11_multi_window_event_targets_main`은 3.20, `real_wayland_multi_window_records_main`/`real_wayland_multi_window_event_targets_main`은 3.21, `real_linux_audio_capture_follows_default_sink_change`는 `linux-audio-pipewire-sink/`, `real_wayland_audio_capture_follows_default_sink_change`는 3.22, `real_linux_audio_monitor_reacts_to_default_sink_change`는 3.23, `real_linux_audio_capture_resumes_after_default_sink_recreate`는 3.24, `real_linux_audio_monitor_recovers_after_pulse_server_restart`는 3.25, `real_x11_minimized_larger_window_records_viewable_main`은 3.26, `real_x11_pidless_minimized_duplicate_selects_viewable`은 3.27, `real_xwayland_cross_pid_duplicate_selects_sway_window`/`real_xwayland_cross_pid_duplicate_event_targets_sway_window`는 3.28, `real_xwayland_multi_window_cross_pid_decoy_selects_own_main`/`real_xwayland_multi_window_cross_pid_decoy_event_targets_own_main`은 3.29, `real_wayland_offset_scaled_window_roi_detects_kill`은 3.30/3.31/3.32/3.33/3.34/3.35 증거로, `real_wayland_mid_session_roi_reseed_keeps_event_detection`은 3.36, `real_wayland_rotated_mid_session_roi_reseed_keeps_event_detection`은 3.37, `real_wayland_cropped_window_death_overlay_is_detected`는 3.38/3.39 증거로 별도 실행 검증했다.
-- **3.40 최신 게이트(2026-12-31):** `cargo test` **207 passed / 0 failed / 54 ignored**(64.49 s), Node 22 `npm test` **65 passed / 0 failed**, `npx tsc --noEmit` **exit 0**, 비침투 스캔 **0/0**. 증거는 `pubg-bright-background/{cargo-test.log,npm-test.log,tsc.log,tsc-exit.txt,invasive-scan.txt,gate.txt,measure.log}`이며, `gate.txt`에서 load1=0.54·io some avg10=1.26·MemAvailable=14021480 kB를 기록했다.
-- 초기 56-test 로그(`final-npm-*`, `final-npm-gate.log`)는 select 회귀 테스트 추가 전 기록이고, 57-test 로그(`native-theme-npm-gate.log`/`native-theme-cargo-gate.log`)는 미리보기 프록시 회귀 테스트 추가 전 기록이다. 58-test `wayland-triple-crop` 기록은 3.39 기준이고, 3.40 후속 수정 이후 최신 기준은 `cargo test` 207개(54 ignored)·`npm test` 65개다. 3.39에서 Node 22 `npm test` 58/58(1006.2 ms)과 Vite build(2.11 s)를 재확인했다.
+- **3.40 게이트(2026-12-31):** `cargo test` **207 passed / 0 failed / 54 ignored**(64.49 s), Node 22 `npm test` **65 passed / 0 failed**, `npx tsc --noEmit` **exit 0**, 비침투 스캔 **0/0**. 증거는 `pubg-bright-background/{cargo-test.log,npm-test.log,tsc.log,tsc-exit.txt,invasive-scan.txt,gate.txt,measure.log}`이며, `gate.txt`에서 load1=0.54·io some avg10=1.26·MemAvailable=14021480 kB를 기록했다.
+- **3.41 최신 게이트(2026-12-31):** `cargo test` **209 passed / 0 failed / 54 ignored**(20.44 s), `pubg_events::tests` **43 passed / 20 ignored**, Node 22 `npm test` **65 passed / 0 failed**, `npx tsc --noEmit` **exit 0**, 비침투 스캔 **0/0**. 증거는 `pubg-multikill-tracker/{cargo-test.log,pubg-events-tests.log,npm-test.log,tsc-exit.txt,invasive-scan.txt,measure.log,gate.txt}`이며, `gate.txt`에서 테스트 직후 load=4.00·io some avg10=0.04·MemAvailable=13331224 kB를 기록했다.
+- 초기 56-test 로그(`final-npm-*`, `final-npm-gate.log`)는 select 회귀 테스트 추가 전 기록이고, 57-test 로그(`native-theme-npm-gate.log`/`native-theme-cargo-gate.log`)는 미리보기 프록시 회귀 테스트 추가 전 기록이다. 58-test `wayland-triple-crop` 기록은 3.39 기준이고, 3.41 후속 수정 이후 최신 기준은 `cargo test` 209개(54 ignored)·`npm test` 65개다. 3.39에서 Node 22 `npm test` 58/58(1006.2 ms)과 Vite build(2.11 s)를 재확인했다.
 
 ## 5. 증거 파일 목록 (`/mnt/ssd120/evidence/fullmoon-pubg/`)
 
@@ -540,11 +550,13 @@
 - `tauri-app/run4/editor-settled.png` — 미리보기 수정 전 프레임 미렌더링 기준 캡처
 - `final-cargo-test.log`, `final-npm-test.log`, `final-npm-gate.log`, `cargo-test.log`, `npm-test.log`, `npm-build.log`, `check.log` — 이전 회차 로그(현재 기준 수치는 위 최종 로그 사용)
 - `pubg-bright-background/{pre-fix-bright-background.log,post-fix-bright-background.log,pubg-events-tests.log,cargo-test.log,cargo-exit.txt,npm-test.log,npm-exit.txt,node-version.txt,tsc.log,tsc-exit.txt,invasive-scan.txt,measure.log,gate.txt,summary.md,commit.txt,diff-stat.txt,git-status.txt,sha256.txt}` — 설원·밝은 하늘 배경에서 단일 킬피드 행·킬 배너 미탐(pre 0/1→post 1/0), 전체 cargo/npm/tsc/비침투 게이트
+- `pubg-multikill-tracker/{pre-fix-multikill.log,post-fix-multikill.log,pubg-events-tests.log,cargo-test.log,cargo-exit.txt,npm-test.log,npm-exit.txt,node-version.txt,tsc.log,tsc-exit.txt,invasive-scan.txt,invasive_scan.py,measure.log,gate.txt,summary.md,commit.txt,diff-stat.txt,git-status.txt,sha256.txt}` — 3 Hz 다중 킬·헤드샷 버스트 Tracker 쿨다운 이벤트 병합(pre 0/1→post 1/0), 전체 cargo/npm/tsc/비침투 게이트
 
 ## 6. 남은 한계 (미검증으로 명시)
 
 - 실제 PUBG + BattlEye 라이브 경기에서의 프로세스 감지/화면 캡처/이벤트 감지/자동 저장은 이 호스트에서 실행하지 못했다.
 - 3.40의 밝은 배경 마스킹은 합성 1920×1080 프레임 기준이다. 실제 Vikendi 설원/하늘의 반투명 HUD 배경·HDR/톤매핑·실기 4K 소스에서의 동작은 미검증이다.
+- 3.41의 다중 킬/헤드샷 Tracker 수정은 합성 1920×1080 킬피드 프레임과 단위 시계 기준이다. 실제 PUBG 킬피드 페이드/애니메이션, 배너·킬피드 비동기 감지, HDR/톤매핑, 실기 4K 소스·라이브 세션은 미검증이며, 교차 ROI 중복 억제는 시간 기반 1.4 s/0.9 s 쿨다운 한계를 유지한다.
 - Windows/macOS 실기 런타임, Windows NSIS 패키지, 실제 GPU 인코더 경로는 미검증이다.
 - 실제 Oracle `fullmoon.ink` 업로드, DB 저장, 실제 Discord webhook 전송은 미검증이다(순수 v2 검증기 + 로컬 HTTP E2E까지만 검증).
 - UI E2E 40화면은 headless Chromium + MockCore다. 패키징 Tauri WebKitGTK 실창은 클립 편집기 select 닫힘·팝업 테마와 캐시 Blob 프록시 미리보기 재생의 두 경계만 검증했으며, 오디오 청취·시킹 프레임 정확도·전체 화면·Windows/macOS WebView 실측은 아니다.
