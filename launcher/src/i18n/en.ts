@@ -795,6 +795,7 @@ const en: Dict = {
     rangeCleared: "Camera presets will use the full range.",
     playhead: "Current moment",
     markerJump: "Jump to {label}",
+    markerJumped: "Moved to {label}.",
     selectedMoment: "Selected moment",
     bridgeTitle: "Moments marked in game",
     bridgeHint: "{n} marked. Bring them in and align the camera at once.",

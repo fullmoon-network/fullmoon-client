@@ -255,6 +255,7 @@ export function ReplayScreen() {
   const [presetBusy, setPresetBusy] = useState<ReplayCameraPreset | null>(null);
   const [appliedPreset, setAppliedPreset] = useState<ReplayCameraPreset | null>(null);
   const [cameraNotice, setCameraNotice] = useState<CameraNotice | null>(null);
+  const [srNotice, setSrNotice] = useState("");
   const [restoring, setRestoring] = useState(false);
   const [studioBusy, setStudioBusy] = useState(false);
   const [revealing, setRevealing] = useState(false);
@@ -341,6 +342,7 @@ export function ReplayScreen() {
     setInspectionError(false);
     setAppliedPreset(null);
     setCameraNotice(null);
+    setSrNotice("");
     setActiveMarkerIndex(-1);
     setPlayheadMs(0);
     setRangeStartMs(null);
@@ -444,7 +446,8 @@ export function ReplayScreen() {
     cue("confirm");
     setPlayheadMs(clamp(marker.timeMs, 0, Math.max(0, durationMs)));
     setActiveMarkerIndex(index);
-  }, [durationMs, markers]);
+    setSrNotice(t("replay.markerJumped", { label: marker.label }));
+  }, [durationMs, markers, t]);
 
   const seekFromPointer = useCallback(
     (event: ReactPointerEvent<HTMLDivElement>) => {
@@ -704,6 +707,9 @@ export function ReplayScreen() {
 
   return (
     <div className="screen-pad replay-screen" data-replay-root>
+      <p className="sr-only" role="status" aria-live="polite" aria-atomic="true" data-replay-sr-status>
+        {srNotice}
+      </p>
       <header className="replay-head">
         <div className="replay-head-copy">
           <h1 className="replay-title">{t("replay.title")}</h1>
@@ -847,7 +853,7 @@ export function ReplayScreen() {
                       <Icon name="clock" size={13} />
                       {t("replay.highlightBar")}
                     </span>
-                    <span className="replay-timeline-hint">
+                    <span className="replay-timeline-hint" id="replay-timeline-hint">
                       {t(viewItem.kind === "video" ? "replay.videoBarHint" : "replay.barHint")}
                     </span>
                     {viewItem.kind === "recording" && durationMs > 0 && (
@@ -858,6 +864,7 @@ export function ReplayScreen() {
                           ref={rangeTriggerRef}
                           aria-haspopup="dialog"
                           aria-expanded={rangeOpen}
+                          aria-controls="replay-range-pop"
                           onClick={() => (rangeOpen ? closeRangePicker(false) : openRangePicker())}
                           data-replay-range-open
                         >
@@ -871,17 +878,38 @@ export function ReplayScreen() {
                         {rangeOpen && (
                           <div
                             className="replay-range-pop"
+                            id="replay-range-pop"
                             role="dialog"
-                            aria-label={t("replay.rangeTitle")}
+                            aria-labelledby="replay-range-title"
+                            aria-describedby="replay-range-hint"
                             onKeyDown={(event) => {
                               if (event.key === "Escape") {
                                 event.preventDefault();
                                 closeRangePicker();
+                                return;
+                              }
+                              if (event.key !== "Tab") return;
+                              // Keep keyboard focus inside the popover while it is open;
+                              // Escape and the close button return focus to the trigger.
+                              const focusable = Array.from(
+                                event.currentTarget.querySelectorAll<HTMLElement>(
+                                  'button:not([disabled]), input:not([disabled]), [href], [tabindex]:not([tabindex="-1"])',
+                                ),
+                              );
+                              if (!focusable.length) return;
+                              const first = focusable[0];
+                              const last = focusable[focusable.length - 1];
+                              if (event.shiftKey && document.activeElement === first) {
+                                event.preventDefault();
+                                last.focus();
+                              } else if (!event.shiftKey && document.activeElement === last) {
+                                event.preventDefault();
+                                first.focus();
                               }
                             }}
                           >
                             <div className="replay-range-head">
-                              <strong>{t("replay.rangeTitle")}</strong>
+                              <strong id="replay-range-title">{t("replay.rangeTitle")}</strong>
                               <button
                                 type="button"
                                 className="replay-range-close"
@@ -891,7 +919,7 @@ export function ReplayScreen() {
                                 <Icon name="x" size={12} />
                               </button>
                             </div>
-                            <p className="replay-range-hint">{t("replay.rangeHint")}</p>
+                            <p className="replay-range-hint" id="replay-range-hint">{t("replay.rangeHint")}</p>
                             <label className="replay-range-field">
                               <span className="replay-range-label">
                                 <span>{t("replay.rangeStart")}</span>
@@ -944,7 +972,7 @@ export function ReplayScreen() {
                         )}
                       </span>
                     )}
-                    <span className="replay-timeline-readout num">
+                    <span className="replay-timeline-readout num" aria-live="polite" aria-atomic="true">
                       {formatTime(playheadMs)} / {formatTime(durationMs)}
                     </span>
                   </div>
@@ -954,6 +982,7 @@ export function ReplayScreen() {
                     role="group"
                     tabIndex={0}
                     aria-label={t("replay.highlightBar")}
+                    aria-describedby="replay-timeline-hint"
                     onKeyDown={handleTimelineKey}
                     onPointerDown={(event) => {
                       if ((event.target as HTMLElement).closest("[data-replay-marker]")) return;

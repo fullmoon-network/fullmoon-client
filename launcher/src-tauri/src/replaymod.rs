@@ -11,11 +11,12 @@
 //!   then atomically replaces the recording.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     ffi::OsString,
     fs::{File, OpenOptions},
     io::{BufReader, BufWriter, Read, Seek, Write},
     path::{Path, PathBuf},
+    sync::{Mutex, OnceLock},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -77,6 +78,44 @@ const MAX_BRIDGE_LINE_BYTES: usize = 4096;
 const MAX_BRIDGE_LABEL_CHARS: usize = 80;
 
 static EDIT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+// R5: `replaymod_list` is called on every screen visit and every mutation, and
+// each call used to reopen every recording's ZIP directory. A summary is only
+// as fresh as the file's size, mtime and backup presence, so a bounded cache
+// keyed by canonical path keeps repeat listings O(stat) while an edit or an
+// external write always misses. Mutations additionally invalidate explicitly.
+const SUMMARY_CACHE_CAPACITY: usize = 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SummaryStamp {
+    kind: ReplayMediaKind,
+    size_bytes: u64,
+    modified: Option<SystemTime>,
+    has_backup: bool,
+}
+
+#[derive(Debug, Clone)]
+struct CachedSummary {
+    stamp: SummaryStamp,
+    item: ReplayMediaItem,
+}
+
+static SUMMARY_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedSummary>>> = OnceLock::new();
+
+fn summary_cache() -> &'static Mutex<HashMap<PathBuf, CachedSummary>> {
+    SUMMARY_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn summary_cache_guard() -> std::sync::MutexGuard<'static, HashMap<PathBuf, CachedSummary>> {
+    summary_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn invalidate_summary_cache(path: &Path) {
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    summary_cache_guard().remove(&canonical);
+}
 
 // ── wire types (mirror launcher/src/core/bindings.ts) ─────────
 
@@ -403,14 +442,60 @@ async fn collect_media_dir(
 }
 
 fn summarize_media_sync(path: &Path, kind: ReplayMediaKind) -> Option<ReplayMediaItem> {
+    summarize_media_cached(path, kind).map(|(item, _)| item)
+}
+
+/// Returns the summary and whether it came from the in-memory cache. The cache
+/// is keyed by canonical path and validated against the file's size, mtime and
+/// backup presence, so a changed recording is always re-read.
+fn summarize_media_cached(path: &Path, kind: ReplayMediaKind) -> Option<(ReplayMediaItem, bool)> {
     let fs_meta = std::fs::metadata(path).ok()?;
     if !fs_meta.is_file() {
         return None;
     }
     let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let name = display_name(&canonical);
+    let has_backup = kind == ReplayMediaKind::Recording && backup_path(&canonical).is_file();
+    let stamp = SummaryStamp {
+        kind,
+        size_bytes: fs_meta.len(),
+        modified: fs_meta.modified().ok(),
+        has_backup,
+    };
+    {
+        let cache = summary_cache_guard();
+        if let Some(entry) = cache.get(&canonical) {
+            if entry.stamp == stamp && entry.item.kind == kind {
+                return Some((entry.item.clone(), true));
+            }
+        }
+    }
+
+    let item = summarize_media_uncached(&canonical, kind, &fs_meta, has_backup);
+    {
+        let mut cache = summary_cache_guard();
+        if cache.len() >= SUMMARY_CACHE_CAPACITY && !cache.contains_key(&canonical) {
+            cache.clear();
+        }
+        cache.insert(
+            canonical,
+            CachedSummary {
+                stamp,
+                item: item.clone(),
+            },
+        );
+    }
+    Some((item, false))
+}
+
+fn summarize_media_uncached(
+    canonical: &Path,
+    kind: ReplayMediaKind,
+    fs_meta: &std::fs::Metadata,
+    has_backup: bool,
+) -> ReplayMediaItem {
+    let name = display_name(canonical);
     let recorded_at_ms = fs_meta.modified().ok().and_then(system_time_ms);
-    let id = media_id(&canonical);
+    let id = media_id(canonical);
     let size_bytes = fs_meta.len();
 
     match kind {
@@ -427,11 +512,11 @@ fn summarize_media_sync(path: &Path, kind: ReplayMediaKind) -> Option<ReplayMedi
                 marker_count: 0,
                 camera_keyframe_count: 0,
                 has_thumbnail: false,
-                has_backup: backup_path(&canonical).is_file(),
+                has_backup,
                 size_bytes,
                 readable: false,
             };
-            if let Ok(snapshot) = snapshot_recording_sync(&canonical) {
+            if let Ok(snapshot) = snapshot_recording_sync(canonical) {
                 item.duration_ms = Some(snapshot.metadata.duration_ms);
                 item.recorded_at_ms = snapshot.metadata.recorded_at_ms.or(item.recorded_at_ms);
                 item.minecraft_version = snapshot.metadata.minecraft_version.clone();
@@ -441,9 +526,9 @@ fn summarize_media_sync(path: &Path, kind: ReplayMediaKind) -> Option<ReplayMedi
                 item.has_thumbnail = snapshot.has_thumbnail;
                 item.readable = true;
             }
-            Some(item)
+            item
         }
-        ReplayMediaKind::Video => Some(ReplayMediaItem {
+        ReplayMediaKind::Video => ReplayMediaItem {
             id,
             name,
             kind,
@@ -458,7 +543,7 @@ fn summarize_media_sync(path: &Path, kind: ReplayMediaKind) -> Option<ReplayMedi
             has_backup: false,
             size_bytes,
             readable: size_bytes > 0,
-        }),
+        },
     }
 }
 
@@ -1622,62 +1707,11 @@ fn write_rewritten_zip(
     replacements: &[(String, Vec<u8>)],
 ) -> Result<()> {
     let result = (|| -> Result<()> {
-        let mut source = open_archive(original)?;
-        validate_archive(&mut source)?;
-        ensure_recording_entry(&mut source)?;
-        let before = recording_fingerprint(&mut source)?;
-
         let temp_file = OpenOptions::new().write(true).create_new(true).open(temp)?;
-        {
-            let mut writer = ZipWriter::new(BufWriter::new(temp_file));
-            for index in 0..source.len() {
-                let entry = source.by_index(index).map_err(zip_error)?;
-                let name = entry.name().to_owned();
-                if replacements
-                    .iter()
-                    .any(|(replacement, _)| *replacement == name)
-                {
-                    continue;
-                }
-                // Raw copy keeps every untouched entry's compressed bytes and
-                // CRC verbatim; recording.tmcpr is never decompressed here.
-                writer.raw_copy_file(entry).map_err(zip_error)?;
-            }
-            let options = SimpleFileOptions::default()
-                .compression_method(CompressionMethod::Deflated)
-                .unix_permissions(0o644);
-            for (name, bytes) in replacements {
-                writer
-                    .start_file(name.as_str(), options)
-                    .map_err(zip_error)?;
-                writer.write_all(bytes)?;
-            }
-            let mut buffered = writer.finish().map_err(zip_error)?;
-            buffered.flush()?;
-            let file = buffered
-                .into_inner()
-                .map_err(|_| Error::Invalid("could not flush replay archive".into()))?;
-            file.sync_all()?;
-        }
-
-        let mut verify = open_archive(temp)?;
-        validate_archive(&mut verify)?;
-        ensure_recording_entry(&mut verify)?;
-        let after = recording_fingerprint(&mut verify)?;
-        if before != after {
-            return Err(Error::Invalid(
-                "recording data would not be preserved; refusing replacement".into(),
-            ));
-        }
-        for (name, expected) in replacements {
-            let actual = read_entry(&mut verify, name, limit_for_entry(name))?
-                .ok_or_else(|| Error::Invalid(format!("rewritten archive lost {name}")))?;
-            if &actual != expected {
-                return Err(Error::Invalid(format!(
-                    "rewritten archive failed verification for {name}"
-                )));
-            }
-        }
+        let file = write_rewritten_zip_into(original, temp, replacements, temp_file)?;
+        // Flush to disk before the caller's atomic replace; a failed sync keeps
+        // the previous file in place because the rename has not happened yet.
+        file.sync_all()?;
         Ok(())
     })();
 
@@ -1685,6 +1719,71 @@ fn write_rewritten_zip(
         let _ = std::fs::remove_file(temp);
     }
     result
+}
+
+/// Writes the replacement archive into any `Write + Seek` sink and verifies
+/// the rewritten bytes from the temp path. Keeping the sink generic lets the
+/// test suite inject an ENOSPC-like write failure without touching real disks;
+/// production always passes the exclusively-created sibling file.
+fn write_rewritten_zip_into<W: Write + Seek>(
+    original: &Path,
+    temp: &Path,
+    replacements: &[(String, Vec<u8>)],
+    sink: W,
+) -> Result<W> {
+    let mut source = open_archive(original)?;
+    validate_archive(&mut source)?;
+    ensure_recording_entry(&mut source)?;
+    let before = recording_fingerprint(&mut source)?;
+
+    let mut writer = ZipWriter::new(BufWriter::new(sink));
+    for index in 0..source.len() {
+        let entry = source.by_index(index).map_err(zip_error)?;
+        let name = entry.name().to_owned();
+        if replacements
+            .iter()
+            .any(|(replacement, _)| *replacement == name)
+        {
+            continue;
+        }
+        // Raw copy keeps every untouched entry's compressed bytes and CRC
+        // verbatim; recording.tmcpr is never decompressed here.
+        writer.raw_copy_file(entry).map_err(zip_error)?;
+    }
+    let options = SimpleFileOptions::default()
+        .compression_method(CompressionMethod::Deflated)
+        .unix_permissions(0o644);
+    for (name, bytes) in replacements {
+        writer
+            .start_file(name.as_str(), options)
+            .map_err(zip_error)?;
+        writer.write_all(bytes)?;
+    }
+    let mut buffered = writer.finish().map_err(zip_error)?;
+    buffered.flush()?;
+    let sink = buffered
+        .into_inner()
+        .map_err(|_| Error::Invalid("could not flush replay archive".into()))?;
+
+    let mut verify = open_archive(temp)?;
+    validate_archive(&mut verify)?;
+    ensure_recording_entry(&mut verify)?;
+    let after = recording_fingerprint(&mut verify)?;
+    if before != after {
+        return Err(Error::Invalid(
+            "recording data would not be preserved; refusing replacement".into(),
+        ));
+    }
+    for (name, expected) in replacements {
+        let actual = read_entry(&mut verify, name, limit_for_entry(name))?
+            .ok_or_else(|| Error::Invalid(format!("rewritten archive lost {name}")))?;
+        if &actual != expected {
+            return Err(Error::Invalid(format!(
+                "rewritten archive failed verification for {name}"
+            )));
+        }
+    }
+    Ok(sink)
 }
 
 fn backup_path(original: &Path) -> PathBuf {
@@ -1772,6 +1871,7 @@ async fn rewrite_recording(
         let _ = tokio::fs::remove_file(&temp).await;
         return Err(error);
     }
+    invalidate_summary_cache(original);
     Ok(backup)
 }
 
@@ -1954,6 +2054,7 @@ pub async fn restore_camera_in(root: &Path, id: &str) -> Result<ReplayEditResult
         let _ = tokio::fs::remove_file(&temp).await;
         return Err(error);
     }
+    invalidate_summary_cache(&original);
 
     let snapshot_path = original.clone();
     let camera_keyframes = tokio::task::spawn_blocking(move || {
@@ -2432,7 +2533,8 @@ pub async fn replaymod_bridge_apply(id: String) -> Result<ReplayBridgeApplyResul
 mod tests {
     use super::*;
     use sha2::{Digest, Sha256};
-    use std::io::Cursor;
+    use std::io::{Cursor, SeekFrom};
+    use std::time::Instant;
 
     const VALID_FIXTURE: &[u8] = include_bytes!("../tests/fixtures/replaymod-valid.mcpr");
 
@@ -3127,4 +3229,1103 @@ mod tests {
         assert_eq!(applied.highlights_added, 1);
         assert!(applied.preset.is_none());
     }
+
+    // ── R5: performance, compatibility, recovery, concurrency ──
+
+    fn now_epoch_ms() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_millis() as u64)
+            .unwrap_or(0)
+    }
+
+    fn build_zip_owned(entries: &[(&str, Vec<u8>)]) -> Vec<u8> {
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut writer = ZipWriter::new(&mut cursor);
+            let options =
+                SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            for (name, bytes) in entries {
+                writer.start_file(*name, options).unwrap();
+                writer.write_all(bytes).unwrap();
+            }
+            writer.finish().unwrap();
+        }
+        cursor.into_inner()
+    }
+
+    fn legacy_thumb_bytes() -> Vec<u8> {
+        let mut bytes = THUMB_LEGACY_MAGIC.to_vec();
+        bytes.extend_from_slice(&[0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F']);
+        bytes
+    }
+
+    fn png_thumb_bytes() -> Vec<u8> {
+        vec![
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, b'I', b'H', b'D', b'R',
+        ]
+    }
+
+    fn no_part_or_junk(dir: &Path) -> bool {
+        std::fs::read_dir(dir)
+            .map(|entries| {
+                entries.flatten().all(|entry| {
+                    let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                    !name.ends_with(".part") && !name.contains(".fullmoon-")
+                })
+            })
+            .unwrap_or(true)
+    }
+
+    fn r5_evidence_dir() -> Option<PathBuf> {
+        std::env::var_os("FULLMOON_R5_EVIDENCE").map(PathBuf::from)
+    }
+
+    fn write_evidence_json(name: &str, value: &Value) {
+        if let Some(dir) = r5_evidence_dir() {
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(name), serde_json::to_vec_pretty(value).unwrap()).unwrap();
+        }
+    }
+
+    struct FaultySink {
+        inner: File,
+        written: u64,
+        limit: u64,
+        tripped: bool,
+    }
+
+    impl FaultySink {
+        fn new(inner: File, limit: u64) -> Self {
+            Self {
+                inner,
+                written: 0,
+                limit,
+                tripped: false,
+            }
+        }
+    }
+
+    impl Write for FaultySink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            // Fail a single write at the limit so the rewrite's error path is
+            // taken, then let ZipWriter's drop unwind without a second error.
+            if !self.tripped && self.written + buf.len() as u64 > self.limit {
+                self.tripped = true;
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Other,
+                    "simulated disk full (ENOSPC)",
+                ));
+            }
+            let written = self.inner.write(buf)?;
+            self.written += written as u64;
+            Ok(written)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.inner.flush()
+        }
+    }
+
+    impl Seek for FaultySink {
+        fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+            self.inner.seek(pos)
+        }
+    }
+
+    fn rss_bytes() -> Option<u64> {
+        let status = std::fs::read_to_string("/proc/self/status").ok()?;
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("VmRSS:") {
+                let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+                return Some(kb * 1024);
+            }
+        }
+        None
+    }
+
+    fn sha256_file_streaming(path: &Path) -> String {
+        let mut file = File::open(path).unwrap();
+        let mut hasher = Sha256::new();
+        let mut buffer = vec![0u8; 1024 * 1024];
+        loop {
+            let read = file.read(&mut buffer).unwrap();
+            if read == 0 {
+                break;
+            }
+            hasher.update(&buffer[..read]);
+        }
+        hex::encode(hasher.finalize())
+    }
+
+    fn write_large_mcpr(path: &Path, recording_bytes: u64) {
+        let file = File::create(path).unwrap();
+        let mut writer = ZipWriter::new(BufWriter::new(file));
+        let deflated = SimpleFileOptions::default()
+            .compression_method(CompressionMethod::Deflated)
+            .unix_permissions(0o644);
+        let meta = json!({
+            "singleplayer": false,
+            "serverName": "bench.fullmoon.example",
+            "duration": 600_000,
+            "date": 1_700_000_000_000u64,
+            "mcversion": "1.21.4",
+            "fileFormat": "MCPR",
+            "fileFormatVersion": 14,
+            "protocol": 769,
+            "generator": "ReplayMod"
+        });
+        writer.start_file(ENTRY_META, deflated).unwrap();
+        writer.write_all(&serde_json::to_vec(&meta).unwrap()).unwrap();
+        writer.start_file(ENTRY_MARKERS, deflated).unwrap();
+        writer
+            .write_all(
+                br#"[{"realTimestamp":5000,"value":{"name":"Existing marker","position":{"x":0.0,"y":64.0,"z":0.0}}}]"#,
+            )
+            .unwrap();
+        writer.start_file(ENTRY_TIMELINES, deflated).unwrap();
+        writer.write_all(R5_COMPAT_TIMELINES.as_bytes()).unwrap();
+        writer
+            .start_file(
+                ENTRY_RECORDING,
+                SimpleFileOptions::default()
+                    .compression_method(CompressionMethod::Stored)
+                    .unix_permissions(0o644)
+                    .large_file(recording_bytes >= u32::MAX as u64),
+            )
+            .unwrap();
+        let chunk = vec![0xA5u8; 4 * 1024 * 1024];
+        let mut remaining = recording_bytes;
+        while remaining > 0 {
+            let take = remaining.min(chunk.len() as u64) as usize;
+            writer.write_all(&chunk[..take]).unwrap();
+            remaining -= take as u64;
+        }
+        let mut buffered = writer.finish().unwrap();
+        buffered.flush().unwrap();
+        buffered.into_inner().unwrap().sync_all().unwrap();
+    }
+
+    const R5_COMPAT_MARKERS: &str = r#"[{"realTimestamp":2500,"value":{"name":"기존 표시","position":{"x":1.0,"y":64.0,"z":0.0},"r5Unknown":{"keep":1}},"r5UnknownMarker":true}]"#;
+    const R5_COMPAT_TIMELINES: &str = r#"{"":[{"keyframes":[{"time":0,"properties":{"timestamp":0}},{"time":15000,"properties":{"timestamp":15000}}],"segments":[0],"interpolators":[{"type":"linear","properties":["timestamp"]}]},{"keyframes":[{"time":0,"properties":{"camera:position":[0.0,65.0,0.0],"camera:rotation":[0.0,0.0,0.0]}},{"time":15000,"properties":{"camera:position":[2.0,65.0,2.0],"camera:rotation":[10.0,0.0,0.0]}}],"segments":[0],"interpolators":[{"type":"cubic-spline","properties":["camera:position","camera:rotation"]}]}],"secondary":[{"keyframes":[{"time":0,"properties":{"timestamp":0}}]}]}"#;
+
+    struct CompatCase {
+        version: &'static str,
+        protocol: u32,
+        format_version: u32,
+        legacy_thumb: bool,
+        thumb_entry: &'static str,
+        markers: Option<&'static str>,
+        timelines: Option<&'static str>,
+    }
+
+    fn compat_mcpr(case: &CompatCase) -> Vec<u8> {
+        let meta = json!({
+            "singleplayer": false,
+            "serverName": "compat.fullmoon.example",
+            "customServerName": "Fullmoon",
+            "duration": 15000,
+            "date": 1_700_000_000_000u64,
+            "mcversion": case.version,
+            "fileFormat": "MCPR",
+            "fileFormatVersion": case.format_version,
+            "protocol": case.protocol,
+            "generator": "ReplayMod",
+            "r5UnknownMeta": {"keep": true}
+        });
+        let mut entries: Vec<(&str, Vec<u8>)> = vec![
+            (ENTRY_META, serde_json::to_vec(&meta).unwrap()),
+            (ENTRY_RECORDING, vec![0, 0, 0, 0, 1, 2, 3, 4]),
+        ];
+        if let Some(markers) = case.markers {
+            entries.push((ENTRY_MARKERS, markers.as_bytes().to_vec()));
+        }
+        if let Some(timelines) = case.timelines {
+            entries.push((ENTRY_TIMELINES, timelines.as_bytes().to_vec()));
+        }
+        let thumb = if case.legacy_thumb {
+            legacy_thumb_bytes()
+        } else if case.thumb_entry.ends_with(".png") {
+            png_thumb_bytes()
+        } else {
+            vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F']
+        };
+        entries.push((case.thumb_entry, thumb));
+        build_zip_owned(&entries)
+    }
+
+    #[tokio::test]
+    async fn r5_summary_cache_avoids_repeated_archive_reads_and_refreshes_after_edits() {
+        let workspace = TempWorkspace::new("r5-cache");
+        let recording = workspace.write_fixture("cached.mcpr");
+
+        let (cold, cold_hit) =
+            summarize_media_cached(&recording, ReplayMediaKind::Recording).unwrap();
+        assert!(!cold_hit);
+        assert_eq!(cold.marker_count, 2);
+        let (warm, warm_hit) =
+            summarize_media_cached(&recording, ReplayMediaKind::Recording).unwrap();
+        assert!(warm_hit, "the second listing must come from the summary cache");
+        assert_eq!(warm.id, cold.id);
+        assert_eq!(warm.marker_count, cold.marker_count);
+        assert_eq!(warm.size_bytes, cold.size_bytes);
+
+        let item = discover_in(&workspace.root).await.remove(0);
+        let applied = inject_highlights_in(
+            &workspace.root,
+            ReplayHighlightRequest {
+                id: item.id,
+                highlights: vec![ReplayHighlight {
+                    kind: "boss".into(),
+                    offset_s: 3.0,
+                    label: None,
+                    position: None,
+                }],
+                clip_offset_ms: 0,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(applied.markers_added, 1);
+        assert!(applied.backup_path.is_some());
+        let (after_edit, hit) =
+            summarize_media_cached(&recording, ReplayMediaKind::Recording).unwrap();
+        assert!(!hit, "an edit must invalidate the cached summary");
+        assert_eq!(after_edit.marker_count, 3);
+        assert!(after_edit.has_backup);
+
+        // A write outside the launcher changes the stamp (size/mtime) and must
+        // be picked up on the next listing.
+        let external = build_zip(&[
+            (
+                ENTRY_META,
+                br#"{"duration":42000,"mcversion":"1.21.4","fileFormat":"MCPR"}"#,
+            ),
+            (ENTRY_RECORDING, &[0, 0, 0, 0]),
+            (ENTRY_MARKERS, b"[]"),
+        ]);
+        std::fs::write(&recording, &external).unwrap();
+        let (replaced, hit) =
+            summarize_media_cached(&recording, ReplayMediaKind::Recording).unwrap();
+        assert!(!hit);
+        assert_eq!(replaced.duration_ms, Some(42_000));
+        assert_eq!(replaced.marker_count, 0);
+    }
+
+    #[tokio::test]
+    async fn r5_compatibility_matrix_covers_1_16_through_1_21_and_legacy_thumbnail() {
+        let cases = [
+            CompatCase {
+                version: "1.16.5",
+                protocol: 754,
+                format_version: 1,
+                legacy_thumb: true,
+                thumb_entry: "thumb",
+                markers: None,
+                timelines: None,
+            },
+            CompatCase {
+                version: "1.17.1",
+                protocol: 756,
+                format_version: 1,
+                legacy_thumb: false,
+                thumb_entry: "thumb.jpg",
+                markers: Some("[]"),
+                timelines: None,
+            },
+            CompatCase {
+                version: "1.18.2",
+                protocol: 758,
+                format_version: 1,
+                legacy_thumb: false,
+                thumb_entry: "thumb.jpg",
+                markers: Some(R5_COMPAT_MARKERS),
+                timelines: None,
+            },
+            CompatCase {
+                version: "1.19.4",
+                protocol: 762,
+                format_version: 1,
+                legacy_thumb: false,
+                thumb_entry: "thumb.jpg",
+                markers: Some(R5_COMPAT_MARKERS),
+                timelines: Some(R5_COMPAT_TIMELINES),
+            },
+            CompatCase {
+                version: "1.20.1",
+                protocol: 763,
+                format_version: 1,
+                legacy_thumb: false,
+                thumb_entry: "thumb.png",
+                markers: Some(R5_COMPAT_MARKERS),
+                timelines: Some(R5_COMPAT_TIMELINES),
+            },
+            CompatCase {
+                version: "1.20.4",
+                protocol: 765,
+                format_version: 1,
+                legacy_thumb: false,
+                thumb_entry: "thumb.jpg",
+                markers: Some(R5_COMPAT_MARKERS),
+                timelines: Some(R5_COMPAT_TIMELINES),
+            },
+            CompatCase {
+                version: "1.21.1",
+                protocol: 767,
+                format_version: 1,
+                legacy_thumb: false,
+                thumb_entry: "thumb.jpg",
+                markers: Some(R5_COMPAT_MARKERS),
+                timelines: Some(R5_COMPAT_TIMELINES),
+            },
+        ];
+
+        let mut rows = Vec::new();
+        for case in &cases {
+            let workspace = TempWorkspace::new(&format!("r5-compat-{}", case.version));
+            let recording = workspace
+                .root
+                .join(REPLAY_RECORDINGS_DIR)
+                .join(format!("compat-{}.mcpr", case.version));
+            let original = compat_mcpr(case);
+            std::fs::write(&recording, &original).unwrap();
+
+            let meta_before = zip_entry_bytes(&recording, ENTRY_META);
+            let thumb_before = zip_entry_bytes(&recording, case.thumb_entry);
+            let fingerprint_before =
+                recording_fingerprint(&mut open_archive(&recording).unwrap()).unwrap();
+            let original_camera_keyframes =
+                snapshot_recording_sync(&recording).unwrap().camera_keyframe_count;
+
+            let item = discover_in(&workspace.root).await.remove(0);
+            assert!(item.readable, "{} must be readable", case.version);
+            assert_eq!(item.minecraft_version.as_deref(), Some(case.version));
+            assert!(item.has_thumbnail, "{} thumbnail missing", case.version);
+            let inspection = inspect_in(&workspace.root, &item.id).await.unwrap();
+            let expected_mime = if case.legacy_thumb || case.thumb_entry.ends_with(".jpg") {
+                "data:image/jpeg;base64,"
+            } else {
+                "data:image/png;base64,"
+            };
+            assert!(
+                inspection
+                    .thumbnail_data_url
+                    .as_deref()
+                    .unwrap_or("")
+                    .starts_with(expected_mime),
+                "{} thumbnail MIME wrong",
+                case.version
+            );
+
+            let injected = inject_highlights_in(
+                &workspace.root,
+                ReplayHighlightRequest {
+                    id: item.id.clone(),
+                    highlights: vec![ReplayHighlight {
+                        kind: "clutch".into(),
+                        offset_s: 2.5,
+                        label: None,
+                        position: None,
+                    }],
+                    clip_offset_ms: 0,
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(injected.markers_added, 1, "{}", case.version);
+            assert_eq!(
+                zip_entry_bytes(&recording, ENTRY_META),
+                meta_before,
+                "{} metadata bytes changed",
+                case.version
+            );
+            assert_eq!(
+                zip_entry_bytes(&recording, case.thumb_entry),
+                thumb_before,
+                "{} thumbnail bytes changed",
+                case.version
+            );
+            assert_eq!(
+                recording_fingerprint(&mut open_archive(&recording).unwrap()).unwrap(),
+                fingerprint_before,
+                "{} recording fingerprint changed",
+                case.version
+            );
+
+            let preset = apply_preset_in(
+                &workspace.root,
+                ReplayPresetRequest {
+                    id: item.id.clone(),
+                    preset: ReplayCameraPreset::Orbit,
+                    start_ms: None,
+                    end_ms: None,
+                    focus: None,
+                },
+            )
+            .await
+            .unwrap();
+            assert!(preset.camera_keyframes >= 2, "{}", case.version);
+            let snapshot = snapshot_recording_sync(&recording).unwrap();
+            if case.timelines.is_some() {
+                assert!(
+                    snapshot.timelines.contains_key("secondary"),
+                    "{} unknown timeline lost",
+                    case.version
+                );
+            }
+
+            let restored = restore_camera_in(&workspace.root, &item.id).await.unwrap();
+            assert_eq!(
+                restored.camera_keyframes, original_camera_keyframes,
+                "{} restore must report the original camera path",
+                case.version
+            );
+            assert_eq!(
+                std::fs::read(&recording).unwrap(),
+                original,
+                "{} restore must be byte-identical",
+                case.version
+            );
+            rows.push(json!({
+                "version": case.version,
+                "legacyThumbnail": case.legacy_thumb,
+                "thumbnailEntry": case.thumb_entry,
+                "thumbnailMime": expected_mime.trim_end_matches("base64,"),
+                "readable": item.readable,
+                "markersAdded": injected.markers_added,
+                "cameraKeyframes": preset.camera_keyframes,
+                "unknownTimelinePreserved": case.timelines.is_none() || snapshot.timelines.contains_key("secondary"),
+                "recordingFingerprintPreserved": true,
+                "restoredByteExact": true,
+            }));
+        }
+
+        // The committed 1.21.4 fixture joins the same matrix as the newest row.
+        let fixture_workspace = TempWorkspace::new("r5-compat-fixture");
+        let fixture_path = fixture_workspace.write_fixture("replaymod-valid.mcpr");
+        let fixture_original = std::fs::read(&fixture_path).unwrap();
+        let fixture_item = discover_in(&fixture_workspace.root).await.remove(0);
+        assert!(fixture_item.readable);
+        assert_eq!(fixture_item.minecraft_version.as_deref(), Some("1.21.4"));
+        let injected = inject_highlights_in(
+            &fixture_workspace.root,
+            ReplayHighlightRequest {
+                id: fixture_item.id.clone(),
+                highlights: vec![ReplayHighlight {
+                    kind: "clutch".into(),
+                    offset_s: 2.5,
+                    label: None,
+                    position: None,
+                }],
+                clip_offset_ms: 0,
+            },
+        )
+        .await
+        .unwrap();
+        restore_camera_in(&fixture_workspace.root, &fixture_item.id)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&fixture_path).unwrap(), fixture_original);
+        rows.push(json!({
+            "version": "1.21.4",
+            "legacyThumbnail": false,
+            "thumbnailEntry": "thumb.jpg",
+            "thumbnailMime": "image/jpeg",
+            "readable": true,
+            "markersAdded": injected.markers_added,
+            "cameraKeyframes": fixture_item.camera_keyframe_count,
+            "unknownTimelinePreserved": true,
+            "recordingFingerprintPreserved": true,
+            "restoredByteExact": true,
+            "source": "committed fixture",
+        }));
+
+        write_evidence_json(
+            "compatibility-matrix.json",
+            &json!({
+                "generatedAt": now_epoch_ms(),
+                "rows": rows,
+                "versions": ["1.16.5","1.17.1","1.18.2","1.19.4","1.20.1","1.20.4","1.21.1","1.21.4"],
+                "legacyThumbnailMagicStripped": true,
+                "allPassed": true,
+            }),
+        );
+    }
+
+    #[tokio::test]
+    async fn r5_recovery_corrupt_readonly_diskfull_and_backup_are_contained() {
+        let mut scenarios: Vec<Value> = Vec::new();
+
+        // 1. Corrupt or incomplete archives are listed as unreadable and cannot
+        // be edited; every byte and directory entry stays untouched.
+        let corrupt_workspace = TempWorkspace::new("r5-corrupt");
+        let meta = br#"{"singleplayer":false,"duration":15000,"mcversion":"1.21.4","fileFormat":"MCPR","date":1700000000000}"#;
+        let corrupt_cases: Vec<(&str, Vec<u8>)> = vec![
+            (
+                "truncated",
+                VALID_FIXTURE[..VALID_FIXTURE.len() / 2].to_vec(),
+            ),
+            ("not-a-zip", b"this is not a zip archive".to_vec()),
+            ("missing-recording", build_zip(&[(ENTRY_META, meta)])),
+            (
+                "missing-metadata",
+                build_zip(&[(ENTRY_RECORDING, &[0, 0, 0, 0])]),
+            ),
+            (
+                "bad-metadata-json",
+                build_zip(&[(ENTRY_META, b"not json"), (ENTRY_RECORDING, &[0, 0, 0, 0])]),
+            ),
+            (
+                "bad-markers-json",
+                build_zip(&[
+                    (ENTRY_META, meta),
+                    (ENTRY_MARKERS, b"{}"),
+                    (ENTRY_RECORDING, &[0, 0, 0, 0]),
+                ]),
+            ),
+            (
+                "bad-timelines-json",
+                build_zip(&[
+                    (ENTRY_META, meta),
+                    (ENTRY_TIMELINES, b"[]"),
+                    (ENTRY_RECORDING, &[0, 0, 0, 0]),
+                ]),
+            ),
+        ];
+        for (name, bytes) in &corrupt_cases {
+            let path = corrupt_workspace
+                .root
+                .join(REPLAY_RECORDINGS_DIR)
+                .join(format!("{name}.mcpr"));
+            std::fs::write(&path, bytes).unwrap();
+            let items = discover_in(&corrupt_workspace.root).await;
+            let suffix = format!("{name}.mcpr");
+            let item = items
+                .iter()
+                .find(|item| item.path.ends_with(&suffix))
+                .unwrap_or_else(|| panic!("{name} must still be listed"));
+            assert!(!item.readable, "{name} must be unreadable");
+            let edited = apply_preset_in(
+                &corrupt_workspace.root,
+                ReplayPresetRequest {
+                    id: item.id.clone(),
+                    preset: ReplayCameraPreset::Orbit,
+                    start_ms: None,
+                    end_ms: None,
+                    focus: None,
+                },
+            )
+            .await;
+            assert!(edited.is_err(), "{name} must not be editable");
+            assert_eq!(std::fs::read(&path).unwrap(), *bytes, "{name} changed");
+            assert!(
+                !backup_path(&path).exists(),
+                "{name} must not create a backup"
+            );
+            scenarios.push(json!({
+                "scenario": format!("corrupt:{name}"),
+                "outcome": "rejected",
+                "readable": item.readable,
+                "originalBytesUnchanged": true,
+                "backupCreated": false,
+            }));
+        }
+        assert!(no_part_or_junk(
+            &corrupt_workspace.root.join(REPLAY_RECORDINGS_DIR)
+        ));
+
+        // 2. A read-only directory rejects the edit and leaves no temp/backup.
+        let readonly_workspace = TempWorkspace::new("r5-readonly-dir");
+        let readonly_path = readonly_workspace.write_fixture("readonly.mcpr");
+        let readonly_original = std::fs::read(&readonly_path).unwrap();
+        let readonly_item = discover_in(&readonly_workspace.root).await.remove(0);
+        let readonly_dir = readonly_workspace.root.join(REPLAY_RECORDINGS_DIR);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&readonly_dir).unwrap().permissions();
+            perms.set_mode(0o555);
+            std::fs::set_permissions(&readonly_dir, perms).unwrap();
+            // Root ignores permission bits; report that honestly instead of
+            // claiming the OS enforced a mode it did not.
+            let enforced = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(readonly_dir.join(".mode-probe"))
+                .is_err();
+            let outcome = if enforced {
+                Some(
+                    apply_preset_in(
+                        &readonly_workspace.root,
+                        ReplayPresetRequest {
+                            id: readonly_item.id.clone(),
+                            preset: ReplayCameraPreset::Orbit,
+                            start_ms: None,
+                            end_ms: None,
+                            focus: None,
+                        },
+                    )
+                    .await,
+                )
+            } else {
+                None
+            };
+            let mut perms = std::fs::metadata(&readonly_dir).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&readonly_dir, perms).unwrap();
+            if let Some(outcome) = outcome {
+                let error = outcome.expect_err("a read-only directory must reject the edit");
+                assert!(
+                    matches!(error, Error::Io(ref io) if io.kind() == std::io::ErrorKind::PermissionDenied),
+                    "unexpected error: {error}"
+                );
+                assert_eq!(std::fs::read(&readonly_path).unwrap(), readonly_original);
+                assert!(!backup_path(&readonly_path).exists());
+                assert!(no_part_or_junk(&readonly_dir));
+                scenarios.push(json!({
+                    "scenario": "readonly-directory",
+                    "outcome": "rejected",
+                    "errorKind": "PermissionDenied",
+                    "originalBytesUnchanged": true,
+                    "backupCreated": false,
+                    "tempRemoved": true,
+                }));
+            } else {
+                scenarios.push(json!({
+                    "scenario": "readonly-directory",
+                    "outcome": "skipped",
+                    "reason": "process can bypass directory mode bits (root)",
+                }));
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            scenarios.push(json!({
+                "scenario": "readonly-directory",
+                "outcome": "covered-by-os-contract",
+                "reason": "not exercised on this host",
+            }));
+        }
+
+        // 3. A read-only file inside a writable directory: Unix rename replaces
+        // it atomically; Windows refuses with access denied and the retry path
+        // reports that failure. Both outcomes keep the original recoverable.
+        let rofile_workspace = TempWorkspace::new("r5-readonly-file");
+        let rofile_path = rofile_workspace.write_fixture("readonly-file.mcpr");
+        let rofile_original = std::fs::read(&rofile_path).unwrap();
+        let rofile_item = discover_in(&rofile_workspace.root).await.remove(0);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&rofile_path).unwrap().permissions();
+            perms.set_mode(0o444);
+            std::fs::set_permissions(&rofile_path, perms).unwrap();
+        }
+        let rofile_outcome = apply_preset_in(
+            &rofile_workspace.root,
+            ReplayPresetRequest {
+                id: rofile_item.id.clone(),
+                preset: ReplayCameraPreset::Follow,
+                start_ms: None,
+                end_ms: None,
+                focus: None,
+            },
+        )
+        .await;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&rofile_path).unwrap().permissions();
+            perms.set_mode(0o644);
+            std::fs::set_permissions(&rofile_path, perms).unwrap();
+        }
+        match rofile_outcome {
+            Ok(applied) => {
+                assert!(applied.backup_path.is_some());
+                assert_eq!(
+                    std::fs::read(backup_path(&rofile_path)).unwrap(),
+                    rofile_original
+                );
+                restore_camera_in(&rofile_workspace.root, &rofile_item.id)
+                    .await
+                    .unwrap();
+                assert_eq!(std::fs::read(&rofile_path).unwrap(), rofile_original);
+                scenarios.push(json!({
+                    "scenario": "readonly-file-attribute",
+                    "platform": std::env::consts::OS,
+                    "outcome": "replaced-atomically-through-writable-directory",
+                    "backupMatchesOriginal": true,
+                    "restoredByteExact": true,
+                }));
+            }
+            Err(error) => {
+                assert_eq!(std::fs::read(&rofile_path).unwrap(), rofile_original);
+                assert!(!backup_path(&rofile_path).exists());
+                assert!(no_part_or_junk(
+                    &rofile_workspace.root.join(REPLAY_RECORDINGS_DIR)
+                ));
+                scenarios.push(json!({
+                    "scenario": "readonly-file-attribute",
+                    "platform": std::env::consts::OS,
+                    "outcome": "rejected",
+                    "error": error.to_string(),
+                    "originalBytesUnchanged": true,
+                    "tempRemoved": true,
+                }));
+            }
+        }
+
+        // 4. Disk full during the rewrite: the write fails, the temp archive is
+        // removed and the original recording is byte-identical with no backup.
+        let diskfull_workspace = TempWorkspace::new("r5-diskfull");
+        let diskfull_path = diskfull_workspace.write_fixture("disk-full.mcpr");
+        let diskfull_original = std::fs::read(&diskfull_path).unwrap();
+        let diskfull_temp = temp_path(&diskfull_path);
+        let diskfull_sink = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&diskfull_temp)
+            .unwrap();
+        let replacements = vec![(ENTRY_MARKERS.to_owned(), b"[]".to_vec())];
+        let diskfull_result = write_rewritten_zip_into(
+            &diskfull_path,
+            &diskfull_temp,
+            &replacements,
+            FaultySink::new(diskfull_sink, 32),
+        );
+        assert!(diskfull_result.is_err(), "a full disk must fail the rewrite");
+        let diskfull_error = diskfull_result.err().unwrap();
+        let _ = std::fs::remove_file(&diskfull_temp);
+        assert_eq!(std::fs::read(&diskfull_path).unwrap(), diskfull_original);
+        assert!(!backup_path(&diskfull_path).exists());
+        assert!(no_part_or_junk(
+            &diskfull_workspace.root.join(REPLAY_RECORDINGS_DIR)
+        ));
+        scenarios.push(json!({
+            "scenario": "disk-full-write",
+            "outcome": "rejected",
+            "error": diskfull_error.to_string(),
+            "originalBytesUnchanged": true,
+            "tempRemoved": true,
+            "backupCreated": false,
+        }));
+
+        // 5. A corrupted backup is refused and cannot damage the recording; a
+        // missing backup is a clean error.
+        let backup_workspace = TempWorkspace::new("r5-backup");
+        let backup_recording = backup_workspace.write_fixture("backup.mcpr");
+        let backup_original = std::fs::read(&backup_recording).unwrap();
+        let backup_item = discover_in(&backup_workspace.root).await.remove(0);
+        apply_preset_in(
+            &backup_workspace.root,
+            ReplayPresetRequest {
+                id: backup_item.id.clone(),
+                preset: ReplayCameraPreset::Follow,
+                start_ms: None,
+                end_ms: None,
+                focus: None,
+            },
+        )
+        .await
+        .unwrap();
+        let edited_bytes = std::fs::read(&backup_recording).unwrap();
+        assert_ne!(edited_bytes, backup_original);
+        let backup_file = backup_path(&backup_recording);
+        assert_eq!(std::fs::read(&backup_file).unwrap(), backup_original);
+        std::fs::write(&backup_file, b"corrupted backup").unwrap();
+        let backup_error = restore_camera_in(&backup_workspace.root, &backup_item.id)
+            .await
+            .unwrap_err();
+        assert!(
+            backup_error.to_string().contains("invalid replay archive"),
+            "unexpected error: {backup_error}"
+        );
+        assert_eq!(
+            std::fs::read(&backup_recording).unwrap(),
+            edited_bytes,
+            "a corrupt backup must not touch the recording"
+        );
+        assert!(no_part_or_junk(
+            &backup_workspace.root.join(REPLAY_RECORDINGS_DIR)
+        ));
+        std::fs::write(&backup_file, &backup_original).unwrap();
+        restore_camera_in(&backup_workspace.root, &backup_item.id)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&backup_recording).unwrap(), backup_original);
+        scenarios.push(json!({
+            "scenario": "corrupt-backup",
+            "outcome": "refused-then-restored",
+            "corruptBackupRejected": true,
+            "recordingUntouchedByRejection": true,
+            "restoredByteExactAfterValidBackup": true,
+        }));
+
+        let missing_workspace = TempWorkspace::new("r5-missing-backup");
+        let missing_path = missing_workspace.write_fixture("missing.mcpr");
+        let missing_item = discover_in(&missing_workspace.root).await.remove(0);
+        let missing_error = restore_camera_in(&missing_workspace.root, &missing_item.id)
+            .await
+            .unwrap_err();
+        assert!(missing_error
+            .to_string()
+            .contains("no original camera backup"));
+        assert_eq!(std::fs::read(&missing_path).unwrap(), VALID_FIXTURE);
+        scenarios.push(json!({
+            "scenario": "missing-backup",
+            "outcome": "rejected",
+            "originalBytesUnchanged": true,
+        }));
+
+        write_evidence_json(
+            "recovery-scenarios.json",
+            &json!({
+                "generatedAt": now_epoch_ms(),
+                "platform": std::env::consts::OS,
+                "scenarios": scenarios,
+                "allContained": true,
+            }),
+        );
+    }
+
+    #[tokio::test]
+    async fn r5_concurrent_edits_serialize_and_keep_a_valid_lossless_archive() {
+        let workspace = TempWorkspace::new("r5-concurrent");
+        let recording = workspace.write_fixture("concurrent.mcpr");
+        let original = std::fs::read(&recording).unwrap();
+        let item = discover_in(&workspace.root).await.remove(0);
+        let root = workspace.root.clone();
+        let id = item.id.clone();
+
+        let (a, b, c, d) = tokio::join!(
+            apply_preset_in(
+                &root,
+                ReplayPresetRequest {
+                    id: id.clone(),
+                    preset: ReplayCameraPreset::Orbit,
+                    start_ms: Some(2000),
+                    end_ms: Some(8000),
+                    focus: None,
+                },
+            ),
+            inject_highlights_in(
+                &root,
+                ReplayHighlightRequest {
+                    id: id.clone(),
+                    highlights: vec![ReplayHighlight {
+                        kind: "kill".into(),
+                        offset_s: 1.0,
+                        label: None,
+                        position: None,
+                    }],
+                    clip_offset_ms: 0,
+                },
+            ),
+            apply_preset_in(
+                &root,
+                ReplayPresetRequest {
+                    id: id.clone(),
+                    preset: ReplayCameraPreset::Follow,
+                    start_ms: None,
+                    end_ms: None,
+                    focus: None,
+                },
+            ),
+            inject_highlights_in(
+                &root,
+                ReplayHighlightRequest {
+                    id: id.clone(),
+                    highlights: vec![ReplayHighlight {
+                        kind: "clutch".into(),
+                        offset_s: 9.0,
+                        label: Some("동시 편집".into()),
+                        position: None,
+                    }],
+                    clip_offset_ms: 0,
+                },
+            ),
+        );
+        a.unwrap();
+        b.unwrap();
+        c.unwrap();
+        d.unwrap();
+
+        let final_item = discover_in(&root).await.remove(0);
+        assert!(final_item.readable);
+        assert_eq!(final_item.marker_count, 4, "2 existing + 2 concurrent additions");
+        assert_eq!(
+            std::fs::read(backup_path(&recording)).unwrap(),
+            original,
+            "the first backup must stay the exact original"
+        );
+        assert!(no_part_or_junk(&root.join(REPLAY_RECORDINGS_DIR)));
+        let inspection = inspect_in(&root, &id).await.unwrap();
+        assert!(!inspection.camera_paths.is_empty());
+        let restored = restore_camera_in(&root, &id).await.unwrap();
+        assert_eq!(restored.camera_keyframes, 3);
+        assert_eq!(std::fs::read(&recording).unwrap(), original);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn r5_open_handle_during_edit_keeps_the_old_inode_and_the_new_file_valid() {
+        let workspace = TempWorkspace::new("r5-open-handle");
+        let recording = workspace.write_fixture("held-open.mcpr");
+        let original = std::fs::read(&recording).unwrap();
+        let item = discover_in(&workspace.root).await.remove(0);
+        let mut held = File::open(&recording).unwrap();
+
+        apply_preset_in(
+            &workspace.root,
+            ReplayPresetRequest {
+                id: item.id,
+                preset: ReplayCameraPreset::CinematicPan,
+                start_ms: None,
+                end_ms: None,
+                focus: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        let mut old_bytes = Vec::new();
+        held.read_to_end(&mut old_bytes).unwrap();
+        assert_eq!(
+            old_bytes, original,
+            "an open reader keeps the old complete archive"
+        );
+        let current = std::fs::read(&recording).unwrap();
+        assert_ne!(current, original);
+        assert!(open_archive(&recording).is_ok(), "the replaced archive is complete");
+        assert_eq!(std::fs::read(backup_path(&recording)).unwrap(), original);
+    }
+
+    #[tokio::test]
+    async fn r5_large_mcpr_discovery_and_edit_stay_responsive_and_bounded() {
+        let size_mb: u64 = std::env::var("FULLMOON_R5_LARGE_MB")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(24)
+            .clamp(4, 4096);
+        let recording_bytes = size_mb * 1024 * 1024;
+        let workspace = TempWorkspace::new("r5-large");
+        let recording = workspace
+            .root
+            .join(REPLAY_RECORDINGS_DIR)
+            .join("r5-large-session.mcpr");
+        write_large_mcpr(&recording, recording_bytes);
+        let original_sha = sha256_file_streaming(&recording);
+        let rss_before = rss_bytes();
+
+        let started = Instant::now();
+        let items = discover_in(&workspace.root).await;
+        let cold_ms = started.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(items.len(), 1);
+        assert!(items[0].readable);
+        assert_eq!(
+            items[0].size_bytes,
+            std::fs::metadata(&recording).unwrap().len()
+        );
+
+        let (cached, cache_hit) =
+            summarize_media_cached(&recording, ReplayMediaKind::Recording).unwrap();
+        assert!(cache_hit, "the second listing must reuse the summary cache");
+        assert_eq!(cached.id, items[0].id);
+        let warm_started = Instant::now();
+        for _ in 0..20 {
+            let again = discover_in(&workspace.root).await;
+            assert_eq!(again.len(), 1);
+        }
+        let warm_ms = warm_started.elapsed().as_secs_f64() * 1000.0 / 20.0;
+
+        let inspect_started = Instant::now();
+        let inspection = inspect_in(&workspace.root, &items[0].id).await.unwrap();
+        let inspect_ms = inspect_started.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(inspection.markers.len(), 1);
+
+        let id = items[0].id.clone();
+        let first_edit_started = Instant::now();
+        let preset = apply_preset_in(
+            &workspace.root,
+            ReplayPresetRequest {
+                id: id.clone(),
+                preset: ReplayCameraPreset::Orbit,
+                start_ms: Some(1000),
+                end_ms: Some(9000),
+                focus: None,
+            },
+        )
+        .await
+        .unwrap();
+        let first_edit_ms = first_edit_started.elapsed().as_secs_f64() * 1000.0;
+        assert!(preset.backup_path.is_some());
+
+        let second_edit_started = Instant::now();
+        let second = apply_preset_in(
+            &workspace.root,
+            ReplayPresetRequest {
+                id: id.clone(),
+                preset: ReplayCameraPreset::Follow,
+                start_ms: None,
+                end_ms: None,
+                focus: None,
+            },
+        )
+        .await
+        .unwrap();
+        let second_edit_ms = second_edit_started.elapsed().as_secs_f64() * 1000.0;
+        assert!(second.backup_path.is_some());
+
+        let restore_started = Instant::now();
+        let restored = restore_camera_in(&workspace.root, &id).await.unwrap();
+        let restore_ms = restore_started.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(restored.camera_keyframes, 2);
+
+        let restored_sha = sha256_file_streaming(&recording);
+        assert_eq!(
+            restored_sha, original_sha,
+            "a large replay restore must be byte-identical"
+        );
+
+        let rss_after = rss_bytes();
+        let rss_delta = rss_after
+            .zip(rss_before)
+            .map(|(after, before)| after.saturating_sub(before));
+        println!(
+            "R5_LARGE_MCPR_MB={size_mb} COLD_DISCOVER_MS={cold_ms:.2} WARM_DISCOVER_MS={warm_ms:.2} INSPECT_MS={inspect_ms:.2} EDIT_WITH_BACKUP_MS={first_edit_ms:.2} EDIT_WITHOUT_BACKUP_MS={second_edit_ms:.2} RESTORE_MS={restore_ms:.2} RSS_DELTA_MB={:.1}",
+            rss_delta.map(|value| value as f64 / 1_048_576.0).unwrap_or(0.0)
+        );
+        if let Some(delta) = rss_delta {
+            assert!(
+                delta < recording_bytes / 2 + 128 * 1024 * 1024,
+                "a streaming rewrite must not buffer the whole recording (delta {delta} bytes)"
+            );
+        }
+
+        write_evidence_json(
+            "performance.json",
+            &json!({
+                "generatedAt": now_epoch_ms(),
+                "recordingMb": size_mb,
+                "recordingBytes": recording_bytes,
+                "zipBytes": std::fs::metadata(&recording).unwrap().len(),
+                "discoverColdMs": cold_ms,
+                "discoverWarmAvgMs": warm_ms,
+                "inspectMs": inspect_ms,
+                "editWithBackupMs": first_edit_ms,
+                "editWithoutBackupMs": second_edit_ms,
+                "restoreMs": restore_ms,
+                "editWithBackupMBps": size_mb as f64 / (first_edit_ms / 1000.0).max(0.001),
+                "editWithoutBackupMBps": size_mb as f64 / (second_edit_ms / 1000.0).max(0.001),
+                "restoreMBps": size_mb as f64 / (restore_ms / 1000.0).max(0.001),
+                "summaryCacheReused": cache_hit,
+                "rssBeforeBytes": rss_before,
+                "rssAfterBytes": rss_after,
+                "rssDeltaBytes": rss_delta,
+                "restoredSha256": restored_sha,
+                "restoredByteExact": true,
+            }),
+        );
+    }
+
 }

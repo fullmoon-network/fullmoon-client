@@ -603,6 +603,19 @@
   border-radius: 0;
   background: var(--color-ink-primary);
 }
+/* Range inputs get the same square accent focus ring as every other control,
+   drawn on the thumb so the track stays legible while focused. */
+.replay-range-field input[type="range"]:focus-visible {
+  outline: none;
+}
+.replay-range-field input[type="range"]:focus-visible::-webkit-slider-thumb {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 2px;
+}
+.replay-range-field input[type="range"]:focus-visible::-moz-range-thumb {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 2px;
+}
 .replay-range-actions {
   display: flex;
   align-items: center;

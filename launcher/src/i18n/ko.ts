@@ -793,6 +793,7 @@ const ko = {
     rangeCleared: "전체 구간에 적용해요.",
     playhead: "현재 장면",
     markerJump: "{label} 장면으로 이동",
+    markerJumped: "{label} 장면으로 옮겼어요.",
     selectedMoment: "선택한 장면",
     bridgeTitle: "게임 중 표시한 장면",
     bridgeHint: "{n}개 표시가 있어요. 한 번에 불러와 카메라까지 맞춰요.",

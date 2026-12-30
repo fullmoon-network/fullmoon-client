@@ -1,6 +1,6 @@
 # Fullmoon Replay Studio — ReplayMod (.mcpr) / 클립 스튜디오 연동 설계
 
-- 상태: **R1·R2·R3·R4 구현·검증 완료**, R5 설계 확정
+- 상태: **R1–R5 구현·검증 완료**, 별도 릴리즈 승인 대기 (초안: [`REPLAY_R5_APPROVAL.md`](REPLAY_R5_APPROVAL.md))
 - 작업 레인: `/mnt/ssd240/lane-fullmoon-replay` · `feat/clips-replaymod-studio`
 - 릴리즈 격리: 이 문서와 구현은 **12/31 릴리즈(`release/client-1231-rc`)와 완전 별개**다. 메인 저장소, Oracle, 타 레인은 수정하지 않는다.
 - 목표: Minecraft ReplayMod 리플레이를 PUBG 리플레이처럼 직관적으로 탐색·카메라 연출·클립화하고, Fullmoon Clip Studio의 미디어 빈과 타임라인 마커로 원클릭 전달한다.
@@ -174,25 +174,43 @@ Fabric/모드 구조:
 
 - `.mcpr` 패킷 스트림을 직접 디코딩해 카메라 영상으로 만드는 기능은 이번 R4 범위가 아니며 후속 과제로 남긴다. R4는 Studio가 소비하는 1인칭·3인칭 영상 자산이 준비된 상태의 실제 멀티캠 렌더 경로를 실측했다.
 
-### R5 — 완성도·성능·배포 검증
+### R5 — 완성도·성능·배포 검증 (완료)
 
-범위:
+구현 및 검증 결과(2026-12-31):
 
-- 대용량 `.mcpr`(수 GB) 탐색/편집 성능 측정과 캐시 전략 확정
-- ReplayMod 실제 버전별 파일 호환 매트릭스(Minecraft 1.16–1.21.x, 구형 `thumb` 포함)
-- Windows/macOS/Linux에서 ZIP 원자적 교체·파일 잠금·백업 복구 검증
-- 손상된 ZIP, 디스크 부족, 읽기 전용, 동시 편집, 게임 실행 중 파일 잠금 시나리오
-- 한국어/영어 카피 감수, 키보드·스크린리더·색 대비 점검
-- 12/31 릴리즈와 분리된 별도 통합 승인 절차 및 릴리즈 노트 초안
-- 성능/호환/복구 증거를 `evidence/fullmoon-replay/`에 아카이브
+- 대용량 `.mcpr` 탐색/편집 성능과 캐시 전략
+  - `replaymod_list`는 화면 진입·편집마다 모든 리플레이의 ZIP을 다시 열지 않는다. 정규화 경로 키의 요약 캐시(크기·수정 시각·백업 유무로 검증, 상한 1024개)를 두어 반복 탐색은 `stat` 수준으로 끝난다.
+  - 편집·복구가 성공하면 `invalidate_summary_cache`로 해당 항목을 즉시 비워 파일시스템 시각 해상도와 무관하게 최신 상태를 보여 준다.
+  - 리라이트는 항목을 통째로 메모리에 올리지 않고 raw copy로 스트리밍한다. `FULLMOON_R5_LARGE_MB`로 크기를 지정한 실측 테스트(`r5_large_mcpr_discovery_and_edit_stay_responsive_and_bounded`)가 탐색·편집·복구 시간과 RSS 증가량을 기록한다.
+- ReplayMod 버전 호환 매트릭스
+  - Minecraft 1.16.5, 1.17.1, 1.18.2, 1.19.4, 1.20.1, 1.20.4, 1.21.1, 1.21.4(커밋된 실제 픽스처 포함)를 대상으로 메타데이터·마커·카메라·썸네일을 검증한다.
+  - 구형 `thumb` 매직 헤더를 벗겨 JPEG로 표시하고, 원본 엔트리는 raw copy로 바이트 그대로 보존한다.
+  - 알 수 없는 메타 필드·마커 필드·보조 타임라인 키는 편집 후에도 보존된다.
+- 복구·동시성·플랫폼 경로
+  - 손상/잘림/비ZIP/기록 누락/메타 누락/잘못된 JSON: 목록에서 `readable=false`로 표시되고 편집은 거부되며 원본·폴더가 변하지 않는다.
+  - 읽기 전용 디렉터리(권한 강제 시): 편집이 `PermissionDenied`로 실패하고 `.bak`·`.part`가 남지 않는다. 읽기 전용 파일 속성은 Unix에서 원자적 교체로 처리되고 Windows에서는 접근 거부 후 재시도 정책으로 보고된다.
+  - 디스크 부족 시뮬레이션(`write_rewritten_zip_into`의 실패 sink): 쓰기가 실패하고 임시 파일이 제거되며 원본·백업이 유지된다.
+  - 동시 편집 4건: `EDIT_LOCK`으로 직렬화되어 마커·카메라가 모두 반영되고 최초 `.bak`이 원본과 바이트 일치하며 복구 후 원본으로 돌아간다.
+  - Unix에서 편집 중 열린 읽기 핸들은 이전 inode의 완전한 원본을 계속 읽고, 새 파일은 검증된 완전한 ZIP이다. Windows의 공유/액세스 거부 재시도(`MoveFileExW`, `replace_with_retry`)는 플랫폼 공용 단위 테스트로 고정되어 있다.
+  - 손상된 `.bak`은 복구를 거부하고 현재 리플레이를 건드리지 않는다. `.bak`이 없으면 안정적인 오류를 반환한다.
+- 접근성·카피
+  - 키보드: 목록 카드(ArrowUp/Down), 타임바(ArrowLeft/Right·Home·End), 하이라이트 점프(Enter), 구간 창(Tab 포커스 트랩·Escape·포커스 복귀), 카메라 프리셋(Enter/Space).
+  - 스크린리더: 구간 창 `aria-labelledby`/`aria-describedby`, 타임바 설명 연결, 시간 읽기 `aria-live`, 점프 알림용 `.sr-only` `role="status"`, `aria-pressed`/`aria-busy` 유지.
+  - 대비: headless Chromium에서 실제 계산 색으로 WCAG AA를 점검하고, 라이트/다크 모두 통과를 증거로 남긴다.
+  - 한국어·영어 리플레이 문구 키가 1:1로 일치하고 플레이스홀더가 같은지 계약 테스트로 고정한다. 렌더 화면의 구현 용어는 0건이다.
+- 별도 승인·릴리즈 노트
+  - [`REPLAY_R5_APPROVAL.md`](REPLAY_R5_APPROVAL.md): 12/31 릴리즈와 분리된 승인 체크리스트, 플랫폼 실측 상태, 롤백 계획.
+  - [`REPLAY_RELEASE_NOTES.md`](REPLAY_RELEASE_NOTES.md): 미배포 릴리즈 노트 초안.
+- 증거
+  - `/mnt/ssd240/evidence/fullmoon-replay/r5/`: `R5_GATE.md`, `SHA256SUMS`, `performance.json`, `compatibility-matrix.json`, `recovery-scenarios.json`, `r5-ui-audit.json`, 스크린샷, 전체 명령 로그.
+  - 실측 요약: 512MB `.mcpr` 편집 2,549.7ms·복구 1,324.4ms(RSS +0.3MB, SHA-256 일치), 호환 8버전·복구 12시나리오 모두 PASS, UI 28/28 checks·대비 위반 0건·400카드 60.4fps.
 
-완료 기준:
+한계:
 
-- 모든 플랫폼 스모크 통과, 원본 무손실 복구 시나리오 통과
-- 대용량 파일에서 UI 응답성 유지
-- 별도 릴리즈 승인 없이는 메인/릴리즈 브랜치에 병합하지 않음
+- Windows·macOS 실기 스모크는 이 Linux 호스트에서 실행할 수 없어 별도 승인 절차의 해당 머신 항목으로 남긴다. 코드 경로와 플랫폼 공용 단위 테스트는 완료했다.
+- `.mcpr` 패킷 스트림을 직접 디코딩해 카메라 영상으로 만드는 기능은 여전히 후속 범위다.
 
-## 3. R1–R4 데이터 흐름
+## 3. R1–R5 데이터 흐름
 
 ```text
 replay_recordings/*.mcpr ─┐

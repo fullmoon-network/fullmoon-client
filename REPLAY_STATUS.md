@@ -14,7 +14,7 @@
 | **R2** | 배그 리플레이식 원클릭 리플레이 라이브러리 UI, 하이라이트 점프, 프리셋 카드, Studio 보내기 | **구현·검증 완료** |
 | **R3** | 선택적 Fabric ReplayMod 브리지(하이라이트 마커·카메라 프리셋 로컬 이벤트 기록)와 ReplayMod 미설치 완전 무영향 검증 | **구현·검증 완료** |
 | **R4** | 인게임 브리지 UI 원클릭 연결, `.mcpr` SHA-256 무손실 왕복 실측, 1인칭·3인칭 멀티캠 Studio 실제 FFmpeg 렌더 검증 | **구현·검증 완료** |
-| **R5** | 대용량 성능, 버전/플랫폼 호환, 복구 시나리오, 접근성, 별도 릴리즈 승인 | 설계 완료 / 구현 대기 |
+| **R5** | 대용량 성능·캐시, 버전 호환 매트릭스, 복구 시나리오, 접근성, 별도 승인·릴리즈 노트 초안 | **구현·검증 완료** |
 
 ## R1 완료 범위
 
@@ -112,6 +112,36 @@
   - 가로 넘침 0건 및 표시 없음 상태의 추가 UI 0건 확인
 - [x] R4 게이트 문서·해시: `/mnt/ssd240/evidence/fullmoon-replay/r4/R4_GATE.md`, `SHA256SUMS`
 
+## R5 완료 범위
+
+- [x] 대용량 `.mcpr` 탐색/편집 성능과 캐시 전략
+  - 정규화 경로 키 요약 캐시(크기·수정 시각·백업 유무 검증, 상한 1024개)로 반복 `replaymod_list`를 `stat` 수준으로 단축
+  - 편집·복구 성공 시 `invalidate_summary_cache` 즉시 무효화
+  - 리라이트는 raw copy 스트리밍으로 메모리 상한 유지, `FULLMOON_R5_LARGE_MB` 크기 지정 실측 테스트
+  - 512MB 실측: cold 탐색 1.13ms·warm 0.15ms·inspect 0.69ms·백업 편집 2,549.7ms·복구 1,324.4ms, RSS 증가 0.3MB, 복구 SHA-256 원본 일치
+- [x] ReplayMod 1.16–1.21.x 호환 매트릭스
+  - 1.16.5·1.17.1·1.18.2·1.19.4·1.20.1·1.20.4·1.21.1 합성 픽스처 + 커밋된 1.21.4 실제 픽스처
+  - 구형 `thumb` 매직 헤더 처리, 원본 엔트리 raw copy 보존, 알 수 없는 메타·마커·보조 타임라인 키 보존
+  - 실측 매트릭스 8개 버전 `allPassed: true`, 복구 시나리오 12개 `allContained: true`
+- [x] 복구·동시성·플랫폼 경로
+  - 손상/잘림/비ZIP/기록·메타 누락/잘못된 JSON: 편집 거부·원본 불변·`.bak`/`.part` 미생성
+  - 읽기 전용 디렉터리(`PermissionDenied`)와 읽기 전용 파일 속성(Unix 원자적 교체 / Windows 거부·재시도 정책)
+  - 디스크 부족 실패 sink: 쓰기 실패·임시 파일 제거·원본·백업 유지
+  - 동시 편집 4건: `EDIT_LOCK` 직렬화, 최초 `.bak` 원본 일치, 복구 100% 일치
+  - Unix 열린 읽기 핸들: 이전 inode 원본 유지 + 새 ZIP 검증, Windows `MoveFileExW` 재시도 단위 테스트
+  - 손상된 `.bak` 거부·현재 파일 불변, `.bak` 없음 오류
+- [x] 접근성·카피 감수
+  - 키보드: 목록 카드, 타임바(Arrow/Home/End), 점프(Enter), 구간 창(Tab 트랩·Escape·포커스 복귀), 프리셋
+  - 스크린리더: 구간 창 `aria-labelledby`/`aria-describedby`, 타임바 설명, 시간 읽기 `aria-live`, 점프 `.sr-only` `role="status"`
+  - headless Chromium 실측 대비(WCAG AA)·키보드·AX 트리·리듀스드 모션, 400개 대형 라이브러리 응답성
+  - UI 28/28 checks PASS, 대비 5개 컨텍스트 위반 0건(최소 5.05:1), 400카드 스크롤 60.4fps(평균 16.54ms, 33ms 초과 0프레임)
+  - ko/en 리플레이 키 1:1 및 플레이스홀더 일치 계약, 렌더 구현 용어 0건
+- [x] 별도 통합 승인 절차·릴리즈 노트 초안
+  - [`docs/REPLAY_R5_APPROVAL.md`](docs/REPLAY_R5_APPROVAL.md): 12/31 릴리즈와 분리된 승인 체크리스트·플랫폼 실측 상태·롤백
+  - [`docs/REPLAY_RELEASE_NOTES.md`](docs/REPLAY_RELEASE_NOTES.md): 미배포 초안
+- [x] R5 게이트·증거: `/mnt/ssd240/evidence/fullmoon-replay/r5/` (`R5_GATE.md`, `SHA256SUMS`, `performance.json`, `compatibility-matrix.json`, `recovery-scenarios.json`, `r5-ui-audit.json`, 스크린샷, 명령 로그)
+- [ ] Windows·macOS 실기 스모크 — 별도 승인 후 해당 머신에서 수행 (코드 경로·공용 단위 테스트는 완료)
+
 ## R2 공개 계약
 
 R2에서 기존 6개 ReplayMod IPC에 아래 2개를 추가했다.
@@ -161,6 +191,7 @@ npx tsc --noEmit
 npm run build
 ```
 
+- R5 검증 증거: `/mnt/ssd240/evidence/fullmoon-replay/r5/` (R5_GATE, 대용량 성능 실측, 1.16–1.21 호환 매트릭스, 복구 시나리오, UI 접근성·대형 라이브러리 실측, 전체 명령 로그)
 - R4 통합 검증 증거: `/mnt/ssd240/evidence/fullmoon-replay/r4/` (R4_GATE, 브리지 UI 캡처, `.mcpr` SHA-256 왕복 실측, 멀티캠 FFmpeg 렌더·ffprobe, 전체 명령 로그)
 - R3 브리지 검증 증거: `/mnt/ssd240/evidence/fullmoon-replay/r3/` (Java 테스트·모드 빌드, Rust replaymod 테스트, TS 계약, 의존성 스캔)
 - R2 스크린샷·브라우저 검증 증거: `/mnt/ssd240/evidence/fullmoon-replay/r2-ui/`
@@ -175,5 +206,6 @@ npm run build
 - `.mcpr` 자체는 Studio가 직접 재생할 수 있는 미디어가 아니다. `.mp4`는 즉시 미디어 빈으로 가져오고, 녹화 리플레이는 마커·카메라·멀티캠 트랙 계약을 Studio에 전달한다.
 - R2는 리플레이 탐색·하이라이트 이동·카메라 프리셋·Studio 인계까지 완료했다.
 - R3은 인게임 Fabric 모드의 선택적 ReplayMod 브리지까지 완료했다. ReplayMod 미설치 환경에서는 `isModLoaded` 게이트에서 즉시 반환하는 단일 검사 외에 아무 부작용이 없다.
-- R4는 브리지 UI 연결, 무손실 왕복 실측, 1인칭·3인칭 멀티캠 Studio 실제 FFmpeg 렌더 검증까지 완료했다. `.mcpr` 패킷을 직접 디코딩해 영상으로 만드는 기능은 R5 이후 별도 범위다.
+- R4는 브리지 UI 연결, 무손실 왕복 실측, 1인칭·3인칭 멀티캠 Studio 실제 FFmpeg 렌더 검증까지 완료했다.
+- R5는 대용량 캐시·버전 호환·복구 시나리오·접근성·별도 승인 절차까지 완료했다. `.mcpr` 패킷을 직접 디코딩해 영상으로 만드는 기능은 별도 범위다. Windows·macOS 실기 스모크는 별도 승인 후 수행한다.
 - 12/31 릴리즈 브랜치로의 이식/병합은 별도 승인 없이 수행하지 않는다.

@@ -1364,26 +1364,69 @@ export class MockCore implements PinionCore {
     };
   }
 
+  /* R5 UI stress hook: `localStorage["pinion.mock.replay-stress"] = "400"`
+     expands the library with derived cards so headless Chromium can measure
+     large-library interaction. Without the flag the library is unchanged. */
+  private replayLibrary(): ReplayMediaItem[] {
+    if (typeof localStorage === "undefined") return this.replayItems;
+    const raw = Number(localStorage.getItem("pinion.mock.replay-stress") ?? "0");
+    const count = Number.isFinite(raw) ? Math.min(500, Math.max(0, Math.floor(raw))) : 0;
+    if (count <= 0 || this.replayItems.length === 0) return this.replayItems;
+    const expanded: ReplayMediaItem[] = [];
+    for (let index = 0; index < count; index += 1) {
+      const source = this.replayItems[index % this.replayItems.length];
+      expanded.push({
+        ...source,
+        id: `${source.id}-stress-${index}`,
+        name: `${source.name} ${String(index + 1).padStart(3, "0")}`,
+      });
+    }
+    return expanded;
+  }
+
   async replaymod_list(): Promise<ReplayMediaItem[]> {
     await sleep(20);
-    return [...this.replayItems]
+    return [...this.replayLibrary()]
       .sort((a, b) => (b.recordedAtMs ?? 0) - (a.recordedAtMs ?? 0))
       .map((item) => ({ ...item }));
   }
 
   private replayItem(id: string): ReplayMediaItem {
     const item = this.replayItems.find((candidate) => candidate.id === id);
-    if (!item) throw new Error(`replay ${id} not found`);
-    return item;
+    if (item) return item;
+    const stress = /^(.*)-stress-(\d+)$/.exec(id);
+    const source = stress ? this.replayItems.find((candidate) => candidate.id === stress[1]) : undefined;
+    if (source && stress) {
+      const index = Number(stress[2]);
+      return {
+        ...source,
+        id,
+        name: `${source.name} ${String(index + 1).padStart(3, "0")}`,
+      };
+    }
+    throw new Error(`replay ${id} not found`);
+  }
+
+  private replayMarkersFor(id: string): ReplayMarker[] {
+    const direct = this.replayMarkers[id];
+    if (direct) {
+      return direct.map((marker) => ({
+        ...marker,
+        position: marker.position ? { ...marker.position } : null,
+      }));
+    }
+    const stress = /^(.*)-stress-\d+$/.exec(id);
+    const source = stress ? this.replayMarkers[stress[1]] : undefined;
+    return (source ?? []).map((marker) => ({
+      ...marker,
+      position: marker.position ? { ...marker.position } : null,
+    }));
   }
 
   async replaymod_inspect(id: string): Promise<ReplayInspection> {
     await sleep(20);
     const item = this.replayItem(id);
-    const markers = (this.replayMarkers[id] ?? []).map((marker) => ({
-      ...marker,
-      position: marker.position ? { ...marker.position } : null,
-    }));
+    const markers = this.replayMarkersFor(id);
     return {
       item: { ...item },
       metadata:
@@ -1453,7 +1496,7 @@ export class MockCore implements PinionCore {
       throw new Error("only readable ReplayMod recordings can receive markers");
     }
     if (req.highlights.length > 1000) throw new Error("too many highlight events");
-    const existing = [...(this.replayMarkers[item.id] ?? [])];
+    const existing = this.replayMarkersFor(item.id);
     const baseMs = Math.max(0, req.clipOffsetMs ?? 0);
     const fallback = existing.find((marker) => marker.position)?.position ?? {
       x: 0,
@@ -1492,7 +1535,7 @@ export class MockCore implements PinionCore {
   async replaymod_send_to_studio(req: ReplayStudioRequest): Promise<ReplayStudioHandoff> {
     await sleep(25);
     const item = this.replayItem(req.id);
-    const markers: StudioMarker[] = (this.replayMarkers[item.id] ?? []).map((marker, index) => ({
+    const markers: StudioMarker[] = this.replayMarkersFor(item.id).map((marker, index) => ({
       id: `${item.id}-mock-marker-${index}`,
       time: marker.timeMs / 1000,
       label: marker.label,
