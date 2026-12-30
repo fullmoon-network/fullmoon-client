@@ -167,6 +167,13 @@ pub struct Vision {
     reseat_warmup: u8,
     /// Consecutive still frames whose sampled ROIs contain UI text.
     static_frames: u8,
+    /// Consecutive frames of anchored white centre menu text with no survival
+    /// HUD; recognises a lobby/loading screen whose background keeps moving.
+    menu_frames: u8,
+    /// A wholesale cut landed on a multi-line white menu screen with no
+    /// survival HUD (lobby menu, loading title + tip). Treat it as menu UI
+    /// while it persists so rotating tips are not read as fresh banners.
+    cut_menu: bool,
     /// Consecutive moving frames while a non-gameplay screen is leaving.
     alive_frames: u8,
     /// True while the captured window is a recognised lobby/loading screen.
@@ -203,6 +210,32 @@ const CENTER_ROI: Rect = Rect {
     w: 164,
     h: 54,
 };
+/// Bottom-centre survival HUD anchor: the health bar PUBG draws for the
+/// player who is alive in the match (the local player, or the spectated
+/// player). A lobby or loading screen has no bar here, so the survival HUD
+/// separates an in-match frame from a menu even when the menu background is
+/// animated.
+const ALIVE_ROI: Rect = Rect {
+    x: 110,
+    y: 158,
+    w: 100,
+    h: 16,
+};
+/// Minimum foreground, light-bar and horizontal-span fractions of `ALIVE_ROI`
+/// for the health bar to count as present.
+const ALIVE_HUD_MIN_FG: f32 = 0.025;
+const ALIVE_HUD_MIN_WHITE: f32 = 0.015;
+const ALIVE_HUD_MIN_SPAN: f32 = 0.35;
+/// Consecutive frames of anchored white centre menu text (with no survival
+/// HUD) before an animated lobby/loading screen is treated as non-gameplay.
+/// At 3 Hz this is 3.3 s: well past a transient in-match kill/knock banner,
+/// far short of the minutes a lobby or loading screen stays on screen.
+const MENU_SCREEN_FRAMES: u8 = 10;
+/// Frames of persistent white centre menu text after which a screen is
+/// already confirmed as menu UI: rotating loading tips or a highlighted
+/// lobby item must stop reading as a fresh Knock banner while the full
+/// non-gameplay latch above is still being timed.
+const MENU_CONFIRM_FRAMES: u8 = 3;
 
 /// Placement of the game window inside the captured (buffer-oriented) frame,
 /// plus the rotation and flip state of the window's own 320x180 HUD axes in
@@ -413,6 +446,8 @@ impl Vision {
             hud_squeeze: 1.0,
             reseat_warmup: 0,
             static_frames: 0,
+            menu_frames: 0,
+            cut_menu: false,
             alive_frames: 0,
             non_gameplay: false,
             cut_pending: false,
@@ -436,6 +471,8 @@ impl Vision {
         if self.set_content(content) {
             self.reseat_warmup = RESEAT_WARMUP_FRAMES;
             self.static_frames = 0;
+            self.menu_frames = 0;
+            self.cut_menu = false;
             self.alive_frames = 0;
         }
     }
@@ -450,6 +487,8 @@ impl Vision {
         self.center_state = None;
         self.center_quiet = 0;
         self.static_frames = 0;
+        self.menu_frames = 0;
+        self.cut_menu = false;
         self.alive_frames = 0;
     }
 
@@ -768,14 +807,16 @@ impl Vision {
         let first = self.frames == 0;
         let reseating = self.reseat_warmup > 0;
         let previous_same = !first && !reseating;
-        let (feed, center) = match self.content {
+        let (feed, center, alive) = match self.content {
             Some(content) => (
                 self.feature(frame, FEED_ROI, Some(content), previous_same),
                 self.feature(frame, CENTER_ROI, Some(content), previous_same),
+                self.feature(frame, ALIVE_ROI, Some(content), previous_same),
             ),
             None => (
                 self.feature(frame, FEED_ROI, None, previous_same),
                 self.feature(frame, CENTER_ROI, None, previous_same),
+                self.feature(frame, ALIVE_ROI, None, previous_same),
             ),
         };
         let cur_luma = self.visible_luma();
@@ -824,6 +865,40 @@ impl Vision {
             baseline_ready && cur_luma < self.baseline.global_luma * 0.76 && global_delta < -16.0;
 
         // ── screen context: scene cuts and non-gameplay screens ─────────
+        // Survival HUD: the bottom-centre health bar only exists while a
+        // player is alive in a match. Its presence says the sampled screen is
+        // still in-match (the local player, or the spectated player); a lobby
+        // or loading screen has none.
+        let alive_hud = baseline_ready
+            && !darkened
+            && alive.bands >= 1
+            && alive.bands <= 3
+            && alive.fg >= ALIVE_HUD_MIN_FG
+            && alive.white >= ALIVE_HUD_MIN_WHITE
+            && alive.span_x >= ALIVE_HUD_MIN_SPAN;
+        // Anchored white centre UI text without kill/knock/chicken accent
+        // colours. A lobby or loading screen keeps this menu text on screen
+        // far longer than an in-match banner, even while its background
+        // animates and the whole-frame stillness latch never trips.
+        let menu_text = baseline_ready
+            && !darkened
+            && center.bands >= 1
+            && center.bands <= 4
+            && (0.014..=0.55).contains(&center.fg)
+            && center.edge >= 0.012
+            && center.span_x >= 0.20
+            && center.white > 0.010
+            && center.red < 0.002
+            && center.cyan < 0.0025
+            && center.gold < 0.010;
+        // A menu frame has no survival HUD; during spectating the survival
+        // HUD is still on screen (the spectated player's health bar), so a
+        // white knockout banner can never read as a menu.
+        let menu_frame = menu_text && !alive_hud;
+        // Two or more anchored white text rows without a survival HUD is the
+        // lobby menu (title + entries) or a loading title + tip, not a
+        // single-line in-match kill/knock banner.
+        let menu_headline = menu_frame && center.bands >= 2;
         if let Some((changed, corr, motion, cur_var)) = self.frame_delta(self.content) {
             if changed >= SCENE_CUT_CHANGE_MIN
                 && corr < SCENE_CUT_CORR_MAX
@@ -833,7 +908,10 @@ impl Vision {
                 // The old background model and in-flight HUD state describe a
                 // different scene, so re-learn before attributing anything.
                 // The death hold is kept: the killcam/spectator view begins
-                // with the same kind of cut.
+                // with the same kind of cut. A still replacement with UI text
+                // and no survival HUD is classified immediately; an animated
+                // lobby/loading screen is caught by the persistent menu-text
+                // latch below.
                 self.reset_hud_state();
                 self.non_gameplay = false;
                 self.cut_pending = true;
@@ -846,26 +924,62 @@ impl Vision {
             let ui_text = feed.bands > 0 || center.bands > 0;
             if self.cut_pending {
                 self.cut_pending = false;
-                if still && ui_text && !darkened {
+                if still && ui_text && !darkened && !alive_hud {
                     self.enter_non_gameplay();
+                } else if menu_headline {
+                    self.cut_menu = true;
                 }
             }
+            if !menu_frame {
+                self.cut_menu = false;
+            }
             if !self.non_gameplay {
-                if still && ui_text && !darkened {
-                    self.static_frames = self.static_frames.saturating_add(1);
-                    if self.static_frames >= STATIC_SCREEN_FRAMES {
-                        self.enter_non_gameplay();
+                if !darkened && !alive_hud {
+                    // Static lobby/loading screen: still for 6 frames with UI
+                    // text. Never while the survival HUD says we are still in
+                    // a match: a still spectated camera with a lingering feed
+                    // row must not latch the lobby state and drop the hold.
+                    if still && ui_text {
+                        self.static_frames = self.static_frames.saturating_add(1);
+                        if self.static_frames >= STATIC_SCREEN_FRAMES {
+                            self.enter_non_gameplay();
+                        }
+                    } else {
+                        self.static_frames = 0;
+                    }
+                    // Animated lobby/loading screen: the background keeps
+                    // moving, so stillness never trips. Persistent white menu
+                    // text in the centre ROI without a survival HUD is the
+                    // menu signature; in-match banners are transient and the
+                    // survival HUD is on screen alongside them, and kill/
+                    // chicken banners carry red/gold accents.
+                    if menu_text {
+                        self.menu_frames = self.menu_frames.saturating_add(1);
+                        if self.menu_frames >= MENU_SCREEN_FRAMES {
+                            self.enter_non_gameplay();
+                        }
+                    } else {
+                        self.menu_frames = 0;
                     }
                 } else {
                     self.static_frames = 0;
+                    self.menu_frames = 0;
                 }
-            } else if still {
+            } else if still || menu_frame {
+                // Still a menu/loading frame: an animated lobby is not the
+                // survival HUD coming back.
                 self.alive_frames = 0;
             } else {
+                // Moving frames without menu text: the new match and its
+                // survival HUD have returned after the lobby/loading screen.
                 self.alive_frames = self.alive_frames.saturating_add(1);
                 if self.alive_frames >= ALIVE_SCREEN_FRAMES {
                     self.non_gameplay = false;
                     self.alive_frames = 0;
+                    self.static_frames = 0;
+                    self.menu_frames = 0;
+                    self.cut_menu = false;
+                    self.dead_until = None;
                     self.reseat_warmup = RESEAT_WARMUP_FRAMES;
                     std::mem::swap(&mut self.previous, &mut self.luma);
                     self.frames += 1;
@@ -873,6 +987,11 @@ impl Vision {
                 }
             }
         }
+        // Sustained menu text is already menu UI even before the full
+        // non-gameplay latch: a fresh in-match banner is read on its first
+        // frame (before this window), but rotating loading tips or lobby
+        // items are not new Knock banners.
+        let menu_ui_active = self.menu_frames >= MENU_CONFIRM_FRAMES || self.cut_menu;
         let mut detections = Vec::new();
 
         // ── centre banner: chicken / death / kill / knock ────────────────
@@ -906,13 +1025,18 @@ impl Vision {
             self.dead_until = Some(now + DEATH_KILL_HOLD);
         } else if self.dead_until.is_some() && !self.non_gameplay {
             // Extend the hold while in-match killcam/spectator frames keep
-            // arriving. The 30 s window only expires after the player leaves
-            // the match screen; a recognised lobby/loading screen (above)
-            // drops the hold so the next match is attributed again.
-            self.dead_until = Some(now + DEATH_KILL_HOLD);
+            // arriving. A menu frame (persistent white centre text with no
+            // survival HUD) is not in-match evidence and does not renew it,
+            // so an animated lobby that never goes still cannot hold
+            // attribution into the next match. A recognised lobby/loading
+            // screen (above) drops the hold outright so the next match is
+            // attributed again.
+            if !menu_frame {
+                self.dead_until = Some(now + DEATH_KILL_HOLD);
+            }
         }
         let dead_hold = self.dead_until.is_some_and(|until| now < until);
-        let center_kind = if self.non_gameplay {
+        let center_kind = if self.non_gameplay || menu_ui_active {
             None
         } else if death_visual {
             Some((EventKind::Death, (0.62 + (-global_delta / 100.0)).min(0.97), "visibility"))
@@ -979,7 +1103,7 @@ impl Vision {
                 .feed_last_emit
                 .is_none_or(|last| now.duration_since(last) >= Duration::from_millis(650));
             // Rows shown while dead belong to the killer / spectated player.
-            if new_row && spacing_ok && !dead_hold && !self.non_gameplay {
+            if new_row && spacing_ok && !dead_hold && !self.non_gameplay && !menu_ui_active {
                 let (kind, confidence) = if feed.gold > 0.0016 {
                     (EventKind::Headshot, (0.55 + feed.gold * 80.0).min(0.98))
                 } else if feed.cyan > 0.0016 {
@@ -2223,10 +2347,10 @@ mod tests {
         f
     }
 
-    /// Panning 3D-world stand-in for in-match frames: `phase` shifts the
+    /// Panning 3D-world stand-in without any HUD: `phase` shifts the
     /// gradient so consecutive captured frames keep moving like a live
     /// camera instead of freezing like a lobby/loading screen.
-    fn world(w: usize, h: usize, phase: u32) -> Vec<u8> {
+    fn backdrop(w: usize, h: usize, phase: u32) -> Vec<u8> {
         let mut out = vec![0u8; w * h * 3];
         let sx = (w / CANON_W).max(1);
         let sy = (h / CANON_H).max(1);
@@ -2240,6 +2364,21 @@ mod tests {
                 out[i + 2] = 34u8.saturating_add((((gx + gy) / 4) % 45) as u8);
             }
         }
+        out
+    }
+
+    /// PUBG's survival HUD: the bottom-centre health bar drawn while a player
+    /// is alive in a match (the local player, or the spectated player).
+    fn draw_alive_hud(f: &mut [u8], w: usize) {
+        let s = w / CANON_W;
+        fill(f, w, 128 * s, 166 * s, 64 * s, 5 * s, [12, 16, 20]);
+        fill(f, w, 130 * s, 168 * s, 60 * s, 2 * s, [228, 232, 236]);
+    }
+
+    /// Panning in-match frame with the survival HUD.
+    fn world(w: usize, h: usize, phase: u32) -> Vec<u8> {
+        let mut out = backdrop(w, h, phase);
+        draw_alive_hud(&mut out, w);
         out
     }
 
@@ -2322,10 +2461,10 @@ mod tests {
     }
 
     fn world_death(w: usize, h: usize, phase: u32) -> Vec<u8> {
-        let mut f = world(w, h, phase);
-        // PUBG's death overlay darkens the same scene; scale every channel so
-        // the frame keeps its structure (a high frame-delta correlation) and
-        // is not mistaken for a scene cut.
+        // The death overlay hides the survival HUD and darkens the same
+        // scene; scale every channel so the frame keeps its structure (a high
+        // frame-delta correlation) and is not mistaken for a scene cut.
+        let mut f = backdrop(w, h, phase);
         for i in (0..f.len()).step_by(3) {
             f[i] = (u16::from(f[i]) * 3 / 5) as u8;
             f[i + 1] = (u16::from(f[i + 1]) * 3 / 5) as u8;
@@ -2370,6 +2509,64 @@ mod tests {
         let mut f = vec![0u8; w * h * 3];
         let s = w / CANON_W;
         fill(&mut f, w, 0, 0, w, h, [8, 10, 14]);
+        text(&mut f, w, 122 * s, 70 * s, s, "ERANGEL", [242, 242, 242]);
+        text(&mut f, w, 98 * s, 82 * s, s, tip, [238, 238, 238]);
+        f
+    }
+
+    /// Animated PUBG lobby: the opaque menu panels and their white text stay
+    /// anchored while the menu background pans (a live character / scene
+    /// loop), so the whole-frame "still for 6 frames" latch never trips.
+    /// Background colours stay below the HUD foreground thresholds and each
+    /// step changes luma by less than the 18-level "changed" threshold while
+    /// the frame as a whole keeps moving.
+    fn animated_lobby(w: usize, h: usize, phase: u32) -> Vec<u8> {
+        let mut f = vec![0u8; w * h * 3];
+        let sx = (w / CANON_W).max(1);
+        let sy = (h / CANON_H).max(1);
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y * w + x) * 3;
+                let gx = (x / sx) as u32;
+                let gy = (y / sy) as u32;
+                let wave = ((gx / 2 + gy / 4 + phase) % 12) as u8;
+                f[i] = 70 + wave;
+                f[i + 1] = 76 + wave;
+                f[i + 2] = 92 + wave;
+            }
+        }
+        let s = w / CANON_W;
+        fill(&mut f, w, 82 * s, 62 * s, 156 * s, 40 * s, [52, 58, 74]);
+        text(&mut f, w, 96 * s, 69 * s, s, "START MATCH", [242, 242, 242]);
+        text(&mut f, w, 102 * s, 80 * s, s, "PUBG LOBBY", [238, 238, 238]);
+        fill(&mut f, w, 206 * s, 2 * s, 112 * s, 46 * s, [56, 62, 78]);
+        text(&mut f, w, 214 * s, 7 * s, s, "FRIENDS", [238, 238, 238]);
+        text(&mut f, w, 214 * s, 17 * s, s, "MISSIONS", [238, 238, 238]);
+        text(&mut f, w, 214 * s, 27 * s, s, "CLAN LIST", [238, 238, 238]);
+        // Animated badge / live marker, kept outside the sampled HUD ROIs.
+        let by = 132 + (phase % 16) as usize;
+        fill(&mut f, w, 24 * s, by * s, 12 * s, 12 * s, [224, 70, 64]);
+        f
+    }
+
+    /// Animated dark loading screen: the panning backdrop moves behind the
+    /// anchored map title and rotating tip text.
+    fn animated_loading(w: usize, h: usize, tip: &str, phase: u32) -> Vec<u8> {
+        let mut f = vec![0u8; w * h * 3];
+        let sx = (w / CANON_W).max(1);
+        let sy = (h / CANON_H).max(1);
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y * w + x) * 3;
+                let gx = (x / sx) as u32;
+                let gy = (y / sy) as u32;
+                let wave = ((gx / 2 + gy / 4 + phase) % 12) as u8;
+                f[i] = 8 + wave;
+                f[i + 1] = 10 + wave;
+                f[i + 2] = 14 + wave;
+            }
+        }
+        let s = w / CANON_W;
         text(&mut f, w, 122 * s, 70 * s, s, "ERANGEL", [242, 242, 242]);
         text(&mut f, w, 98 * s, 82 * s, s, tip, [238, 238, 238]);
         f
@@ -3622,6 +3819,324 @@ mod tests {
         assert!(
             recovered.contains(&EventKind::Knock),
             "kill feed stayed suppressed after the lobby and a new match: {recovered:?}"
+        );
+    }
+
+    #[test]
+    fn vision_animated_lobby_releases_the_death_hold_for_the_next_match() {
+        // Regression: the real PUBG lobby keeps animating (background scene,
+        // character loop), so the "still for 6 frames" lobby latch never
+        // fired. The post-death kill attribution hold was then renewed on
+        // every lobby frame and survived into the next match, silencing its
+        // first kill feed. An animated lobby must be recognised as
+        // non-gameplay (no survival HUD), which clears the hold, and the next
+        // match must be attributed again once its survival HUD is back.
+        let (w, h) = (1920, 1080);
+        let start = Instant::now();
+        let mut vision = Vision::new();
+        let at_ms = std::cell::Cell::new(0u64);
+        let step = |vision: &mut Vision, bytes: &[u8]| -> Vec<EventKind> {
+            let now = at_ms.get() + 333;
+            at_ms.set(now);
+            vision
+                .analyze(
+                    &Frame {
+                        width: w,
+                        height: h,
+                        rgb: bytes,
+                    },
+                    start + Duration::from_millis(now),
+                )
+                .into_iter()
+                .map(|d| d.kind)
+                .collect()
+        };
+
+        // Guard that the fixture really animates: the whole-frame stillness
+        // condition must never be what recognised the lobby.
+        let mut probe = Vision::new();
+        let _ = probe.analyze(
+            &Frame {
+                width: w,
+                height: h,
+                rgb: &animated_lobby(w, h, 0),
+            },
+            start,
+        );
+        let _ = probe.analyze(
+            &Frame {
+                width: w,
+                height: h,
+                rgb: &animated_lobby(w, h, 4),
+            },
+            start,
+        );
+        let (_, _, lobby_motion, _) = probe.frame_delta(None).expect("frame delta");
+        assert!(
+            lobby_motion >= STATIC_MOTION_MAX,
+            "animated lobby fixture must keep moving: motion={lobby_motion}"
+        );
+
+        let mut phase = 0u32;
+        for _ in 0..6 {
+            phase += 20;
+            assert!(step(&mut vision, &world(w, h, phase)).is_empty());
+        }
+        let dead = world_death(w, h, phase);
+        let mut death_seen = Vec::new();
+        for _ in 0..3 {
+            death_seen.extend(step(&mut vision, &dead));
+        }
+        assert!(
+            death_seen.contains(&EventKind::Death),
+            "death overlay was not detected: {death_seen:?}"
+        );
+        assert!(
+            vision.dead_until.is_some(),
+            "death overlay did not arm the kill attribution hold"
+        );
+
+        // Killcam / spectating: the survival HUD stays up (the spectated
+        // player's health bar) while other players' feeds and banners arrive.
+        let mut suppressed = Vec::new();
+        for i in 0..12u32 {
+            phase += 20;
+            if i % 3 == 0 {
+                suppressed.extend(step(&mut vision, &world(w, h, phase)));
+            }
+            suppressed.extend(step(
+                &mut vision,
+                &world_feed(w, h, phase, "ALPHA/BETA/GAMMA/DELTA", true, false),
+            ));
+            suppressed.extend(step(
+                &mut vision,
+                &world_banner(w, h, phase, "ENEMY KNOCKED OUT", [238, 242, 246], 160),
+            ));
+        }
+        assert!(
+            !suppressed.iter().any(|k| matches!(
+                k,
+                EventKind::Kill | EventKind::Knock | EventKind::Headshot
+            )),
+            "spectator feed and banners were attributed as player kills: {suppressed:?}"
+        );
+
+        // Animated lobby: panning background, anchored white menu text, no
+        // survival HUD.
+        let phases = [0u32, 4, 8];
+        let lobbies: Vec<Vec<u8>> = phases.iter().map(|&p| animated_lobby(w, h, p)).collect();
+        let mut stray = Vec::new();
+        for i in 0..18 {
+            stray.extend(step(&mut vision, &lobbies[i % lobbies.len()]));
+        }
+        assert!(
+            stray.is_empty(),
+            "animated lobby UI was attributed as a match event: {stray:?}"
+        );
+        assert!(
+            vision.non_gameplay,
+            "animated lobby was not recognised as a non-gameplay screen"
+        );
+        assert!(
+            vision.dead_until.is_none(),
+            "kill attribution hold survived the animated lobby"
+        );
+
+        // Loading screen (animated tips), then the new match: the survival
+        // HUD (health bar) returns and the camera starts panning again.
+        for i in 0..16u32 {
+            let tip = if i % 8 < 4 {
+                "ERANGEL LOADING TIP"
+            } else {
+                "PUBG LOADING TIP"
+            };
+            stray.extend(step(&mut vision, &animated_loading(w, h, tip, (i * 4) % 12)));
+        }
+        assert!(
+            stray.is_empty(),
+            "loading screen text was attributed as a match event: {stray:?}"
+        );
+        assert!(
+            vision.dead_until.is_none(),
+            "loading screen re-armed the kill attribution hold"
+        );
+        let mut live = Vec::new();
+        for _ in 0..10 {
+            phase += 20;
+            live.extend(step(&mut vision, &world(w, h, phase)));
+        }
+        assert!(
+            live.is_empty(),
+            "quiet match start after the animated lobby must stay quiet: {live:?}"
+        );
+        assert!(
+            !vision.non_gameplay,
+            "non-gameplay state survived the survival HUD returning"
+        );
+
+        // First kill feed of the next match must be attributed again.
+        let feed = world_feed(
+            w,
+            h,
+            phase,
+            "ALPHA/BETA/GAMMA/DELTA",
+            false,
+            true,
+        );
+        let mut recovered = Vec::new();
+        for _ in 0..3 {
+            recovered.extend(step(&mut vision, &feed));
+        }
+        assert!(
+            recovered.contains(&EventKind::Knock),
+            "kill attribution stayed held into the next match: {recovered:?}"
+        );
+    }
+
+    #[test]
+    fn vision_spectating_with_survival_hud_and_a_still_feed_row_never_latches_a_lobby() {
+        // Safety for the animated-lobby release: while dead, the survival HUD
+        // is still on screen (the spectated player's health bar) and a
+        // spectated camera can stand still with a lingering kill-feed row.
+        // That must never read as a lobby: latching one would drop the death
+        // hold and attribute the spectated player's kills to the local user.
+        let (w, h) = (1920, 1080);
+        let start = Instant::now();
+        let mut vision = Vision::new();
+        let at_ms = std::cell::Cell::new(0u64);
+        let step = |vision: &mut Vision, bytes: &[u8]| -> Vec<EventKind> {
+            let now = at_ms.get() + 333;
+            at_ms.set(now);
+            vision
+                .analyze(
+                    &Frame {
+                        width: w,
+                        height: h,
+                        rgb: bytes,
+                    },
+                    start + Duration::from_millis(now),
+                )
+                .into_iter()
+                .map(|d| d.kind)
+                .collect()
+        };
+        let mut phase = 0u32;
+        for _ in 0..6 {
+            phase += 20;
+            assert!(step(&mut vision, &world(w, h, phase)).is_empty());
+        }
+        let dead = world_death(w, h, phase);
+        let mut death_seen = Vec::new();
+        for _ in 0..3 {
+            death_seen.extend(step(&mut vision, &dead));
+        }
+        assert!(
+            death_seen.contains(&EventKind::Death),
+            "death overlay was not detected: {death_seen:?}"
+        );
+
+        // A still spectated camera with a lingering feed row (well past
+        // STATIC_SCREEN_FRAMES) and the survival HUD on screen.
+        let still_row = world_feed(w, h, 0, "ALPHA/BETA/GAMMA/DELTA", false, true);
+        let mut suppressed = Vec::new();
+        for _ in 0..12 {
+            suppressed.extend(step(&mut vision, &still_row));
+        }
+        assert!(
+            !vision.non_gameplay,
+            "a still spectated frame with the survival HUD latched the lobby state"
+        );
+        assert!(
+            vision.dead_until.is_some(),
+            "the death hold was dropped during a still spectated frame"
+        );
+        // A white knockout banner held for ~1.7 s while the camera pans.
+        let banner = world_banner(w, h, 20, "ENEMY KNOCKED OUT", [238, 242, 246], 160);
+        for _ in 0..5 {
+            suppressed.extend(step(&mut vision, &banner));
+        }
+        assert!(
+            !vision.non_gameplay,
+            "a white knockout banner during spectating latched the lobby state"
+        );
+        assert!(
+            vision.dead_until.is_some(),
+            "the death hold was dropped by a knockout banner during spectating"
+        );
+        assert!(
+            !suppressed.iter().any(|k| matches!(
+                k,
+                EventKind::Kill | EventKind::Knock | EventKind::Headshot
+            )),
+            "spectator feed and banner were attributed as player kills: {suppressed:?}"
+        );
+    }
+
+    #[test]
+    fn vision_starts_quiet_when_launched_on_an_animated_lobby() {
+        // Launching the detector while PUBG is already sitting in an animated
+        // lobby must not read the moving-with-menu-text screen as an event and
+        // must still attribute the first kill feed of the match.
+        let (w, h) = (1920, 1080);
+        let start = Instant::now();
+        let mut vision = Vision::new();
+        let at_ms = std::cell::Cell::new(0u64);
+        let step = |vision: &mut Vision, bytes: &[u8]| -> Vec<EventKind> {
+            let now = at_ms.get() + 333;
+            at_ms.set(now);
+            vision
+                .analyze(
+                    &Frame {
+                        width: w,
+                        height: h,
+                        rgb: bytes,
+                    },
+                    start + Duration::from_millis(now),
+                )
+                .into_iter()
+                .map(|d| d.kind)
+                .collect()
+        };
+        let phases = [0u32, 4, 8];
+        let lobbies: Vec<Vec<u8>> = phases.iter().map(|&p| animated_lobby(w, h, p)).collect();
+        let mut stray = Vec::new();
+        for i in 0..16 {
+            stray.extend(step(&mut vision, &lobbies[i % lobbies.len()]));
+        }
+        assert!(
+            stray.is_empty(),
+            "animated lobby at launch was attributed as a match event: {stray:?}"
+        );
+        assert!(
+            vision.non_gameplay,
+            "animated lobby at launch was not recognised as non-gameplay"
+        );
+        let mut phase = 0u32;
+        let mut live = Vec::new();
+        for _ in 0..10 {
+            phase += 20;
+            live.extend(step(&mut vision, &world(w, h, phase)));
+        }
+        assert!(
+            live.is_empty(),
+            "quiet match start after the animated lobby must stay quiet: {live:?}"
+        );
+        assert!(
+            !vision.non_gameplay,
+            "non-gameplay state survived the survival HUD returning"
+        );
+        let feed = world_feed(w, h, phase, "ALPHA/BETA/GAMMA/DELTA", true, false);
+        let mut found = Vec::new();
+        for _ in 0..3 {
+            for k in step(&mut vision, &feed) {
+                if !found.contains(&k) {
+                    found.push(k);
+                }
+            }
+        }
+        assert!(
+            found.contains(&EventKind::Headshot) && found.contains(&EventKind::Kill),
+            "first kill feed after an animated lobby at launch was missed: {found:?}"
         );
     }
 
