@@ -787,12 +787,13 @@ fn parse_segment_end(line: &str, now: SystemTime) -> Option<SystemTime> {
     (behind >= -5.0 && behind <= 300.0).then_some(end)
 }
 
-async fn collect_segments(child: &mut Child, dir: &Path) -> Result<()> {
+async fn collect_segments(child: &mut Child, dir: &Path) -> Result<usize> {
     let stdout = child
         .stdout
         .take()
         .ok_or_else(|| Error::Invalid("segment list pipe".into()))?;
     let mut lines = BufReader::new(stdout).lines();
+    let mut count = 0usize;
     while let Some(line) = lines.next_line().await? {
         let name = line.split(',').next().unwrap_or_default().trim();
         if !matches!(name, "0.ts" | "1.ts" | "2.ts" | "3.ts") {
@@ -808,9 +809,10 @@ async fn collect_segments(child: &mut Child, dir: &Path) -> Result<()> {
             gop.pop_front();
         }
         gop.push_back((Arc::new(data), ended));
+        count += 1;
         super::STATE.store(2, super::SeqCst);
     }
-    Ok(())
+    Ok(count)
 }
 
 pub async fn record(pid: u32, kind: GameKind) -> Result<()> {
@@ -843,6 +845,10 @@ async fn record_x11(
         .await
         .ok()
         .flatten();
+    // Consecutive reader attempts that closed no segment at all. An attempt
+    // that served segments before the reader vanished was healthy; its end is
+    // a transient interruption, not a reason to drop the replay buffer.
+    let mut empty_attempts = 0u32;
     loop {
         let Some(current) = state else {
             // A display-mode toggle can destroy and recreate the game's
@@ -857,6 +863,7 @@ async fn record_x11(
             };
             eprintln!("[clips] X11 window replacement: {replacement:#x}");
             window = replacement;
+            empty_attempts = 0;
             state = tokio::task::spawn_blocking(move || window_state(window))
                 .await
                 .ok()
@@ -866,6 +873,7 @@ async fn record_x11(
         if !current.viewable {
             eprintln!("[clips] X11 window is not viewable; waiting to resume capture");
             state = wait_window_state_change(window, current).await;
+            empty_attempts = 0;
             continue;
         }
         for name in ["0.ts", "1.ts", "2.ts", "3.ts"] {
@@ -877,9 +885,9 @@ async fn record_x11(
             .stdout(Stdio::piped())
             .spawn()?;
         let (collected, changed, audio_changed) = tokio::select! {
-            result = collect_segments(&mut child, &dir) => (result, false, false),
-            _ = wait_window_state_change(window, current) => (Ok(()), true, false),
-            _ = audio.wait_for_change() => (Ok(()), false, true),
+            result = collect_segments(&mut child, &dir) => (Some(result), false, false),
+            _ = wait_window_state_change(window, current) => (None, true, false),
+            _ = audio.wait_for_change() => (None, false, true),
         };
         let _ = child.kill().await;
         let _ = child.wait().await;
@@ -889,10 +897,15 @@ async fn record_x11(
             .flatten();
         if audio_changed {
             eprintln!("[clips] Pulse default sink changed; reopening the encoder");
+            empty_attempts = 0;
             state = next;
             continue;
         }
         if changed || next != Some(current) {
+            // An intentional reopen (resize, unmap/remap, display-mode
+            // change) starts a fresh reader generation, so do not carry the
+            // transient-exit budget across it.
+            empty_attempts = 0;
             if let Some(next) = next {
                 if next.viewable && next.size != current.size {
                     eprintln!("[clips] X11 window changed size; reopening the encoder");
@@ -904,8 +917,33 @@ async fn record_x11(
             state = next;
             continue;
         }
-        collected?;
-        return Err(Error::Invalid("window capture ended".into()));
+        // The window is still viewable in the very state this reader started
+        // with, yet the encoder exited on its own. x11grab drops its XGetImage
+        // connection when a brief unmap/remap or resize/aspect blip (minimize
+        // and restore, a display-mode toggle that settles back to the same
+        // geometry) resolves between the 250 ms window polls, and can also
+        // fail transiently. Reopen the encoder and keep the RAM replay buffer
+        // instead of ending the recording session and discarding 30 s of play.
+        let served = match collected {
+            Some(Ok(served)) => served,
+            Some(Err(e)) => {
+                eprintln!("[clips] X11 segment reader failed: {e}");
+                0
+            }
+            None => 0,
+        };
+        if served > 0 {
+            empty_attempts = 0;
+        } else {
+            empty_attempts = empty_attempts.saturating_add(1);
+        }
+        if empty_attempts >= 5 {
+            return Err(Error::Invalid("window capture ended".into()));
+        }
+        eprintln!("[clips] X11 screen reader exited; reopening the encoder");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        state = next;
+        continue;
     }
 }
 
@@ -1042,7 +1080,7 @@ async fn record_wayland(exe: &Path, pid: u32, audio: &mut AudioMonitor) -> Resul
         });
         let (collected, audio_changed) = tokio::select! {
             result = collect_segments(&mut child, &dir) => (result, false),
-            _ = audio.wait_for_change() => (Ok(()), true),
+            _ = audio.wait_for_change() => (Ok(0), true),
         };
         stop.store(true, Ordering::Relaxed);
         let _ = child.kill().await;
@@ -1052,7 +1090,7 @@ async fn record_wayland(exe: &Path, pid: u32, audio: &mut AudioMonitor) -> Resul
             Ok(Err(e)) => return Err(e),
             Err(e) => return Err(Error::Invalid(format!("Wayland capture worker: {e}"))),
         };
-        collected?;
+        let _ = collected?;
         if audio_changed {
             match outcome {
                 WaylandPumpExit::Resized(capture) | WaylandPumpExit::Stopped(capture) => {
@@ -2888,6 +2926,220 @@ mod tests {
             "x11_recreate before_segments={before} after_segments={after} window_before={window:#x} window_after={replacement:#x} bytes={bytes} frames={} mean_luma={mean:.2} path={}",
             frames.len(),
             out.display()
+        );
+    }
+
+    /// The recorder's x11grab + segment ffmpeg among this process's children
+    /// (not the PUBG event detector's rawvideo reader or codec probes).
+    #[cfg(target_os = "linux")]
+    fn recorder_ffmpeg_pid() -> Option<u32> {
+        let me = std::process::id();
+        for entry in std::fs::read_dir("/proc").ok()?.flatten() {
+            let Some(pid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            let Ok(status) = std::fs::read_to_string(entry.path().join("status")) else {
+                continue;
+            };
+            let parent = status
+                .lines()
+                .find_map(|line| line.strip_prefix("PPid:"))
+                .and_then(|value| value.trim().parse::<u32>().ok());
+            if parent != Some(me) {
+                continue;
+            }
+            let Ok(raw) = std::fs::read(entry.path().join("cmdline")) else {
+                continue;
+            };
+            let cmd = String::from_utf8_lossy(&raw).replace('\0', " ");
+            if cmd.contains("x11grab") && cmd.contains("segment_list") {
+                return Some(pid);
+            }
+        }
+        None
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn wait_for_recorder_ffmpeg(limit: Duration) -> Option<u32> {
+        let deadline = Instant::now() + limit;
+        while Instant::now() < deadline {
+            if let Some(pid) = tokio::task::spawn_blocking(recorder_ffmpeg_pid)
+                .await
+                .unwrap_or(None)
+            {
+                return Some(pid);
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        None
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn xdotool(args: &[String]) -> bool {
+        tokio::process::Command::new("xdotool")
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await
+            .is_ok_and(|status| status.success())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs Xvfb + a window manager and x11grab for a transient reader interruption"]
+    async fn real_x11_brief_unmap_keeps_replay_buffer() {
+        assert!(std::env::var_os("FULLMOON_DATA_ROOT").is_some());
+        assert!(std::env::var_os("DISPLAY").is_some());
+        let clock = ClockWindow::spawn();
+        let pid = std::process::id();
+        let mut found = None;
+        for _ in 0..60 {
+            found = tokio::task::spawn_blocking(move || window_for(pid, GameKind::Pubg))
+                .await
+                .unwrap();
+            if found.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let window = found.expect("test clock window");
+        let win = format!("{window}");
+        paths::ensure_dir(&paths::obs_dir().join("inbox"))
+            .await
+            .unwrap();
+
+        crate::recorder::started_game(pid, GameKind::Pubg);
+        let mut ready = false;
+        for _ in 0..250 {
+            if crate::recorder::state() == 2 && GOP.lock().await.len() >= 3 {
+                ready = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        if !ready {
+            crate::recorder::finished().await;
+            clock.shutdown();
+            panic!("PUBG replay buffer did not start (window={window:#x})");
+        }
+        let before = GOP.lock().await.len();
+        let first_ffmpeg = wait_for_recorder_ffmpeg(Duration::from_secs(3)).await;
+        let original = tokio::task::spawn_blocking(move || window_state(window))
+            .await
+            .unwrap()
+            .expect("initial X11 window state");
+        assert!(original.viewable, "test window must start viewable");
+
+        // Real trigger: rapid minimize/restore (unmap/remap) blips shorter
+        // than the 250 ms window watcher poll. ffmpeg x11grab can observe the
+        // unmapped state and exit after the window is already mapped again in
+        // its original viewable geometry.
+        let mut blip: Vec<String> =
+            vec!["windowunmap".into(), win.clone(), "sleep".into(), "0.008".into()];
+        blip.extend(["windowmap".into(), win.clone(), "sleep".into(), "0.012".into()]);
+        blip.extend(["windowunmap".into(), win.clone(), "sleep".into(), "0.008".into()]);
+        blip.extend(["windowmap".into(), win.clone(), "sleep".into(), "0.012".into()]);
+        blip.extend(["windowunmap".into(), win.clone(), "sleep".into(), "0.008".into()]);
+        blip.extend(["windowmap".into(), win.clone()]);
+        let mut script: Vec<String> = Vec::new();
+        for _ in 0..25 {
+            script.extend(blip.iter().cloned());
+        }
+        let blip_ok = xdotool(&script).await;
+        assert!(blip_ok, "xdotool unmap/remap blips failed");
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+
+        // Aspect-ratio blip: 16:9 -> 4:3 -> 16:9. A reader that catches the
+        // shrink must reopen at the restored geometry without dropping the
+        // session or the replay buffer.
+        let small = xdotool(&[
+            "windowsize".into(),
+            win.clone(),
+            "480".into(),
+            "360".into(),
+        ])
+        .await;
+        tokio::time::sleep(Duration::from_millis(70)).await;
+        let back = xdotool(&[
+            "windowsize".into(),
+            win.clone(),
+            "640".into(),
+            "360".into(),
+        ])
+        .await;
+        assert!(small && back, "xdotool aspect resize failed");
+        tokio::time::sleep(Duration::from_millis(1300)).await;
+
+        let restored = tokio::task::spawn_blocking(move || window_state(window))
+            .await
+            .unwrap();
+        let mid = GOP.lock().await.len();
+        let state_mid = crate::recorder::state();
+        assert_eq!(
+            restored,
+            Some(original),
+            "window did not return to its original viewable geometry"
+        );
+        assert_eq!(
+            state_mid, 2,
+            "recorder session dropped after rapid unmap/aspect blips (segments {before}->{mid})"
+        );
+
+        // Blip timing is scheduler-dependent. Also force the same-state
+        // reader-exit branch deterministically by terminating the recorder's
+        // own x11grab ffmpeg (a child of this test, never the game) while the
+        // window remains viewable in the original geometry.
+        let ffmpeg = wait_for_recorder_ffmpeg(Duration::from_secs(3))
+            .await
+            .expect("recorder ffmpeg child");
+        unsafe {
+            libc::kill(ffmpeg as i32, libc::SIGKILL);
+        }
+
+        let mut after = mid;
+        let mut interrupted_at = None;
+        for _ in 0..120 {
+            let state = crate::recorder::state();
+            let len = GOP.lock().await.len();
+            after = len;
+            if state != 2 || len < mid {
+                interrupted_at = Some((state, len));
+                break;
+            }
+            if len >= mid + 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let saved = crate::recorder::save().await.ok().map(|(path, _)| path);
+        crate::recorder::finished().await;
+        let saved_bytes = match &saved {
+            Some(path) => tokio::fs::metadata(path).await.map(|m| m.len()).unwrap_or(0),
+            None => 0,
+        };
+        clock.shutdown();
+        clear().await;
+
+        assert!(
+            interrupted_at.is_none(),
+            "recorder session dropped or RAM replay buffer cleared after a transient reader exit: {interrupted_at:?} (segments {before}->{mid}->{after})"
+        );
+        assert!(
+            after >= mid + 2,
+            "replay buffer stopped growing after the transient reader exit ({mid}->{after})"
+        );
+        assert!(
+            saved_bytes > 0,
+            "could not save a clip from the preserved replay buffer"
+        );
+        println!(
+            "x11_transient_reader window={window:#x} first_ffmpeg={first_ffmpeg:?} killed_ffmpeg={ffmpeg} before_segments={before} mid_segments={mid} after_segments={after} state_mid={state_mid} saved_bytes={saved_bytes}"
         );
     }
 
