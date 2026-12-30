@@ -1,7 +1,7 @@
 {
   "name": "pinion-launcher",
   "private": true,
-  "version": "1.3.1",
+  "version": "1.3.2",
   "type": "module",
   "description": "Pinion \u2014 custom Minecraft Java client launcher (UI build over the core contract)",
   "scripts": {

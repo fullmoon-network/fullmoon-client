@@ -258,10 +258,12 @@ pub async fn profile(encoder: &str) -> Result<()> {
     let profile = studio.join("basic/profiles").join(PROFILE);
     let inbox = root.join("inbox");
     paths::ensure_dir(&inbox).await?;
-    let config="[General]\nPre19Defaults=false\nLastVersion=503316480\nEnableAutoUpdates=false\n[Basic]\nProfile=fullmoon\nProfileDir=fullmoon\nSceneCollection=fullmoon\nSceneCollectionFile=fullmoon\nConfigOnNewProfile=false\n[BasicWindow]\nPreviewEnabled=false\nSysTrayEnabled=true\nSysTrayWhenStarted=true\nWarnBeforeStoppingStream=false\n";
-    for name in ["global.ini", "user.ini"] {
-        tokio::fs::write(studio.join(name), config).await?;
-    }
+    // OBS 31+ splits user settings into user.ini; keeping [Basic]/[BasicWindow]
+    // inside global.ini triggers the "user configuration already exists" prompt.
+    let global_ini = "[General]\nPre19Defaults=false\nLastVersion=536870916\nEnableAutoUpdates=false\n";
+    let user_ini = "[General]\nPre19Defaults=false\nLastVersion=536870916\nFirstRun=false\n[Basic]\nProfile=fullmoon\nProfileDir=fullmoon\nSceneCollection=fullmoon\nSceneCollectionFile=fullmoon\nConfigOnNewProfile=false\n[BasicWindow]\nPreviewEnabled=false\nSysTrayEnabled=true\nSysTrayWhenStarted=true\nWarnBeforeStoppingStream=false\n";
+    tokio::fs::write(studio.join("global.ini"), global_ini).await?;
+    tokio::fs::write(studio.join("user.ini"), user_ini).await?;
     let path = inbox.to_string_lossy().replace('\\', "/");
     tokio::fs::write(
         profile.join("basic.ini"),

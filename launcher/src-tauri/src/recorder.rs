@@ -418,7 +418,7 @@ fn capture_profile(kind: GameKind) -> (&'static str, &'static str, Value) {
                 json!({"capture_mode":"window","priority":0,"capture_audio":true}),
             ),
             // No game_capture, no hook, no injected DLL for PUBG.
-            GameKind::Pubg => ("monitor_capture", "monitor", json!({})),
+            GameKind::Pubg => ("monitor_capture", "monitor_id", json!({})),
         }
     } else if cfg!(target_os = "macos") {
         ("screen_capture", "window", json!({"type":1}))
@@ -523,7 +523,12 @@ mod tests {
     fn game_profiles_choose_non_invasive_pubg_capture() {
         let (kind, key, _) = super::capture_profile(super::GameKind::Pubg);
         assert_ne!(kind, "game_capture", "PUBG must never use a hooking game capture");
-        assert!(!key.is_empty());
+        if cfg!(windows) {
+            assert_eq!(kind, "monitor_capture");
+            assert_eq!(key, "monitor_id");
+        } else {
+            assert!(!key.is_empty());
+        }
         assert!(super::property_matches(super::GameKind::Pubg, "PUBG: BATTLEGROUNDS"));
         assert!(!super::property_matches(super::GameKind::Pubg, "Minecraft 26.1.2"));
         assert!(super::property_matches(super::GameKind::Minecraft, "Minecraft 26.1.2"));
