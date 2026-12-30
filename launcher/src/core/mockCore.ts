@@ -537,6 +537,7 @@ export class MockCore implements PinionCore {
   private handlers = new Map<CoreEventName, Set<Handler<CoreEventName>>>();
   private timers = new Set<ReturnType<typeof setTimeout>>();
   private authPolls = new Map<string, number>();
+  private studioRenderCancels = new Map<string, boolean>();
 
   constructor() {
     const saved = loadState();
@@ -1364,48 +1365,63 @@ export class MockCore implements PinionCore {
   async studio_render(
     req: StudioRenderRequest,
     progress: (pct: number) => void,
+    _destination?: string | null,
+    renderId?: string,
   ): Promise<StudioRenderResult> {
-    for (let i = 1; i <= 5; i++) {
-      await sleep(110);
-      progress(i * 20);
-    }
-    let duration = 0;
-    for (const track of req.project.tracks) {
-      for (const clip of track.clips) duration = Math.max(duration, clip.start + clip.duration);
-    }
-    duration = Math.max(duration, 1);
-    const destination = req.destination;
-    let clip: StudioRenderResult["clip"] = null;
-    if (!destination) {
-      const id = `studio-${uid()}`;
-      clip = {
-        id,
-        path: `/mock/studio/${id}.mp4`,
-        thumbnailPath: null,
-        createdAt: new Date().toISOString(),
+    const cancelId = renderId?.trim() || `mock-${uid()}`;
+    this.studioRenderCancels.set(cancelId, false);
+    try {
+      for (let i = 1; i <= 5; i++) {
+        await sleep(110);
+        if (this.studioRenderCancels.get(cancelId)) throw new Error("render cancelled");
+        progress(i * 20);
+      }
+      if (this.studioRenderCancels.get(cancelId)) throw new Error("render cancelled");
+      let duration = 0;
+      for (const track of req.project.tracks) {
+        for (const clip of track.clips) duration = Math.max(duration, clip.start + clip.duration);
+      }
+      duration = Math.max(duration, 1);
+      const destination = req.destination;
+      let clip: StudioRenderResult["clip"] = null;
+      if (!destination) {
+        const id = `studio-${uid()}`;
+        clip = {
+          id,
+          path: `/mock/studio/${id}.mp4`,
+          thumbnailPath: null,
+          createdAt: new Date().toISOString(),
+          durationSec: duration,
+          sizeBytes: Math.round(duration * req.bitrateKbps * 125),
+        };
+        this.clips = [clip, ...this.clips];
+        this.emit("clips://saved", clip as Clip);
+      }
+      return {
+        projectId: req.project.id,
+        clip,
+        outputPath: destination ?? clip?.path ?? null,
+        sizeBytes: clip?.sizeBytes ?? Math.round(duration * req.bitrateKbps * 125),
         durationSec: duration,
-        sizeBytes: Math.round(duration * req.bitrateKbps * 125),
+        width: req.width,
+        height: req.height,
+        fps: req.fps,
+        codec: req.codec,
+        encoder: "browser-demo",
+        gpu: false,
+        passes: req.capMb ? 2 : 1,
+        filterGraphPath: "",
+        audioTrim: 1,
+        simulated: true,
       };
-      this.clips = [clip, ...this.clips];
-      this.emit("clips://saved", clip as Clip);
+    } finally {
+      this.studioRenderCancels.delete(cancelId);
     }
-    return {
-      projectId: req.project.id,
-      clip,
-      outputPath: destination ?? clip?.path ?? null,
-      sizeBytes: clip?.sizeBytes ?? Math.round(duration * req.bitrateKbps * 125),
-      durationSec: duration,
-      width: req.width,
-      height: req.height,
-      fps: req.fps,
-      codec: req.codec,
-      encoder: "browser-demo",
-      gpu: false,
-      passes: req.capMb ? 2 : 1,
-      filterGraphPath: "",
-      audioTrim: 1,
-      simulated: true,
-    };
+  }
+
+  async studio_render_cancel(renderId: string): Promise<void> {
+    const id = renderId.trim();
+    if (this.studioRenderCancels.has(id)) this.studioRenderCancels.set(id, true);
   }
 
   /* The browser demo has no FFmpeg AAC encoder, so it cannot measure codec

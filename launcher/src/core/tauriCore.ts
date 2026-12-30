@@ -194,12 +194,23 @@ export class TauriCore implements PinionCore {
   studio_peaks = (asset: StudioAsset) => this.call<StudioPeaks>("studio_peaks", { asset });
   studio_frame = (asset: StudioAsset, atSec: number, width: number) =>
     this.call<string | null>("studio_frame", { asset, atSec, width });
-  studio_render = (req: StudioRenderRequest, progress: (pct: number) => void, destination?: string | null) => {
+  studio_render = (
+    req: StudioRenderRequest,
+    progress: (pct: number) => void,
+    destination?: string | null,
+    renderId?: string,
+  ) => {
     const channel = new Channel<number>();
     channel.onmessage = progress;
     const payload = destination === undefined ? req : { ...req, destination };
-    return this.call<StudioRenderResult>("studio_render", { req: payload, progress: channel });
+    return this.call<StudioRenderResult>("studio_render", {
+      req: payload,
+      progress: channel,
+      ...(renderId === undefined ? {} : { renderId }),
+    });
   };
+  studio_render_cancel = (renderId: string) =>
+    this.call<void>("studio_render_cancel", { renderId });
   studio_preview_trim = (req: StudioPreviewTrimRequest) =>
     this.call<StudioPreviewTrimResult>("studio_preview_trim", { req });
 

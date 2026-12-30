@@ -920,3 +920,24 @@ E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 �
 - **회귀 방지**: Rust `media_import_batch_skips_unusable_files_and_keeps_valid_ones`(혼합 배치 + 전부 불량 배치 + 레지스트리 불변), 계약 테스트 `E1: media-bin import rejects empty/corrupt/unsupported files per entry without dropping valid ones`(Rust 구조체·사유·저장 조건, TS 타입·bindings·mockCore, 브라우저 가짜 메타데이터 제거·`file.size === 0`·unsupported·revoke, `applyImport` 4경로·토스트 키) 추가.
 - **검증**: `PATH=/opt/node22/bin:$PATH npm test` **158/158 pass**(신규 1개), `npx tsc --noEmit` 통과(출력 0), `npm run build` 통과. Rust: `cargo test studio::tests` **26 passed / 0 failed / 13 ignored**, 전체 `cargo test` **128 passed / 0 failed / 21 ignored**. 로그: `/mnt/ssd120/evidence/fullmoon-studio/media-import-boundary-{npm-test,tsc,build,cargo-before,cargo-after,cargo-studio,cargo-full}.log`, 하네스 `media-import-boundary-evidence.mjs`.
 - **한계(정직)**: 브라우저 실측은 MockCore/blob 경로이고 드래그&드롭은 합성 `DataTransfer` 이벤트다. 네이티브 Tauri IPC는 실제 ffmpeg/ffprobe와 스크래치 레지스트리를 쓰는 Rust 함수 단위 테스트(`import_media_in`)로만 검증했고 Tauri 창에서 OS 파일 드롭을 직접 실측하지는 않았다. 대용량(수백 MB) 파일에서 3.5초 메타데이터 타임아웃이 정상 파일을 `unreadable`로 거부할 가능성은 미검증이다.
+
+### 실결함 수정: 진행 중인 내보내기 취소 불가 및 임시 렌더 산출물 누수 (2026-12-30)
+
+- **원인**: `ExportDialog`가 렌더 중 모든 버튼(닫기·프리셋·내보내기)을 비활성화하고, Rust `studio_render`에는 진행 중인 FFmpeg를 중단할 명령이 없었다. 또한 렌더는 `renders/<job>/` 스크래치 디렉터리와 목적지 옆 `.fullmoon-render-<uuid>.mp4` 임시 파일을 만든 뒤 성공 시에만 교체했는데, 취소·중단·실패 경로에서는 둘 다 정리하지 않아 장시간 내보내기를 멈출 방법이 없고 부분 MP4와 작업 디렉터리가 남았다.
+- **수정 전 실측 재현**:
+  - 브라우저(MockCore, `http://127.0.0.1:5933/?studio=stress`, 1600×1000): 내보내기 시작 후 `running=true`, `닫기`·프리셋·`취소`를 포함한 모든 버튼이 `disabled=true`였고 `hasCancelCommandSurface=false`였다. 비활성 `취소`를 클릭해도 `running=true`가 유지됐으며 0.8초 뒤 `result=true`로 완료됐다(`render-cancel-probe-before.json`).
+  - Rust/FFmpeg 실제 `render_core`: 진행률 45% 시점에 중단하면 `outputExists=false`인데도 목적지 옆 `.fullmoon-render-c60342c406f6405eb856091bdd668816.mp4`와 `renders/cancel-repro-d960207b/` 작업 디렉터리가 남았다(`render-cancel-backend-before.json`).
+- **수정**:
+  - Rust `studio.rs`에 `RenderCancel`(watch 채널) 레지스트리와 `Error::Cancelled`를 추가하고, `studio_render`에 선택적 `render_id` 인자를 연결했다. 새 Tauri 명령 `studio_render_cancel(render_id)`는 해당 렌더의 취소 신호를 보낸다.
+  - 취소 신호를 AAC true-peak 프로브, GPU 인코더 probe, GPU 1-pass 루프, 소프트웨어 1/2-pass 루프, `run_ffmpeg_pass`의 자식 프로세스 대기에 전달한다. 취소 시 FFmpeg 자식 프로세스를 `kill().await` 후 `wait().await`로 회수하고 `render cancelled` 오류로 반환한다.
+  - `RenderScratchGuard`가 렌더 실패·취소 시 추적 중인 `.fullmoon-render-*.mp4`와 `renders/<job>/`를 `Drop`에서 제거한다. 성공적으로 최종 파일을 교체하고 클립을 등록한 뒤에만 `disarm()`해 기존처럼 `filter_graph_path` 진단용 작업 디렉터리는 보존한다. 기존 목적지 파일은 최종 원자적 교체 전까지 건드리지 않는다.
+  - TS 계약(`bindings.ts`·`tauriCore.ts`·`mockCore.ts`)에 `renderId`와 `studio_render_cancel`을 추가했다. MockCore는 취소된 렌더를 `"render cancelled"`로 끝내고 클립 보관함에 등록하지 않는다.
+  - `ClipStudio` 내보내기 다이얼로그는 렌더 중 실제 `렌더 취소` 버튼을 활성화하고 `렌더를 중지하는 중…` 상태를 표시한다. 취소 후 결과·오류를 비우고 정리 안내 토스트를 띄우며, 다이얼로그를 닫지 않고 같은 설정으로 바로 재시도할 수 있다. ko/en 문구 키 4개를 추가했다.
+- **수정 후 실측**:
+  - 브라우저 같은 하네스: 렌더 중 `렌더 취소` 버튼이 `disabled=false`로 노출되고, 클릭 뒤 `running=false`·`result=false`·`error=false`와 토스트 "렌더링을 취소했어요. 임시 파일을 정리했습니다."를 확인했다. 같은 다이얼로그에서 재시도하면 `result=true`로 완료됐고 콘솔/페이지 오류는 0건이었다(`render-cancel-probe-after.json`, `render-cancel-ui-probe.log`, `pass:true`).
+  - Rust/FFmpeg `cancelled_render_kills_ffmpeg_and_removes_scratch_outputs`: 실제 1920×1080 60fps 60초 타임라인 렌더가 진행률을 낸 뒤 레지스트리 경로의 취소 명령으로 **3.2초** 만에 종료됐다. 결과는 `error="render cancelled"`, 기존 목적지 파일 보존 `true`, `partialOutputs=[]`, `leftoverJobDirs=[]`였다(`render-cancel-backend-after.json`).
+- **회귀 방지**:
+  - Rust `cancelled_render_kills_ffmpeg_and_removes_scratch_outputs`: 실제 FFmpeg 인코딩 중 취소, 기존 목적지 보존, 부분 MP4·작업 디렉터리 0개, 20초 이내 종료를 단언한다.
+  - TS 계약 `E4: in-flight export can be cancelled and discard partial scratch artifacts`: 새 Tauri 명령 등록(14→15개), `renderId` 배선, MockCore 취소·클립 미등록, UI 취소 버튼·재시도 문구, Rust 취소 레지스트리·프로세스 kill·스크래치 가드를 단언한다.
+- **검증**: `PATH=/opt/node22/bin:$PATH npm test` **159/159 pass**(신규 계약 1개 포함), `npx tsc --noEmit` 통과(출력 0), `npm run build` 통과, `CARGO_TARGET_DIR=/mnt/ssd120/build/fullmoon-studio/cargo-target cargo test -j 2 studio::tests` **27 passed / 0 failed / 13 ignored**. 로그: `/mnt/ssd120/evidence/fullmoon-studio/render-cancel-{npm-test,tsc,build,cargo-studio}.log`, 하네스 `render-cancel-ui-probe.mjs`.
+- **한계(정직)**: UI 실측은 MockCore + headless Chromium이고, 실제 FFmpeg 취소·임시파일 정리는 Rust 실렌더 테스트로 검증했다. Tauri 명령 등록과 IPC 배선은 컴파일·계약 테스트로 확인했지만 WebKitGTK 네이티브 창에서 취소 버튼을 직접 클릭하지는 않았다. 취소는 협력적 체크포인트 방식이라 FFmpeg 인코딩 구간에서는 즉시(수초 내) 멈추지만, 녹화 대기(`performance::idle`)나 미디어 메타데이터 preflight 같은 비인코딩 구간에서는 다음 체크포인트에서 반영된다.

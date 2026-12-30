@@ -9,7 +9,7 @@ import {
 } from "react";
 import { Icon, type IconName } from "../components/Icon";
 import { Button, Empty, ProgressBar } from "../components/ui";
-import { core, isRealCore } from "../core/client";
+import { core, errText, isRealCore } from "../core/client";
 import type { Clip } from "../core/bindings";
 import { useT } from "../i18n";
 import {
@@ -66,6 +66,7 @@ import {
   updateClip,
   updateKeyframe,
   updateTrack,
+  uid,
   visualClipsAt,
 } from "../studio/model.ts";
 import { createPlayheadClock, type PlayheadClock } from "../studio/playhead.ts";
@@ -448,17 +449,23 @@ function ExportDialog({
   const { t } = useT();
   const [codec, setCodec] = useState<StudioCodec>("h264");
   const [running, setRunning] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
+  const [activeRenderId, setActiveRenderId] = useState<string | null>(null);
   const [pct, setPct] = useState(0);
   const [result, setResult] = useState<StudioRenderResult | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const cancelRequested = useRef(false);
   const preset = EXPORT_PRESETS.find((p) => p.id === presetId) ?? EXPORT_PRESETS[0];
 
   useEffect(() => {
     if (!open) return;
+    cancelRequested.current = false;
     setError(null);
     setResult(null);
     setPct(0);
     setRunning(false);
+    setCancelling(false);
+    setActiveRenderId(null);
   }, [open]);
 
   if (!open) return null;
@@ -490,21 +497,53 @@ function ExportDialog({
         destination = `/mock/exports/${safeFileName(project.name)}-${preset.id}.mp4`;
       }
     }
+    const renderId = uid("render");
+    cancelRequested.current = false;
+    setActiveRenderId(renderId);
     setRunning(true);
+    setCancelling(false);
     setPct(0);
     setResult(null);
     setError(null);
     try {
       const request = presetToRenderRequest(project, presetId, codec, destination);
-      const rendered = await core.studio_render(request, (value) => setPct(clamp(Math.round(value), 0, 100)), destination);
+      const rendered = await core.studio_render(
+        request,
+        (value) => setPct(clamp(Math.round(value), 0, 100)),
+        destination,
+        renderId,
+      );
       setPct(100);
       setResult(rendered);
       if (rendered.simulated) notify(t("studio.renderDemo"), "info");
       else notify(t(rendered.clip ? "studio.toastRenderLibrary" : "studio.toastRenderLocal"), "success");
     } catch (e) {
-      setError(typeof e === "string" ? e : e instanceof Error ? e.message : t("studio.renderError"));
+      const message = errText(e);
+      if (cancelRequested.current || message === "render cancelled") {
+        setResult(null);
+        setError(null);
+        notify(t("studio.renderCancelled"), "info");
+      } else {
+        setError(message || t("studio.renderError"));
+      }
     } finally {
+      cancelRequested.current = false;
       setRunning(false);
+      setCancelling(false);
+      setActiveRenderId(null);
+    }
+  }
+
+  async function cancelExport() {
+    if (!running || cancelling || !activeRenderId) return;
+    cancelRequested.current = true;
+    setCancelling(true);
+    try {
+      await core.studio_render_cancel(activeRenderId);
+    } catch {
+      cancelRequested.current = false;
+      setCancelling(false);
+      notify(t("studio.renderCancelFailed"), "error");
     }
   }
 
@@ -616,7 +655,7 @@ function ExportDialog({
                   <strong className="num">{pct}%</strong>
                 </div>
                 <ProgressBar pct={pct} />
-                <p>{pct === 0 ? t("studio.renderPreparing") : t("studio.renderProgress", { pct })}</p>
+                <p>{cancelling ? t("studio.renderCancelling") : pct === 0 ? t("studio.renderPreparing") : t("studio.renderProgress", { pct })}</p>
               </div>
             ) : error ? (
               <div className="studio-render-error" role="alert">
@@ -626,7 +665,11 @@ function ExportDialog({
             ) : null}
 
             <div className="studio-dialog-actions studio-export-actions">
-              <Button variant="ghost" disabled={running} onClick={onClose}>{t("studio.cancel")}</Button>
+              {running ? (
+                <Button variant="ghost" icon="x" loading={cancelling} disabled={cancelling} onClick={() => void cancelExport()}>{t("studio.renderCancel")}</Button>
+              ) : (
+                <Button variant="ghost" onClick={onClose}>{t("studio.cancel")}</Button>
+              )}
               <span className="studio-action-spacer" />
               {preset.target === "sns" ? (
                 <>

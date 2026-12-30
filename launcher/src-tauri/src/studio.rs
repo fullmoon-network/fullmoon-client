@@ -13,7 +13,7 @@ use std::{
     process::Stdio,
     sync::{
         atomic::{AtomicU8, Ordering},
-        Arc,
+        Arc, Mutex as StdMutex, OnceLock,
     },
     time::Duration,
 };
@@ -22,7 +22,10 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tauri::Manager;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, BufReader},
+    sync::watch,
+};
 
 use crate::{
     clips,
@@ -1832,6 +1835,17 @@ async fn run_capped(
     cwd: Option<&Path>,
     timeout: Duration,
 ) -> Result<std::process::Output> {
+    run_capped_with_cancel(ffmpeg, args, cwd, timeout, None).await
+}
+
+async fn run_capped_with_cancel(
+    ffmpeg: &Path,
+    args: Vec<OsString>,
+    cwd: Option<&Path>,
+    timeout: Duration,
+    cancel: Option<RenderCancel>,
+) -> Result<std::process::Output> {
+    check_cancelled(&cancel)?;
     let mut command = crate::performance::background(ffmpeg);
     command
         .args(args)
@@ -1842,8 +1856,13 @@ async fn run_capped(
     if let Some(cwd) = cwd {
         command.current_dir(cwd);
     }
-    let output = tokio::time::timeout(timeout, command.output())
-        .await
+    let pending = tokio::time::timeout(timeout, command.output());
+    tokio::pin!(pending);
+    let output = tokio::select! {
+        result = &mut pending => result,
+        _ = wait_for_cancel(cancel) => return Err(Error::Cancelled),
+    };
+    let output = output
         .map_err(|_| Error::Invalid("background media job timed out".into()))??;
     Ok(output)
 }
@@ -1878,6 +1897,7 @@ async fn ffmpeg_true_peak_db_async(
     ffmpeg: &Path,
     path: &Path,
     timeout: Duration,
+    cancel: Option<RenderCancel>,
 ) -> Result<f64> {
     let args: Vec<OsString> = vec![
         "-hide_banner".into(),
@@ -1891,7 +1911,7 @@ async fn ffmpeg_true_peak_db_async(
         "null".into(),
         "-".into(),
     ];
-    let output = run_capped(ffmpeg, args, None, timeout).await?;
+    let output = run_capped_with_cancel(ffmpeg, args, None, timeout, cancel).await?;
     if !output.status.success() {
         return Err(Error::Invalid(format!(
             "decoded AAC true-peak probe failed: {}",
@@ -3003,6 +3023,86 @@ fn preview_probe_timeout(deadline: Option<std::time::Instant>) -> Duration {
     }
 }
 
+/// Cooperative cancellation shared by the Tauri render command, the AAC
+/// preflight probes, and the main FFmpeg encode. Dropping a Tauri future is
+/// not cancellation: the user gets an explicit request that kills the child
+/// process and lets the scratch guard remove every partial file.
+#[derive(Clone)]
+struct RenderCancel(watch::Receiver<bool>);
+
+impl RenderCancel {
+    fn is_cancelled(&self) -> bool {
+        *self.0.borrow()
+    }
+
+    async fn wait(mut self) {
+        if self.is_cancelled() {
+            return;
+        }
+        loop {
+            if self.0.changed().await.is_err() {
+                // The registry entry is gone, so no later cancel can reach
+                // this job. Fail closed instead of encoding without a handle.
+                return;
+            }
+            if self.is_cancelled() {
+                return;
+            }
+        }
+    }
+}
+
+async fn wait_for_cancel(cancel: Option<RenderCancel>) {
+    match cancel {
+        Some(cancel) => cancel.wait().await,
+        None => std::future::pending::<()>().await,
+    }
+}
+
+fn check_cancelled(cancel: &Option<RenderCancel>) -> Result<()> {
+    if cancel.as_ref().is_some_and(RenderCancel::is_cancelled) {
+        Err(Error::Cancelled)
+    } else {
+        Ok(())
+    }
+}
+
+type RenderCancelMap = HashMap<String, watch::Sender<bool>>;
+
+fn render_cancel_registry() -> &'static StdMutex<RenderCancelMap> {
+    static REGISTRY: OnceLock<StdMutex<RenderCancelMap>> = OnceLock::new();
+    REGISTRY.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+fn register_render_cancel(render_id: &str) -> RenderCancel {
+    let (tx, rx) = watch::channel(false);
+    let mut registry = render_cancel_registry()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(previous) = registry.insert(render_id.to_string(), tx) {
+        let _ = previous.send(true);
+    }
+    RenderCancel(rx)
+}
+
+fn finish_render_cancel(render_id: &str) {
+    let mut registry = render_cancel_registry()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    registry.remove(render_id);
+}
+
+fn request_render_cancel(render_id: &str) {
+    let mut registry = render_cancel_registry()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(tx) = registry.get(render_id) {
+        if tx.send(true).is_err() {
+            registry.remove(render_id);
+        }
+    }
+}
+
 /// Pick the preview's delivery trim after a bounded probe. If the preview
 /// budget expired while the last measured probe still overshot the true-peak
 /// target, return the targeted next step (which already carries the 0.96
@@ -3944,6 +4044,7 @@ async fn compute_aac_audio_trim(
     total: f64,
     capped: bool,
     deadline: Option<std::time::Instant>,
+    cancel: Option<RenderCancel>,
 ) -> Result<(f64, bool)> {
     let script_path = job_dir.join("audio-true-peak-filter.txt");
     let probe_path = job_dir.join("audio-true-peak.m4a");
@@ -3955,6 +4056,7 @@ async fn compute_aac_audio_trim(
     let mut has_audio = false;
     let mut measured = false;
     for attempt in 0..AUDIO_AAC_TRIM_MAX_PROBES {
+        check_cancelled(&cancel)?;
         // Preview gets a bounded wall-clock window. Stop starting new probes
         // once it is spent instead of cancelling the whole future and losing
         // the trim already measured on a long timeline.
@@ -4007,11 +4109,12 @@ async fn compute_aac_audio_trim(
             "mp4".into(),
             probe_path.as_os_str().to_os_string(),
         ]);
-        let output = match run_capped(
+        let output = match run_capped_with_cancel(
             ffmpeg,
             args,
             Some(job_dir),
             preview_probe_timeout(deadline),
+            cancel.clone(),
         )
         .await
         {
@@ -4040,6 +4143,7 @@ async fn compute_aac_audio_trim(
             ffmpeg,
             &probe_path,
             preview_probe_timeout(deadline),
+            cancel.clone(),
         )
         .await
         {
@@ -4220,11 +4324,16 @@ fn write_vaapi_filter_script(script: &Path, job_dir: &Path) -> std::io::Result<P
     Ok(target)
 }
 
-async fn probe_gpu_encoder(ffmpeg: &Path, encoder: &str) -> bool {
+async fn probe_gpu_encoder(
+    ffmpeg: &Path,
+    encoder: &str,
+    cancel: Option<RenderCancel>,
+) -> Result<bool> {
+    check_cancelled(&cancel)?;
     let mut command = crate::performance::background(ffmpeg);
     if encoder.ends_with("_vaapi") {
         let Some(device) = vaapi_device() else {
-            return false;
+            return Ok(false);
         };
         command.args([
             "-hide_banner",
@@ -4274,7 +4383,7 @@ async fn probe_gpu_encoder(ffmpeg: &Path, encoder: &str) -> bool {
             "h264_videotoolbox" | "hevc_videotoolbox" => {
                 command.args(["-c:v", encoder, "-allow_sw", "0"]);
             }
-            _ => return false,
+            _ => return Ok(false),
         }
     }
     command
@@ -4282,10 +4391,13 @@ async fn probe_gpu_encoder(ffmpeg: &Path, encoder: &str) -> bool {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    matches!(
-        tokio::time::timeout(Duration::from_secs(5), command.status()).await,
-        Ok(Ok(status)) if status.success()
-    )
+    let pending = tokio::time::timeout(Duration::from_secs(5), command.status());
+    tokio::pin!(pending);
+    let status = tokio::select! {
+        result = &mut pending => result,
+        _ = wait_for_cancel(cancel) => return Err(Error::Cancelled),
+    };
+    Ok(matches!(status, Ok(Ok(status)) if status.success()))
 }
 
 /// Audio bitrate reserved for capped exports (matches `ffmpeg_pass_args`).
@@ -4589,7 +4701,9 @@ async fn run_ffmpeg_pass(
     total_passes: u8,
     progress: Arc<dyn Fn(u8) + Send + Sync>,
     last_pct: Arc<AtomicU8>,
+    cancel: Option<RenderCancel>,
 ) -> Result<()> {
+    check_cancelled(&cancel)?;
     let mut command = crate::performance::background(ctx.ffmpeg);
     command
         .args(args)
@@ -4641,21 +4755,43 @@ async fn run_ffmpeg_pass(
         }
         collected
     });
-    let wait = tokio::time::timeout(Duration::from_secs(45 * 60), child.wait()).await;
-    let status = match wait {
-        Ok(Ok(status)) => Some(status),
-        Ok(Err(e)) => {
-            let _ = child.kill().await;
-            return Err(Error::Invalid(format!("could not wait for ffmpeg: {e}")));
+    let timeout = tokio::time::sleep(Duration::from_secs(45 * 60));
+    tokio::pin!(timeout);
+    let mut timed_out = false;
+    let mut cancelled = false;
+    let mut wait_error = None;
+    let status = tokio::select! {
+        result = child.wait() => match result {
+            Ok(status) => Some(status),
+            Err(error) => {
+                wait_error = Some(Error::Invalid(format!("could not wait for ffmpeg: {error}")));
+                None
+            }
+        },
+        _ = &mut timeout => {
+            timed_out = true;
+            None
         }
-        Err(_) => {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+        _ = wait_for_cancel(cancel.clone()) => {
+            cancelled = true;
             None
         }
     };
+    if timed_out || cancelled || wait_error.is_some() {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+    }
     let _ = progress_task.await;
     let stderr = stderr_task.await.unwrap_or_default();
+    if let Some(error) = wait_error {
+        return Err(error);
+    }
+    if cancelled {
+        return Err(Error::Cancelled);
+    }
+    if timed_out {
+        return Err(Error::Invalid("ffmpeg render timed out after 45 minutes".into()));
+    }
     match status {
         Some(status) if status.success() => {
             progress_emit(&progress, &last_pct, end_pct);
@@ -4666,7 +4802,7 @@ async fn run_ffmpeg_pass(
             status.code(),
             stderr_tail(&stderr)
         ))),
-        None => Err(Error::Invalid("ffmpeg render timed out after 45 minutes".into())),
+        None => Err(Error::Invalid("ffmpeg render failed before exiting".into())),
     }
 }
 
@@ -4891,6 +5027,7 @@ async fn preview_trim_core(
             duration,
             capped,
             Some(deadline),
+            None,
         ),
     )
     .await;
@@ -4905,6 +5042,45 @@ async fn preview_trim_core(
     }
 }
 
+/// Removes the private partial MP4 and the per-job filter/text scratch files
+/// unless the render fully finalizes. Successful jobs are kept because the
+/// render result exposes `filter_graph_path` for diagnostics.
+struct RenderScratchGuard {
+    job_dir: PathBuf,
+    temp_output: Option<PathBuf>,
+    keep: bool,
+}
+
+impl RenderScratchGuard {
+    fn new(job_dir: PathBuf) -> Self {
+        Self {
+            job_dir,
+            temp_output: None,
+            keep: false,
+        }
+    }
+
+    fn track_output(&mut self, path: &Path) {
+        self.temp_output = Some(path.to_path_buf());
+    }
+
+    fn disarm(&mut self) {
+        self.keep = true;
+    }
+}
+
+impl Drop for RenderScratchGuard {
+    fn drop(&mut self) {
+        if self.keep {
+            return;
+        }
+        if let Some(path) = self.temp_output.take() {
+            let _ = std::fs::remove_file(path);
+        }
+        let _ = std::fs::remove_dir_all(&self.job_dir);
+    }
+}
+
 async fn render_core<P>(
     req: &StudioRenderRequest,
     root: &Path,
@@ -4913,9 +5089,22 @@ async fn render_core<P>(
 where
     P: Fn(u8) + Send + Sync + 'static,
 {
+    render_core_with_cancel(req, root, progress, None).await
+}
+
+async fn render_core_with_cancel<P>(
+    req: &StudioRenderRequest,
+    root: &Path,
+    progress: P,
+    cancel: Option<RenderCancel>,
+) -> Result<StudioRenderResult>
+where
+    P: Fn(u8) + Send + Sync + 'static,
+{
     let progress: Arc<dyn Fn(u8) + Send + Sync> = Arc::new(progress);
     let last_pct = Arc::new(AtomicU8::new(0));
     progress_emit(&progress, &last_pct, 0);
+    check_cancelled(&cancel)?;
 
     if req.width < 320 || req.height < 320 || req.width > 7680 || req.height > 7680 {
         return Err(Error::Invalid("render dimensions are out of range".into()));
@@ -4981,7 +5170,9 @@ where
     );
     let job_dir = renders_dir(root).join(&job_id);
     paths::ensure_dir(&job_dir).await?;
+    let mut scratch = RenderScratchGuard::new(job_dir.clone());
     let script_path = job_dir.join("filter_complex_script.txt");
+    check_cancelled(&cancel)?;
     let cap_bytes = req.cap_mb.map(|mb| u64::from(mb) * 1_000_000);
     let capped = cap_bytes.is_some();
     let (audio_trim, _) = compute_aac_audio_trim(
@@ -4995,8 +5186,10 @@ where
         duration,
         capped,
         None,
+        cancel.clone(),
     )
     .await?;
+    check_cancelled(&cancel)?;
     let plan = build_render_plan_with_audio(
         &project,
         &resolved,
@@ -5035,6 +5228,8 @@ where
         paths::ensure_dir(&paths::clips_dir()).await?;
         paths::clips_dir().join(format!(".fullmoon-render-{}.mp4", uuid::Uuid::new_v4().simple()))
     };
+    scratch.track_output(&temp_output);
+    check_cancelled(&cancel)?;
     let ctx = JobContext {
         ffmpeg: &ffmpeg,
         job_dir: &job_dir,
@@ -5052,13 +5247,14 @@ where
     let mut chosen_passes = 1u8;
     let mut success = false;
 
+    check_cancelled(&cancel)?;
     // GPU-first for every export, including size-capped presets. Every candidate
     // is actually probed before it is selected. A capped hardware encode is
     // single-pass VBR: if it overshoots the byte cap we retry once with the
     // rate shrunk by the measured overshoot, then fall back to the software
     // loop below (capped H.264 still has its 2-pass size-cap guarantee there).
     for encoder in gpu_encoder_candidates(req.codec) {
-        if !probe_gpu_encoder(&ffmpeg, encoder).await {
+        if !probe_gpu_encoder(&ffmpeg, encoder, cancel.clone()).await? {
             continue;
         }
         let passlog = job_dir.join("gpu-pass");
@@ -5091,6 +5287,7 @@ where
                 1,
                 progress.clone(),
                 last_pct.clone(),
+                cancel.clone(),
             )
             .await
             {
@@ -5119,6 +5316,7 @@ where
                         _ => break,
                     }
                 }
+                Err(Error::Cancelled) => return Err(Error::Cancelled),
                 Err(_) => {
                     let _ = tokio::fs::remove_file(&temp_output).await;
                     let _ = tokio::fs::remove_file(&passlog).await;
@@ -5137,6 +5335,7 @@ where
         let two_pass = capped && req.codec == StudioCodec::H264;
         let mut last_error: Option<Error> = None;
         for attempt in 0..4 {
+            check_cancelled(&cancel)?;
             let passlog = job_dir.join(format!("pass-{attempt}"));
             let passes = if two_pass { 2u8 } else { 1u8 };
             let mut attempt_ok = true;
@@ -5160,9 +5359,13 @@ where
                     2,
                     progress.clone(),
                     last_pct.clone(),
+                    cancel.clone(),
                 )
                 .await
                 {
+                    if matches!(err, Error::Cancelled) {
+                        return Err(Error::Cancelled);
+                    }
                     last_error = Some(err);
                     attempt_ok = false;
                 }
@@ -5187,9 +5390,13 @@ where
                     passes,
                     progress.clone(),
                     last_pct.clone(),
+                    cancel.clone(),
                 )
                 .await
                 {
+                    if matches!(err, Error::Cancelled) {
+                        return Err(Error::Cancelled);
+                    }
                     last_error = Some(err);
                     attempt_ok = false;
                 }
@@ -5236,6 +5443,7 @@ where
         }
     }
 
+    check_cancelled(&cancel)?;
     // Finalize atomically into either the chosen destination or the clip library.
     let (clip_result, final_path) = if let Some(destination) = destination {
         replace_file(&temp_output, &destination).await?;
@@ -5263,6 +5471,7 @@ where
             .unwrap_or(duration),
     };
     progress_emit(&progress, &last_pct, 100);
+    scratch.disarm();
     Ok(StudioRenderResult {
         project_id: project.id,
         clip: clip_result,
@@ -5285,11 +5494,40 @@ where
 pub async fn studio_render(
     req: StudioRenderRequest,
     progress: tauri::ipc::Channel<u8>,
+    render_id: Option<String>,
 ) -> Result<StudioRenderResult> {
-    render_core(&req, &paths::root(), move |pct| {
-        let _ = progress.send(pct);
-    })
-    .await
+    let cancel_id = render_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned);
+    if cancel_id.as_ref().is_some_and(|id| id.len() > 128) {
+        return Err(Error::Invalid("render id is invalid".into()));
+    }
+    let cancel = cancel_id.as_deref().map(register_render_cancel);
+    let result = render_core_with_cancel(
+        &req,
+        &paths::root(),
+        move |pct| {
+            let _ = progress.send(pct);
+        },
+        cancel,
+    )
+    .await;
+    if let Some(id) = cancel_id.as_deref() {
+        finish_render_cancel(id);
+    }
+    result
+}
+
+#[tauri::command]
+pub async fn studio_render_cancel(render_id: String) -> Result<()> {
+    let id = render_id.trim();
+    if id.is_empty() || id.len() > 128 {
+        return Err(Error::Invalid("render id is invalid".into()));
+    }
+    request_render_cancel(id);
+    Ok(())
 }
 
 #[tauri::command]
@@ -9335,6 +9573,7 @@ mod tests {
             Path::new("ffmpeg"),
             &destination,
             Duration::from_secs(300),
+            None,
         )
         .await
         .unwrap();
@@ -9382,6 +9621,108 @@ mod tests {
         )
         .unwrap();
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn cancelled_render_kills_ffmpeg_and_removes_scratch_outputs() {
+        let root = scratch_dir("cancel-after");
+        let fixtures = scratch_dir("cancel-fixture");
+        let outputs = scratch_dir("cancel-output");
+        let png = fixtures.join("white.png");
+        ensure_solid_png(&png, "white", 64, 64);
+        let assets = imported_assets(&root, &fixtures, &["white.png"]).await;
+
+        let mut project = base_project("cancel-after", 1920, 1080, 60);
+        project.assets = assets.clone();
+        let mut clip = image_clip("long-image", &assets[0].id, 0.0, 60.0);
+        clip.source_span = 60.0;
+        project.tracks.push(StudioTrack {
+            id: "t-video".into(),
+            kind: StudioTrackKind::Video,
+            name: "Video".into(),
+            clips: vec![clip],
+            ..StudioTrack::default()
+        });
+        normalize_project(&mut project);
+        let destination = outputs.join("cancelled.mp4");
+        std::fs::write(&destination, b"previous export").unwrap();
+        let req = StudioRenderRequest {
+            project,
+            preset: "youtube-1080p60".into(),
+            codec: StudioCodec::H264,
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            cap_mb: None,
+            bitrate_kbps: 12_000,
+            destination: Some(destination.to_string_lossy().into_owned()),
+        };
+
+        let render_id = "cancel-after-render";
+        let cancel = register_render_cancel(render_id);
+        let progress_seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let progress_flag = Arc::clone(&progress_seen);
+        let started = Instant::now();
+        let error = render_core_with_cancel(
+            &req,
+            &root,
+            move |pct| {
+                if pct > 0 {
+                    progress_flag.store(true, Ordering::SeqCst);
+                    request_render_cancel(render_id);
+                }
+            },
+            Some(cancel),
+        )
+        .await
+        .expect_err("a cancelled render must not return a result");
+        finish_render_cancel(render_id);
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+
+        assert!(matches!(error, Error::Cancelled), "unexpected error: {error}");
+        assert!(
+            progress_seen.load(Ordering::SeqCst),
+            "cancellation must interrupt an encode that has started"
+        );
+        assert_eq!(
+            std::fs::read(&destination).unwrap(),
+            b"previous export",
+            "cancelling must not overwrite an existing destination"
+        );
+        let partial_outputs: Vec<String> = std::fs::read_dir(&outputs)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".fullmoon-render-"))
+            .collect();
+        let leftover_job_dirs: Vec<String> = std::fs::read_dir(renders_dir(&root))
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert!(partial_outputs.is_empty(), "partial MP4 leaked: {partial_outputs:?}");
+        assert!(leftover_job_dirs.is_empty(), "render scratch leaked: {leftover_job_dirs:?}");
+        assert!(elapsed_ms < 20_000, "cancel took too long: {elapsed_ms}ms");
+
+        let evidence = serde_json::json!({
+            "error": error.to_string(),
+            "progressObserved": progress_seen.load(Ordering::SeqCst),
+            "elapsedMs": elapsed_ms,
+            "existingDestinationPreserved": true,
+            "partialOutputs": partial_outputs,
+            "leftoverJobDirs": leftover_job_dirs,
+        });
+        std::fs::write(
+            evidence_dir().join("render-cancel-backend-after.json"),
+            serde_json::to_vec_pretty(&evidence).unwrap(),
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&fixtures);
+        let _ = std::fs::remove_dir_all(&outputs);
     }
 
 }

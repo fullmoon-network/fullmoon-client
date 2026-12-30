@@ -425,7 +425,10 @@ export interface PinionCore {
     req: StudioRenderRequest,
     progress: (pct: number) => void,
     destination?: string | null,
+    renderId?: string,
   ): Promise<StudioRenderResult>;
+  /** ask the native renderer to kill FFmpeg and discard its scratch output */
+  studio_render_cancel(renderId: string): Promise<void>;
   /** post-limiter AAC delivery trim for the current preview mix */
   studio_preview_trim(req: StudioPreviewTrimRequest): Promise<StudioPreviewTrimResult>;
 

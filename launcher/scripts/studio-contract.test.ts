@@ -56,6 +56,7 @@ const STUDIO_COMMANDS = [
   "studio_peaks",
   "studio_frame",
   "studio_render",
+  "studio_render_cancel",
   "studio_preview_trim",
 ] as const;
 
@@ -74,7 +75,7 @@ function flatten(value: unknown, prefix = "", out: Record<string, string> = {}) 
 
 /* ───────────────────────── contract wiring ───────────────────────── */
 
-test("all 14 studio commands are declared, mocked, bridged and registered in Rust", () => {
+test("all 15 studio commands are declared, mocked, bridged and registered in Rust", () => {
   const section = bindings.slice(
     bindings.indexOf("// studio —"),
     bindings.indexOf("// event subscription"),
@@ -3643,6 +3644,34 @@ test("E4: universal export presets — YouTube 1080p/4K60, Shorts 9:16, Discord 
 });
 
 /* ───────────────────────── Rust render contract ───────────────────────── */
+
+test("E4: in-flight export can be cancelled and discard partial scratch artifacts", () => {
+  const section = bindings.slice(
+    bindings.indexOf("// studio —"),
+    bindings.indexOf("// event subscription"),
+  );
+  assert.match(section, /studio_render_cancel\(renderId: string\): Promise<void>/);
+  assert.match(tauri, /studio_render_cancel = \(renderId: string\)/);
+  assert.match(mock, /studioRenderCancels = new Map<string, boolean>/);
+  assert.match(mock, /if \(this\.studioRenderCancels\.get\(cancelId\)\) throw new Error\("render cancelled"\)/);
+  assert.match(mock, /async studio_render_cancel\(renderId: string\)/);
+  assert.match(clipStudio, /const renderId = uid\("render"\)/);
+  assert.match(clipStudio, /core\.studio_render_cancel\(activeRenderId\)/);
+  assert.match(clipStudio, /renderCancelling/);
+  assert.match(clipStudio, /renderCancelled/);
+  assert.match(clipStudio, /\{running \? \([\s\S]*?studio\.renderCancel/);
+  assert.doesNotMatch(
+    clipStudio,
+    /<Button variant="ghost" disabled=\{running\} onClick=\{onClose\}>\{t\("studio\.cancel"\)\}<\/Button>/,
+    "the only modal escape must not be disabled during a long render",
+  );
+  assert.match(studioRs, /pub async fn studio_render_cancel\(render_id: String\)/);
+  assert.match(studioRs, /struct RenderScratchGuard/);
+  assert.match(studioRs, /scratch\.track_output\(&temp_output\)/);
+  assert.match(studioRs, /wait_for_cancel/);
+  assert.match(studioRs, /Err\(Error::Cancelled\)/);
+  assert.match(studioRs, /scratch\.disarm\(\)/);
+});
 
 test("Rust render: filter_complex_script, GPU-first + low priority + 2-pass size caps", () => {
   assert.match(studioRs, /filter_complex_script/);
