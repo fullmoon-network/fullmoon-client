@@ -483,6 +483,23 @@ test("the clip editor's external-open fallback reports a failure instead of drop
 const repoFile = (path: string) =>
   readFileSync(new URL(`../../${path}`, import.meta.url), "utf8");
 
+test("the editor disables copy and share outside the core's 0.25..600 s trim bound", () => {
+  assert.match(
+    editor,
+    /const validRange = length > 0 && end - start >= 0\.25 && end - start <= 600;/,
+  );
+  assert.match(editor, /disabled=\{!isRealCore \|\| !validRange\}/);
+  assert.match(editor, /disabled=\{busy \|\| !isRealCore \|\| !validRange\}/);
+  assert.match(
+    source("src-tauri/src/editor.rs"),
+    /!\(0\.25\.\.=600\.\)\.contains\(&\(self\.end - self\.start\)\)/,
+  );
+  assert.match(
+    repoFile("docs/CLIPS.md"),
+    /\*\*copy\*\* and\n\s+\*\*share\*\* both stay disabled outside that range/,
+  );
+});
+
 test("the clip docs describe the shipped capture, upload and Discord surface", () => {
   const doc = repoFile("docs/CLIPS.md");
   const readme = repoFile("README.md");

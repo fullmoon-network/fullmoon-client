@@ -19,7 +19,8 @@ machine only when the player explicitly publishes it.
    timestamp, size, and the first event kind. Actions are edit/trim, reveal in the folder,
    and delete. Delete is held while an upload for that clip is still in the queue.
 4. **Trim & copy.** The editor previews the clip, draws server-marked events on the
-   timeline (clicking a marker seeks there), and trims between 0.25 s and 600 s. The **copy**
+   timeline (clicking a marker seeks there), and trims between 0.25 s and 600 s; **copy** and
+   **share** both stay disabled outside that range. The **copy**
    action encodes a new file at the chosen target size (8/10/25/300 MB) and codec
    (H.264/HEVC/AV1, H.264 High CRF 20 preset medium, HEVC fast, AV1 cpu-used 7, AAC 112 kbps
    stereo, `+faststart`) and registers it in the library. The master is never modified.

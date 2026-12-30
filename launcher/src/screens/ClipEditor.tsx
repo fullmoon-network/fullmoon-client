@@ -31,6 +31,8 @@ export function ClipEditor({
   const [busy, setBusy] = useState(false);
   const playing = ["starting", "running"].includes(game.state);
   const edit = { id: clip.id, start, end, cap, codec };
+  /* Both local copy and SNS publish share the core's 0.25..600 s edit bound. */
+  const validRange = length > 0 && end - start >= 0.25 && end - start <= 600;
   useEffect(() => {
     if (!isRealCore) return;
     void preview(clip.id)
@@ -202,16 +204,14 @@ export function ClipEditor({
           <Button
             variant="soft"
             loading={busy}
-            disabled={!isRealCore || !length || end - start < 0.25}
+            disabled={!isRealCore || !validRange}
             onClick={() => void save()}
           >
             {t("clips.copy")}
           </Button>
           <Button
             variant="primary"
-            disabled={
-              busy || !isRealCore || end - start < 0.25 || end - start > 600
-            }
+            disabled={busy || !isRealCore || !validRange}
             onClick={() => setPublish(true)}
           >
             {t("clips.share")}
