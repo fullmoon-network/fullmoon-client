@@ -2373,15 +2373,6 @@ fn parse_hex_color(raw: &str, fallback: &str) -> (String, u8) {
     (format!("0x{rgb}"), alpha)
 }
 
-fn ff_color(raw: &str, fallback: &str) -> String {
-    let (rgb, alpha) = parse_hex_color(raw, fallback);
-    if alpha >= 255 {
-        rgb
-    } else {
-        format!("{rgb}@{:.3}", alpha as f64 / 255.0)
-    }
-}
-
 fn filter_escape_path(path: &Path) -> String {
     let text = path.to_string_lossy().replace('\\', "/");
     text.replace(':', "\\:").replace('\'', "\\'")
@@ -2676,6 +2667,130 @@ fn color_grade_chain(preset: StudioColorPreset) -> String {
         StudioColorPreset::Cinematic => {
             ",eq=contrast=1.16:saturation=0.84:brightness=-0.018,colorbalance=rm=0.04:bm=-0.03".into()
         }
+    }
+}
+
+type RgbMatrix = [[f64; 3]; 3];
+
+fn rgb_matrix_mul(left: &RgbMatrix, right: &RgbMatrix) -> RgbMatrix {
+    let mut out = [[0.0; 3]; 3];
+    for (row, out_row) in out.iter_mut().enumerate() {
+        for (col, out_cell) in out_row.iter_mut().enumerate() {
+            *out_cell = (0..3).map(|k| left[row][k] * right[k][col]).sum();
+        }
+    }
+    out
+}
+
+/* CSS Filter Effects matrices, matching COLOR_PRESETS in the preview. The
+ * preview applies these as CSS `filter` functions to the flattened graphic
+ * element (text + background) before compositing, which filters straight RGB
+ * and preserves alpha. */
+fn css_saturate(amount: f64) -> RgbMatrix {
+    let s = amount;
+    [
+        [0.213 + 0.787 * s, 0.715 - 0.715 * s, 0.072 - 0.072 * s],
+        [0.213 - 0.213 * s, 0.715 + 0.285 * s, 0.072 - 0.072 * s],
+        [0.213 - 0.213 * s, 0.715 - 0.715 * s, 0.072 + 0.928 * s],
+    ]
+}
+
+fn css_sepia(amount: f64) -> RgbMatrix {
+    let s = amount;
+    [
+        [0.393 + 0.607 * (1.0 - s), 0.769 - 0.769 * (1.0 - s), 0.189 - 0.189 * (1.0 - s)],
+        [0.349 - 0.349 * (1.0 - s), 0.686 + 0.314 * (1.0 - s), 0.168 - 0.168 * (1.0 - s)],
+        [0.272 - 0.272 * (1.0 - s), 0.534 - 0.534 * (1.0 - s), 0.131 + 0.869 * (1.0 - s)],
+    ]
+}
+
+fn css_grayscale() -> RgbMatrix {
+    [[0.2126, 0.7152, 0.0722]; 3]
+}
+
+fn css_hue_rotate(degrees: f64) -> RgbMatrix {
+    let radians = degrees.to_radians();
+    let c = radians.cos();
+    let s = radians.sin();
+    [
+        [0.213 + c * 0.787 - s * 0.213, 0.715 - c * 0.715 - s * 0.715, 0.072 - c * 0.072 + s * 0.928],
+        [0.213 - c * 0.213 + s * 0.143, 0.715 + c * 0.285 + s * 0.140, 0.072 - c * 0.072 - s * 0.283],
+        [0.213 - c * 0.213 - s * 0.787, 0.715 - c * 0.715 + s * 0.715, 0.072 + c * 0.928 + s * 0.072],
+    ]
+}
+
+fn rgb_mixer_filter(matrix: &RgbMatrix) -> String {
+    let channels = [
+        ("rr", matrix[0][0]),
+        ("rg", matrix[0][1]),
+        ("rb", matrix[0][2]),
+        ("gr", matrix[1][0]),
+        ("gg", matrix[1][1]),
+        ("gb", matrix[1][2]),
+        ("br", matrix[2][0]),
+        ("bg", matrix[2][1]),
+        ("bb", matrix[2][2]),
+    ];
+    let mut filter = String::from("colorchannelmixer=");
+    for (index, (name, value)) in channels.into_iter().enumerate() {
+        if index > 0 {
+            filter.push(':');
+        }
+        filter.push_str(&format!("{name}={value:.8}"));
+    }
+    filter
+}
+
+/* swscale expands 8-bit full-range RGB to 16-bit as v*256 and folds it back
+ * with (v+128)>>8. Doing the CSS contrast in that 16-bit domain keeps the
+ * matrix/contrast rounding within one 8-bit step of the browser while leaving
+ * alpha untouched (lutrgb only writes RGB). */
+const GRAPHIC_RGB16_MAX: f64 = 65280.0;
+const GRAPHIC_RGB16_HALF: f64 = 32640.0;
+
+fn rgb16_contrast_filter(amount: f64) -> String {
+    let offset = GRAPHIC_RGB16_HALF * (1.0 - amount);
+    let offset_term = if offset >= 0.0 {
+        format!("+{offset:.4}")
+    } else {
+        format!("{offset:.4}")
+    };
+    let expr = format!(
+        "clip(val*{amount:.8}{offset_term}+0.5,0,{GRAPHIC_RGB16_MAX:.0})"
+    );
+    format!("lutrgb=r='{expr}':g='{expr}':b='{expr}'")
+}
+
+/* Text/sticker score the same presets as media in the Inspector, but their
+ * RGBA layers must not go through the media chain: FFmpeg's YUV filters
+ * (`hue`, `eq`, `colorbalance`) auto-scale rgba/gbrap to yuva444p and back,
+ * which corrupts straight RGB and luminance. Keep the grade in planar RGB and
+ * mirror the exact CSS function order (including intermediate clamps) so the
+ * preview and export agree on text, caption boxes and stickers. */
+fn graphic_color_grade_filters(preset: StudioColorPreset) -> Vec<String> {
+    match preset {
+        StudioColorPreset::None => Vec::new(),
+        StudioColorPreset::Warm => vec![
+            rgb_mixer_filter(&css_sepia(0.18)),
+            rgb_mixer_filter(&css_saturate(1.16)),
+            rgb16_contrast_filter(1.04),
+        ],
+        StudioColorPreset::Cool => vec![
+            rgb_mixer_filter(&rgb_matrix_mul(&css_hue_rotate(8.0), &css_saturate(0.92))),
+            rgb16_contrast_filter(1.06),
+        ],
+        StudioColorPreset::Vivid => vec![
+            rgb_mixer_filter(&css_saturate(1.45)),
+            rgb16_contrast_filter(1.12),
+        ],
+        StudioColorPreset::Mono => vec![
+            rgb_mixer_filter(&css_grayscale()),
+            rgb16_contrast_filter(1.12),
+        ],
+        StudioColorPreset::Cinematic => vec![
+            rgb16_contrast_filter(1.16),
+            rgb_mixer_filter(&rgb_matrix_mul(&css_sepia(0.10), &css_saturate(0.84))),
+        ],
     }
 }
 
@@ -3701,38 +3816,122 @@ impl<'a> RenderGraph<'a> {
                 format!("{text_y:.2}"),
             )
         };
-        let (_, bg_alpha) = parse_hex_color(&background, "#00000000");
-        let box_opt = if bg_alpha > 2 {
-            format!(
-                ":box=1:boxcolor={}:boxborderw={}",
-                ff_color(&background, "#00000000"),
-                (font_px as f64 * padding_ratio).round() as u32
-            )
-        } else {
-            String::new()
-        };
+        let (fg_rgb, fg_alpha) = parse_hex_color(&color, "#FFFFFF");
+        let (bg_rgb, bg_alpha) = parse_hex_color(&background, "#00000000");
         let align = match align.as_str() {
             "left" | "right" => align.as_str(),
             _ => "center",
         };
-        // drawtext runs on a local PTS timeline (0..duration). Opacity
-        // keyframes are therefore evaluated with a zero clip offset here and
-        // the global offset is applied immediately afterwards with setpts.
-        let alpha_expr = keyframe_value_expr_with_var(
-            &clip.keyframes,
-            |keyframe| keyframe.opacity,
-            clip.opacity,
-            0.0,
-            "t",
+        let drawtext_common = format!(
+            "drawtext={font_opt}:textfile={file_name}.txt:expansion=none:text_align={align}:fontsize={font_px}{line_opts}:x='(w-text_w)/2':y='{y_expr}'"
         );
-        let drawtext = format!(
-            "drawtext={font_opt}:textfile={file_name}.txt:expansion=none:text_align={align}:fontsize={font_px}{line_opts}:fontcolor={}{box_opt}:alpha='{alpha_expr}':x='(w-text_w)/2':y='{y_expr}'",
-            ff_color(&color, "#FFFFFF")
-        );
-        let mut chain = format!(
-            "color=c=0x000000@0.0:s={}x{}:r={}:d={duration:.3},format=rgba,{drawtext}",
+        let mask_source = format!(
+            "color=c=0x000000@0.0:s={}x{}:r={}:d={duration:.3},format=rgba",
             self.width, self.height, self.fps
         );
+        let text_mask = self.label("textmask");
+        let text_color_src = self.label("textsrc");
+        let text_layer = self.label("textlayer");
+        let text_alpha = if fg_alpha < 255 {
+            format!(",colorchannelmixer=aa={:.6}", fg_alpha as f64 / 255.0)
+        } else {
+            String::new()
+        };
+        let text_drawtext = format!("{drawtext_common}:fontcolor=white:box=0");
+        let merged_label;
+        if bg_alpha > 2 {
+            let box_mask_raw = self.label("boxmaskraw");
+            let text_mask_raw = self.label("textmaskraw");
+            let box_mask = self.label("boxmask");
+            let box_src = self.label("boxsrc");
+            let box_layer = self.label("boxlayer");
+            let box_border = (font_px as f64 * padding_ratio).round() as u32;
+            let box_drawtext = format!(
+                "{drawtext_common}:fontcolor=white:box=1:boxcolor=white:boxborderw={box_border}"
+            );
+            let box_alpha = if bg_alpha < 255 {
+                format!(",colorchannelmixer=aa={:.6}", bg_alpha as f64 / 255.0)
+            } else {
+                String::new()
+            };
+            /* drawtext's own alpha compositing premultiplies semi-transparent
+             * font/box colours into the RGBA canvas (e.g. 0x0B101F@0.878 came
+             * out as (9,14,27,a195) instead of straight (11,16,31,a224)).
+             * Draw only opaque white coverage masks, then combine them with
+             * the straight CSS colours and multiply alpha explicitly. */
+            self.parts.push(format!(
+                "{mask_source},split=2[{box_mask_raw}][{text_mask_raw}]"
+            ));
+            self.parts.push(format!(
+                "[{box_mask_raw}]{box_drawtext},alphaextract,format=gray[{box_mask}]"
+            ));
+            self.parts.push(format!(
+                "[{text_mask_raw}]{text_drawtext},alphaextract,format=gray[{text_mask}]"
+            ));
+            self.parts.push(format!(
+                "color=c={bg_rgb}:s={}x{}:r={}:d={duration:.3},format=gbrap[{box_src}]",
+                self.width, self.height, self.fps
+            ));
+            self.parts.push(format!(
+                "[{box_src}][{box_mask}]alphamerge{box_alpha}[{box_layer}]"
+            ));
+            self.parts.push(format!(
+                "color=c={fg_rgb}:s={}x{}:r={}:d={duration:.3},format=gbrap[{text_color_src}]",
+                self.width, self.height, self.fps
+            ));
+            self.parts.push(format!(
+                "[{text_color_src}][{text_mask}]alphamerge{text_alpha}[{text_layer}]"
+            ));
+            merged_label = self.label("graphicmerge");
+            self.parts.push(format!(
+                "[{box_layer}][{text_layer}]overlay=format=gbrp[{merged_label}]"
+            ));
+        } else {
+            self.parts.push(format!(
+                "{mask_source},{text_drawtext},alphaextract,format=gray[{text_mask}]"
+            ));
+            self.parts.push(format!(
+                "color=c={fg_rgb}:s={}x{}:r={}:d={duration:.3},format=gbrap[{text_color_src}]",
+                self.width, self.height, self.fps
+            ));
+            self.parts.push(format!(
+                "[{text_color_src}][{text_mask}]alphamerge{text_alpha}[{text_layer}]"
+            ));
+            merged_label = text_layer;
+        }
+
+        let mut chain = format!("[{merged_label}]");
+        let mut first = true;
+        let mut push = |part: String| {
+            if !first {
+                chain.push(',');
+            }
+            first = false;
+            chain.push_str(&part);
+        };
+
+        // Match the preview CSS filter on the flattened graphic element:
+        // grade straight RGB (alpha untouched) before geometric resampling.
+        let grade_filters = graphic_color_grade_filters(clip.color_preset);
+        if !grade_filters.is_empty() {
+            push("format=gbrap16".into());
+            for filter in &grade_filters {
+                push(filter.clone());
+            }
+            push("format=gbrap".into());
+        }
+
+        // Opacity keyframes run on the local clip timeline (0..duration).
+        // Keep them on straight RGBA so premultiplying for scale/rotate can
+        // still restore the exact colour contribution at anti-aliased edges.
+        push(self.opacity_chain(clip)?);
+
+        let (angle_expr, rotating) =
+            keyframe_rotation_radians(&clip.keyframes, clip.rotation, clip.start);
+        let geometric = scale_animated || rotating;
+        if geometric {
+            push("premultiply=inplace=1".into());
+        }
         if scale_animated {
             let min_scale = clip_min_scale(clip);
             let scale_expr = keyframe_value_expr_with_var(
@@ -3742,34 +3941,29 @@ impl<'a> RenderGraph<'a> {
                 0.0,
                 "in_time",
             );
-            chain.push_str(&format!(
-                ",zoompan=z='({scale_expr})/{min_scale:.6}':x='(iw-iw/zoom)/2':y='(ih-ih/zoom)/2':d=1:s={}x{}:fps={}",
+            push(format!(
+                "zoompan=z='({scale_expr})/{min_scale:.6}':x='(iw-iw/zoom)/2':y='(ih-ih/zoom)/2':d=1:s={}x{}:fps={}",
                 self.width, self.height, self.fps
             ));
         }
-        chain.push_str(&format!(",setpts=PTS+{:.4}/TB", clip.start));
-        let (angle_expr, rotating) =
-            keyframe_rotation_radians(&clip.keyframes, clip.rotation, clip.start);
+        push(format!("setpts=PTS+{:.4}/TB", clip.start));
         if rotating {
             let diag = round_even(
                 ((self.width as f64).powi(2) + (self.height as f64).powi(2)).sqrt(),
             );
-            chain.push_str(&format!(
-                ",rotate=angle='{angle_expr}':ow={diag}:oh={diag}:fillcolor=none"
+            push(format!(
+                "rotate=angle='{angle_expr}':ow={diag}:oh={diag}:fillcolor=none"
             ));
         }
-        // Captions and stickers expose the same color presets as media in the
-        // Inspector, and the preview applies the CSS filter to their graphic
-        // layer. Grade the RGBA text layer with the media chain so exports
-        // match instead of silently dropping the preset.
-        let grade = color_grade_chain(clip.color_preset);
-        if !grade.is_empty() {
-            chain.push_str(&grade);
+        if geometric {
+            push("unpremultiply=inplace=1".into());
         }
-        chain.push_str(",setsar=1");
+        push("setsar=1".into());
         let fades = self.fade_suffix(clip, siblings);
         if !fades.is_empty() {
-            chain.push_str(&fades);
+            for item in fades.trim_start_matches(',').split(',') {
+                push(item.to_string());
+            }
         }
         self.used_drawtext = true;
         let layer = self.label("graphic");
@@ -6828,14 +7022,22 @@ mod tests {
         let graphic_part = |script: &str| -> String {
             script
                 .split(';')
-                .find(|part| part.contains("drawtext="))
+                .find(|part| part.contains("[graphic") && part.contains("setsar=1"))
                 .expect("graphic layer missing")
                 .to_string()
         };
+        let assert_rgb_only_grade = |part: &str| {
+            assert!(
+                !part.contains("hue=")
+                    && !part.contains("eq=")
+                    && !part.contains("colorbalance="),
+                "graphic grade must not route RGBA through YUV filters: {part}"
+            );
+        };
 
-        // 9:16 caption with keyframed rotation, Screen blend and the Vivid
-        // preset: the preview applies the CSS filter to `.studio-preview-layer`,
-        // so the exported drawtext layer must carry the grade before setsar/fade.
+        // 9:16 caption with keyframed scale/rotation/opacity, Screen blend and
+        // Vivid. The preview applies the CSS filter to the flattened graphic
+        // element; export grades straight RGB in GBRAP16 before resampling.
         let mut caption = text_clip("caption", 0.0, 2.0);
         caption.color_preset = StudioColorPreset::Vivid;
         caption.rotation = 12.0;
@@ -6855,17 +7057,47 @@ mod tests {
         });
         let script = script_for(&project);
         let part = graphic_part(&script);
-        assert!(part.contains("s=1080x1920"), "9:16 graphic canvas missing: {part}");
-        assert!(part.contains("rotate=angle='"), "keyframe rotation missing: {part}");
-        let drawtext_at = part.find("drawtext=").unwrap();
-        let grade_at = part
-            .find("eq=contrast=1.12:saturation=1.45:brightness=0.01")
-            .unwrap_or_else(|| panic!("vivid grade missing from caption chain: {part}"));
-        assert!(drawtext_at < grade_at && grade_at < part.find(",setsar=1").unwrap());
+
+        // Transparent drawtext boxes would premultiply 0x0B101F@0.878 into
+        // (9,14,27,a195). Export draws opaque white coverage masks instead and
+        // applies the CSS background alpha explicitly.
+        assert!(script.contains("box=1:boxcolor=white"), "box mask missing: {script}");
+        assert!(script.contains("fontcolor=white:box=0"), "text mask missing: {script}");
+        assert!(script.contains("alphaextract,format=gray"), "mask extraction missing: {script}");
+        assert!(script.contains("alphamerge"), "straight RGB + mask merge missing: {script}");
+        assert!(script.contains("colorchannelmixer=aa=0.878431"), "box alpha missing: {script}");
+        assert!(script.contains("overlay=format=gbrp[graphicmerge"), "box/text merge missing: {script}");
+        assert!(!script.contains("0x0B101F@0.878"), "drawtext premultiplied box colour returned: {script}");
+        assert!(!script.contains("alpha='"), "drawtext alpha option returned: {script}");
+
+        assert!(script.contains("sendcmd=f=opacity-"), "keyframed opacity missing: {script}");
         assert!(script.contains("c0_mode=screen"), "caption blend missing: {script}");
         assert!(script.contains("maskedmerge=planes=15"), "alpha mask missing: {script}");
 
-        // Sticker Mono uses hue=s=0 + contrast, without colorbalance.
+        // Grade, then premultiply for geometric interpolation, then opacity,
+        // zoom/rotate and unpremultiply back to straight alpha.
+        assert!(part.contains("s=1080x1920"), "9:16 graphic canvas missing: {part}");
+        assert_rgb_only_grade(&part);
+        let grade16_at = part
+            .find("format=gbrap16")
+            .unwrap_or_else(|| panic!("16-bit RGB grade missing: {part}"));
+        let vivid_at = part
+            .find("colorchannelmixer=rr=1.35415000:rg=-0.32175000:rb=-0.03240000:gr=-0.09585000:gg=1.12825000:gb=-0.03240000:br=-0.09585000:bg=-0.32175000:bb=1.41760000")
+            .unwrap_or_else(|| panic!("vivid CSS matrix missing: {part}"));
+        let contrast_at = part
+            .find("lutrgb=r='clip(val*1.12000000-3916.8000+0.5,0,65280)'")
+            .unwrap_or_else(|| panic!("vivid CSS contrast missing: {part}"));
+        let premultiply_at = part.find("premultiply=inplace=1").unwrap();
+        let zoompan_at = part.find("zoompan=z='").unwrap();
+        let rotate_at = part.find("rotate=angle='").unwrap();
+        let unpremultiply_at = part.find("unpremultiply=inplace=1").unwrap();
+        let setsar_at = part.find(",setsar=1").unwrap();
+        assert!(grade16_at < vivid_at && vivid_at < contrast_at);
+        assert!(contrast_at < premultiply_at && premultiply_at < zoompan_at);
+        assert!(zoompan_at < rotate_at && rotate_at < unpremultiply_at);
+        assert!(unpremultiply_at < setsar_at);
+
+        // Sticker Mono uses the CSS grayscale matrix + contrast, not hue/eq.
         let mut sticker = sticker_clip("sticker", 0.0, 2.0);
         sticker.color_preset = StudioColorPreset::Mono;
         let mut project = base_project("graphic-mono", 1080, 1920, 30);
@@ -6877,11 +7109,16 @@ mod tests {
             ..StudioTrack::default()
         });
         let part = graphic_part(&script_for(&project));
-        assert!(part.contains("hue=s=0,eq=contrast=1.12"), "mono sticker grade missing: {part}");
-        assert!(!part.contains("colorbalance="));
+        assert_rgb_only_grade(&part);
+        assert!(
+            part.contains("colorchannelmixer=rr=0.21260000:rg=0.71520000:rb=0.07220000"),
+            "mono CSS grayscale matrix missing: {part}"
+        );
+        assert!(part.contains("lutrgb=r='clip(val*1.12000000-3916.8000+0.5,0,65280)'"));
 
-        // None must stay an ungraded drawtext layer.
-        let plain = text_clip("plain", 0.0, 2.0);
+        // None must stay an ungraded straight-alpha layer (opacity only).
+        let mut plain = text_clip("plain", 0.0, 2.0);
+        plain.text.as_mut().unwrap().background = "#00000000".into();
         let mut project = base_project("graphic-none", 1080, 1920, 30);
         project.tracks.push(StudioTrack {
             id: "t-plain".into(),
@@ -6890,12 +7127,69 @@ mod tests {
             clips: vec![plain],
             ..StudioTrack::default()
         });
-        let part = graphic_part(&script_for(&project));
-        assert!(
-            !part.contains("eq=contrast=") && !part.contains("hue=s=0"),
-            "none preset must not grade: {part}"
-        );
+        let script = script_for(&project);
+        let part = graphic_part(&script);
+        assert!(!part.contains("format=gbrap16") && !part.contains("lutrgb="));
+        assert!(!part.contains("hue=") && !part.contains("eq=") && !part.contains("colorbalance="));
+        assert!(!script.contains("box=1:boxcolor=white"), "transparent background must not draw a box");
+        assert!(script.contains("fontcolor=white:box=0"));
+        assert!(script.contains("alphamerge"), "text coverage mask missing: {script}");
 
+        let _ = std::fs::remove_dir_all(&job);
+    }
+
+    #[test]
+    fn graphic_color_presets_avoid_yuv_and_keep_css_order() {
+        let job = scratch_dir("graphic-preset-order");
+        let resolved = HashMap::new();
+        for (preset, needles) in [
+            (StudioColorPreset::Warm, vec!["colorchannelmixer=rr=0.89074000", "colorchannelmixer=rr=1.12592000", "val*1.04000000-1305.6000"]),
+            (StudioColorPreset::Cool, vec!["colorchannelmixer=rr=0.90272", "val*1.06000000-1958.4000"]),
+            (StudioColorPreset::Vivid, vec!["colorchannelmixer=rr=1.35415000", "val*1.12000000-3916.8000"]),
+            (StudioColorPreset::Mono, vec!["colorchannelmixer=rr=0.21260000", "val*1.12000000-3916.8000"]),
+            (StudioColorPreset::Cinematic, vec!["colorchannelmixer=rr=0.82428", "val*1.16000000-5222.4000"]),
+        ] {
+            let mut clip = text_clip("caption", 0.0, 1.0);
+            clip.color_preset = preset;
+            let text = clip.text.as_mut().unwrap();
+            text.color = "#FF4D4D".into();
+            text.background = "#0B101FE0".into();
+            let mut project = base_project("graphic-order", 640, 360, 30);
+            project.tracks.push(StudioTrack {
+                id: "t-text".into(),
+                kind: StudioTrackKind::Text,
+                name: "Captions".into(),
+                clips: vec![clip],
+                ..StudioTrack::default()
+            });
+            let script = build_render_plan(&project, &resolved, &job, 640, 360, 30, 1.0)
+                .unwrap()
+                .script;
+            let part = script
+                .split(';')
+                .find(|part| part.contains("[graphic") && part.contains("setsar=1"))
+                .expect("graphic chain missing");
+            assert!(
+                !part.contains("hue=") && !part.contains("eq=") && !part.contains("colorbalance="),
+                "{preset:?} routed graphic RGBA through YUV: {part}"
+            );
+            assert!(part.contains("format=gbrap16") && part.contains("format=gbrap"));
+            for needle in needles {
+                assert!(part.contains(needle), "{preset:?} missing `{needle}`: {part}");
+            }
+            if matches!(preset, StudioColorPreset::Cinematic) {
+                assert!(
+                    part.find("lutrgb=").unwrap() < part.find("colorchannelmixer=rr=").unwrap(),
+                    "cinematic contrast must precede saturate/sepia: {part}"
+                );
+            }
+            if matches!(preset, StudioColorPreset::Warm) {
+                assert!(
+                    part.find("rr=0.89074000").unwrap() < part.find("rr=1.12592000").unwrap(),
+                    "warm sepia must precede saturate: {part}"
+                );
+            }
+        }
         let _ = std::fs::remove_dir_all(&job);
     }
 
@@ -7759,7 +8053,12 @@ mod tests {
             "c0_mode=overlay",
             "maskedmerge=planes=15",
             "drawtext=",
-            "volume=0.2800:enable='gte(t,0.2500)*lt(t,3.8500)'",
+            "alphaextract,format=gray",
+            "alphamerge",
+            "format=gbrap16",
+            "premultiply=inplace=1",
+            "unpremultiply=inplace=1",
+            "volume=0.2800:enable='gte(t,0.2500)*lt(t,4.4000)'",
             "volume=3.0000",
             "volume=4.0000",
             "aeval=exprs='",
