@@ -871,6 +871,8 @@ impl Vision {
         let mut min_x = roi.w;
         let mut max_x = 0usize;
         let mut rows = [0u16; CANON_H];
+        let mut gold_rows = [0u16; CANON_H];
+        let mut cyan_rows = [0u16; CANON_H];
         // `roi` is the canonical HUD anchor and every (xx, yy) below is a
         // canonical window pixel that `ContentMap::point` maps into the
         // captured frame, so mask/rows/span_x stay in the window's upright
@@ -979,6 +981,8 @@ impl Vision {
                 min_x = min_x.min(xx);
                 max_x = max_x.max(xx);
                 rows[yy] = rows[yy].saturating_add(cell_fg as u16);
+                let mut cell_gold = 0u16;
+                let mut cell_cyan = 0u16;
                 for sub_y in 0..SUB {
                     for sub_x in 0..SUB {
                         let Some((r, g, b, _)) = sample_pixel(xx, yy, sub_x, sub_y) else {
@@ -986,11 +990,15 @@ impl Vision {
                         };
                         let (_, w, go, re, cya) = classify(r, g, b, fg_floor);
                         white += w as usize;
-                        gold += go as usize;
                         red += re as usize;
-                        cyan += cya as usize;
+                        cell_gold = cell_gold.saturating_add(go as u16);
+                        cell_cyan = cell_cyan.saturating_add(cya as u16);
                     }
                 }
+                gold += cell_gold as usize;
+                cyan += cell_cyan as usize;
+                gold_rows[yy] = gold_rows[yy].saturating_add(cell_gold);
+                cyan_rows[yy] = cyan_rows[yy].saturating_add(cell_cyan);
             }
         }
 
@@ -1052,22 +1060,49 @@ impl Vision {
         let mut in_band = false;
         let mut band_len = 0u8;
         let mut tallest_band = 0u8;
+        let mut band_start = 0usize;
+        let mut top_band = None;
         for yy in 0..roi.h {
             let on = rows[yy] >= row_min;
             if on {
                 if !in_band {
+                    band_start = yy;
                     bands = bands.saturating_add(1);
                 }
                 band_len = band_len.saturating_add(1);
             } else if in_band {
                 tallest_band = tallest_band.max(band_len);
+                if top_band.is_none() {
+                    top_band = Some((band_start, yy));
+                }
                 band_len = 0;
             }
             in_band = on;
         }
         if in_band {
             tallest_band = tallest_band.max(band_len);
+            if top_band.is_none() {
+                top_band = Some((band_start, roi.h));
+            }
         }
+        // PUBG's kill feed inserts each new row at the top and shifts older
+        // rows down. The cyan knock / gold headshot marker of an older row
+        // stays inside FEED_ROI after the shift, so counting these accents
+        // over the whole ROI misattributes the old marker to the new finish
+        // kill row. Use only the topmost text band for the feed's marker
+        // classification; centre banners and other ROIs keep full-ROI counts.
+        let (top_gold, top_cyan) = top_band.map_or((0usize, 0usize), |(start, end)| {
+            (
+                gold_rows[start..end]
+                    .iter()
+                    .map(|&value| value as usize)
+                    .sum(),
+                cyan_rows[start..end]
+                    .iter()
+                    .map(|&value| value as usize)
+                    .sum(),
+            )
+        });
         let span_x = if fg > 0 {
             (max_x.saturating_sub(min_x) + 1) as f32 / visible_w as f32
         } else {
@@ -1088,12 +1123,17 @@ impl Vision {
         let area_scale = line_scale * text_scale;
         let normalise_area = |value: f32| (value / area_scale).min(1.0);
         let normalise_line = |value: f32| (value / line_scale).min(1.0);
+        let (feature_gold, feature_cyan) = if roi == FEED_ROI {
+            (top_gold, top_cyan)
+        } else {
+            (gold, cyan)
+        };
         Features {
             fg: normalise_area(fg as f32 / count),
             white: normalise_area(white as f32 / count),
-            gold: normalise_area(gold as f32 / count),
+            gold: normalise_area(feature_gold as f32 / count),
             red: normalise_area(red as f32 / count),
-            cyan: normalise_area(cyan as f32 / count),
+            cyan: normalise_area(feature_cyan as f32 / count),
             edge: normalise_line(edges as f32 / count),
             solid,
             span_x: normalise_line(span_x),
@@ -2825,6 +2865,38 @@ mod tests {
         text(&mut f, w, 276 * s, 19 * s, s, part[3], [245, 245, 245]);
         text(&mut f, w, 222 * s, 33 * s, s, part[4], [245, 245, 245]);
         text(&mut f, w, 276 * s, 33 * s, s, part[5], [245, 245, 245]);
+        f
+    }
+
+    /// Three-row kill feed where the newest row is at the top and older
+    /// rows have shifted down, matching PUBG's top-right feed layout. A marker
+    /// is drawn on the row that carried it; the newer row normally has none
+    /// unless the new entry itself is a headshot/knock.
+    fn world_feed_stack(
+        w: usize,
+        h: usize,
+        phase: u32,
+        top: (&str, &str),
+        beneath: (&str, &str),
+        third: (&str, &str),
+        top_marker: Option<[u8; 3]>,
+        beneath_marker: Option<[u8; 3]>,
+    ) -> Vec<u8> {
+        let mut f = world(w, h, phase);
+        let s = w / CANON_W;
+        fill(&mut f, w, 208 * s, 2 * s, 108 * s, 44 * s, [8, 12, 18]);
+        text(&mut f, w, 216 * s, 5 * s, s, top.0, [245, 245, 245]);
+        text(&mut f, w, 268 * s, 5 * s, s, top.1, [245, 245, 245]);
+        if let Some(color) = top_marker {
+            fill(&mut f, w, 252 * s, 4 * s, 5 * s, 8 * s, color);
+        }
+        text(&mut f, w, 216 * s, 19 * s, s, beneath.0, [245, 245, 245]);
+        text(&mut f, w, 268 * s, 19 * s, s, beneath.1, [245, 245, 245]);
+        if let Some(color) = beneath_marker {
+            fill(&mut f, w, 252 * s, 18 * s, 5 * s, 8 * s, color);
+        }
+        text(&mut f, w, 216 * s, 33 * s, s, third.0, [245, 245, 245]);
+        text(&mut f, w, 268 * s, 33 * s, s, third.1, [245, 245, 245]);
         f
     }
 
@@ -5000,6 +5072,97 @@ mod tests {
             !vision.non_gameplay,
             "a rapid multi-kill feed burst was latched as a menu"
         );
+    }
+
+    #[test]
+    fn knock_then_finish_kill_is_not_reclassified_by_lingering_knock_marker() {
+        // Regression: the feed ROI shows a stack of recent rows. After a
+        // knock/headshot, that row's cyan/gold marker shifts down but remains
+        // in the ROI when the next plain kill row arrives at the top. Summing
+        // accents over the whole ROI attributed the old marker to the new
+        // finish kill, so the finish was emitted as another Knock/Headshot
+        // instead of Kill.
+        let (w, h) = (1920, 1080);
+        let run_case = |label: &str, marker: [u8; 3], initial_kind: EventKind| {
+            let start = Instant::now();
+            let clock = std::cell::Cell::new(0u64);
+            let mut vision = Vision::new();
+            let mut tracker = Tracker::default();
+            let step =
+                |vision: &mut Vision, tracker: &mut Tracker, bytes: &[u8]| -> Vec<EventKind> {
+                    let ms = clock.get() + 333;
+                    clock.set(ms);
+                    let now = start + Duration::from_millis(ms);
+                    let mut added = Vec::new();
+                    for detection in vision.analyze(
+                        &Frame {
+                            width: w,
+                            height: h,
+                            rgb: bytes,
+                        },
+                        now,
+                    ) {
+                        if tracker.push_from(now, detection.kind, detection.roi) == Push::Added {
+                            added.push(detection.kind);
+                        }
+                    }
+                    added
+                };
+
+            for phase in 100..106 {
+                assert!(
+                    step(&mut vision, &mut tracker, &world(w, h, phase)).is_empty(),
+                    "{label}: quiet pre-feed baseline must not emit"
+                );
+            }
+
+            let marked = world_feed_stack(
+                w,
+                h,
+                140,
+                ("ALPHA", "BETA"),
+                ("GAMMA", "DELTA"),
+                ("ECHO", "FOXTROT"),
+                Some(marker),
+                None,
+            );
+            let initial = step(&mut vision, &mut tracker, &marked);
+            assert!(
+                initial.contains(&initial_kind),
+                "{label}: initial marked row was not detected: {initial:?}"
+            );
+
+            // The marked row remains on screen and its marker is now in the
+            // older second row while a plain kill row arrives at the top.
+            let finished = world_feed_stack(
+                w,
+                h,
+                140,
+                ("OMEGA", "SIGMA"),
+                ("ALPHA", "BETA"),
+                ("GAMMA", "DELTA"),
+                None,
+                Some(marker),
+            );
+            assert!(
+                step(&mut vision, &mut tracker, &finished).is_empty(),
+                "{label}: next row must be held by the 650 ms feed spacing"
+            );
+            let finish_added = step(&mut vision, &mut tracker, &finished);
+            assert!(
+                finish_added.contains(&EventKind::Kill),
+                "{label}: finish kill was misclassified or lost: {finish_added:?}"
+            );
+            assert!(
+                !finish_added.contains(&initial_kind)
+                    && !finish_added.contains(&EventKind::Knock)
+                    && !finish_added.contains(&EventKind::Headshot),
+                "{label}: lingering marker was attributed to the new row: {finish_added:?}"
+            );
+        };
+
+        run_case("knock", [75, 195, 255], EventKind::Knock);
+        run_case("headshot", [255, 190, 55], EventKind::Headshot);
     }
 
     #[test]
