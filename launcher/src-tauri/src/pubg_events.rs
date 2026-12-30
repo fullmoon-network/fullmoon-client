@@ -40,6 +40,15 @@ const HUD_TEXT_ROWS: f32 = 7.0;
 /// stay well below this; a grey smoke bank can match white-text brightness and
 /// edge fractions while having a solid interior above it.
 const HUD_SOLID_MAX: f32 = 0.65;
+/// Minimum luma separation above the kill-feed ROI's dark background for a
+/// low-contrast glyph to count as foreground. Night maps and fading feed rows
+/// can render neutral text around luma 120-140, below the fixed 145 floor
+/// calibrated for bright daytime HUD text.
+const HUD_DIM_FG_CONTRAST: u16 = 45;
+/// Absolute lower bound for a dim kill-feed glyph candidate, so an almost
+/// black scene cannot promote its own faint texture just because the ROI is
+/// uniformly dark.
+const HUD_DIM_FG_MIN: u8 = 105;
 /// Frames re-learned after a mid-session ROI re-anchor before emitting again.
 const RESEAT_WARMUP_FRAMES: u8 = 2;
 /// Kill-attribution hold once the death overlay is seen. Killcam and
@@ -441,12 +450,12 @@ fn luma(r: u8, g: u8, b: u8) -> u8 {
     ((77u32 * r as u32 + 150u32 * g as u32 + 29u32 * b as u32) >> 8) as u8
 }
 
-fn classify(r: u8, g: u8, b: u8) -> (bool, bool, bool, bool, bool) {
+fn classify(r: u8, g: u8, b: u8, fg_floor: u8) -> (bool, bool, bool, bool, bool) {
     let mx = r.max(g).max(b);
     let mn = r.min(g).min(b);
     let ch = mx.saturating_sub(mn);
     let y = luma(r, g, b);
-    let fg = mx >= 145 || (y >= 95 && ch >= 65);
+    let fg = mx >= 145 || (y >= fg_floor && ch <= 55) || (y >= 95 && ch >= 65);
     let white = y >= 160 && ch <= 55;
     let gold = r >= 160 && g >= 105 && b <= 115 && r.saturating_sub(b) >= 45 && g.saturating_sub(b) >= 20;
     let red = r >= 130 && r.saturating_sub(g) >= 45 && r.saturating_sub(b) >= 45 && g <= 135;
@@ -654,6 +663,53 @@ impl Vision {
         }
     }
 
+    /// Luma floor for kill-feed glyphs, relative to the ROI's dark background.
+    /// The feed pill dominates the ROI while thin low-contrast glyphs sit above
+    /// it, so the 20th percentile estimates that pill/background even when the
+    /// surrounding night map is almost black. Other ROIs keep the bright-HUD
+    /// floor so menu, smoke and centre-banner gates are not widened.
+    fn feed_fg_floor(&self, roi: Rect, content: Option<ContentMap>) -> u8 {
+        let mut hist = [0u32; 256];
+        let mut count = 0usize;
+        for yy in 0..roi.h {
+            for xx in 0..roi.w {
+                let u = (roi.x + xx) as f64 + 0.5;
+                let v = (roi.y + yy) as f64 + 0.5;
+                let (cx, cy) = match content {
+                    Some(content) => {
+                        let (x, y) = content.point(u, v);
+                        if x < 0.0
+                            || y < 0.0
+                            || x >= CANON_W as f64
+                            || y >= CANON_H as f64
+                        {
+                            continue;
+                        }
+                        (x.floor() as usize, y.floor() as usize)
+                    }
+                    None => (u.floor() as usize, v.floor() as usize),
+                };
+                hist[self.luma[cy * CANON_W + cx] as usize] += 1;
+                count += 1;
+            }
+        }
+        if count == 0 {
+            return 145;
+        }
+        let target = count / 5;
+        let mut seen = 0usize;
+        let mut background = 0u8;
+        for (value, &n) in hist.iter().enumerate() {
+            seen += n as usize;
+            if seen > target {
+                background = value as u8;
+                break;
+            }
+        }
+        (u16::from(background) + HUD_DIM_FG_CONTRAST)
+            .clamp(u16::from(HUD_DIM_FG_MIN), 145) as u8
+    }
+
     fn feature(
         &self,
         frame: &Frame,
@@ -664,6 +720,11 @@ impl Vision {
         if content.is_some_and(|content| map_roi(roi, content).is_none()) {
             return Features::default();
         }
+        let fg_floor = if roi == FEED_ROI {
+            self.feed_fg_floor(roi, content)
+        } else {
+            145
+        };
         // Every canonical cell is sampled on a 2x2 sub-grid. A single sample
         // per cell aliases thin HUD glyph strokes whenever the capture scale
         // is not an integer multiple of the canonical grid (21:9/32:9 windows
@@ -739,7 +800,7 @@ impl Vision {
                         cell_samples += 1;
                         let src = (sy * frame.width + sx) * 3;
                         let (r, g, b) = (frame.rgb[src], frame.rgb[src + 1], frame.rgb[src + 2]);
-                        let (f, w, go, re, cya) = classify(r, g, b);
+                        let (f, w, go, re, cya) = classify(r, g, b, fg_floor);
                         cell_fg += f as usize;
                         cell_white += w as usize;
                         cell_gold += go as usize;
@@ -2535,6 +2596,35 @@ mod tests {
         text(&mut f, w, 276 * s, 19 * s, s, part[3], [245, 245, 245]);
         text(&mut f, w, 222 * s, 33 * s, s, part[4], [245, 245, 245]);
         text(&mut f, w, 276 * s, 33 * s, s, part[5], [245, 245, 245]);
+        f
+    }
+
+    /// Dark night-map in-match frame with the survival HUD. The world is
+    /// scaled down to night luminance while the health bar stays rendered.
+    fn night_world(w: usize, h: usize, phase: u32) -> Vec<u8> {
+        let mut f = backdrop(w, h, phase);
+        for i in (0..f.len()).step_by(3) {
+            f[i] /= 4;
+            f[i + 1] /= 4;
+            f[i + 2] /= 4;
+        }
+        draw_alive_hud(&mut f, w);
+        f
+    }
+
+    /// Night-map kill-feed row whose neutral glyphs are only luma ~140
+    /// (a fading/low-contrast HUD row), with an optional bright headshot icon.
+    fn night_feed(w: usize, h: usize, phase: u32, glyph: [u8; 3], headshot: bool) -> Vec<u8> {
+        let mut f = night_world(w, h, phase);
+        let s = w / CANON_W;
+        fill(&mut f, w, 208 * s, 4 * s, 108 * s, 42 * s, [8, 12, 18]);
+        text(&mut f, w, 216 * s, 9 * s, s, "ALPHA", glyph);
+        text(&mut f, w, 268 * s, 9 * s, s, "BETA", glyph);
+        if headshot {
+            fill(&mut f, w, 252 * s, 8 * s, 5 * s, 8 * s, [255, 190, 55]);
+        }
+        text(&mut f, w, 222 * s, 23 * s, s, "GAMMA", glyph);
+        text(&mut f, w, 276 * s, 23 * s, s, "DELTA", glyph);
         f
     }
 
@@ -4585,6 +4675,45 @@ mod tests {
                 && feed_events.contains(&EventKind::Kill),
             "a real kill-feed row was suppressed: {feed_events:?}"
         );
+    }
+
+    #[test]
+    fn dim_night_killfeed_is_detected_without_quiet_false_positives() {
+        // On night maps the kill-feed glyphs can be rendered at low luma
+        // (around 140) over the dark feed pill, below the fixed foreground
+        // floor calibrated for bright daytime HUD text. Those rows must still
+        // enter the feed candidate, while an empty dark moving scene stays
+        // quiet and a bright headshot accent still yields Headshot+Kill.
+        let (w, h) = (1920, 1080);
+        let start = Instant::now();
+        let clock = std::cell::Cell::new(0u64);
+        let mut vision = Vision::new();
+        for phase in 100..106 {
+            let frame = night_world(w, h, phase);
+            assert!(
+                sample_vision(&mut vision, &clock, start, w, h, &frame).is_empty(),
+                "quiet night scene emitted HUD events"
+            );
+        }
+        assert!(!vision.non_gameplay, "quiet night scene was latched as a menu");
+
+        let feed = night_feed(w, h, 140, [140, 140, 140], true);
+        let mut found = Vec::new();
+        for _ in 0..3 {
+            found.extend(sample_vision(
+                &mut vision,
+                &clock,
+                start,
+                w,
+                h,
+                &feed,
+            ));
+        }
+        assert!(
+            found.contains(&EventKind::Headshot) && found.contains(&EventKind::Kill),
+            "dim night kill-feed row was missed: {found:?}"
+        );
+        assert!(!vision.non_gameplay, "night kill-feed row latched as a menu");
     }
 
     /// PUBG scales HUD elements with the window height (UE4 ShortestSide
