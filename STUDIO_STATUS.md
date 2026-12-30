@@ -1078,3 +1078,30 @@ E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 �
 - **한계(정직)**:
   - 재현은 headless Chromium의 합성 `PointerEvent`로 React 위임 핸들러와 window listener 경로를 그대로 태웠다. OS 수준 터치/펜 취소나 Tauri WebKitGTK 엔진의 실제 이벤트 전달을 구동한 것은 아니지만, 수정 전후의 상태 전이·dirty·Undo·위치 차이는 동일 코드 경로에서 실측했다.
   - trim-end는 같은 `finishDrag` commit 게이트 뒤의 세 번째 분기이며 계약 테스트로 커버했지만, 브라우저 실측은 move와 trim-start 두 경로를 수행했다.
+
+### 실결함 수정: 자동 크로스페이드 2초 상한이 FFmpeg 재정규화에서 3초로 늘어나던 문제 (2026-12-31)
+
+- **원인**:
+  - TS `normalizeProject()`는 같은 트랙에서 겹치는 두 클립의 자동 크로스페이드를 `Math.min(overlap, durationA, durationB, 2)`로 계산한다. 그래서 3초 겹침(자막 A `[0,4)`, B `[1,4)`)의 프리뷰 페이드는 A `[2,4)` fade-out·B `[1,3)` fade-in, 즉 **2초**다.
+  - `render_core_with_cancel()`은 요청 프로젝트를 복제한 뒤 Rust `normalize_project()`를 다시 실행한다. 이 함수가 겹침만으로 `crossfade`를 재계산하면서 상한이 `.min(5.0)`이어서, 같은 3초 겹침이 export에서는 **3초** 페이드(A `[1,4)`, B `[1,4)`)로 바뀌었다.
+  - 자막·스티커를 포함한 모든 시각 레이어가 `clip_fades()`를 공유하므로 프리뷰와 결과 영상의 페이드 시작·끝 시각과 각 프레임 불투명도가 어긋났다.
+- **수정**:
+  - `launcher/src/studio/model.ts`에 `MAX_AUTO_CROSSFADE = 2`를 공용 계약으로 노출하고 자동 크로스페이드 계산에 사용했다.
+  - `launcher/src-tauri/src/studio.rs`에도 같은 값을 `MAX_AUTO_CROSSFADE: f64 = 2.0`으로 두고, 입력 `crossfade` clamp와 겹침 기반 재계산 상한 모두 이 상수를 쓰게 했다. TS/UI와 Rust의 2초 계약이 재정규화 뒤에도 유지된다.
+  - 회귀 방지: TS `E3: overlapping captions use the same 2s auto-crossfade cap as FFmpeg`, Rust `overlapping_captions_keep_preview_crossfade_cap`, 실제 FFmpeg ignored 근거 테스트 `auto_crossfade_render_evidence`를 추가했다. Rust 단위 테스트는 정규화된 `crossfade == 2.0`과 필터 그래프의 `fade=t=in:st=1.0000:d=2.0000`·`fade=t=out:st=2.0000:d=2.0000`을 검증한다.
+- **수정 전/후 실측** (`auto-crossfade-before.json`, `auto-crossfade-after.json`, `auto-crossfade-before.log`, `auto-crossfade-after.log`):
+  - 환경: Linux, FFmpeg 7.1.5, 640×1000 H.264 30fps 5초, 자막 A `[0,4)`·B `[1,4)`(겹침 3초), 단독 트랙의 항상 불투명한 기준 자막 R로 H.264 밝기를 보정. 세 자막 모두 흰 배경 박스로 렌더해 중앙 40×40px 평균 휘도에서 alpha를 복원했다.
+  - 필터 그래프: before `fade=t=out:st=1.0000:d=3.0000`·`fade=t=in:st=1.0000:d=3.0000` → after `fade=t=out:st=2.0000:d=2.0000`·`fade=t=in:st=1.0000:d=2.0000`.
+  - `t=2.0s`(frame 60): 프리뷰 기대 A `1.000`·B `0.500` → before A **0.663**·B **0.325**, after A **1.000**·B **0.492**.
+  - `t=2.5s`(frame 75): 기대 A `0.750`·B `0.750` → before A **0.494**·B **0.492**, after A **0.749**·B **0.749**.
+  - `t=3.0s`(frame 90): 기대 A `0.500`·B `1.000` → before A **0.325**·B **0.663**, after A **0.494**·B **1.000**.
+  - 세 시점 최대 alpha 오차 **0.337017 → 0.008287**. 결과 PNG는 `outputs/auto-crossfade-{before,after}-{2.0,2.5,3.0}s.png`, 실제 MP4·필터는 `outputs/auto-crossfade-{before,after}.{mp4,filter.txt}`.
+- **검증**:
+  - `PATH=/opt/node22/bin:$PATH npm test` → **166 passed / 0 failed** (`auto-crossfade-npm-test.log`).
+  - `npx tsc --noEmit` → 통과, 출력 0 (`auto-crossfade-tsc.log`).
+  - `PATH=/opt/node22/bin:$PATH npm run build` → 통과, index **496.81 kB / gzip 157.39 kB** (`auto-crossfade-build.log`).
+  - `CARGO_TARGET_DIR=/mnt/ssd120/build/fullmoon-studio/cargo-target FULLMOON_STUDIO_SCRATCH=/mnt/ssd120/build/fullmoon-studio/test-tmp cargo test --offline -j 2 studio` → **30 passed / 0 failed / 14 ignored** (`auto-crossfade-cargo-studio.log`).
+  - 실제 FFmpeg 근거 테스트 before는 의도적으로 실패(그래프 `d=3.0000`), after는 통과했다. `git diff --check` 통과. 테스트용 Vite/Chromium은 띄우지 않았다.
+- **한계(정직)**:
+  - 픽셀 실측은 자막 2개·3초 겹침·640×1000/30fps H.264 한 조합이다. 스티커·미디어 레이어는 같은 Rust `normalize_project()`·`clip_fades()` 경로를 타지만 별도 픽셀 렌더로 반복하지 않았다.
+  - 프리뷰 alpha는 브라우저 픽셀이 아니라 실제 TS `normalizeProject()`·`transitionAlpha()` 계약값을 사용했고, 결과 영상만 실제 FFmpeg 렌더에서 측정했다. H.264 기준 클립 보정으로 선형 합성 alpha를 복원했으며 ±0.009 이내 오차가 남았다.

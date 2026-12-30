@@ -39,6 +39,10 @@ use crate::{
 /// Matches `KEYFRAME_TIME_EPSILON` in `launcher/src/studio/model.ts`:
 /// keyframes closer than 1 ms are one edit point, never two graph segments.
 const KEYFRAME_TIME_EPSILON: f64 = 0.001;
+/// Matches `MAX_AUTO_CROSSFADE` in `launcher/src/studio/model.ts`: the editor
+/// caps overlap crossfades at 2s, so FFmpeg must not recompute a longer fade
+/// from a longer overlap when the export request is normalized again.
+const MAX_AUTO_CROSSFADE: f64 = 2.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -872,7 +876,7 @@ fn normalize_project(project: &mut StudioProject) {
             clip.pos_y = clamp(clip.pos_y, -4.0, 4.0);
             clip.opacity = clamp(clip.opacity, 0.0, 1.0);
             clip.transition_duration = clamp(clip.transition_duration, 0.0, 5.0);
-            clip.crossfade = clamp(clip.crossfade, 0.0, 5.0);
+            clip.crossfade = clamp(clip.crossfade, 0.0, MAX_AUTO_CROSSFADE);
             clip.keyframes.truncate(256);
             for kf in &mut clip.keyframes {
                 kf.at = clamp(kf.at, 0.0, clip.duration);
@@ -919,7 +923,7 @@ fn normalize_project(project: &mut StudioProject) {
                 overlap
                     .min(track.clips[index].duration)
                     .min(track.clips[index + 1].duration)
-                    .min(5.0)
+                    .min(MAX_AUTO_CROSSFADE)
             } else {
                 0.0
             };
@@ -6958,6 +6962,56 @@ mod tests {
     }
 
     #[test]
+    fn overlapping_captions_keep_preview_crossfade_cap() {
+        let job = scratch_dir("crossfade-cap-job");
+        let mut project = base_project("crossfade-cap", 640, 1000, 30);
+        project.auto_crossfade = true;
+        let caption_a = text_clip("caption-a", 0.0, 4.0);
+        let caption_b = text_clip("caption-b", 1.0, 4.0);
+        let reference = text_clip("reference", 0.0, 5.0);
+        project.tracks = vec![
+            StudioTrack {
+                id: "captions".into(),
+                kind: StudioTrackKind::Text,
+                name: "Captions".into(),
+                clips: vec![caption_a, caption_b],
+                ..StudioTrack::default()
+            },
+            StudioTrack {
+                id: "reference".into(),
+                kind: StudioTrackKind::Text,
+                name: "Reference".into(),
+                clips: vec![reference],
+                ..StudioTrack::default()
+            },
+        ];
+        normalize_project(&mut project);
+        assert!(
+            (project.tracks[0].clips[0].crossfade - 2.0).abs() < 1e-9,
+            "preview caps auto-crossfade at 2s, Rust normalized to {}",
+            project.tracks[0].clips[0].crossfade
+        );
+        assert_eq!(project.tracks[0].clips[1].crossfade, 0.0);
+
+        let resolved = HashMap::new();
+        let plan = build_render_plan(&project, &resolved, &job, 640, 1000, 30, 5.0).unwrap();
+        let script = &plan.script;
+        assert!(
+            script.contains("fade=t=in:st=1.0000:d=2.0000"),
+            "caption-b fade-in diverged from preview:\n{script}"
+        );
+        assert!(
+            script.contains("fade=t=out:st=2.0000:d=2.0000"),
+            "caption-a fade-out diverged from preview:\n{script}"
+        );
+        assert!(
+            !script.contains("d=3.0000"),
+            "overlap length must not override the 2s crossfade cap:\n{script}"
+        );
+        let _ = std::fs::remove_dir_all(&job);
+    }
+
+    #[test]
     fn background_blur_normalizes_zoom_and_radius_to_canvas() {
         let job = scratch_dir("blur-normalize-job");
         let mut resolved = HashMap::new();
@@ -9226,6 +9280,119 @@ mod tests {
         (white, bbox, bands)
     }
 
+    fn rgb_frame_from_mp4(
+        path: &Path,
+        frame_index: u32,
+        width: u32,
+        height: u32,
+    ) -> Vec<u8> {
+        let filter = format!("select=eq(n\\,{frame_index})");
+        let output = std::process::Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-i"])
+            .arg(path)
+            .args([
+                "-vf",
+                &filter,
+                "-frames:v",
+                "1",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "rgb24",
+                "-",
+            ])
+            .output()
+            .expect("ffmpeg indexed frame sample failed to start");
+        assert!(
+            output.status.success(),
+            "ffmpeg indexed frame sample failed at frame {frame_index}"
+        );
+        assert_eq!(
+            output.stdout.len(),
+            width as usize * height as usize * 3,
+            "unexpected decoded frame size at frame {frame_index}"
+        );
+        output.stdout
+    }
+
+    fn mean_luminance_in_rect(
+        data: &[u8],
+        width: usize,
+        x0: usize,
+        y0: usize,
+        x1: usize,
+        y1: usize,
+    ) -> f64 {
+        let mut sum = 0.0_f64;
+        let mut count = 0usize;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let i = (y * width + x) * 3;
+                sum += (f64::from(data[i])
+                    + f64::from(data[i + 1])
+                    + f64::from(data[i + 2]))
+                    / 3.0;
+                count += 1;
+            }
+        }
+        sum / count.max(1) as f64
+    }
+
+    /// Measures the alpha of the top caption, reference caption, and bottom
+    /// caption from solid white caption boxes. The reference clip is alone on
+    /// its track, so it remains at full opacity and calibrates H.264 output.
+    fn auto_crossfade_alpha_samples(
+        path: &Path,
+        frame_index: u32,
+        width: u32,
+        height: u32,
+    ) -> ((f64, f64, f64), (f64, f64, f64)) {
+        let data = rgb_frame_from_mp4(path, frame_index, width, height);
+        let w = width as usize;
+        let h = height as usize;
+        let bg_top = mean_luminance_in_rect(&data, w, 0, 0, 80, 80);
+        let bg_bottom = mean_luminance_in_rect(&data, w, 0, h - 80, 80, h);
+        let background = (bg_top + bg_bottom) / 2.0;
+        let center_x0 = w / 2 - 20;
+        let center_x1 = w / 2 + 20;
+        let center_y = |offset: f64| (h as f64 * (0.5 + offset * 0.43)) as usize;
+        let box_lum = |y: usize| {
+            mean_luminance_in_rect(
+                &data,
+                w,
+                center_x0,
+                y.saturating_sub(20),
+                center_x1,
+                (y + 20).min(h),
+            )
+        };
+        let a_lum = box_lum(center_y(-0.8));
+        let reference_lum = box_lum(center_y(0.0));
+        let b_lum = box_lum(center_y(0.8));
+        let span = (reference_lum - background).max(1.0);
+        let alphas = (
+            ((a_lum - background) / span).clamp(0.0, 1.0),
+            ((reference_lum - background) / span).clamp(0.0, 1.0),
+            ((b_lum - background) / span).clamp(0.0, 1.0),
+        );
+        ((a_lum, reference_lum, b_lum), alphas)
+    }
+
+    fn save_mp4_frame_png(source: &Path, frame_index: u32, destination: &Path) {
+        let filter = format!("select=eq(n\\,{frame_index})");
+        let status = std::process::Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
+            .arg(source)
+            .args(["-vf", &filter, "-frames:v", "1"])
+            .arg(destination)
+            .status()
+            .expect("ffmpeg frame png extraction failed to start");
+        assert!(
+            status.success(),
+            "ffmpeg frame png extraction failed at frame {frame_index}"
+        );
+    }
+
     #[tokio::test]
     #[ignore = "runs a real FFmpeg caption render and writes evidence"]
     async fn caption_wrap_render_evidence() {
@@ -9317,6 +9484,165 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "runs a real FFmpeg auto-crossfade render and writes evidence"]
+    async fn auto_crossfade_render_evidence() {
+        let phase = std::env::var("FULLMOON_AUTO_CROSSFADE_PHASE")
+            .unwrap_or_else(|_| "latest".into());
+        assert!(
+            phase
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_'),
+            "invalid evidence phase: {phase}"
+        );
+        let evidence = evidence_dir();
+        let outputs = evidence.join("outputs");
+        std::fs::create_dir_all(&outputs).unwrap();
+        let root = evidence.join("auto-crossfade-root");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let mut caption_a = text_clip("caption-a", 0.0, 4.0);
+        caption_a.pos_y = -0.8;
+        caption_a.text.as_mut().unwrap().font_size = 400.0;
+        caption_a.text.as_mut().unwrap().color = "#FFFFFFFF".into();
+        caption_a.text.as_mut().unwrap().background = "#FFFFFFFF".into();
+        caption_a.text.as_mut().unwrap().content = "A".into();
+        let mut caption_b = text_clip("caption-b", 1.0, 4.0);
+        caption_b.pos_y = 0.8;
+        caption_b.text.as_mut().unwrap().font_size = 400.0;
+        caption_b.text.as_mut().unwrap().color = "#FFFFFFFF".into();
+        caption_b.text.as_mut().unwrap().background = "#FFFFFFFF".into();
+        caption_b.text.as_mut().unwrap().content = "B".into();
+        let mut reference = text_clip("reference", 0.0, 5.0);
+        reference.pos_y = 0.0;
+        reference.text.as_mut().unwrap().font_size = 400.0;
+        reference.text.as_mut().unwrap().color = "#FFFFFFFF".into();
+        reference.text.as_mut().unwrap().background = "#FFFFFFFF".into();
+        reference.text.as_mut().unwrap().content = "R".into();
+
+        let mut project = base_project("auto-crossfade", 640, 1000, 30);
+        project.auto_crossfade = true;
+        project.tracks = vec![
+            StudioTrack {
+                id: "captions".into(),
+                kind: StudioTrackKind::Text,
+                name: "Captions".into(),
+                clips: vec![caption_a, caption_b],
+                ..StudioTrack::default()
+            },
+            StudioTrack {
+                id: "reference".into(),
+                kind: StudioTrackKind::Text,
+                name: "Reference".into(),
+                clips: vec![reference],
+                ..StudioTrack::default()
+            },
+        ];
+        normalize_project(&mut project);
+
+        let name = format!("auto-crossfade-{phase}");
+        let destination = outputs.join(format!("{name}.mp4"));
+        let _ = std::fs::remove_file(&destination);
+        let req = StudioRenderRequest {
+            project,
+            preset: "local".into(),
+            codec: StudioCodec::H264,
+            width: 640,
+            height: 1000,
+            fps: 30,
+            cap_mb: None,
+            bitrate_kbps: 3500,
+            destination: Some(destination.to_string_lossy().into_owned()),
+        };
+        let mut log = Vec::new();
+        let result = run_evidence_render(&root, &outputs, &name, &req, &mut log).await;
+
+        let graph_path = outputs.join(format!("{name}.filter.txt"));
+        let graph = std::fs::read_to_string(&graph_path).unwrap();
+        let graph_uses_preview_2s = graph.contains("fade=t=in:st=1.0000:d=2.0000")
+            && graph.contains("fade=t=out:st=2.0000:d=2.0000");
+
+        // 30 fps: frame 60 = 2.0 s, frame 75 = 2.5 s, frame 90 = 3.0 s.
+        let mut samples = Vec::new();
+        let mut max_delta = 0.0_f64;
+        for (frame_index, time, expected_a, expected_b) in [
+            (60u32, 2.0_f64, 1.0_f64, 0.5_f64),
+            (75, 2.5, 0.75, 0.75),
+            (90, 3.0, 0.5, 1.0),
+        ] {
+            let ((a_lum, reference_lum, b_lum), (a_alpha, reference_alpha, b_alpha)) =
+                auto_crossfade_alpha_samples(&destination, frame_index, 640, 1000);
+            let delta = (a_alpha - expected_a)
+                .abs()
+                .max((b_alpha - expected_b).abs());
+            max_delta = max_delta.max(delta);
+            let png = outputs.join(format!("{name}-{time:.1}s.png"));
+            save_mp4_frame_png(&destination, frame_index, &png);
+            samples.push(serde_json::json!({
+                "time": time,
+                "frame": frame_index,
+                "luminance": {
+                    "captionA": a_lum,
+                    "reference": reference_lum,
+                    "captionB": b_lum
+                },
+                "measuredAlpha": {
+                    "captionA": a_alpha,
+                    "reference": reference_alpha,
+                    "captionB": b_alpha
+                },
+                "previewExpectedAlpha": {
+                    "captionA": expected_a,
+                    "captionB": expected_b
+                },
+                "maxAlphaDelta": delta,
+                "png": png.to_string_lossy()
+            }));
+        }
+
+        let summary = serde_json::json!({
+            "phase": phase,
+            "width": 640,
+            "height": 1000,
+            "fps": 30,
+            "clips": {
+                "captionA": { "start": 0.0, "duration": 4.0, "posY": -0.8 },
+                "captionB": { "start": 1.0, "duration": 4.0, "posY": 0.8 },
+                "reference": { "track": "single clip", "start": 0.0, "duration": 5.0, "posY": 0.0 }
+            },
+            "overlapSeconds": 3.0,
+            "previewCrossfadeCapSeconds": 2.0,
+            "expected": "preview fades A over [2,4) and B in over [1,3); FFmpeg must use the same 2s window",
+            "filterGraph": {
+                "path": graph_path.to_string_lossy(),
+                "usesPreview2sWindow": graph_uses_preview_2s
+            },
+            "samples": samples,
+            "maxAlphaDelta": max_delta,
+            "output": {
+                "videoPath": destination.to_string_lossy(),
+                "sizeBytes": result.size_bytes,
+                "encoder": result.encoder.clone(),
+                "gpu": result.gpu
+            }
+        });
+        std::fs::write(
+            evidence.join(format!("{name}.json")),
+            serde_json::to_vec_pretty(&summary).unwrap(),
+        )
+        .unwrap();
+
+        assert!(
+            graph_uses_preview_2s,
+            "FFmpeg graph diverged from the preview's 2s auto-crossfade\n{graph}"
+        );
+        assert!(
+            max_delta <= 0.06,
+            "rendered caption opacity drifted from preview by {max_delta:.3}"
+        );
     }
 
     #[tokio::test]

@@ -33,6 +33,8 @@ export const PROJECT_VERSION = 1 as const;
 /** Keyframes closer than 1 ms are the same edit point. Keeping two would make
  *  the preview pick one and the FFmpeg expression builder collapse the span. */
 export const KEYFRAME_TIME_EPSILON = 0.001;
+/** Shared with Rust `MAX_AUTO_CROSSFADE`: overlap crossfades never exceed this. */
+export const MAX_AUTO_CROSSFADE = 2;
 
 export const TRACK_KINDS: StudioTrackKind[] = [
   "video",
@@ -1324,7 +1326,7 @@ export function normalizeProject(project: StudioProject): StudioProject {
       const b = track.clips[i + 1];
       const overlap = Math.max(0, a.start + a.duration - b.start);
       a.crossfade = next.autoCrossfade
-        ? Math.min(overlap, a.duration, b.duration, 2)
+        ? Math.min(overlap, a.duration, b.duration, MAX_AUTO_CROSSFADE)
         : 0;
     }
   }

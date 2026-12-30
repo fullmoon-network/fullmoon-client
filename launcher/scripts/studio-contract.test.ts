@@ -3335,6 +3335,42 @@ test("E3: caption and sticker clips render their actual graphics in preview", ()
   assert.ok(studioCss.includes(".studio-sticker {"));
 });
 
+test("E3: overlapping captions use the same 2s auto-crossfade cap as FFmpeg", () => {
+  let project = model.createBlankProject("crossfade-cap");
+  project = model.addTrack(project, "text");
+  const textTrack = project.tracks.find((track) => track.kind === "text")!;
+  project = model.addClip(project, textTrack.id, {
+    ...model.makeTextClip(0, "A"),
+    id: "caption-a",
+    duration: 4,
+  });
+  project = model.addClip(project, textTrack.id, {
+    ...model.makeTextClip(1, "B"),
+    id: "caption-b",
+    duration: 4,
+  });
+  const clips = project.tracks.find((track) => track.id === textTrack.id)!.clips;
+  assert.equal(clips[0].crossfade, 2, "the 3s overlap must still cap the preview crossfade at 2s");
+  assert.equal(clips[1].crossfade, 0);
+  const a = clips.find((clip) => clip.id === "caption-a")!;
+  const b = clips.find((clip) => clip.id === "caption-b")!;
+  assert.equal(model.transitionAlpha(a, clips, 2.0), 1);
+  assert.equal(model.transitionAlpha(b, clips, 1.0), 0.5);
+  assert.ok(Math.abs(model.transitionAlpha(a, clips, 2.5) - 0.75) < 1e-9);
+  assert.ok(Math.abs(model.transitionAlpha(b, clips, 1.5) - 0.75) < 1e-9);
+  assert.equal(model.transitionAlpha(a, clips, 3.0), 0.5);
+  assert.equal(model.transitionAlpha(b, clips, 2.0), 1);
+
+  const modelSource = source("src/studio/model.ts");
+  assert.ok(modelSource.includes("MAX_AUTO_CROSSFADE = 2"), "preview must expose the shared cap");
+  assert.ok(studioRs.includes("const MAX_AUTO_CROSSFADE: f64 = 2.0;"));
+  const normalizeStart = studioRs.indexOf("fn normalize_project(");
+  const normalizeEnd = studioRs.indexOf("fn project_summary(", normalizeStart);
+  assert.ok(normalizeStart >= 0 && normalizeEnd > normalizeStart);
+  const normalizeBlock = studioRs.slice(normalizeStart, normalizeEnd);
+  assert.ok(normalizeBlock.includes(".min(MAX_AUTO_CROSSFADE)"));
+});
+
 test("E3: caption and sticker color presets apply in preview and FFmpeg text layers", () => {
   // Preview: the shared `.studio-preview-layer` style applies the CSS preset
   // filter to every visual kind, captions and stickers included.

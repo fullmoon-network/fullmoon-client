@@ -117,3 +117,6 @@
 ## 후속: Fullmoon Clip Studio Undo/Redo 경계 수정 (2026-12-29)
 - 키프레임·속도·크로마키·오디오 더킹의 무변경 편집이 죽은 Undo 단계/Redo 초기화·dirty 오염을 만들던 경계를 수정(모델 `documentUnchanged`·속도 길이 재계산, `mutate`·`undo`/`redo` 가드). 상세: `STUDIO_STATUS.md` 동일 날짜 절.
 - 검증: `PATH=/opt/node22/bin:$PATH npm test` 155/155 pass, `npx tsc --noEmit` 통과. 증적: `/mnt/ssd120/evidence/fullmoon-studio/undo-boundary-npm-test.log`, `undo-boundary-tsc.log`.
+
+## 후속: Fullmoon Studio 자동 크로스페이드 시간축 정합 (2026-12-31)
+- 3초 겹침 자막에서 프리뷰는 2초, FFmpeg 재정규화는 3초 페이드를 적용하던 불일치를 TS/Rust 공용 `MAX_AUTO_CROSSFADE=2` 상한으로 수정. 실제 FFmpeg 640×1000@30 렌더의 t=2.0/2.5/3.0 자막 alpha 최대 오차 **0.337→0.008**. 상세: `STUDIO_STATUS.md`, 증적: `/mnt/ssd120/evidence/fullmoon-studio/auto-crossfade-{before,after}.json`. 검증: `npm test` 166/166, `npx tsc --noEmit`, `npm run build`, `cargo test --offline -j 2 studio` 30 passed/14 ignored.
