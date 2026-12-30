@@ -14,7 +14,9 @@ machine only when the player explicitly publishes it.
    thumbnail into the library. The hotkey works from any screen; the mod side shows a toast
    acknowledgement in-game, and the launcher toasts when the save came from another screen.
    When the capture-status poll is stale, the save button re-reads `clips_status` first and
-   never calls `clips_save` from the last-known replay flag alone.
+   never calls `clips_save` from the last-known replay flag alone. A successful manual
+   capture toggle returns a fresh status straight from the core, so it clears the stale
+   banner immediately instead of waiting for the next 2.5 s poll.
 3. **Browse.** Cards show the stored thumbnail (or a generated cover), duration, local
    timestamp, size, and the first event kind. Actions are edit/trim, reveal in the folder,
    and delete. Delete is held while an upload for that clip is still in the queue.
@@ -66,8 +68,9 @@ machine only when the player explicitly publishes it.
   ts), `index.json` (newest first), and `thumbs/` (JPEG/PNG/WebP covers).
 - **Clip settings:** `<data root>/clips/settings.json` — `enabled`, `automatic`, `hotkey`,
   kept separate from the main launcher settings so clip work never rewrites that file. The
-  model still carries `obsUrl`, `obsPassword`, and `ffmpegPath` for compatibility; the UI
-  does not expose them because the capture runtime owns those details.
+  native model also carries `obsUrl`, `obsPassword`, and `ffmpegPath`; those stay in the
+  core process. `clips_settings_get`/`clips_settings_set` return only the three UI-facing
+  fields (`ClipSettingsView` in Rust, rebuilt through a whitelist in the webview adapter).
 - **Capture runtime:** `<data root>/obs/` — `runtime.json` (port + generated password), the
   isolated OBS config root, and the `xreplay` inbox for one-second segments. Temporary
   encode scratch directories live under `<data root>/clips/.encode-*` and are removed on
@@ -155,7 +158,7 @@ commands (implemented by the Rust core and by `MockCore` for browser builds):
 | --- | --- |
 | `clips_list()` | list saved clips, newest first |
 | `clips_status()` | capture engine state, replay buffer, hotkey registration, status message |
-| `clips_save()` | save the replay buffer now; rejects with the core's reason |
+| `clips_save()` | save the replay buffer now; rejects with `failed` (the raw capture reason stays in the native log) |
 | `clips_replay_start()` / `clips_replay_stop()` | start or pause the capture buffer |
 | `clips_open(id)` / `clips_reveal(id)` | open a clip or reveal it in the file manager |
 | `clips_delete(id)` | remove a clip, its thumbnail, and its index entry (busy while a transfer holds the master) |
@@ -174,8 +177,12 @@ mock contract, so a browser build never fakes an encode or an upload:
 | `clips_cancel(job)` | ask the matching active transfer to stop; a stale id is ignored |
 
 Events: `clips://saved` (payload: `Clip`) refreshes the gallery and toasts when the save came
-from another screen; `clips://error` (`{ message }`) maps to a localized error toast and a
-status refresh. The screen never prints raw core errors.
+from another screen; `clips://error` carries only the stable code `{ message: "failed" }`
+(any detailed OBS/transport reason stays in the native log) and maps to a localized error
+toast and a status refresh. Clip command rejections are normalized the same way: the
+contract commands expose only `hotkey`/`busy`/`failed`, the desktop preview/export throw
+`failed`, and publish keeps its protocol codes with anything unknown collapsed to
+`network`. The screen never prints raw core errors.
 
 ## Verification status
 

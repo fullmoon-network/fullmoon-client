@@ -29,6 +29,36 @@ fn valid(token: &str) -> bool {
 fn invalid(reason: &str) -> Error {
     Error::Invalid(reason.into())
 }
+
+/// Publication failures cross into the webview. Keep the stable protocol
+/// codes the upload queue maps; log any raw I/O or transport detail natively
+/// and collapse it to `network`.
+fn publish_ui_error(e: Error) -> Error {
+    let raw = e.to_string();
+    let stable = raw == "rate"
+        || raw.strip_prefix("rate:").is_some_and(|wait| {
+            !wait.is_empty() && wait.bytes().all(|b| b.is_ascii_digit())
+        })
+        || matches!(
+            raw.as_str(),
+            "token"
+                | "vault"
+                | "limit"
+                | "metadata"
+                | "encode"
+                | "network"
+                | "unavailable"
+                | "interrupted"
+                | "busy"
+                | "cancelled"
+        );
+    if stable {
+        invalid(&raw)
+    } else {
+        eprintln!("[clips] publish failed: {raw}");
+        invalid("network")
+    }
+}
 const VAULT_SERVICE: &str = "dev.fullmoon.launcher.clips";
 const VAULT_ACCOUNT: &str = "upload";
 
@@ -183,6 +213,7 @@ pub async fn clips_publish(
         .await
     })
     .await
+    .map_err(publish_ui_error)
 }
 async fn publish<F: std::future::Future<Output = Result<Option<String>>>>(
     mut publication: Publication,

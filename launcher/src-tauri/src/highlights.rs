@@ -113,7 +113,7 @@ pub async fn listen(app: AppHandle, channel: (UdpSocket, String)) {
             let _ = app.emit("clips://saved", clip);
         }
         Outcome::Failed => {
-            let _ = app.emit("clips://error", serde_json::json!({"message":"capture"}));
+            let _ = app.emit("clips://error", serde_json::json!({"message":"failed"}));
         }
     })
     .await;

@@ -9,6 +9,18 @@ import test from "node:test";
 
 import en from "../src/i18n/en.ts";
 import ko from "../src/i18n/ko.ts";
+import {
+  clipCommandError,
+  clipEventPayload,
+  clipPublishError,
+  clipSettingsView,
+} from "../src/core/clipView.ts";
+import {
+  clipConnectionErrorLabel,
+  clipJobStatusKey,
+  clipKindLabel,
+  clipObsLabel,
+} from "../src/screens/clipLabels.ts";
 
 const source = (path: string) =>
   readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
@@ -22,6 +34,8 @@ const sidebar = source("src/components/Sidebar.tsx");
 const palette = source("src/components/CommandPalette.tsx");
 const app = source("src/App.tsx");
 const store = source("src/state/store.tsx");
+const tauri = source("src/core/tauriCore.ts");
+const video = source("src/core/video.ts");
 
 const CLIP_METHODS = [
   "clips_list",
@@ -130,7 +144,7 @@ test("the Korean clip copy is polite 해요체, never 합쇼체 or 반말", () =
   for (const copy of [ko.clips, en.clips])
     assert.doesNotMatch(
       Object.values(flatten(copy)).join(" "),
-      /OBS|WebSocket|ffmpeg/i,
+      /OBS|WebSocket|ffmpeg|password|비밀번호|패스워드|포트|ws:\/\/|127\.0\.0\.1|:4455|:4466/i,
     );
 });
 
@@ -139,7 +153,10 @@ test("the English clip copy contains no Korean and no backend jargon", () => {
   assert.ok(leaves.length >= 35);
   for (const text of leaves) {
     assert.doesNotMatch(text, /[\uac00-\ud7a3]/, `English copy leaked Korean: ${text}`);
-    assert.doesNotMatch(text, /\bOBS\b|WebSocket|ffmpeg|127\.0\.0\.1|:4455|ws:\/\/|\bport\b/i);
+    assert.doesNotMatch(
+      text,
+      /\bOBS\b|WebSocket|ffmpeg|127\.0\.0\.1|:4455|:4466|ws:\/\/|\bport\b|\bpassword\b|\bobs\b/i,
+    );
   }
   const editor = source("src/screens/ClipEditor.tsx");
   assert.doesNotMatch(editor, />H\.264|>HEVC<|>AV1</, "codec labels come from the dictionaries");
@@ -149,12 +166,135 @@ test("the English clip copy contains no Korean and no backend jargon", () => {
 });
 
 test("clip failures never print raw core errors to the player", () => {
-  assert.doesNotMatch(screen, /errText\(/, "Clips.tsx must map failures to friendly copy");
+  for (const [name, text] of [
+    ["Clips.tsx", screen],
+    ["ClipEditor.tsx", editor],
+    ["ClipSocial.tsx", social],
+  ] as const) {
+    assert.doesNotMatch(text, /errText\(/, `${name} must not print raw core errors`);
+  }
+  const clipErrorHandler = store.slice(
+    store.indexOf("const offClipError"),
+    store.indexOf("return () => {", store.indexOf("const offClipError")),
+  );
+  assert.ok(clipErrorHandler.length > 0, "the store clip error listener is missing");
+  assert.doesNotMatch(clipErrorHandler, /errText\(/);
+  assert.match(clipErrorHandler, /toast\("error", t\("clips\.failed"\)\)/);
   for (const key of ["loadError", "settingsError", "openError", "revealError", "deleteError"]) {
     assert.match(screen, new RegExp(`clips\\.${key}`), `Clips.tsx uses clips.${key}`);
     assert.ok(ko.clips[key as keyof typeof ko.clips], `ko has clips.${key}`);
   }
   assert.match(source("src/screens/ClipEditor.tsx"), /BRAND\.name/, "the 300 MB target uses the brand name");
+});
+
+test("the clip webview contract carries no OBS wiring or raw core errors", () => {
+  const settingsBlock = bindings.match(/export interface ClipSettings \{([^}]*)\}/)?.[1] ?? "";
+  assert.ok(settingsBlock, "ClipSettings is missing");
+  assert.doesNotMatch(settingsBlock, /obs|password|ffmpeg|port|path/i);
+  for (const field of ["enabled", "automatic", "hotkey"]) {
+    assert.match(settingsBlock, new RegExp(`\\b${field}\\b`));
+  }
+  assert.match(bindings, /clips_settings_get\(\): Promise<ClipSettings>/);
+  assert.doesNotMatch(bindings, /clips_settings_(get|set)\([^)]*\): Promise<CoreClipSettings>/);
+  assert.match(bindings, /"clips:\/\/error":\s*\{\s*message:\s*"failed"\s*\}/);
+
+  assert.match(tauri, /clipSettingsView\(await this\.clipCall<CoreClipSettings>\("clips_settings_get"\)\)/);
+  assert.match(tauri, /clipSettingsView\(await this\.clipCall<CoreClipSettings>\("clips_settings_set"/);
+  assert.match(tauri, /clipEventPayload\(event, e\.payload\)/);
+  assert.match(tauri, /clipCommandError\(e\)/, "clip command rejections must be normalized");
+  assert.match(video, /clipCommandError\(e\)/, "desktop preview/export errors must be normalized");
+  assert.match(video, /clipPublishError\(e\)/, "publish errors must be normalized before the queue");
+
+  const view = clipSettingsView({
+    enabled: false,
+    automatic: true,
+    hotkey: "Ctrl+F9",
+    obsUrl: "ws://127.0.0.1:4455",
+    obsPassword: "unit-secret",
+    ffmpegPath: "/usr/bin/ffmpeg",
+  });
+  assert.deepEqual(view, { enabled: false, automatic: true, hotkey: "Ctrl+F9" });
+  assert.deepEqual(Object.keys(view).sort(), ["automatic", "enabled", "hotkey"]);
+
+  assert.deepEqual(
+    clipEventPayload("clips://error", {
+      message: "OBS rejected the password at ws://127.0.0.1:4455",
+    }),
+    { message: "failed" },
+  );
+  assert.deepEqual(
+    clipEventPayload("clips://saved", { id: "clip" }),
+    { id: "clip" },
+  );
+  assert.equal(
+    clipCommandError("OBS rejected the password at ws://127.0.0.1:4455"),
+    "failed",
+  );
+  assert.equal(clipCommandError("hotkey"), "hotkey");
+  assert.equal(clipCommandError("busy"), "busy");
+  assert.equal(
+    clipPublishError("ffmpeg exited with code 3: OBS refused"),
+    "network",
+  );
+  assert.equal(clipPublishError("token"), "token");
+  assert.equal(clipPublishError("rate:90"), "rate:90");
+  assert.equal(clipPublishError("cancelled"), "cancelled");
+
+  const rustCommands = source("src-tauri/src/commands.rs");
+  const rustClips = source("src-tauri/src/clips.rs");
+  const rustError = source("src-tauri/src/error.rs");
+  const rustSocial = source("src-tauri/src/social.rs");
+  assert.match(rustCommands, /pub async fn clips_settings_get\(\) -> Result<ClipSettingsView>/);
+  assert.match(rustCommands, /pub async fn clips_settings_set\([\s\S]*?\) -> Result<ClipSettingsView>/);
+  assert.match(rustCommands, /clip_ui_error/);
+  assert.match(rustError, /pub fn clip_ui_error/);
+  assert.doesNotMatch(
+    rustClips,
+    /message:\s*e\.to_string\(\)/,
+    "clips://error must not forward the core's raw OBS/transport text",
+  );
+  assert.match(rustClips, /message:\s*"failed"\.into\(\)/);
+  assert.match(rustSocial, /publish_ui_error/);
+
+  const uiCopy = [screen, editor, social, store].join("\n");
+  assert.doesNotMatch(uiCopy, /obsUrl|obsPassword|ffmpegPath|WebSocket|ffmpeg|ws:\/\/|127\.0\.0\.1|:4455|:4466/i);
+  assert.doesNotMatch(uiCopy, /\bOBS\b/);
+  assert.doesNotMatch(uiCopy, /t\(`clips\./, "clip labels must go through the whitelist helpers");
+});
+
+test("unknown clip values fall back to localized copy instead of raw keys", () => {
+  const tKo = (path: string) => flatten(ko)[path] ?? path;
+  assert.equal(clipObsLabel(tKo, "connecting"), ko.clips.obs.disconnected);
+  assert.equal(clipObsLabel(tKo, "error"), ko.clips.obs.error);
+  assert.equal(clipKindLabel(tKo, "airdrop"), ko.clips.kinds.highlight);
+  assert.equal(clipKindLabel(tKo, "kill"), ko.clips.kinds.kill);
+  assert.equal(clipConnectionErrorLabel(tKo, "raw"), ko.clips.linkError);
+  assert.equal(clipConnectionErrorLabel(tKo, "badToken"), ko.clips.badToken);
+  assert.equal(
+    tKo(
+      clipJobStatusKey(
+        {
+          state: "failed",
+          percent: 0,
+          error: "OBS rejected the password at ws://127.0.0.1:4455",
+        },
+        "idle",
+      ),
+    ),
+    ko.clips.failed,
+  );
+  assert.equal(
+    clipJobStatusKey({ state: "failed", percent: 0, error: "rate" }, "idle", true),
+    "clips.rateWait",
+  );
+  assert.equal(
+    clipJobStatusKey({ state: "failed", percent: 0, error: "rate" }, "idle", false),
+    "clips.rateReady",
+  );
+  assert.equal(
+    clipJobStatusKey({ state: "failed", percent: 0, error: "limit" }, "idle"),
+    "clips.tooLarge",
+  );
 });
 
 test("neither dictionary misses a leaf key", () => {
@@ -723,6 +863,27 @@ test("a failed capture-status poll marks the last-known badges stale instead of 
   );
 });
 
+test("a successful manual capture toggle clears the stale banner before the next poll", () => {
+  const start = screen.indexOf("const toggleReplay = async (start: boolean) => {");
+  assert.ok(start > 0, "toggleReplay is missing");
+  const end = screen.indexOf("const saveSettings", start);
+  assert.ok(end > start, "toggleReplay block is not delimited");
+  const body = screen.slice(start, end);
+
+  assert.match(
+    body,
+    /start\s*\n\s*\? await core\.clips_replay_start\(\)\s*\n\s*: await core\.clips_replay_stop\(\),/,
+  );
+  assert.match(body, /setStatus\(/);
+  const statusAt = body.indexOf("setStatus(");
+  const staleAt = body.indexOf("setStatusStale(false)");
+  const catchAt = body.indexOf("} catch {");
+  assert.ok(statusAt > 0, "toggleReplay must set the fresh status");
+  assert.ok(staleAt > statusAt, "a fresh toggle status must clear the stale flag");
+  assert.ok(catchAt > staleAt, "only a successful toggle clears the stale flag");
+  assert.doesNotMatch(body, /setStatusStale\(true\)/);
+});
+
 test("a stale capture-status badge re-reads status before saving instead of trusting last-known state", () => {
   const start = screen.indexOf("const saveNow = async () => {");
   assert.ok(start > 0, "saveNow is missing");
@@ -949,7 +1110,15 @@ test("a 429 upload cooldown blocks early retries and survives a restart", async 
   assert.match(social, /cooldownRemaining,/);
   assert.match(social, /const wait = cooldownRemaining\(j, now\);/);
   assert.match(social, /const cooling = wait > 0;/);
-  assert.match(social, /j\.error === "rate"\n\s+\? cooling\n\s+\? "rateWait"\n\s+: "rateReady"/);
+  assert.match(social, /const statusKey = clipJobStatusKey\(j, game\.state, cooling\);/);
+  assert.equal(
+    clipJobStatusKey({ state: "failed", percent: 0, error: "rate" }, "idle", true),
+    "clips.rateWait",
+  );
+  assert.equal(
+    clipJobStatusKey({ state: "failed", percent: 0, error: "rate" }, "idle", false),
+    "clips.rateReady",
+  );
   assert.match(social, /disabled=\{!ready\}/);
   assert.ok(flatten(ko.clips, "clips")["clips.rate"]);
   assert.ok(flatten(ko.clips, "clips")["clips.rateWait"]);

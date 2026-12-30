@@ -333,6 +333,27 @@ impl Default for ClipSettings {
     }
 }
 
+/// The clip settings the webview is allowed to see. Capture wiring
+/// (`obs_url`, `obs_password`, `ffmpeg_path`) stays in the core process and
+/// never crosses the IPC boundary.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClipSettingsView {
+    pub automatic: bool,
+    pub enabled: bool,
+    pub hotkey: String,
+}
+
+impl From<ClipSettings> for ClipSettingsView {
+    fn from(settings: ClipSettings) -> Self {
+        Self {
+            automatic: settings.automatic,
+            enabled: settings.enabled,
+            hotkey: settings.hotkey,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ClipObsState {

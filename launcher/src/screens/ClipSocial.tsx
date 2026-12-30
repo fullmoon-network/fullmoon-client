@@ -9,6 +9,10 @@ import { Button, IconButton, Modal } from "../components/ui";
 import { openExternal } from "../core/client";
 import { connection, uploads, type Edit } from "../core/video";
 import {
+  clipConnectionErrorLabel,
+  clipJobStatusKey,
+} from "./clipLabels";
+import {
   cooldownRemaining,
   limitExhausted,
   metadataRejected,
@@ -82,7 +86,7 @@ function Connect({
         />
       </label>
       <p className="clip-sub">{t(locked ? "clips.locked" : "clips.secret")}</p>
-      {error && <p role="alert">{t(`clips.${error}`)}</p>}
+      {error && <p role="alert">{clipConnectionErrorLabel(t, error)}</p>}
       <div className="clip-edit-line">
         {onCancel && (
           <Button disabled={busy} variant="ghost" onClick={onCancel}>
@@ -418,24 +422,14 @@ export function UploadQueue({ jobs }: { jobs: Job[] }) {
         const wait = cooldownRemaining(j, now);
         const cooling = wait > 0;
         const blocked = exhausted;
-        const status = waiting
-          ? "deferred"
-          : active && j.percent
-            ? "sending"
-            : j.error === "limit"
-              ? "tooLarge"
-              : j.error === "rate"
-                ? cooling
-                  ? "rateWait"
-                  : "rateReady"
-                : (j.error ?? j.state);
+        const statusKey = clipJobStatusKey(j, game.state, cooling);
         return (
           <div className="clip-job" key={j.id} data-state={j.state}>
             <div className="clip-job-info">
               <strong>{title || `${server} · ${world}`}</strong>
               <span role="status">
                 {t(
-                  `clips.${status}`,
+                  statusKey,
                   cooling ? { seconds: Math.ceil(wait / 1000) } : undefined,
                 )}{" "}
                 {active && j.percent > 0 ? `${j.percent}%` : ""}

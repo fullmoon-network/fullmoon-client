@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { PublishForm } from "./ClipSocial";
+import { clipKindLabel } from "./clipLabels";
 import { Modal, Button } from "../components/ui";
 import { useT } from "../i18n";
 import { core, isRealCore } from "../core/client";
@@ -136,8 +137,8 @@ export function ClipEditor({
           {clip.events?.map((m, i) => (
             <button
               key={i}
-              title={t(`clips.kinds.${m.kind}`)}
-              aria-label={`${t(`clips.kinds.${m.kind}`)} ${m.offsetS.toFixed(1)}`}
+              title={clipKindLabel(t, m.kind)}
+              aria-label={`${clipKindLabel(t, m.kind)} ${m.offsetS.toFixed(1)}`}
               style={{
                 left: `${Math.min(100, (m.offsetS / (length || 1)) * 100)}%`,
               }}

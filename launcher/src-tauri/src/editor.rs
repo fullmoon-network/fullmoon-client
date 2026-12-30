@@ -2,7 +2,7 @@
 //! never a file path, codec name or raw command-line flag from the webview.
 use crate::{
     clips,
-    error::{Error, Result},
+    error::{clip_ui_error, Error, Result},
     model::{Clip, Marker},
     paths, share,
 };
@@ -147,10 +147,10 @@ pub async fn master(id: &str) -> Result<(Clip, PathBuf)> {
 }
 #[tauri::command]
 pub async fn clips_preview(app: tauri::AppHandle, id: String) -> Result<String> {
-    let (_, path) = master(&id).await?;
+    let (_, path) = master(&id).await.map_err(clip_ui_error)?;
     app.asset_protocol_scope()
         .allow_file(&path)
-        .map_err(|e| Error::Invalid(e.to_string()))?;
+        .map_err(|e| clip_ui_error(Error::Invalid(e.to_string())))?;
     Ok(path.to_string_lossy().into_owned())
 }
 
@@ -207,7 +207,7 @@ pub async fn render(edit: &Edit) -> Result<(Clip, PathBuf)> {
 }
 #[tauri::command]
 pub async fn clips_export(edit: Edit) -> Result<Clip> {
-    let (master, output) = render(&edit).await?;
+    let (master, output) = render(&edit).await.map_err(clip_ui_error)?;
     let id = output.file_stem().unwrap().to_string_lossy().into_owned();
     clips::register(
         &clips::load_settings().await,
@@ -217,6 +217,7 @@ pub async fn clips_export(edit: Edit) -> Result<Clip> {
         edit.events(&master),
     )
     .await
+    .map_err(clip_ui_error)
 }
 
 #[cfg(test)]

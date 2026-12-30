@@ -9,7 +9,7 @@ use tauri::{AppHandle, State};
 use crate::{
     catalog, clips, cosmetics,
     economy, news,
-    error::{Error, Result},
+    error::{clip_ui_error, Error, Result},
     hud, install, java, meta,
     model::*,
     mods, offline, paths, ping, shaders,
@@ -806,12 +806,12 @@ pub async fn clips_status(app: AppHandle) -> Result<ClipStatus> {
 
 #[tauri::command]
 pub async fn clips_save() -> Result<Clip> {
-    clips::save_clip().await
+    clips::save_clip().await.map_err(clip_ui_error)
 }
 
 #[tauri::command]
 pub async fn clips_replay_start(app: AppHandle) -> Result<ClipStatus> {
-    crate::recorder::start().await?;
+    crate::recorder::start().await.map_err(clip_ui_error)?;
     Ok(clips::status(&app).await)
 }
 
@@ -823,27 +823,27 @@ pub async fn clips_replay_stop(app: AppHandle) -> Result<ClipStatus> {
 
 #[tauri::command]
 pub async fn clips_delete(id: String) -> Result<()> {
-    clips::delete(&id).await
+    clips::delete(&id).await.map_err(clip_ui_error)
 }
 
 #[tauri::command]
 pub async fn clips_reveal(id: String) -> Result<()> {
-    clips::reveal(&id).await
+    clips::reveal(&id).await.map_err(clip_ui_error)
 }
 
 #[tauri::command]
 pub async fn clips_open(id: String) -> Result<()> {
-    clips::open(&id).await
+    clips::open(&id).await.map_err(clip_ui_error)
 }
 
 #[tauri::command]
-pub async fn clips_settings_get() -> Result<ClipSettings> {
-    Ok(clips::load_settings().await)
+pub async fn clips_settings_get() -> Result<ClipSettingsView> {
+    Ok(clips::load_settings().await.into())
 }
 
 #[tauri::command]
 pub async fn clips_thumbnail(id: String) -> Result<Option<String>> {
-    clips::thumbnail(&id).await
+    clips::thumbnail(&id).await.map_err(clip_ui_error)
 }
 
 /// Re-registers the hotkey after a change, so the new combination is live
@@ -852,11 +852,11 @@ pub async fn clips_thumbnail(id: String) -> Result<Option<String>> {
 pub async fn clips_settings_set(
     app: AppHandle,
     patch: clips::ClipSettingsPatch,
-) -> Result<ClipSettings> {
-    let settings = clips::update_settings(patch).await?;
-    if !settings.enabled {crate::recorder::stop().await;} else if crate::recorder::playing(){crate::recorder::start().await?;}
+) -> Result<ClipSettingsView> {
+    let settings = clips::update_settings(patch).await.map_err(clip_ui_error)?;
+    if !settings.enabled {crate::recorder::stop().await;} else if crate::recorder::playing(){crate::recorder::start().await.map_err(clip_ui_error)?;}
     clips::install_hotkey(&app).await;
-    Ok(settings)
+    Ok(settings.into())
 }
 
 fn now_millis() -> i64 {

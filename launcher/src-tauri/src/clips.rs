@@ -648,10 +648,13 @@ pub async fn install_hotkey(app: &AppHandle) -> bool {
                     let _ = app.emit("clips://saved", clip);
                 }
                 Err(e) => {
+                    /* the webview only maps a stable code; the detailed reason
+                       (endpoint, port, auth) stays in the native log */
+                    eprintln!("[clips] hotkey save failed: {e}");
                     let _ = app.emit(
                         "clips://error",
                         ClipError {
-                            message: e.to_string(),
+                            message: "failed".into(),
                         },
                     );
                 }

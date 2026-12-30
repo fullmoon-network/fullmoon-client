@@ -12,6 +12,7 @@ import type {
   Clip,
   ClipSettings,
   ClipStatus,
+  CoreClipSettings,
   Cosmetic,
   CosmeticSlot,
   CoreEventName,
@@ -39,6 +40,7 @@ import type {
   Settings,
   VersionSummary,
 } from "./bindings";
+import { clipSettingsView } from "./clipView";
 import { isAnchor } from "./hud";
 import { levelOf } from "./logLevel";
 import { loadState, saveState } from "./persistence";
@@ -458,7 +460,7 @@ export class MockCore implements PinionCore {
   private servers: ServerEntry[];
   private clips: Clip[] = [];
   private capturing=true;
-  private clipSettings: ClipSettings = {
+  private clipSettings: CoreClipSettings = {
     automatic:true,
     enabled: true,
     obsUrl: "ws://127.0.0.1:4455",
@@ -1097,13 +1099,13 @@ export class MockCore implements PinionCore {
 
   async clips_settings_get(): Promise<ClipSettings> {
     await sleep(30);
-    return { ...this.clipSettings };
+    return clipSettingsView(this.clipSettings);
   }
 
   async clips_settings_set(patch: Partial<ClipSettings>): Promise<ClipSettings> {
     await sleep(40);
     this.clipSettings = { ...this.clipSettings, ...patch };
-    return { ...this.clipSettings };
+    return clipSettingsView(this.clipSettings);
   }
 
   /* no filesystem in the browser build, so the mock never invents a thumbnail */

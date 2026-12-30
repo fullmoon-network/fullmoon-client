@@ -1,5 +1,6 @@
 import { Channel, convertFileSrc, invoke } from "@tauri-apps/api/core";
 import type { Clip } from "./bindings";
+import { clipCommandError, clipPublishError } from "./clipView";
 import { createQueue } from "./uploads";
 
 export interface Edit {
@@ -12,19 +13,31 @@ export interface Edit {
 
 // Desktop-only operations: do not simulate a successful encode or publish in MockCore.
 export async function preview(id: string) {
-  return convertFileSrc(await invoke<string>("clips_preview", { id }));
+  try {
+    return convertFileSrc(await invoke<string>("clips_preview", { id }));
+  } catch (e) {
+    throw clipCommandError(e);
+  }
 }
 export const exportCopy = (edit: Edit) =>
-  invoke<Clip>("clips_export", { edit });
+  invoke<Clip>("clips_export", { edit }).catch((e) => {
+    throw clipCommandError(e);
+  });
 
 export const connection = (token?: string) =>
-  invoke<boolean>("clips_connection", { token: token ?? null });
+  invoke<boolean>("clips_connection", { token: token ?? null }).catch((e) => {
+    throw String(e) === "token" ? "token" : "vault";
+  });
 export const uploads = createQueue(
   {
     publish(job, publication, report) {
       const progress = new Channel<number>();
       progress.onmessage = report;
-      return invoke<string>("clips_publish", { job, publication, progress });
+      return invoke<string>("clips_publish", { job, publication, progress }).catch(
+        (e) => {
+          throw clipPublishError(e);
+        },
+      );
     },
     cancel: (job) => invoke<void>("clips_cancel", { job }),
   },

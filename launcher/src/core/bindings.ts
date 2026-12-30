@@ -267,14 +267,20 @@ export interface Clip {
   sizeBytes: number;
 }
 
-/** Launcher-owned clip settings, stored in `<data root>/clips/settings.json` —
- *  deliberately apart from `Settings` so clip work never rewrites the main file. */
+/** Clip settings as the webview is allowed to see them. The native core also
+ *  stores its capture wiring (OBS endpoint/password, ffmpeg path) beside these,
+ *  but those stay in the core process and never cross the IPC boundary. */
 export interface ClipSettings {
-  automatic:boolean;
+  automatic: boolean;
   enabled: boolean;
+  hotkey: string;
+}
+
+/** The core's full settings record, used only by the IPC adapter that strips
+ *  the private capture fields before returning the UI-facing `ClipSettings`. */
+export interface CoreClipSettings extends ClipSettings {
   obsUrl: string;
   obsPassword: string;
-  hotkey: string;
   ffmpegPath: string | null;
 }
 
@@ -292,7 +298,8 @@ export interface ClipStatus {
 export interface CoreEvents {
   "auth://device": { userCode: string; verificationUri: string; expiresIn: number };
   "clips://saved": Clip;
-  "clips://error": { message: string };
+  /** stable code only — the core's raw OBS/transport error stays native */
+  "clips://error": { message: "failed" };
   "download://progress": {
     taskId: string;
     file: string;
@@ -382,7 +389,7 @@ export interface PinionCore {
   // clips — OBS replay buffer, saved into the launcher's own clip folder
   clips_list(): Promise<Clip[]>;
   clips_status(): Promise<ClipStatus>;
-  /** save the replay buffer now; rejects with the OBS reason when it cannot */
+  /** save the replay buffer now; rejects with a stable code when it cannot */
   clips_save(): Promise<Clip>;
   clips_replay_start(): Promise<ClipStatus>;
   clips_replay_stop(): Promise<ClipStatus>;
