@@ -28,6 +28,8 @@ import { normalizeChromaColor } from "./chroma.ts";
 export const MIN_CLIP_SEC = 0.1;
 export const MIN_SPEED = 0.25;
 export const MAX_SPEED = 4;
+/** Inspector and normalized-project contract: tail freeze holds never exceed this. */
+export const MAX_FREEZE = 10;
 export const HISTORY_LIMIT = 80;
 export const PROJECT_VERSION = 1 as const;
 /** Keyframes closer than 1 ms are the same edit point. Keeping two would make
@@ -876,16 +878,25 @@ export function rippleDeleteClip(project: StudioProject, clipId: string): Studio
   return normalizeProject(next);
 }
 
+/** Longest timeline length a media/audio clip can reach without exceeding
+ *  the shared tail-freeze cap. */
+export function maxMediaClipDuration(clip: StudioClip): number {
+  return clip.sourceSpan / clamp(clip.speed, MIN_SPEED, MAX_SPEED) + MAX_FREEZE;
+}
+
 /** Keep a media/audio clip's source span and freeze hold consistent with its
  *  timeline length: shortening through the source consumes the tail, while
- *  anything past the source becomes a freeze hold. Shared by out-point trims
- *  and inspector duration edits. */
+ *  anything past the source becomes a freeze hold. Shared by out-point trims,
+ *  inspector duration edits and persisted-project normalization. */
 function syncClipSpanToDuration(clip: StudioClip): void {
   if (clip.kind !== "media" && clip.kind !== "audio") return;
   const speed = clamp(clip.speed, MIN_SPEED, MAX_SPEED);
   const base = clip.sourceSpan / speed;
   if (clip.duration >= base) {
-    clip.freeze = clip.duration - base;
+    // A duration past the source is a tail freeze. Clamp it together with the
+    // duration so the timeline length equals sourceSpan/speed + freeze.
+    clip.freeze = Math.min(MAX_FREEZE, clip.duration - base);
+    clip.duration = base + clip.freeze;
   } else {
     clip.sourceSpan = clip.duration * speed;
     clip.freeze = 0;
@@ -1006,7 +1017,11 @@ export function trimClip(
     clip.start = start;
     clip.duration = nextDuration;
   } else {
-    const nextEnd = clamp(time, clip.start + MIN_CLIP_SEC, clip.start + clip.duration + 3600);
+    const maxDuration =
+      clip.kind === "media" || clip.kind === "audio"
+        ? maxMediaClipDuration(clip)
+        : clip.duration + 3600;
+    const nextEnd = clamp(time, clip.start + MIN_CLIP_SEC, clip.start + maxDuration);
     clip.duration = nextEnd - clip.start;
     // Trimming the out-point inside the tail freeze shortens the hold without
     // discarding source frames; shortening through the source removes the
@@ -1045,7 +1060,7 @@ export function setClipFreeze(project: StudioProject, clipId: string, freeze: nu
   const { clip } = found;
   if (clip.kind !== "media" && clip.kind !== "audio") return project;
   if (!Number.isFinite(freeze)) return project;
-  const nextFreeze = clamp(freeze, 0, 10);
+  const nextFreeze = clamp(freeze, 0, MAX_FREEZE);
   if (nextFreeze === clip.freeze) return project;
   clip.freeze = nextFreeze;
   const base = clip.sourceSpan / clamp(clip.speed, MIN_SPEED, MAX_SPEED);
@@ -1226,13 +1241,18 @@ export function normalizeProject(project: StudioProject): StudioProject {
       clip.start = Math.max(0, Number.isFinite(clip.start) ? clip.start : 0);
       clip.duration = Math.max(MIN_CLIP_SEC, Number.isFinite(clip.duration) ? clip.duration : MIN_CLIP_SEC);
       clip.speed = clamp(Number.isFinite(clip.speed) ? clip.speed : 1, MIN_SPEED, MAX_SPEED);
-      clip.freeze = clamp(Number.isFinite(clip.freeze) ? clip.freeze : 0, 0, 10);
+      clip.freeze = clamp(Number.isFinite(clip.freeze) ? clip.freeze : 0, 0, MAX_FREEZE);
       const sourceFallback =
         clip.kind === "media" || clip.kind === "audio"
           ? Math.max(0, clip.duration - clip.freeze) * clip.speed
           : 0;
       clip.sourceStart = Math.max(0, Number.isFinite(clip.sourceStart) ? clip.sourceStart : 0);
       clip.sourceSpan = Math.max(0, Number.isFinite(clip.sourceSpan) ? clip.sourceSpan : sourceFallback);
+      // Persisted/imported durations can outlive sourceSpan + freeze. Reconcile
+      // both sides here so FFmpeg's tpad hold and the timeline length agree.
+      if (clip.kind === "media" || clip.kind === "audio") {
+        syncClipSpanToDuration(clip);
+      }
       clip.volume = clamp(Number.isFinite(clip.volume) ? clip.volume : 1, 0, 2);
       clip.opacity = clamp(Number.isFinite(clip.opacity) ? clip.opacity : 1, 0, 1);
       clip.scale = clamp(Number.isFinite(clip.scale) ? clip.scale : 1, 0.05, 4);

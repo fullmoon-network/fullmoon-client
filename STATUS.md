@@ -120,3 +120,8 @@
 
 ## 후속: Fullmoon Studio 자동 크로스페이드 시간축 정합 (2026-12-31)
 - 3초 겹침 자막에서 프리뷰는 2초, FFmpeg 재정규화는 3초 페이드를 적용하던 불일치를 TS/Rust 공용 `MAX_AUTO_CROSSFADE=2` 상한으로 수정. 실제 FFmpeg 640×1000@30 렌더의 t=2.0/2.5/3.0 자막 alpha 최대 오차 **0.337→0.008**. 상세: `STUDIO_STATUS.md`, 증적: `/mnt/ssd120/evidence/fullmoon-studio/auto-crossfade-{before,after}.json`. 검증: `npm test` 166/166, `npx tsc --noEmit`, `npm run build`, `cargo test --offline -j 2 studio` 30 passed/14 ignored.
+
+## 후속: Fullmoon Studio 미디어 프리즈 상한·트림 길이 정합 (2026-12-31)
+- 10초 미디어 클립의 아웃포인트/Inspector duration을 25초로 늘리면 TS 프리즈는 10초로 잘리지만 duration은 25초로 남아, FFmpeg `tpad(10초)+trim(25초)` 레이어가 20초에서 끝나던 불일치를 수정했다. `MAX_FREEZE=10`·`maxMediaClipDuration()`을 단일 계약으로 두고 `trimClip`·Inspector duration/프리즈·타임라인 드래그·`normalizeProject`가 함께 클램프·동기화한다.
+- 실측: 10s@1x 아웃포인트 25s **duration 25→20초**, 불변식 오차 **5→0초**, 실제 FFmpeg 7.1.5 미디어 레이어 20초와 일치. 2x는 15초 상한, 오디오 동일, 텍스트 25초 유지. 상세: `STUDIO_STATUS.md`, 증적: `/mnt/ssd120/evidence/fullmoon-studio/freeze-cap-{before,after,ffmpeg}.json`.
+- 검증: `npm test` **167/167 pass**, `npx tsc --noEmit` 통과, `npm run build` 통과, `git diff --check` 통과. Rust 무변경.

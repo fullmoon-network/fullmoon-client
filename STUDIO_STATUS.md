@@ -1105,3 +1105,27 @@ E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 �
 - **한계(정직)**:
   - 픽셀 실측은 자막 2개·3초 겹침·640×1000/30fps H.264 한 조합이다. 스티커·미디어 레이어는 같은 Rust `normalize_project()`·`clip_fades()` 경로를 타지만 별도 픽셀 렌더로 반복하지 않았다.
   - 프리뷰 alpha는 브라우저 픽셀이 아니라 실제 TS `normalizeProject()`·`transitionAlpha()` 계약값을 사용했고, 결과 영상만 실제 FFmpeg 렌더에서 측정했다. H.264 기준 클립 보정으로 선형 합성 alpha를 복원했으며 ±0.009 이내 오차가 남았다.
+
+### 실결함 수정: 미디어 아웃포인트 확장이 프리즈 상한과 duration 불변식을 깨뜨리던 문제 (2026-12-31)
+
+- **원인**:
+  - Inspector 프리즈 슬라이더와 `setClipFreeze()`는 프리즈를 **0..10초**로 제한하지만, `trimClip(..., "end", time)`은 미디어 클립도 현재 길이 + 3600초까지 늘릴 수 있었다. Inspector의 duration 입력도 3600초까지 허용했다.
+  - 10초 비디오 클립을 아웃포인트 25초로 늘리면 `syncClipSpanToDuration()`이 `freeze = 15`를 계산하지만, 뒤이은 `normalizeProject()`가 `freeze`만 10으로 자르고 `duration = 25`는 그대로 두어 `duration != sourceSpan/speed + freeze`가 됐다. 저장된 프로젝트를 다시 정규화할 때도 같은 불일치가 남았다.
+  - Rust `build_media_layer()`는 `tpad=stop_mode=clone:stop_duration={freeze}` 뒤에 `trim=duration={clip.duration}`을 적용한다. 따라서 프리뷰 타임라인은 25초까지 재생되지만 FFmpeg 미디어 레이어는 10초 소스 + 10초 프리즈 = **20초**에서 끝나, 마지막 5초가 익스포트에서 사라졌다. 오디오 클립도 같은 모델 불변성이 깨졌다.
+- **수정**:
+  - `model.ts`에 공용 `MAX_FREEZE = 10`과 `maxMediaClipDuration(clip) = sourceSpan / speed + MAX_FREEZE`를 추가했다.
+  - `syncClipSpanToDuration()`이 `freeze`와 `duration`을 함께 클램프해 `duration == sourceSpan/speed + freeze`를 항상 유지하게 했다. `normalizeProject()`가 미디어/오디오 클립에 이 동기화를 적용하므로 저장·임포트된 불일치 행도 멱등하게 복구된다.
+  - `trimClip()` 아웃포인트 상한, Inspector duration `max`/입력 클램프, 타임라인 trim-end 드래그 미리보기 상한, 프리즈 슬라이더 `max`가 모두 같은 `MAX_FREEZE`/`maxMediaClipDuration()` 계약을 쓰도록 맞췄다. 텍스트·스티커·이미지 클립은 기존 확장 동작을 유지한다.
+  - 회귀 테스트 `E3: media duration edits cannot outlive the capped tail freeze` 추가: trim-end 25초, Inspector duration 25초, 2배속(15초 상한), 잘못된 저장 행 복구·멱등성, 오디오 동일 불변식, 텍스트 대조군, UI 상한 계약을 검증한다.
+- **수정 전/후 실측** (`freeze-cap-before.json`, `freeze-cap-after.json`, `freeze-cap-ffmpeg.json`, `freeze-cap-ffmpeg.log`, `freeze-cap-probe.mjs`, `freeze-cap-ffmpeg.sh`):
+  - 10초 1× 비디오에 아웃포인트 25초: before `duration=25, sourceSpan=10, freeze=10`(불변식 오차 5초, Rust 미디어 레이어 기대 20초) → after `duration=20, sourceSpan=10, freeze=10`(오차 0초, 레이어 20초).
+  - Inspector duration 25초 입력과 `duration=25, sourceSpan=10, freeze=20` 저장 행 정규화도 동일하게 **25→20초**로 복구됐고, 재정규화 결과는 바이트 동일(멱등)했다. 2× 속도에서는 상한이 `10/2 + 10 = 15초`로 속도에 맞게 줄었고, 오디오도 20초/프리즈 10초로 일치했으며 텍스트 대조군은 25초를 유지했다.
+  - 실제 FFmpeg 7.1.5에서 Rust `build_media_layer()`와 같은 체인(`trim 10s → tpad 10s → trim clip.duration`)을 1fps로 실행: before 요청(25초)의 미디어 레이어는 **20프레임 = 20초**에서 끝났고(타임라인 25초와 5초 불일치), after 요청(20초)도 20초로 끝나 일치했다.
+- **검증**:
+  - `PATH=/opt/node22/bin:$PATH npm test` → **167 passed / 0 failed** (`freeze-cap-npm-test.log`).
+  - `npx tsc --noEmit` → 통과, 출력 0바이트 (`freeze-cap-tsc.log`).
+  - `PATH=/opt/node22/bin:$PATH npm run build` → 통과, `index-4UDzeMIG.js` **497.12 kB / gzip 157.52 kB** (`freeze-cap-build.log`).
+  - `git diff --check` 통과. Rust 무변경. 이번 회차에는 Vite/Chromium을 띄우지 않았고 테스트 프로세스 잔류도 없다.
+- **한계(정직)**:
+  - 이번 결함은 순수 모델·UI 상한·필터 계약의 산술 불일치이므로 브라우저 픽셀 비교 대신 모델 실측과 실제 FFmpeg 체인 실행으로 확인했다. 실제 Tauri 창에서 드래그 감각을 반복 측정하지는 않았다.
+  - 실제 FFmpeg 실측은 10초 합성 비디오/1fps 한 조합의 미디어 레이어이며, 오디오는 같은 TS 불변식과 계약 테스트로만 확인했다. Rust `normalize_project()`의 방어적 freeze clamp 30은 무변경이며, TS가 전달하는 정규화 프로젝트는 이제 항상 0..10초와 `duration=sourceSpan/speed+freeze`를 만족한다.

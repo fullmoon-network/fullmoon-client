@@ -6,11 +6,14 @@ import { useT } from "../i18n";
 import {
   CAPTION_PRESETS,
   COLOR_PRESETS,
+  MAX_FREEZE,
+  MIN_CLIP_SEC,
   SPEED_PRESETS,
   STICKER_COLORS,
   STICKER_PRESETS,
   clamp,
   formatStudioTime,
+  maxMediaClipDuration,
   projectDuration,
   trackMoveOptions,
   transformAt,
@@ -213,6 +216,7 @@ export function StudioInspector(props: StudioInspectorProps) {
   const isText = clip.kind === "text";
   const isSticker = clip.kind === "sticker";
   const isAudioCapable = clip.kind === "media" || clip.kind === "audio";
+  const durationMax = isAudioCapable ? maxMediaClipDuration(clip) : 3600;
   const isVisual = clip.kind !== "audio";
   const tabOptions: Array<{ id: InspectorTab; label: string; icon: "move" | "palette" | "volume" | "text" }> = [
     { id: "transform", label: t("studio.transform"), icon: "move" },
@@ -390,7 +394,7 @@ export function StudioInspector(props: StudioInspectorProps) {
               <RangeRow label={t("studio.speed")} value={clip.speed} min={0.25} max={4} step={0.05} format={(v) => `${v.toFixed(2)}×`} disabled={!isAudioCapable} onChange={(v) => onEffect(clip.id, { type: "speed", speed: v })} />
               <p className="studio-hint">{t("studio.speedHint")}</p>
               <div className="studio-freeze-row">
-                <RangeRow label={t("studio.freeze")} value={clip.freeze} min={0} max={10} step={0.1} format={(v) => `${v.toFixed(1)}s`} disabled={!isAudioCapable} onChange={(v) => onEffect(clip.id, { type: "freeze", seconds: v })} />
+                <RangeRow label={t("studio.freeze")} value={clip.freeze} min={0} max={MAX_FREEZE} step={0.1} format={(v) => `${v.toFixed(1)}s`} disabled={!isAudioCapable} onChange={(v) => onEffect(clip.id, { type: "freeze", seconds: v })} />
                 <Button size="sm" variant="soft" disabled={!isAudioCapable} onClick={() => onEffect(clip.id, { type: "freeze", seconds: 2 })}>{t("studio.freezeButton")}</Button>
               </div>
             </Section>
@@ -556,7 +560,7 @@ export function StudioInspector(props: StudioInspectorProps) {
             </label>
             <label className="studio-mini-field">
               <span>{t("studio.durationTime")}</span>
-              <input className="input num" type="number" min={0.1} step={0.05} value={Number(clip.duration.toFixed(2))} onChange={(e) => update({ duration: clamp(Number(e.target.value) || 0.1, 0.1, 3600) })} />
+              <input className="input num" type="number" min={MIN_CLIP_SEC} max={durationMax} step={0.05} value={Number(clip.duration.toFixed(2))} onChange={(e) => update({ duration: clamp(Number(e.target.value) || MIN_CLIP_SEC, MIN_CLIP_SEC, durationMax) })} />
             </label>
             {isAudioCapable && (
               <label className="studio-mini-field">

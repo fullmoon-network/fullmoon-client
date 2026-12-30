@@ -19,7 +19,7 @@ import * as model from "../src/studio/model.ts";
 import * as projectFile from "../src/studio/projectFile.ts";
 import { createRecoveryQueue } from "../src/studio/recoveryQueue.ts";
 import { mediaElementHasAudio, webAudioRouteKeepsMediaClock } from "../src/studio/mediaProbe.ts";
-import type { StudioAsset } from "../src/studio/types.ts";
+import type { StudioAsset, StudioClip } from "../src/studio/types.ts";
 import * as chroma from "../src/studio/chroma.ts";
 import * as cache from "../src/studio/cache.ts";
 import { createPlayheadClock } from "../src/studio/playhead.ts";
@@ -2315,6 +2315,102 @@ test("E3: inspector duration edits keep source span and freeze consistent", () =
   // Clearing freeze on the shortened clip no longer jumps its duration back out.
   const cleared = model.locateClip(model.setClipFreeze(project, "m", 0), "m")!.clip;
   assert.equal(cleared.duration, 3);
+});
+
+test("E3: media duration edits cannot outlive the capped tail freeze", () => {
+  const videoAsset = {
+    id: "cap-video",
+    name: "cap.mp4",
+    kind: "video" as const,
+    path: "/cap.mp4",
+    durationSec: 10,
+    width: 1920,
+    height: 1080,
+    fps: 30,
+    hasAudio: true,
+    sizeBytes: 10,
+  };
+  let project = model.createBlankProject("freeze-cap");
+  project.assets = [videoAsset];
+  const videoTrack = project.tracks.find((track) => track.kind === "video")!;
+  project = model.addClip(
+    project,
+    videoTrack.id,
+    model.mediaClipFromAsset(videoAsset, "video", 0, "cap"),
+  );
+
+  const consistent = (candidate: StudioClip) => {
+    const base = candidate.sourceSpan / candidate.speed;
+    assert.ok(Math.abs(candidate.duration - (base + candidate.freeze)) < 1e-6);
+    assert.ok(candidate.freeze <= model.MAX_FREEZE + 1e-9);
+  };
+
+  // Dragging the out-point far past the source caps at source + 10 s freeze,
+  // instead of leaving duration 25 s with freeze clamped to 10 s.
+  project = model.trimClip(project, "cap", "end", 25);
+  let clip = model.locateClip(project, "cap")!.clip;
+  assert.deepEqual([clip.duration, clip.sourceSpan, clip.freeze], [20, 10, 10]);
+  consistent(clip);
+
+  // The inspector duration field goes through the same cap.
+  clip = model.locateClip(model.updateClip(project, "cap", { duration: 25 }), "cap")!.clip;
+  assert.deepEqual([clip.duration, clip.sourceSpan, clip.freeze], [20, 10, 10]);
+  consistent(clip);
+
+  // Speed keeps the cap tied to the real playable span (10 s / 2x + 10 s).
+  let fast = model.changeClipSpeed(project, "cap", 2);
+  fast = model.trimClip(fast, "cap", "end", 25);
+  clip = model.locateClip(fast, "cap")!.clip;
+  assert.deepEqual([clip.duration, clip.sourceSpan, clip.freeze], [15, 10, 10]);
+  consistent(clip);
+
+  // A stale persisted row is repaired and stays idempotent on the next load.
+  const raw = model.cloneProject(project);
+  const rawClip = model.locateClip(raw, "cap")!.clip;
+  rawClip.duration = 25;
+  rawClip.sourceSpan = 10;
+  rawClip.freeze = 20;
+  const repaired = model.normalizeProject(raw);
+  clip = model.locateClip(repaired, "cap")!.clip;
+  assert.deepEqual([clip.duration, clip.sourceSpan, clip.freeze], [20, 10, 10]);
+  assert.equal(
+    JSON.stringify(model.normalizeProject(model.cloneProject(repaired))),
+    JSON.stringify(repaired),
+  );
+
+  // Audio shares the invariant; text clips are intentionally not capped by a
+  // media freeze hold.
+  const audioAsset: StudioAsset = {
+    ...videoAsset,
+    id: "cap-audio",
+    name: "cap.wav",
+    kind: "audio",
+    path: "/cap.wav",
+    width: 0,
+    height: 0,
+    fps: 0,
+  };
+  const audioTrack = project.tracks.find((track) => track.kind === "audio")!;
+  let audioProject = model.addClip(
+    project,
+    audioTrack.id,
+    model.mediaClipFromAsset(audioAsset, "audio", 0, "acap"),
+  );
+  audioProject = model.trimClip(audioProject, "acap", "end", 25);
+  clip = model.locateClip(audioProject, "acap")!.clip;
+  assert.deepEqual([clip.duration, clip.sourceSpan, clip.freeze], [20, 10, 10]);
+
+  let textProject = model.createBlankProject("freeze-text");
+  textProject = model.addTrack(textProject, "text");
+  const textTrack = textProject.tracks.find((track) => track.kind === "text")!;
+  const textClip = model.makeTextClip(0, "caption");
+  textProject = model.addClip(textProject, textTrack.id, textClip);
+  textProject = model.trimClip(textProject, textClip.id, "end", 25);
+  assert.equal(model.locateClip(textProject, textClip.id)!.clip.duration, 25);
+
+  assert.ok(inspector.includes("max={MAX_FREEZE}"));
+  assert.ok(inspector.includes("max={durationMax}"));
+  assert.ok(timeline.includes("current.maxDuration"));
 });
 
 test("E3: a click without dragging leaves no undo step or dirty mutation", () => {
