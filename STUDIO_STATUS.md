@@ -14,6 +14,7 @@
 - [x] **프리뷰 contain/cover 프레임 맞춤** — 실제 320×320 H.264 MP4 업로드(blob, readyState 4) 후 16:9 스테이지 729×410·비디오 727×408, 중앙 non-dark **0.699(contain) → 1.000(cover)**, 9:16 full/half 비율 0.563, 오류 0 — 계약 단언 4개 추가
 - [x] **프리뷰 자막·스티커 그래픽** — 실제 자막 2줄·좌측 정렬(42→15.91px, 75.6×44.5)과 ♥ 스티커(148→56.06px, 71.2×76.2)를 스테이지 729.3×410.2 안에 렌더, fallback 1/1→0/0·실제 그래픽 0/0→1/1, 자막 흰 픽셀 421/3,496·스티커 금색 1,326/5,544, 오류 0 — 계약 테스트 1개 추가
 - [x] **프리뷰 그래픽 9:16·키프레임/회전/블렌드·색보정** — 9:16(230.8×410.2, 0.5625)에서 자막 #FFB000·스티커 ★의 키프레임(0.37s **16.5°/1.1266/0.9375**, 정점 **-24°/1.0/0.6**)·blend(screen/lighten)·stage 내부를 실측(오류 0). 자막 Mono 채도 **124.3→7.78**, 스티커 Vivid **113.59→174.55**를 확인하고, Rust `build_text_layer`가 `color_grade_chain`을 누락해 내보내기만 색보정을 잃던 버그를 수정(프로덕션 자막 체인 A/B 채도 **75.67→0.00**, max 116→0) — Rust 테스트 1개·npm 계약 1개 추가
+- [x] **64트랙 수직 스크롤 병목 완화** — 오디오 행 waveform을 44개 `<i>`(행당 204노드)에서 단일 `<svg><path>`(행당 75노드)로 바꾸고 `laneLength` 공유·`FrameCache.peek`·`PeakCache.load` 중복제거·`onScroll` 가상 윈도 불변 bail-out·`memo(Icon)`을 적용해 8/64 트랙 DOM **1354→1096(-19%)**, 수직 스크롤 메인스레드 작업 **1762→1605ms(-9%)**·스타일 **378→325ms(-14%)**, 2× CPU 스로틀에서 **42.8→48.8fps**(>33ms 프레임 13.7→7.7/2.5s) — TS 계약 1개 추가
 - [x] **자막·스티커 색보정 RGBA→YUV 손상·프리멀티플라이 제거** — FFmpeg `hue/eq/colorbalance`가 straight RGBA를 `yuva444p`로 자동 변환하며 알파(224→196)·휘도(텍스트 113→129, 박스 3→0)를 왜곡하고 `drawtext alpha=`가 페이드 중 글자색을 51까지 프리멀티플라이하던 문제를 커버리지 마스크(`alphaextract`+`alphamerge`)+`overlay=format=gbrp`+16-bit RGB `colorchannelmixer`/`lutrgb` 체인으로 수정; CSS Mono 기준 박스 `(3,3,3,224)`·텍스트 `(113,113,113,255)`·회색 배경 `(18,18,18)` 정확 일치, 페이드 0.5s 글자 51→113(대비 1.66→4.24), 프리뷰/내보내기 필터 순서 일치 — TS 계약 1개 갱신·Rust 단위 2개 추가
 - [x] **긴 자막 자동 줄바꿈·overlay/multiply RGB 정합** — TS/Rust 공용 결정적 줄바꿈(48px 혼합 캡션 2줄 [442,158]·9:16 [136,50], 42px 한글 80자 35/35/10, FFmpeg textfile 일치·2줄 밴드 [279,295]/[297,313])과 GBRAP `overlay=format=gbrp`+`split=2`+`maskedmerge` 경로를 적용; multiply [40,50,26] vs 프리뷰 [42,51,29] Δmax 3, overlay [81,100,89] vs [83,102,90] Δmax 2, 알파 밖 [51,102,153] Δ0, 오류 0 — 계약 테스트 2개 추가·Rust 단위 1개/실렌더 2개 추가
 - [x] **프리뷰 페이드 인/아웃** — 실제 2.0s 320×320 H.264(blob·readyState 4)에 fadeIn/Out 0.8s를 UI로 설정해 seek 0.2/0.4/0.8/1.2/1.6/1.8s에서 opacity **1.000×6 → 0.25/0.50/1.00/1.00/0.50/0.25**으로 수정; Rust `clip_fades` max/clamp 의미와 일치, 페이드 중 하위 레이어 컬링 방지 — 계약 테스트 1개 추가
@@ -997,5 +998,31 @@ E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 �
   - `CARGO_TARGET_DIR=/mnt/ssd120/build/fullmoon-studio/cargo-target FULLMOON_STUDIO_SCRATCH=/mnt/ssd120/build/fullmoon-studio/test-tmp cargo test -j 2` → **131 passed / 0 failed / 21 ignored** (`caption-grade-cargo-test.log`).
   - `cargo test -j 2 studio::tests::real_multitrack_render_evidence -- --ignored --nocapture` → **1 passed**, 실제 production 렌더 재생성. 동 테스트가 ignore 상태에서 방치돼 있던 ducking 창 기대값 `3.8500`을 현재 더킹 계약(비더킹 voice 클립 `second` 2.6–4.4s 포함)에 맞는 `4.4000`으로 복원했다.
 - **한계(정직)**:
-  - 64트랙 수직 스크롤 50.2fps(p95 33.4ms) 성능 병목은 이번 1순위 시각 결함 회차에서 수정하지 않았다(2순위).
+  - 64트랙 수직 스크롤 50.2fps(p95 33.4ms) 성능 병목은 다음 회차(아래 「64트랙 수직 스크롤 병목」 절)에서 별도 커밋으로 다뤘다.
   - CSS 기준은 Chromium 159 실측 swatch이며, macOS Safari/Firefox의 CSS filter 반올림은 ±1 차이 날 수 있다.
+
+### 성능 수정: 64트랙 타임라인 수직 스크롤의 행 마운트 비용 (2026-12-30)
+
+- **원인**:
+  - 수직 스크롤은 160px/프레임(≈3.3행)마다 가상 트랙 윈도가 이동해 `TrackRow`와 `ClipCard`가 매 프레임 새로 마운트·언마운트된다. CPU 프로파일에서 `removeChild` 70.9ms·`setAttribute` 58.5ms·스타일 적용(`Hp`) 47.8ms·React reconcile ~120ms가 2.5초 스크롤에서 지배적이었다(헤드리스 Chromium 159, 1600×1000, `?studio=stress`).
+  - 오디오 행은 클립마다 waveform을 44개 `<i>`로 렌더해 행당 204노드(가시 8행 중 오디오 2행이 408노드)로 미디어 행(70노드)의 3배였다. 또 `TrackRow`마다 `timelineLength(project, 12)`로 256클립을 다시 훑었고, 캐시된 썸네일도 첫 렌더는 빈 값으로 그린 뒤 promise로 다시 그렸다.
+  - `onScroll`은 가상 행 윈도가 그대로인 작은 스크롤·경계 클램프에서도 매번 `setViewport`로 타임라인 전체를 재렌더했고, `Icon`이 memo되지 않아 툴바 아이콘까지 매 커밋 다시 호출됐다.
+- **수정**:
+  - `cache.ts`: `FrameCache.peek()`(비변형 LRU 읽기)와 `PeakCache.load()`(진행 중 디코드 공유, 빈 결과는 캐시 안 함) 추가.
+  - `StudioTimeline.tsx`: `Waveform`을 44개 `<i>`에서 44개 막대를 담은 단일 `<svg><path>`로 교체(동일 175×100 좌표·`preserveAspectRatio="none"`, CSS `.studio-wave`). `laneLength`를 `StudioTimeline`에서 `useMemo`로 한 번 계산해 `TrackRow`에 전달. `useFrameThumb`은 `studioFrameCache.peek()`로 첫 렌더부터 캐시 썸네일을 사용. `onScroll` rAF는 `virtualTrackWindow(old…)`/`(top…)`의 `start/end`가 같으면 이전 state를 반환해 재렌더를 생략. `Waveform`은 `studioPeakCache.load()`를 사용.
+  - `Icon.tsx`: `export const Icon = memo(...)`로 동일 props 아이콘 재렌더 차단.
+- **실측 전/후** (`timeline-scroll-summary.json`, `timeline-scroll-compare.mjs`):
+  - DOM: 8/64 트랙·24/256 클립 유지, 전체 노드 **1354→1096(-19%)**, 오디오 행 노드 **204→75(-63%)**, waveform 노드 **264→24**.
+  - 무부하(1×, 1600×1000, 6회 평균): 메인스레드 작업 **1797→1605ms(-11%)**, Script **544→473ms(-13%)**, RecalcStyle **380→325ms(-14%)**, Layout **248→233ms(-4%)**. vsync 상한 때문에 fps는 양쪽 59.4-59.6로 동일.
+  - 2× CPU 스로틀(CDP `Emulation.setCPUThrottlingRate=2`, 2.5초 스크롤, 3회×3세트): before **41.7-43.2fps·mean 23.2-24.0ms·>33ms 13.7-15.7프레임**, after **48.8-51.4fps·mean 19.5-20.5ms·>33ms 6.7-8.0프레임** (+14~19% fps, >33ms 프레임 약 절반, 최악 프레임 55.6→50.0ms).
+  - 시각 회귀 없음: `timeline-scroll-before-after.png`(오디오 행 waveform before/after) 비교.
+  - 원 관측치(`timeline-bench-2026-12-30.json`, 호스트 부하 중): 50.2fps·p95 33.4ms·>33ms 9/127. 이 머신의 무부하 재현은 before 59.4fps로 부하 영향이 컸고, 그래서 부하를 모사한 2× 스로틀 비교를 함께 기록했다.
+- **검증**:
+  - `PATH=/opt/node22/bin:$PATH npm test` → **162 passed / 0 failed** (`timeline-scroll-npm-test.log`).
+  - `npx tsc --noEmit` → 통과, 출력 0 (`timeline-scroll-tsc.log`).
+  - `npm run build` → 통과, index **492.78 kB / gzip 156.18 kB** (`timeline-scroll-build.log`).
+  - `CARGO_TARGET_DIR=/mnt/ssd120/build/fullmoon-studio/cargo-target FULLMOON_STUDIO_SCRATCH=/mnt/ssd120/build/fullmoon-studio/test-tmp cargo test -j 2` → **131 passed / 0 failed / 21 ignored** (`timeline-scroll-cargo-test.log`, Rust 무변경).
+  - 신규 TS 계약 `E2c: timeline vertical scroll reuses frame/peak caches and keeps row DOM small` — `peek` 비변형성, `PeakCache.load` 3중 동시 호출 1회 디코드, 빈 결과 비캐시, waveform 단일 SVG 경로, `laneLength` 전달, `onScroll` bail-out, `memo(Icon)` 단언.
+- **한계(정직)**:
+  - 실측은 MockCore stress fixture + headless Chromium 159이며, Tauri WebKitGTK·실제 FFmpeg 썸네일 디코드 부하는 별도다. 실제 Tauri에서는 `core.studio_frame` 비용이 더 크므로 스크롤 중 thumbnail 요청 지연 같은 후속 최적화 여지가 있다.
+  - 2× 스로틀 수치는 CPU 부하를 모사한 상대 비교이며 실제 저사양 기기 벤치가 아니다.

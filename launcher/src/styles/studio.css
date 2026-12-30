@@ -1281,10 +1281,8 @@
 .studio-clip-handle.right { right: 0; }
 .studio-clip:hover .studio-clip-handle, .studio-clip.is-selected .studio-clip-handle { opacity: 1; }
 .studio-clip-cross { position: absolute; inset: 0; pointer-events: none; background: repeating-linear-gradient(135deg, transparent 0 4px, color-mix(in srgb, var(--clip-bar) 18%, transparent) 4px 6px); }
-.studio-wave { position: absolute; inset: 4px 2px 2px; display: flex; align-items: center; gap: 1px; opacity: 0.45; pointer-events: none; }
-.studio-wave i { flex: 1; min-width: 1px; max-width: 3px; display: block; border-radius: 1px; background: var(--clip-bar); }
+.studio-wave { position: absolute; left: 2px; top: 5px; bottom: 2px; width: min(175px, calc(100% - 4px)); opacity: 0.42; pointer-events: none; color: var(--clip-bar); fill: currentColor; }
 .studio-clip.kind-audio .studio-clip-main { margin: 4px 5px 3px 3px; padding: 0 5px; justify-content: center; border-radius: 3px; background: color-mix(in srgb, var(--clip-fill) 86%, transparent); }
-.studio-clip.kind-audio .studio-wave { inset: 5px 2px 2px; opacity: 0.42; }
 
 .studio-timeline-empty { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 5px; color: var(--text-3); text-align: center; }
 .studio-timeline-empty strong { color: var(--text-2); font-size: 12px; }

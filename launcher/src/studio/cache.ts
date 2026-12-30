@@ -106,6 +106,13 @@ export class FrameCache {
     return `${assetId}@${bucket.toFixed(1)}:w${Math.max(32, Math.round(width * scale))}`;
   }
 
+  /** Synchronous read for the first render of a recycled timeline row. Without
+   *  this, a remounted clip renders an empty thumbnail, schedules a promise and
+   *  re-renders once the cached frame resolves. */
+  peek(asset: Pick<StudioAsset, "id">, atSec: number, width: number, scale = 1): string | undefined {
+    return this.lru.peek(this.key(asset.id, atSec, width, scale));
+  }
+
   async getOrLoad(
     asset: StudioAsset,
     atSec: number,
@@ -132,13 +139,36 @@ export class FrameCache {
 
 export class PeakCache {
   readonly lru = new LruCache<string, number[]>(24);
+  private readonly pending = new Map<string, Promise<number[]>>();
 
   get(assetId: string): number[] | undefined {
     return this.lru.get(assetId);
   }
 
+  peek(assetId: string): number[] | undefined {
+    return this.lru.peek(assetId);
+  }
+
   set(assetId: string, peaks: number[]): void {
     this.lru.set(assetId, peaks);
+  }
+
+  /** Load waveform buckets with in-flight de-duplication. Every visible clip
+   *  on the same audio track asks for peaks while a row mounts; without this,
+   *  four clips queued four identical decodes before the first one finished. */
+  load(assetId: string, loader: () => Promise<number[]>): Promise<number[]> {
+    const hit = this.lru.peek(assetId);
+    if (hit) return Promise.resolve(hit);
+    const inflight = this.pending.get(assetId);
+    if (inflight) return inflight;
+    const request = loader()
+      .then((buckets) => {
+        if (buckets.length) this.lru.set(assetId, buckets);
+        return buckets;
+      })
+      .finally(() => this.pending.delete(assetId));
+    this.pending.set(assetId, request);
+    return request;
   }
 }
 

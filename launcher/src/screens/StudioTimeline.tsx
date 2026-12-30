@@ -72,6 +72,7 @@ interface RowProps {
   index: number;
   total: number;
   project: StudioProject;
+  laneLength: number;
   pps: number;
   viewStart: number;
   viewEnd: number;
@@ -90,68 +91,83 @@ interface RowProps {
   onAddClipHere: (track: StudioTrack) => void;
 }
 
+function thumbTime(clip: StudioClip): number {
+  return Math.max(0, clip.kind === "image" ? 0.5 : clip.sourceStart + Math.min(clip.sourceSpan * 0.5, clip.sourceSpan - 0.05));
+}
+
 function useFrameThumb(asset: StudioAsset | undefined, clip: StudioClip, width: number): string | null {
-  const [url, setUrl] = useState<string | null>(null);
+  const thumbable = !!asset && (clip.kind === "media" || clip.kind === "image");
+  const at = thumbable ? thumbTime(clip) : 0;
+  // Fast-scrolling rows remount constantly; start from the cache so a cached
+  // frame paints in the first render instead of scheduling a promise + setState.
+  const [url, setUrl] = useState<string | null>(() =>
+    thumbable && asset ? studioFrameCache.peek(asset, at, width, 1) ?? null : null,
+  );
   useEffect(() => {
     let live = true;
-    if (!asset || (clip.kind !== "media" && clip.kind !== "image")) {
+    if (!thumbable || !asset) {
       setUrl(null);
       return;
     }
-    const at = clip.kind === "image" ? 0.5 : clip.sourceStart + Math.min(clip.sourceSpan * 0.5, clip.sourceSpan - 0.05);
+    const cached = studioFrameCache.peek(asset, at, width, 1);
+    if (cached) {
+      setUrl(cached);
+      return;
+    }
     void studioFrameCache
-      .getOrLoad(asset, Math.max(0, at), width, 1, (a, sec, w) => core.studio_frame(a, sec, w))
+      .getOrLoad(asset, at, width, 1, (a, sec, w) => core.studio_frame(a, sec, w))
       .then((next) => {
         if (live) setUrl(next);
       });
     return () => {
       live = false;
     };
-  }, [asset, clip.id, clip.kind, clip.sourceSpan, clip.sourceStart, width]);
+  }, [asset, at, thumbable, width]);
   return url;
 }
 
-function Waveform({ asset, clip }: { asset?: StudioAsset; clip: StudioClip }) {
-  const [peaks, setPeaks] = useState<number[]>(() => (asset ? studioPeakCache.get(asset.id) ?? [] : []));
+function Waveform({ asset }: { asset?: StudioAsset }) {
+  const [peaks, setPeaks] = useState<number[]>(() => (asset ? studioPeakCache.peek(asset.id) ?? [] : []));
   useEffect(() => {
     let live = true;
     if (!asset) return;
-    const cached = studioPeakCache.get(asset.id);
+    const cached = studioPeakCache.peek(asset.id);
     if (cached) {
       setPeaks(cached);
       return;
     }
-    void core
-      .studio_peaks(asset)
-      .then((res) => {
-        if (!live || !res.buckets.length) return;
-        studioPeakCache.set(asset.id, res.buckets);
-        setPeaks(res.buckets);
+    void studioPeakCache.load(asset.id, () => core.studio_peaks(asset).then((res) => res.buckets))
+      .then((buckets) => {
+        if (live && buckets.length) setPeaks(buckets);
       })
       .catch(() => {});
     return () => {
       live = false;
     };
   }, [asset]);
-  const bars = useMemo(() => {
-    if (!peaks.length) return null;
+  // 44 <i> bars per audio clip dominated the DOM of a virtualized audio row
+  // (132 nodes for three clips). Encode the same 44 bars as one SVG path so
+  // mounting a row during vertical scroll only appends two nodes.
+  const path = useMemo(() => {
+    if (!peaks.length) return "";
     const count = 44;
     const step = Math.max(1, Math.floor(peaks.length / count));
-    const out: number[] = [];
+    const parts: string[] = [];
     for (let i = 0; i < count; i++) {
       const first = peaks[(i * step) % peaks.length] ?? 0;
       const second = peaks[((i * step + Math.floor(step / 2)) % peaks.length)] ?? 0;
-      out.push(Math.max(0.08, Math.min(1, Math.max(first, second))));
+      const value = Math.max(0.08, Math.min(1, Math.max(first, second)));
+      const height = Math.max(8, Math.round(value * 100));
+      const y = Math.round((100 - height) / 2);
+      parts.push(`M${i * 4} ${y}h3v${height}h-3z`);
     }
-    return out;
+    return parts.join("");
   }, [peaks]);
-  if (!bars) return null;
+  if (!path) return null;
   return (
-    <span className="studio-wave" aria-hidden>
-      {bars.map((v, i) => (
-        <i key={i} style={{ height: `${Math.round(v * 100)}%` }} />
-      ))}
-    </span>
+    <svg className="studio-wave" viewBox="0 0 175 100" preserveAspectRatio="none" aria-hidden>
+      <path d={path} />
+    </svg>
   );
 }
 
@@ -222,7 +238,7 @@ const ClipCard = memo(function ClipCard({
       {thumb && clip.kind !== "audio" && (
         <span className="studio-clip-thumb" style={{ backgroundImage: `url(${thumb})` }} aria-hidden />
       )}
-      {clip.kind === "audio" && <Waveform asset={asset} clip={clip} />}
+      {clip.kind === "audio" && <Waveform asset={asset} />}
       {hasFadeIn && <span className="studio-clip-fade in" style={{ width: `${fadeInPct}%` }} aria-hidden />}
       {hasFadeOut && <span className="studio-clip-fade out" style={{ width: `${fadeOutPct}%` }} aria-hidden />}
       <span className="studio-clip-main">
@@ -270,6 +286,7 @@ const TrackRow = memo(function TrackRow({
   index,
   total,
   project,
+  laneLength,
   pps,
   viewStart,
   viewEnd,
@@ -294,7 +311,6 @@ const TrackRow = memo(function TrackRow({
     [track.clips, viewStart, viewEnd],
   );
   const selectedTrack = selectedTrackId === track.id;
-  const laneLength = timelineLength(project, 12);
   const isDropTarget = drag?.targetTrackId === track.id && drag.trackId !== track.id;
   return (
     <div
@@ -489,7 +505,7 @@ export function StudioTimeline(props: StudioTimelineProps) {
   liveRef.current = { project, pps, props };
   dragRef.current = drag;
 
-  const laneLength = timelineLength(project, 12);
+  const laneLength = useMemo(() => timelineLength(project, 12), [project]);
   const laneW = laneLength * pps;
   const viewStart = Math.max(0, (viewport.left - HEADER_W) / pps);
   const viewEnd = Math.max(viewStart, (viewport.left + viewport.width - HEADER_W) / pps);
@@ -516,7 +532,22 @@ export function StudioTimeline(props: StudioTimelineProps) {
     if (!el || scrollFrame.current) return;
     scrollFrame.current = window.requestAnimationFrame(() => {
       scrollFrame.current = 0;
-      setViewport((old) => ({ ...old, top: el.scrollTop, left: el.scrollLeft }));
+      const top = el.scrollTop;
+      const left = el.scrollLeft;
+      setViewport((old) => {
+        if (old.top === top && old.left === left) return old;
+        // Vertical wheel deltas below one row, and the clamped ends of the
+        // scroll, do not change the mounted slice. Keep the last committed
+        // `top` (which `rows` is derived from) instead of re-rendering the
+        // whole timeline and every mounted row for an identical window.
+        if (left === old.left && Number.isFinite(old.height) && old.height > 0) {
+          const total = liveRef.current.project.tracks.length;
+          const before = virtualTrackWindow(old.top, old.height, ROW_H, total, 2);
+          const after = virtualTrackWindow(top, old.height, ROW_H, total, 2);
+          if (before.start === after.start && before.end === after.end) return old;
+        }
+        return { ...old, top, left };
+      });
       setAddOpen(false);
     });
   }, []);
@@ -838,6 +869,7 @@ export function StudioTimeline(props: StudioTimelineProps) {
                     index={index}
                     total={trackCount}
                     project={project}
+                    laneLength={laneLength}
                     pps={pps}
                     viewStart={viewStart}
                     viewEnd={viewEnd}
