@@ -23,6 +23,7 @@
 | **R11** | Studio 이미지 입력의 FFmpeg `image2` 패턴 오인식(한글·공백·대괄호·특수문자 경로) 수정, 가져오기·프레임·프록시·자막·출력 실측 | **구현·검증 완료** |
 | **R12** | ReplayMod 멀티캠/키프레임 타임라인 편집의 0초 미만·클립 길이 초과 타임스탬프와 역순 구간(start ≥ end)이 렌더 크래시·빈 출력으로 이어지던 zoompan pre-fit/pad 결함 수정, 실제 FFmpeg/ffprobe 검증 | **구현·검증 완료** |
 | **R13** | Studio 타임라인에서 원본보다 길게 늘린 미디어 클립의 후반부가 내보내기에서 캔버스 배경으로 사라지던 freeze/tpad 불일치 수정, 실제 FFmpeg/ffprobe 검증 | **구현·검증 완료** |
+| **R14** | Studio 자동 크로스페이드가 2초 초과 겹침에서도 프리뷰는 2초·내보내기는 겹침 전체(최대 5초)로 렌더되던 프리뷰/내보내기 페이드 불일치 수정, 실제 FFmpeg/ffprobe·픽셀 검증 | **구현·검증 완료** |
 
 ## R1 완료 범위
 
@@ -240,6 +241,17 @@
 - [x] 검증: replaymod 26개, R13 확장 클립 2개, R12 키프레임/멀티캠 2개, R4 멀티캠·R7 프록시·렌더 취소·Studio 배치 가져오기·R9 폰트·R11 극단 경로 회귀, FFmpeg 인자·그래프·키프레임·중복 키프레임·색 프리셋·자막 줄바꿈·오디오 계약 단위, `npm test` 298개, `npx tsc --noEmit`, `npm run build`
 - [x] R13 증거: `/mnt/ssd120/evidence/fullmoon-replay/` (`R13_GATE.md`, `R13_SUMMARY.md`, `R13_pre-fix-fail.log`, `R13_post-fix-pass.log`, `r13-artifacts/`, `R13_SHA256SUMS`)
 
+## R14 안정화 완료 범위
+
+- [x] Studio 자동 크로스페이드가 2초를 넘는 겹침에서 프리뷰와 내보내기의 페이드 길이가 달라지던 불일치 수정
+  - 프런트엔드 `normalizeProject()`는 클립 `crossfade`를 모두 0으로 초기화한 뒤 인접 겹침에서 `min(overlap, a.duration, b.duration, 2)`로 자동 크로스페이드를 계산한다. 실제로 두 6초 클립을 4초 겹치게 놓으면 프리뷰는 2초 페이드(`blue` 알파 3초 0.5·5초 1.0)를 쓴다.
+  - 내보내기 `render_core()`는 요청 프로젝트를 Rust `normalize_project()`로 다시 정규화하는데, 이 함수는 `crossfade`를 `0..5`로 클램프만 하고 겹침에서 `.min(5.0)`으로 다시 계산했다. 그 결과 같은 프로젝트가 프리뷰 2초·내보내기 4초 페이드로 렌더돼, 타임라인 미리보기와 최종 출력이 서로 다른 전환이 나왔다.
+  - `normalize_project()`가 프리뷰와 동일하게 모든 클립 `crossfade`를 0으로 초기화한 뒤 겹침 자동 크로스페이드를 `AUTO_CROSSFADE_MAX_SEC = 2.0`으로 제한하도록 수정했고, `auto_crossfade`가 꺼진 프로젝트에서는 후행 클립의 잔여 `crossfade`도 남지 않는다. 프런트엔드 `normalizeProject()`와 인스펙터의 2초 전환 상한을 단일 계약으로 맞췄다.
+  - 회귀: 두 6초 클립을 4초 겹치게 한 프로젝트를 실제 `render_core()`로 640×360·15fps·8초 렌더 → `ffprobe` H.264 640×360·15fps·120프레임·yuv420p·8.000초·오디오 존재, 전체 디코드 exit 0. 필터그래프 `fade=t=out:st=4.0000:d=2.0000`·`fade=t=in:st=2.0000:d=2.0000` 확인, 픽셀 1.0초 `[252,0,0]`·3.0초 `[127,0,126]`(프리뷰 50/50 기대 `[126,0,126]`)·5.0초 `[0,0,252]`·7.0초 `[0,0,252]`
+  - fix-first: 패치 전 같은 테스트 exit 101(내보내기 정규화 `crossfade=4.0`, 필터그래프 `d=4.0000`, 3.0초 픽셀 `[141,0,69]`·5.0초 `[15,0,194]`), 패치 후 exit 0. 프런트엔드 계약 테스트도 패치 전 exit 1, 패치 후 exit 0
+- [x] 검증: replaymod 26개, R14 자동 크로스페이드 2개, R13 확장 클립 2개, R12 키프레임/멀티캠 2개, R11 극단 경로·R4 멀티캠·R7 프록시·렌더 취소·Studio 배치 가져오기·R9 폰트 회귀, FFmpeg 인자·그래프·키프레임·중복 키프레임·색 프리셋·자막 줄바꿈·오디오 계약 단위, `npm test` 299개, `npx tsc --noEmit`, `npm run build`
+- [x] R14 증거: `/mnt/ssd240/evidence/fullmoon-replay/` (`R14_GATE.md`, `R14_SUMMARY.md`, `R14_pre-fix-fail.log`, `R14_post-fix-pass.log`, `R14_ts-contract-pre-fix-fail.log`, `R14_ts-contract-post-fix-pass.log`, `r14-artifacts/`, `R14_SHA256SUMS`)
+
 ## R2 공개 계약
 
 R2에서 기존 6개 ReplayMod IPC에 아래 2개를 추가했다.
@@ -298,6 +310,7 @@ npm run build
 - R11 안정화 증거: `/mnt/ssd120/evidence/fullmoon-replay/` (Studio 이미지 `image2` 패턴 오인식 fix-first 실패·통과 로그, 극단 경로 프레임·프록시·자막·출력 실제 FFmpeg/ffprobe·전체 디코드 실측, 전체 게이트 로그, R11_SHA256SUMS)
 - R12 안정화 증거: `/mnt/ssd120/evidence/fullmoon-replay/` (멀티캠/키프레임 범위·zoompan pre-fit fix-first 실패·통과 로그, 실제 멀티캠 FFmpeg 렌더·ffprobe·전체 디코드 실측, 전체 게이트 로그, R12_SHA256SUMS)
 - R13 안정화 증거: `/mnt/ssd120/evidence/fullmoon-replay/` (확장 클립 freeze/tpad fix-first 실패·통과 로그, 실제 FFmpeg 렌더·ffprobe·픽셀·전체 디코드 실측, 전체 게이트 로그, R13_SHA256SUMS)
+- R14 안정화 증거: `/mnt/ssd240/evidence/fullmoon-replay/` (자동 크로스페이드 2초 상한 fix-first 실패·통과 로그, 실제 FFmpeg 렌더·ffprobe·필터그래프·픽셀·전체 디코드 실측, 전체 게이트 로그, R14_SHA256SUMS)
 - R4 통합 검증 증거: `/mnt/ssd240/evidence/fullmoon-replay/r4/` (R4_GATE, 브리지 UI 캡처, `.mcpr` SHA-256 왕복 실측, 멀티캠 FFmpeg 렌더·ffprobe, 전체 명령 로그)
 - R3 브리지 검증 증거: `/mnt/ssd240/evidence/fullmoon-replay/r3/` (Java 테스트·모드 빌드, Rust replaymod 테스트, TS 계약, 의존성 스캔)
 - R2 스크린샷·브라우저 검증 증거: `/mnt/ssd240/evidence/fullmoon-replay/r2-ui/`

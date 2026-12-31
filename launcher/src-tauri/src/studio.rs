@@ -807,6 +807,13 @@ async fn replace_file(temp: &Path, destination: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Longest overlap-derived auto-crossfade. `normalizeProject()` in
+/// `launcher/src/studio/model.ts` caps `crossfade` at the inspector's 2 s
+/// transition ceiling; `render_core` re-runs `normalize_project()` on the
+/// export request, so recomputing the field with a larger cap made the export
+/// fade outlast the preview. Keep both normalizers on the same 2 s contract.
+const AUTO_CROSSFADE_MAX_SEC: f64 = 2.0;
+
 fn normalize_project(project: &mut StudioProject) {
     if project.version == 0 {
         project.version = 1;
@@ -872,7 +879,9 @@ fn normalize_project(project: &mut StudioProject) {
             clip.pos_y = clamp(clip.pos_y, -4.0, 4.0);
             clip.opacity = clamp(clip.opacity, 0.0, 1.0);
             clip.transition_duration = clamp(clip.transition_duration, 0.0, 5.0);
-            clip.crossfade = clamp(clip.crossfade, 0.0, 5.0);
+            // Preview normalization clears every crossfade before recomputing
+            // overlap pairs; a stale value must not fade a trailing clip.
+            clip.crossfade = 0.0;
             clip.keyframes.truncate(256);
             for kf in &mut clip.keyframes {
                 kf.at = clamp(kf.at, 0.0, clip.duration);
@@ -919,7 +928,7 @@ fn normalize_project(project: &mut StudioProject) {
                 overlap
                     .min(track.clips[index].duration)
                     .min(track.clips[index + 1].duration)
-                    .min(5.0)
+                    .min(AUTO_CROSSFADE_MAX_SEC)
             } else {
                 0.0
             };
@@ -12001,6 +12010,282 @@ mod tests {
             .unwrap();
             std::fs::copy(&destination, dir.join("r13-extended-freeze.mp4")).unwrap();
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn r14_auto_crossfade_cap_matches_preview_normalization() {
+        let job = scratch_dir("r14-plan");
+        let mut first = video_clip("first", Some("cam"), 0.0, 6.0);
+        first.crossfade = 99.0;
+        let mut second = video_clip("second", Some("cam"), 2.0, 6.0);
+        second.crossfade = 99.0;
+        let mut trailing = video_clip("trailing", Some("cam"), 20.0, 2.0);
+        trailing.crossfade = 3.0;
+        let mut project = base_project("r14-plan", 640, 360, 30);
+        project.auto_crossfade = true;
+        project.tracks = vec![StudioTrack {
+            id: "t-video".into(),
+            kind: StudioTrackKind::Video,
+            name: "Video 1".into(),
+            clips: vec![trailing, second, first],
+            ..StudioTrack::default()
+        }];
+        normalize_project(&mut project);
+        let clips = &project.tracks[0].clips;
+        assert_eq!(clips[0].id, "first");
+        assert_eq!(clips[1].id, "second");
+        assert_eq!(clips[2].id, "trailing");
+        let crossfades: Vec<f64> = clips.iter().map(|clip| clip.crossfade).collect();
+        assert_eq!(
+            crossfades,
+            vec![2.0, 0.0, 0.0],
+            "4 s overlap must cap at the preview's 2 s auto-crossfade ceiling; a stale trailing crossfade must be reset"
+        );
+
+        let mut resolved = HashMap::new();
+        resolved.insert(
+            "cam".into(),
+            ResolvedMedia {
+                path: PathBuf::from("/tmp/cam.mp4"),
+                kind: StudioAssetKind::Video,
+                duration_sec: 6.0,
+                has_audio: false,
+                peak: 0.0,
+            },
+        );
+        let plan = build_render_plan(&project, &resolved, &job, 640, 360, 30, 22.0).unwrap();
+        let script = &plan.script;
+        assert!(
+            script.contains("fade=t=out:st=4.0000:d=2.0000:alpha=1"),
+            "first clip fade-out must match the preview's 2 s ramp: {script}"
+        );
+        assert!(
+            script.contains("fade=t=in:st=2.0000:d=2.0000:alpha=1"),
+            "second clip fade-in must match the preview's 2 s ramp: {script}"
+        );
+        assert!(
+            !script.contains("d=4.0000"),
+            "export used the unclamped 4 s overlap: {script}"
+        );
+
+        let mut off = project.clone();
+        off.auto_crossfade = false;
+        normalize_project(&mut off);
+        assert!(
+            off.tracks[0].clips.iter().all(|clip| clip.crossfade == 0.0),
+            "auto crossfade off must clear every crossfade"
+        );
+        let _ = std::fs::remove_dir_all(&job);
+    }
+
+    #[tokio::test]
+    async fn r14_auto_crossfade_long_overlap_matches_preview_alpha() {
+        let root = scratch_dir("r14-crossfade");
+        let fixtures = root.join("fixtures");
+        std::fs::create_dir_all(&fixtures).unwrap();
+        for (name, color) in [("red.mp4", "0xFF0000"), ("blue.mp4", "0x0000FF")] {
+            let path = fixtures.join(name);
+            let status = std::process::Command::new("ffmpeg")
+                .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i"])
+                .arg(format!("color=c={color}:s=640x360:r=30:d=6"))
+                .args([
+                    "-an",
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "ultrafast",
+                    "-crf",
+                    "18",
+                    "-pix_fmt",
+                    "yuv420p",
+                ])
+                .arg(&path)
+                .status()
+                .expect("ffmpeg fixture generation failed to start");
+            assert!(status.success(), "fixture generation failed for {name}");
+        }
+        let imported = import_media_in(
+            &root,
+            &[
+                fixtures.join("red.mp4").to_string_lossy().into_owned(),
+                fixtures.join("blue.mp4").to_string_lossy().into_owned(),
+            ],
+        )
+        .await
+        .unwrap()
+        .assets;
+        let red = asset_by_name(&imported, "red.mp4");
+        let blue = asset_by_name(&imported, "blue.mp4");
+
+        // Two 6 s shots on one track with 4 s of overlap and auto-crossfade on:
+        // the exact state normalizeProject() produces when a clip is dragged to
+        // overlap by more than the editor's 2 s transition ceiling.
+        let mut first = video_clip("r14-red", Some(&red.id), 0.0, 6.0);
+        first.fit = StudioFit::Cover;
+        let mut second = video_clip("r14-blue", Some(&blue.id), 2.0, 6.0);
+        second.fit = StudioFit::Cover;
+        let mut project = base_project("r14-crossfade", 640, 360, 15);
+        project.name = "R14 자동 크로스페이드".into();
+        project.auto_crossfade = true;
+        project.assets = imported.clone();
+        project.tracks = vec![StudioTrack {
+            id: "t-video".into(),
+            kind: StudioTrackKind::Video,
+            name: "Video 1".into(),
+            clips: vec![first, second],
+            ..StudioTrack::default()
+        }];
+        normalize_project(&mut project);
+        let crossfade = project.tracks[0].clips[0].crossfade;
+
+        let evidence = std::env::var_os("FULLMOON_R14_EVIDENCE").map(PathBuf::from);
+        let output_dir = root.join("output");
+        std::fs::create_dir_all(&output_dir).unwrap();
+        let destination = output_dir.join("r14-crossfade.mp4");
+        let req = StudioRenderRequest {
+            project: project.clone(),
+            preset: "local".into(),
+            codec: StudioCodec::H264,
+            width: 640,
+            height: 360,
+            fps: 15,
+            cap_mb: None,
+            bitrate_kbps: 2000,
+            destination: Some(destination.to_string_lossy().into_owned()),
+        };
+        let result = match render_core(&req, &root, |_| {}).await {
+            Ok(result) => result,
+            Err(error) => {
+                if let Some(dir) = &evidence {
+                    std::fs::create_dir_all(dir).unwrap();
+                    std::fs::write(
+                        dir.join("r14-crossfade-observed.json"),
+                        serde_json::to_vec_pretty(&serde_json::json!({
+                            "renderOk": false,
+                            "error": error.to_string(),
+                            "outputExists": destination.is_file(),
+                        }))
+                        .unwrap(),
+                    )
+                    .unwrap();
+                }
+                let _ = std::fs::remove_dir_all(&root);
+                panic!("R14 crossfade render failed: {error}");
+            }
+        };
+        assert!(destination.is_file(), "R14 output was not written");
+        assert!(
+            result.size_bytes > 10_000,
+            "R14 output is empty: {}",
+            result.size_bytes
+        );
+        let probe = ffprobe_info(&destination);
+        let duration: f64 = probe["format"]["duration"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let sample = |at: &str| rgb_at_from_mp4(&destination, at, 320, 180);
+        let red_only = sample("1.0");
+        let mid = sample("3.0");
+        let late = sample("5.0");
+        let blue_only = sample("7.0");
+        let expected_mid = [
+            ((u16::from(red_only[0]) + u16::from(blue_only[0])) / 2) as i32,
+            ((u16::from(red_only[1]) + u16::from(blue_only[1])) / 2) as i32,
+            ((u16::from(red_only[2]) + u16::from(blue_only[2])) / 2) as i32,
+        ];
+        let decode_ok = std::process::Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-i"])
+            .arg(&destination)
+            .args(["-f", "null", "-"])
+            .output()
+            .map(|output| output.status.success())
+            .unwrap_or(false);
+        let graph = std::fs::read_to_string(&result.filter_graph_path).unwrap_or_default();
+        let observed = serde_json::json!({
+            "renderOk": true,
+            "crossfade": crossfade,
+            "durationSec": result.duration_sec,
+            "ffprobeDuration": duration,
+            "graphHas2sFadeOut": graph.contains("fade=t=out:st=4.0000:d=2.0000"),
+            "graphHas2sFadeIn": graph.contains("fade=t=in:st=2.0000:d=2.0000"),
+            "previewAlpha": {
+                "redAt3": 1.0,
+                "blueAt3": 0.5,
+                "redAt5": 0.5,
+                "blueAt5": 1.0
+            },
+            "samples": [
+                {"at": "1.0", "role": "red-only", "rgb": red_only},
+                {"at": "3.0", "role": "mid-overlap", "rgb": mid},
+                {"at": "5.0", "role": "late-overlap", "rgb": late},
+                {"at": "7.0", "role": "blue-only", "rgb": blue_only}
+            ],
+            "expectedMid": expected_mid,
+            "decodeOk": decode_ok
+        });
+        println!("R14 OBSERVED {observed}");
+        if let Some(dir) = &evidence {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(
+                dir.join("r14-crossfade-project.json"),
+                serde_json::to_vec_pretty(&project).unwrap(),
+            )
+            .unwrap();
+            std::fs::write(
+                dir.join("r14-crossfade-observed.json"),
+                serde_json::to_vec_pretty(&observed).unwrap(),
+            )
+            .unwrap();
+            std::fs::write(
+                dir.join("r14-crossfade-ffprobe.json"),
+                serde_json::to_vec_pretty(&probe).unwrap(),
+            )
+            .unwrap();
+            std::fs::write(dir.join("r14-crossfade-filter.txt"), &graph).unwrap();
+            let _ = std::fs::copy(&destination, dir.join("r14-crossfade.mp4"));
+            std::fs::write(
+                dir.join("r14-crossfade-decode.log"),
+                format!("decodeOk={decode_ok}\n"),
+            )
+            .unwrap();
+        }
+
+        assert_eq!(
+            crossfade, 2.0,
+            "export normalization must cap the 4 s overlap at the preview's 2 s crossfade"
+        );
+        assert!(
+            graph.contains("fade=t=out:st=4.0000:d=2.0000"),
+            "export fade-out is not the preview's 2 s ramp:\n{graph}"
+        );
+        assert!(
+            graph.contains("fade=t=in:st=2.0000:d=2.0000"),
+            "export fade-in is not the preview's 2 s ramp:\n{graph}"
+        );
+        assert!(
+            red_only[0] > 200 && red_only[2] < 60,
+            "t=1.0 should be the red shot only, got {red_only:?}"
+        );
+        assert!(
+            blue_only[2] > 200 && blue_only[0] < 60,
+            "t=7.0 should be the blue shot only, got {blue_only:?}"
+        );
+        for (channel, expected) in expected_mid.iter().enumerate() {
+            assert!(
+                (i32::from(mid[channel]) - expected).abs() <= 30,
+                "t=3.0 must be the preview's 50/50 mix {expected_mid:?}, got {mid:?}"
+            );
+        }
+        for (channel, expected) in blue_only.iter().enumerate() {
+            assert!(
+                (i32::from(late[channel]) - i32::from(*expected)).abs() <= 25,
+                "t=5.0 must show the fully opaque second shot {blue_only:?}, got {late:?}"
+            );
+        }
+        assert!(decode_ok, "full decode of the R14 output failed");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -4244,3 +4244,26 @@ test("R13: an extended media clip keeps its out-point while freeze clamps to 10 
   );
   assert.equal(model.transformAt(clip, 12.5, []).opacity, 1);
 });
+
+test("R14: auto crossfade caps long overlaps at 2 s like the Rust normalizer", () => {
+  let project = model.createBlankProject("r14-crossfade");
+  const trackId = project.tracks[0].id;
+  project = model.addClip(project, trackId, model.blankClip({ id: "r14-red", start: 0, duration: 6 }));
+  project = model.addClip(project, trackId, model.blankClip({ id: "r14-blue", start: 2, duration: 6 }));
+  const track = project.tracks[0];
+  assert.equal(track.clips.length, 2);
+  // 4 s of overlap: preview normalization caps the auto crossfade at 2 s.
+  assert.equal(track.clips[0].crossfade, 2);
+  assert.equal(track.clips[1].crossfade, 0);
+  // Preview alpha at t=3 s: first shot fully opaque, second at 50%.
+  assert.equal(model.transitionAlpha(track.clips[0], track.clips, 3), 1);
+  assert.ok(Math.abs(model.transitionAlpha(track.clips[1], track.clips, 1) - 0.5) < 1e-9);
+  // Preview alpha at t=5 s: first shot half faded, second fully opaque.
+  assert.ok(Math.abs(model.transitionAlpha(track.clips[0], track.clips, 5) - 0.5) < 1e-9);
+  assert.equal(model.transitionAlpha(track.clips[1], track.clips, 3), 1);
+  // Rust normalize_project recomputes the same field for the export request;
+  // it must use the identical 2 s ceiling and reset the trailing clip.
+  assert.ok(studioRs.includes("const AUTO_CROSSFADE_MAX_SEC: f64 = 2.0;"));
+  assert.ok(studioRs.includes(".min(AUTO_CROSSFADE_MAX_SEC)"));
+  assert.ok(studioRs.includes("clip.crossfade = 0.0;"));
+});
