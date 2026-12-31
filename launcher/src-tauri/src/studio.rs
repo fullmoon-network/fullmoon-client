@@ -1498,19 +1498,22 @@ struct MediaProbe {
     channels: u32,
 }
 
-/// Video extensions include container formats that can legally hold audio-only
-/// files (for example an HE-AAC `.mp4`). Once ffprobe has seen the real
-/// streams, route a video-container file with audio and no video stream to the
-/// audio inspector/track instead of trying to build a missing video layer.
+/// Extensions can legally hold the other kind of stream: an HE-AAC audio-only
+/// `.mp4` and a video-only recording saved with an audio extension (`.m4a`,
+/// `.ogg`) are both real files. Once ffprobe has seen the real streams,
+/// reclassify in both directions so an audio-only MP4 routes to the audio
+/// inspector/track instead of a missing video layer, and a silent recording
+/// never stays audio-typed (which would make the exporter request `[i:a]`
+/// from a file that has no audio stream).
 fn effective_asset_kind(
     kind: StudioAssetKind,
     has_video: bool,
     has_audio: bool,
 ) -> StudioAssetKind {
-    if kind == StudioAssetKind::Video && !has_video && has_audio {
-        StudioAssetKind::Audio
-    } else {
-        kind
+    match (kind, has_video, has_audio) {
+        (StudioAssetKind::Video, false, true) => StudioAssetKind::Audio,
+        (StudioAssetKind::Audio, true, false) => StudioAssetKind::Video,
+        _ => kind,
     }
 }
 
@@ -1604,7 +1607,9 @@ async fn probe_media(settings: &crate::model::ClipSettings, path: &Path, kind: S
             width = 0;
             height = 0;
             fps = 0.0;
-            has_audio = true;
+            // `has_audio` keeps the ffprobe stream truth: a video-only file
+            // labelled audio by a stale project must not claim an audio
+            // stream, or export would reference `[i:a]` and fail to bind.
         }
         StudioAssetKind::Video => {}
     }
@@ -4317,13 +4322,28 @@ fn build_render_plan_with_audio(
                         )));
                     };
                     let timing = render_clip_timing(clip, asset);
+                    // A legacy/restored project can hold a silent recording
+                    // (or any video/image) as an audio-kind clip. Keep its
+                    // picture on visual tracks and only open an input when the
+                    // clip actually contributes picture or audio.
+                    let is_image = asset.kind == StudioAssetKind::Image;
+                    let has_picture = !audio_only && asset.kind != StudioAssetKind::Audio;
+                    let has_audio = asset.has_audio && clip.volume > 0.0001;
+                    if !has_picture && !has_audio {
+                        continue;
+                    }
                     let input_index = graph.add_input(RenderInput {
                         path: asset.path.clone(),
-                        image: false,
-                        start_sec: Some(timing.input_start()),
+                        image: is_image,
+                        start_sec: if is_image { None } else { Some(timing.input_start()) },
                         image_duration: clip.duration + 0.5,
                     });
-                    graph.build_audio_node(input_index, clip, asset, &track.clips, timing);
+                    if has_picture {
+                        graph.build_media_layer(input_index, clip, asset, &track.clips, timing)?;
+                    }
+                    if has_audio {
+                        graph.build_audio_node(input_index, clip, asset, &track.clips, timing);
+                    }
                 }
                 StudioClipKind::Media | StudioClipKind::Image => {
                     let Some(asset_id) = clip.asset_id.as_deref() else {
@@ -4340,7 +4360,9 @@ fn build_render_plan_with_audio(
                     };
                     let is_image = asset.kind == StudioAssetKind::Image
                         || clip.kind == StudioClipKind::Image;
-                    let has_clip_audio = clip.kind == StudioClipKind::Media && asset.has_audio;
+                    let has_clip_audio = clip.kind == StudioClipKind::Media
+                        && asset.has_audio
+                        && clip.volume > 0.0001;
                     if audio_only {
                         if !has_clip_audio || clip.volume <= 0.0001 {
                             continue;
@@ -4391,6 +4413,12 @@ fn build_render_plan_with_audio(
                     clip.id
                 )));
             };
+            // A silent recording or muted clip contributes no audio. Skip its
+            // input entirely so FFmpeg never opens a stream the graph cannot
+            // reference (and can never be mis-addressed as `[i:a]`).
+            if !asset.has_audio || clip.volume <= 0.0001 {
+                continue;
+            }
             let timing = render_clip_timing(clip, asset);
             let input_index = graph.add_input(RenderInput {
                 path: asset.path.clone(),
@@ -6269,6 +6297,16 @@ mod tests {
         );
         assert_eq!(
             effective_asset_kind(StudioAssetKind::Audio, false, true),
+            StudioAssetKind::Audio
+        );
+        // Symmetric reclassification: a video-only recording stored with an
+        // audio extension/kind is a silent video, never an audio asset.
+        assert_eq!(
+            effective_asset_kind(StudioAssetKind::Audio, true, false),
+            StudioAssetKind::Video
+        );
+        assert_eq!(
+            effective_asset_kind(StudioAssetKind::Audio, true, true),
             StudioAssetKind::Audio
         );
         assert_eq!(
@@ -9164,6 +9202,421 @@ mod tests {
                 && split_filter.contains("adelay=48048S:all=1")
                 && split_filter.contains("adelay=72072S:all=1"),
             "split audio graph did not use sample-accurate delays:\n{split_filter}"
+        );
+    }
+
+
+    /// A silent recording (a video clip with no audio stream) can enter a
+    /// project labelled as an audio asset: the browser importer reclassifies
+    /// 0×0 video metadata to audio, and restored/legacy `.fmproj` files can
+    /// carry a stale `kind`. Export must derive audio presence from the actual
+    /// FFmpeg probe instead of trusting that label. Mixing such a clip with a
+    /// real audio clip used to emit `[i:a]` for the silent input, so both the
+    /// AAC true-peak probe and the export filter graph failed with
+    /// "Stream specifier ':a' ... matches no streams".
+    #[tokio::test]
+    async fn silent_video_mixed_with_audio_clip_exports_full_audio_stream() {
+        let root = scratch_dir("mixed-silent-root");
+        let fixtures = scratch_dir("mixed-silent-fixtures");
+        let outputs = scratch_dir("mixed-silent-outputs");
+        std::fs::create_dir_all(&fixtures).unwrap();
+        std::fs::create_dir_all(&outputs).unwrap();
+        let silent = fixtures.join("silent-recording.mp4");
+        let tone = fixtures.join("tone-440.wav");
+        let make_fixture = |path: &Path, args: &[&str]| {
+            let output = std::process::Command::new("ffmpeg")
+                .args([
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-nostdin",
+                    "-y",
+                    "-threads",
+                    "1",
+                    "-filter_threads",
+                    "1",
+                ])
+                .args(args)
+                .arg(path)
+                .output()
+                .expect("fixture ffmpeg failed to start");
+            assert!(
+                output.status.success(),
+                "fixture {} failed: {}",
+                path.display(),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        make_fixture(
+            &silent,
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=s=320x320:r=30:d=2",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+            ],
+        );
+        make_fixture(
+            &tone,
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                "aevalsrc=exprs='0.3*sin(2*PI*440*t)|0.3*sin(2*PI*440*t)':s=48000:d=2",
+                "-c:a",
+                "pcm_s16le",
+                "-ar",
+                "48000",
+                "-ac",
+                "2",
+            ],
+        );
+
+        let assets = imported_assets(&root, &fixtures, &["silent-recording.mp4", "tone-440.wav"]).await;
+        let silent_asset = asset_by_name(&assets, "silent-recording.mp4").clone();
+        let tone_asset = asset_by_name(&assets, "tone-440.wav").clone();
+        assert!(!silent_asset.has_audio, "silent fixture must have no audio stream");
+
+        // What the exporter learns when the file is probed through a stale
+        // `kind: audio` label (pre-fix this reports has_audio = true).
+        let settings = clips::load_settings().await;
+        let forced_probe = probe_media(&settings, &silent, StudioAssetKind::Audio).await;
+        let (forced_kind, forced_has_audio, forced_error) = match &forced_probe {
+            Ok(probe) => (
+                Some(format!("{:?}", probe.kind).to_lowercase()),
+                Some(probe.has_audio),
+                None,
+            ),
+            Err(error) => (None, None, Some(error.to_string())),
+        };
+        let probe_reports_silent_video = matches!(
+            &forced_probe,
+            Ok(probe) if probe.kind == StudioAssetKind::Video && !probe.has_audio
+        );
+
+        // Stale project metadata: the silent recording is labelled audio with
+        // has_audio = true, exactly like a restored pre-fix project.
+        let mut stale_assets = assets.clone();
+        for asset in &mut stale_assets {
+            if asset.id == silent_asset.id {
+                asset.kind = StudioAssetKind::Audio;
+                asset.has_audio = true;
+            }
+        }
+        let clip = |id: &str, kind: StudioClipKind, asset: &str, start: f64, duration: f64| StudioClip {
+            id: id.into(),
+            kind,
+            asset_id: Some(asset.into()),
+            name: id.into(),
+            start,
+            duration,
+            source_start: 0.0,
+            source_span: duration,
+            volume: 1.0,
+            ..StudioClip::default()
+        };
+        let track = |id: &str, kind: StudioTrackKind, clips: Vec<StudioClip>| StudioTrack {
+            id: id.into(),
+            kind,
+            name: id.into(),
+            clips,
+            ..StudioTrack::default()
+        };
+
+        // Case A: the silent recording sits on the video track while the music
+        // clip sits on the audio track (2.0s silent picture, 2.0s tone).
+        let mut project_a = base_project("mixed-silent-video-track", 320, 320, 30);
+        project_a.assets = stale_assets.clone();
+        project_a.tracks = vec![
+            track(
+                "video",
+                StudioTrackKind::Video,
+                vec![clip(
+                    "silent",
+                    StudioClipKind::Media,
+                    &silent_asset.id,
+                    0.0,
+                    2.0,
+                )],
+            ),
+            track(
+                "audio",
+                StudioTrackKind::Audio,
+                vec![clip(
+                    "tone",
+                    StudioClipKind::Audio,
+                    &tone_asset.id,
+                    2.0,
+                    2.0,
+                )],
+            ),
+        ];
+        normalize_project(&mut project_a);
+
+        // Case B: the silent recording was dropped on the audio track next to
+        // the music clip (legacy media-on-audio-track shape).
+        let mut project_b = base_project("mixed-silent-audio-track", 320, 320, 30);
+        project_b.assets = stale_assets;
+        project_b.tracks = vec![track(
+            "audio",
+            StudioTrackKind::Audio,
+            vec![
+                clip(
+                    "silent-on-audio",
+                    StudioClipKind::Audio,
+                    &silent_asset.id,
+                    0.0,
+                    2.0,
+                ),
+                clip("tone", StudioClipKind::Audio, &tone_asset.id, 2.0, 2.0),
+            ],
+        )];
+        normalize_project(&mut project_b);
+
+        let request = |project: StudioProject, name: &str| {
+            let destination = outputs.join(format!("{name}.mp4"));
+            let request = StudioRenderRequest {
+                project,
+                preset: "local".into(),
+                codec: StudioCodec::H264,
+                width: 320,
+                height: 320,
+                fps: 30,
+                cap_mb: None,
+                bitrate_kbps: 600,
+                destination: Some(destination.to_string_lossy().into_owned()),
+            };
+            (destination, request)
+        };
+        let (dest_a, req_a) = request(project_a, "mixed-video-track");
+        let (dest_b, req_b) = request(project_b, "mixed-audio-track");
+        let resolved_a = resolve_project_media(&root, &req_a.project, &settings).await;
+        let silent_resolved = resolved_a
+            .as_ref()
+            .ok()
+            .and_then(|map| map.get(&silent_asset.id))
+            .map(|asset| {
+                serde_json::json!({
+                    "kind": format!("{:?}", asset.kind).to_lowercase(),
+                    "hasAudio": asset.has_audio,
+                })
+            });
+        let result_a = render_core(&req_a, &root, |_| {}).await;
+        let result_b = render_core(&req_b, &root, |_| {}).await;
+
+        let expected_total = 4.0_f64;
+        fn inspect_case(
+            name: &str,
+            result: &Result<StudioRenderResult>,
+            destination: &Path,
+            expected_total: f64,
+            expected_audio_refs: &[&str],
+            forbidden_audio_refs: &[&str],
+        ) -> (serde_json::Value, bool) {
+            let Ok(rendered) = result else {
+                return (
+                    serde_json::json!({
+                        "case": name,
+                        "pass": false,
+                        "error": result.as_ref().err().map(|error| error.to_string()),
+                    }),
+                    false,
+                );
+            };
+            let probe = ffprobe_info(destination);
+            let streams = probe["streams"].as_array().cloned().unwrap_or_default();
+            let video = streams.iter().find(|stream| stream["codec_type"] == "video");
+            let audio = streams.iter().find(|stream| stream["codec_type"] == "audio");
+            let parse_seconds = |value: &serde_json::Value| {
+                value
+                    .as_str()
+                    .and_then(|raw| raw.parse::<f64>().ok())
+                    .unwrap_or(f64::NAN)
+            };
+            let video_duration = video.map(|stream| parse_seconds(&stream["duration"]));
+            let audio_duration = audio.map(|stream| parse_seconds(&stream["duration"]));
+            let video_codec = video.and_then(|stream| stream["codec_name"].as_str()).unwrap_or("");
+            let audio_codec = audio.and_then(|stream| stream["codec_name"].as_str()).unwrap_or("");
+            let audio_channels = audio.and_then(|stream| stream["channels"].as_u64());
+            let audio_sample_rate = audio
+                .and_then(|stream| stream["sample_rate"].as_str())
+                .unwrap_or("");
+            let graph = std::fs::read_to_string(&rendered.filter_graph_path).unwrap_or_default();
+            let graph_audio_refs = (0..4)
+                .map(|index| format!("[{index}:a]"))
+                .filter(|token| graph.contains(token.as_str()))
+                .collect::<Vec<_>>();
+            let samples = ffmpeg_decode_stereo_f32(destination);
+            let decoded_frames = samples.len() / 2;
+            let silent_window_peak = stereo_window_peak(&samples, 1.0, 0.45);
+            let tone_window_peak = stereo_window_peak(&samples, 3.0, 0.45);
+            let video_ok = video_duration.is_some_and(|d| (d - expected_total).abs() <= 0.12);
+            let audio_ok = audio_duration.is_some_and(|d| (d - expected_total).abs() <= 0.12);
+            let streams_ok = video_codec == "h264"
+                && audio_codec == "aac"
+                && audio_channels == Some(2)
+                && audio_sample_rate == "48000";
+            let graph_ok = expected_audio_refs
+                .iter()
+                .all(|token| graph.contains(token))
+                && forbidden_audio_refs
+                    .iter()
+                    .all(|token| !graph.contains(token));
+            let audio_windows_ok = silent_window_peak <= 0.005 && tone_window_peak >= 0.05;
+            let pass = video_ok && audio_ok && streams_ok && graph_ok && audio_windows_ok;
+            (
+                serde_json::json!({
+                    "case": name,
+                    "pass": pass,
+                    "videoCodec": video_codec,
+                    "audioCodec": audio_codec,
+                    "audioChannels": audio_channels,
+                    "audioSampleRate": audio_sample_rate,
+                    "videoDuration": video_duration,
+                    "audioDuration": audio_duration,
+                    "decodedAudioFrames": decoded_frames,
+                    "silentWindowPeak": silent_window_peak,
+                    "silentWindowPeakDb": linear_to_db(silent_window_peak),
+                    "toneWindowPeak": tone_window_peak,
+                    "toneWindowPeakDb": linear_to_db(tone_window_peak),
+                    "graphAudioRefs": graph_audio_refs,
+                    "expectedAudioRefs": expected_audio_refs,
+                    "forbiddenAudioRefs": forbidden_audio_refs,
+                    "audioTrim": rendered.audio_trim,
+                    "checks": {
+                        "videoDuration": video_ok,
+                        "audioDuration": audio_ok,
+                        "streams": streams_ok,
+                        "graph": graph_ok,
+                        "audioWindows": audio_windows_ok,
+                    },
+                    "error": serde_json::Value::Null,
+                }),
+                pass,
+            )
+        }
+
+        // Case A keeps the silent input for its picture, so the tone is input
+        // 1 and `[0:a]` must never be referenced. Case B skips the silent
+        // audio-track clip entirely, so the tone becomes input 0 and `[1:a]`
+        // must not exist.
+        let (case_a, pass_a) = inspect_case(
+            "video-track-silent",
+            &result_a,
+            &dest_a,
+            expected_total,
+            &["[1:a]"],
+            &["[0:a]"],
+        );
+        let (case_b, pass_b) = inspect_case(
+            "audio-track-silent",
+            &result_b,
+            &dest_b,
+            expected_total,
+            &["[0:a]"],
+            &["[1:a]"],
+        );
+        let pass = probe_reports_silent_video && pass_a && pass_b;
+        let summary = serde_json::json!({
+            "at": now_iso(),
+            "purpose": "silent recording (no audio stream) mixed with an audio-bearing clip must export a full-length audio stream",
+            "fixture": {
+                "silentRecording": "silent-recording.mp4",
+                "tone": "tone-440.wav",
+                "silentDurationSec": 2.0,
+                "toneDurationSec": 2.0,
+                "expectedTimelineSec": expected_total,
+            },
+            "staleAssetProbe": {
+                "declaredKind": "audio",
+                "kind": forced_kind,
+                "hasAudio": forced_has_audio,
+                "reportsSilentVideo": probe_reports_silent_video,
+                "error": forced_error,
+            },
+            "resolvedSilentAsset": silent_resolved,
+            "cases": [case_a, case_b],
+            "pass": pass,
+        });
+
+        if let Ok(tag) = std::env::var("FULLMOON_STUDIO_EVIDENCE_TAG") {
+            let evidence = evidence_dir().join("mixed-silent-audio").join(tag);
+            std::fs::create_dir_all(&evidence).unwrap();
+            std::fs::write(
+                evidence.join("summary.json"),
+                serde_json::to_vec_pretty(&summary).unwrap(),
+            )
+            .unwrap();
+            for (name, destination, result, request) in [
+                ("video-track-silent", &dest_a, &result_a, &req_a),
+                ("audio-track-silent", &dest_b, &result_b, &req_b),
+            ] {
+                match result {
+                    Ok(rendered) => {
+                        if destination.is_file() {
+                            std::fs::copy(destination, evidence.join(format!("{name}.mp4"))).unwrap();
+                            std::fs::write(
+                                evidence.join(format!("{name}.ffprobe.json")),
+                                serde_json::to_vec_pretty(&ffprobe_info(destination)).unwrap(),
+                            )
+                            .unwrap();
+                        }
+                        std::fs::write(
+                            evidence.join(format!("{name}.render-result.json")),
+                            serde_json::to_vec_pretty(rendered).unwrap(),
+                        )
+                        .unwrap();
+                        if let Ok(graph) = std::fs::read_to_string(&rendered.filter_graph_path) {
+                            std::fs::write(evidence.join(format!("{name}.filter.txt")), graph).unwrap();
+                        }
+                    }
+                    Err(error) => {
+                        std::fs::write(evidence.join(format!("{name}.error.txt")), error.to_string())
+                            .unwrap();
+                        // Capture the audio-only probes graph that the failing
+                        // AAC true-peak pass tried to bind.
+                        if let Ok(resolved) =
+                            resolve_project_media(&root, &request.project, &settings).await
+                        {
+                            if let Ok(plan) = build_render_plan_with_audio(
+                                &request.project,
+                                &resolved,
+                                &outputs,
+                                320,
+                                320,
+                                30,
+                                expected_total,
+                                true,
+                                1.0,
+                            ) {
+                                std::fs::write(
+                                    evidence.join(format!("{name}.probe-filter.txt")),
+                                    plan.script,
+                                )
+                                .unwrap();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&fixtures);
+        let _ = std::fs::remove_dir_all(&outputs);
+
+        eprintln!(
+            "mixed silent recording export: probeSilent={probe_reports_silent_video} caseA={pass_a} caseB={pass_b} pass={pass}"
+        );
+        assert!(
+            pass,
+            "silent recording mixed with an audio clip failed to export:\n{}",
+            serde_json::to_string_pretty(&summary).unwrap()
         );
     }
 

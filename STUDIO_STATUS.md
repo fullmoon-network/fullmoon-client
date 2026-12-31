@@ -1356,3 +1356,29 @@ E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 �
   - 실측은 2.002초 640×360 합성 H.264/AAC와 4개 오디오 트랙 분할 클립 기준이다. 비디오 클립 내장 오디오를 UI에서 마우스로 분할하는 E2E나 실사 소재 전체 구간 검증은 아니다.
   - 이번 패치는 클립 **시작 지연의 정수 ms 반올림**을 고쳤다. 테스트 시작점은 0.5 ms(24 samples) 그리드에 정확히 놓인 값이며, UI가 만드는 0.1 ms 미만 임의 시각은 기존 `atrim`/`apad`의 `{:.4}` 필터 문자열 정밀도(최대 0.05 ms)를 그대로 거친다.
   - 0% 볼륨 세그먼트, 급격한 크로스페이드 전환, 전 구간 음소거 시 오디오 스트림 존재 여부는 이번 수정·실측 범위에 포함하지 않았다. 선택한 실제 결함은 연속 분할 seam 중첩/공백 팝이다.
+
+### 실결함 수정: 무음 비디오와 유음 클립 혼합 내보내기에서 오디오 필터그래프 실패 (2026-12-31)
+
+- **원인**:
+  - 정상 import된 무음 비디오(`has_audio=false`)는 이미 그래프에서 오디오 입력을 열지 않았지만, **브라우저 0×0 메타데이터 재분류·구 프로젝트 복원 등으로 무음 녹화본이 `kind=audio`, `hasAudio=true`로 남은 stale 메타데이터**에서는 `probe_media(..., StudioAssetKind::Audio)`가 ffprobe 결과와 무관하게 `has_audio = true`를 강제했다. `effective_asset_kind()`도 `Video→Audio` 단방향 재분류만 해 `Audio+video-only`를 되돌리지 못했다.
+  - 그 결과 무음 녹화본이 유음 클립과 같은 타임라인에 있으면 AAC true-peak probe/내보내기 필터그래프가 오디오 스트림이 없는 입력을 `[i:a]`로 참조해 FFmpeg가 `matches no streams ... Error binding filtergraph inputs/outputs: Invalid argument`로 실패했고, 오디오 트랙 루프는 음소거/무음 클립에도 불필요한 input을 추가했다.
+- **수정(`launcher/src-tauri/src/studio.rs`만 변경, Rust 프로덕션 그래프 + 테스트)**:
+  - `effective_asset_kind()`를 양방향으로 보완: `Audio` + video stream만 있음 + audio stream 없음 → `Video`.
+  - `probe_media()`의 `StudioAssetKind::Audio` 분기에서 `has_audio = true` 강제를 제거해 ffprobe stream truth를 유지.
+  - visual track의 `StudioClipKind::Audio` 처리에서 asset의 picture/audio 실재와 `clip.volume > 0.0001`을 판정해, 무음 녹화본은 화면(picture)만 `build_media_layer`로 내보내고 오디오 노드/입력은 열지 않는다. picture·audio 둘 다 없으면 input 자체를 추가하지 않는다.
+  - media clip의 `has_clip_audio`에 `clip.volume > 0.0001`을 반영하고, audio-only track 루프는 `!asset.has_audio || clip.volume <= 0.0001` 클립의 input 추가를 건너뛴다.
+  - 회귀 테스트 `silent_video_mixed_with_audio_clip_exports_full_audio_stream` 추가. 실제 FFmpeg로 2초 무음 `testsrc2` H.264 MP4와 2초 440 Hz 48 kHz stereo WAV를 만들고, 자산을 stale 상태(`kind=Audio`, `has_audio=true`)로 오염시킨 뒤 두 배치를 `render_core()`로 실제 내보내기한다. (A) 무음 녹화본이 video track + 톤이 audio track, (B) 무음 녹화본이 audio track의 `Audio`-kind 클립 + 같은 트랙에 톤.
+- **수정 전/후 실측** (`/mnt/ssd120/evidence/fullmoon-studio/mixed-silent-audio/`):
+  - fixture/타임라인: `silent-recording.mp4`(비디오만, 2.0초) + `tone-440.wav`(440 Hz, 48 kHz stereo, 2.0초), 타임라인 4.0초, `audioTrim=1.0`.
+  - 수정 전(`pre-fix/summary.json`, `pre-fix-test.log`): `resolvedSilentAsset={kind:audio, hasAudio:true}`, `staleAssetProbe.reportsSilentVideo=false`. 두 케이스 모두 `AAC true-peak probe failed ... matches no streams / Error binding filtergraph inputs/outputs: Invalid argument`로 실패, `pass=false` — 회귀 테스트 **FAILED**.
+  - 수정 후(`post-fix/summary.json`, `post-fix-test.log`): `resolvedSilentAsset={kind:video, hasAudio:false}`, `staleAssetProbe={kind:video, hasAudio:false, reportsSilentVideo:true}`. 케이스 A는 그래프가 톤을 `[1:a]`만 참조하고 무음 입력 `[0:a]`는 부재, 케이스 B는 무음 input을 완전히 건너뛰어 톤을 `[0:a]`만 참조(`[1:a]` 부재). 두 케이스 모두 H.264 + AAC 2ch/48 kHz, 비디오/오디오 길이 **4.0s / 4.0s**, 디코딩 오디오 프레임 `192512`, 무음 구간(0~2s) 피크 **0.0 (-120 dB)**, 톤 구간(2~4s) 피크 **0.30024 (-10.45 dB)**, `pass=true` — 회귀 테스트 **PASS**.
+  - 증거 파일: `pre-fix/`·`post-fix/`의 `summary.json`, `*.filter.txt`, `*.ffprobe.json`, `*.render-result.json`, `*.mp4`(post), `*.error.txt`(pre), 그리고 `pre-fix-test.log`, `post-fix-test.log`, `cargo-test-studio.log`, `npm-test.log`, `tsc.log`, `npm-build.log`, `environment.txt`.
+- **검증** (Haswell 4 logical cores, FFmpeg 7.1.5, Node v22.16.0):
+  - `cargo test --offline -j 2 studio` → **40 passed / 0 failed / 21 ignored**(`cargo-test-studio.log`; 신규 실렌더 회귀 포함).
+  - `PATH=/opt/node22/bin:$PATH npm test` → **171 passed / 0 failed**(`npm-test.log`).
+  - `npx tsc --noEmit` → 통과, 출력 0바이트(`tsc.log`).
+  - `PATH=/opt/node22/bin:$PATH npm run build` → 통과(`index-D5swCzU-.js` 497.09 kB / gzip 157.52 kB, `npm-build.log`).
+  - `git diff --check` 통과. 테스트용 Vite/Chromium/FFmpeg/ffprobe 잔여 프로세스 0개. `release/client-1231-rc`·메인 저장소·타 레인·Opus·push·프로덕션 무접촉.
+- **한계(정직)**:
+  - 정상적으로 `has_audio=false`로 import된 무음 클립 혼합은 수정 전 HEAD에서도 대부분 통과했다. 이번 결함은 stale/legacy 프로젝트 메타데이터와 audio track에 들어간 무음 클립 경로에서 재현·수정한 것이다.
+  - 실측은 320×320 2초 합성 무음 H.264와 2초 440 Hz WAV의 실제 FFmpeg 렌더이며, UI에서 무음 녹화본을 드래그해 혼합 배치하는 브라우저 E2E는 포함하지 않았다.
