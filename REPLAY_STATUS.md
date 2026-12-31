@@ -18,6 +18,7 @@
 | **R6** | ReplayMod→Studio 절단 MP4 인계 검증, 유니코드 경로·기존 복구·취소 경로 안정성 재검증 | **구현·검증 완료** |
 | **R7** | ReplayMod→Studio 프록시 트랜스코드 취소·시간 초과 시 부분 임시 MP4 잔여물 정리 안정화 | **구현·검증 완료** |
 | **R8** | ReplayMod 다중 동시 인계 시 Studio 미디어 레지스트리 유실 경합 보호 | **구현·검증 완료** |
+| **R9** | Studio drawtext 폰트 경로 FFmpeg 2단계 이스케이핑(한글·공백·특수문자·백슬래시) 안정화 | **구현·검증 완료** |
 
 ## R1 완료 범위
 
@@ -180,6 +181,16 @@
 - [x] 검증: replaymod 24개, Studio 회귀 4개, `npm test` 297개, `npx tsc --noEmit`, `npm run build`
 - [x] R8 증거: `/mnt/ssd120/evidence/fullmoon-replay/` (`R8_GATE.md`, `R8_pre-fix-fail.log`, `R8_post-fix-pass.log`, `r8-artifacts/`, `R8_SHA256SUMS`)
 
+## R9 안정화 완료 범위
+
+- [x] Studio drawtext `fontfile` 경로의 FFmpeg 필터그래프·옵션 2단계 이스케이핑 실결함 수정
+  - 한글·공백·어포스트로피·콜론·쉼표·대괄호·세미콜론·퍼센트·백슬래시가 포함된 유효 폰트 경로가 필터그래프 파싱 실패(exit 234)로 렌더되지 않던 문제
+  - 옵션 레벨(`\`, `:`, `'`)과 그래프 레벨(작은따옴표 경계)을 함께 이스케이프하고, POSIX 백슬래시를 경로 구분자로 치환하던 동작 제거(Windows에서만 `/` 정규화)
+  - 실제 FFmpeg 7.1.5 drawtext 렌더 + 실제 `ffprobe`(H.264 320×180) + 동일 폰트 안전 경로 대비 픽셀 일치 + DejaVu Sans 대비 픽셀 차이로 실제 폰트 로딩 확인
+  - fix-first: 패치 전 FFmpeg exit 234(필터그래프 파싱 실패), 패치 후 exit 0
+- [x] 검증: replaymod 24개, Studio drawtext/캡션·R4 멀티캠·R7 프록시·렌더 취소 회귀, `npm test` 297개, `npx tsc --noEmit`, `npm run build`
+- [x] R9 증거: `/mnt/ssd120/evidence/fullmoon-replay/` (`R9_GATE.md`, `R9_pre-fix-fail.log`, `R9_post-fix-pass.log`, `r9-artifacts/`, `R9_SHA256SUMS`)
+
 ## R2 공개 계약
 
 R2에서 기존 6개 ReplayMod IPC에 아래 2개를 추가했다.
@@ -233,6 +244,7 @@ npm run build
 - R6 안정화 증거: `/mnt/ssd120/evidence/fullmoon-replay/` (fix-first 실패·통과 로그, 한글 경로 MP4 ffprobe/ffmpeg 실측, 전체 게이트 로그, SHA256SUMS)
 - R7 안정화 증거: `/mnt/ssd120/evidence/fullmoon-replay/` (프록시 취소 fix-first 실패·통과 로그, 한글 경로 MP4 FFmpeg/ffprobe 실측, 전체 게이트 로그, R7_SHA256SUMS)
 - R8 안정화 증거: `/mnt/ssd120/evidence/fullmoon-replay/` (동시 리플레이 인계 레지스트리 경합 fix-first 실패·통과 로그, 한글 경로 MP4 FFmpeg/ffprobe 실측, 전체 게이트 로그, R8_SHA256SUMS)
+- R9 안정화 증거: `/mnt/ssd120/evidence/fullmoon-replay/` (drawtext 폰트 경로 이스케이핑 fix-first 실패·통과 로그, 실제 FFmpeg drawtext 렌더·ffprobe·픽셀 대조 실측, 전체 게이트 로그, R9_SHA256SUMS)
 - R4 통합 검증 증거: `/mnt/ssd240/evidence/fullmoon-replay/r4/` (R4_GATE, 브리지 UI 캡처, `.mcpr` SHA-256 왕복 실측, 멀티캠 FFmpeg 렌더·ffprobe, 전체 명령 로그)
 - R3 브리지 검증 증거: `/mnt/ssd240/evidence/fullmoon-replay/r3/` (Java 테스트·모드 빌드, Rust replaymod 테스트, TS 계약, 의존성 스캔)
 - R2 스크린샷·브라우저 검증 증거: `/mnt/ssd240/evidence/fullmoon-replay/r2-ui/`

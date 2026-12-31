@@ -2491,9 +2491,45 @@ fn parse_hex_color(raw: &str, fallback: &str) -> (String, u8) {
     (format!("0x{rgb}"), alpha)
 }
 
+/// Escape a font path for use inside the single-quoted `fontfile='...'`
+/// option of an FFmpeg filtergraph.
+///
+/// FFmpeg parses the value twice: first the filtergraph tokenizer (where the
+/// outer `'...'` protects whitespace and graph metacharacters such as `,;[]`),
+/// then the option parser (where `\`, `:`, and `'` are special). A literal
+/// apostrophe therefore has to carry `\'` into the option parser while also
+/// closing and reopening the graph quote. On Windows, path separators are
+/// normalized to `/`; on POSIX a backslash is a legal filename character and
+/// must be escaped rather than rewritten.
 fn filter_escape_path(path: &Path) -> String {
-    let text = path.to_string_lossy().replace('\\', "/");
-    text.replace(':', "\\:").replace('\'', "\\'")
+    let text = path.to_string_lossy();
+    #[cfg(windows)]
+    let text = text.replace('\\', "/");
+    let mut escaped = String::with_capacity(text.len() * 2);
+    for ch in text.chars() {
+        match ch {
+            '\\' | ':' => {
+                escaped.push('\\');
+                escaped.push(ch);
+            }
+            '\'' => {
+                // Option-level `\'`, encoded across a graph quote boundary:
+                // literal backslash inside quotes, close quote, escaped
+                // literal quote, reopen quote.
+                escaped.push('\\');
+                escaped.push_str("'\\''");
+            }
+            _ => escaped.push(ch),
+        }
+    }
+    escaped
+}
+
+fn drawtext_font_option(font: Option<&str>) -> String {
+    match font {
+        Some(path) => format!("fontfile='{}'", filter_escape_path(Path::new(path))),
+        None => "font='Sans'".to_string(),
+    }
 }
 
 fn find_font(bold: bool) -> Option<String> {
@@ -3905,10 +3941,7 @@ impl<'a> RenderGraph<'a> {
             .clamp(1.0, 4096.0)
             .round() as u32;
         let font = find_font(bold);
-        let font_opt = match &font {
-            Some(path) => format!("fontfile='{}'", filter_escape_path(Path::new(path))),
-            None => "font='Sans'".to_string(),
-        };
+        let font_opt = drawtext_font_option(font.as_deref());
         // Match `.studio-graphic { line-height: 1.16 }` on captions. The
         // selected Noto CJK face has a taller natural line box (1.448em), so
         // drawtext needs a negative line_spacing plus y_align=font to keep
@@ -10709,5 +10742,222 @@ mod tests {
         .unwrap();
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Regression (R9): a valid font path containing Korean, spaces, and
+    /// FFmpeg filtergraph/option metacharacters must render through the
+    /// production drawtext option builder. The rendered frame is compared to
+    /// the same font copied under a safe name so a silent fallback font
+    /// cannot mask a broken escape.
+    #[test]
+    fn r9_fontfile_escaping_handles_unicode_spaces_and_filter_metacharacters() {
+        let work = scratch_dir("r9-font-path");
+        let evidence = std::env::var_os("FULLMOON_R9_EVIDENCE").map(PathBuf::from);
+        if let Some(dir) = &evidence {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+
+        let serif = Path::new("/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf");
+        let sans = Path::new("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf");
+        assert!(
+            serif.is_file(),
+            "missing DejaVu Serif fixture font: {}",
+            serif.display()
+        );
+        assert!(
+            sans.is_file(),
+            "missing DejaVu Sans reference font: {}",
+            sans.display()
+        );
+
+        let safe_serif = work.join("safe-serif.ttf");
+        std::fs::copy(serif, &safe_serif).unwrap();
+        let tricky_name = "한글 '어포스트로피' [1],:;%&=$#!\\폰트.ttf";
+        let tricky_font = work.join(tricky_name);
+        std::fs::copy(serif, &tricky_font).unwrap();
+        let sans_ref = work.join("sans-reference.ttf");
+        std::fs::copy(sans, &sans_ref).unwrap();
+        std::fs::write(work.join("caption.txt"), b"WAVE").unwrap();
+
+        fn render_probe(
+            work: &Path,
+            label: &str,
+            font: &Path,
+        ) -> (std::process::Output, PathBuf, PathBuf) {
+            let script_path = work.join(format!("{label}.filter.txt"));
+            let output_path = work.join(format!("{label}.mp4"));
+            let font_text = font.to_string_lossy();
+            let font_opt = drawtext_font_option(Some(font_text.as_ref()));
+            let script = format!(
+                "[0:v]drawtext={font_opt}:textfile=caption.txt:expansion=none:fontsize=80:fontcolor=white:x=20:y=30,format=rgb24[vout]\n"
+            );
+            std::fs::write(&script_path, script.as_bytes()).unwrap();
+            let output = std::process::Command::new("ffmpeg")
+                .current_dir(work)
+                .args([
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-y",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=c=black:s=320x180:r=10:d=0.2",
+                    "-filter_complex_script",
+                ])
+                .arg(&script_path)
+                .args([
+                    "-map",
+                    "[vout]",
+                    "-frames:v",
+                    "1",
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "ultrafast",
+                    "-crf",
+                    "0",
+                ])
+                .arg(&output_path)
+                .output()
+                .expect("ffmpeg font-path probe failed to start");
+            (output, script_path, output_path)
+        }
+
+        fn decoded_rgb_frame(path: &Path) -> Vec<u8> {
+            let output = std::process::Command::new("ffmpeg")
+                .args(["-hide_banner", "-loglevel", "error", "-i"])
+                .arg(path)
+                .args(["-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
+                .output()
+                .expect("ffmpeg font-frame decode failed to start");
+            assert!(
+                output.status.success(),
+                "ffmpeg font-frame decode failed for {}: {}",
+                path.display(),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            output.stdout
+        }
+
+        let tricky_text = tricky_font.to_string_lossy();
+        let tricky_option = drawtext_font_option(Some(tricky_text.as_ref()));
+        let (tricky_output, tricky_script, tricky_mp4) =
+            render_probe(&work, "tricky", &tricky_font);
+        let tricky_script_text = std::fs::read_to_string(&tricky_script).unwrap();
+        let tricky_log = format!(
+            "font={}\nescapedFontOption={}\nffmpegExit={:?}\nffmpegStdout={}\nffmpegStderr={}\nfilterScript=\n{}",
+            tricky_font.display(),
+            tricky_option,
+            tricky_output.status.code(),
+            String::from_utf8_lossy(&tricky_output.stdout),
+            String::from_utf8_lossy(&tricky_output.stderr),
+            tricky_script_text,
+        );
+        if let Some(dir) = &evidence {
+            std::fs::write(dir.join("font-path-ffmpeg.log"), &tricky_log).unwrap();
+            std::fs::write(
+                dir.join("font-path-ffmpeg.exit"),
+                format!("{}\n", tricky_output.status.code().unwrap_or(-1)),
+            )
+            .unwrap();
+            std::fs::write(dir.join("tricky-filter.txt"), &tricky_script_text).unwrap();
+        }
+        assert!(
+            tricky_output.status.success(),
+            "FFmpeg drawtext rejected a valid Unicode/apostrophe font path (exit {:?}): {}",
+            tricky_output.status.code(),
+            String::from_utf8_lossy(&tricky_output.stderr),
+        );
+
+        let (safe_output, _, safe_mp4) = render_probe(&work, "safe", &safe_serif);
+        assert!(
+            safe_output.status.success(),
+            "safe font reference render failed: {}",
+            String::from_utf8_lossy(&safe_output.stderr)
+        );
+        let (sans_output, _, sans_mp4) = render_probe(&work, "sans", &sans_ref);
+        assert!(
+            sans_output.status.success(),
+            "sans font reference render failed: {}",
+            String::from_utf8_lossy(&sans_output.stderr)
+        );
+
+        let tricky_probe = ffprobe_info(&tricky_mp4);
+        let safe_probe = ffprobe_info(&safe_mp4);
+        let tricky_video = tricky_probe["streams"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|stream| stream["codec_type"] == "video")
+            .expect("tricky font render must contain a video stream");
+        let safe_video = safe_probe["streams"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|stream| stream["codec_type"] == "video")
+            .expect("safe font render must contain a video stream");
+        assert_eq!(tricky_video["codec_name"], "h264");
+        assert_eq!(tricky_video["width"].as_u64(), Some(320));
+        assert_eq!(tricky_video["height"].as_u64(), Some(180));
+        assert_eq!(safe_video["codec_name"], "h264");
+
+        let tricky_rgb = decoded_rgb_frame(&tricky_mp4);
+        let safe_rgb = decoded_rgb_frame(&safe_mp4);
+        let sans_rgb = decoded_rgb_frame(&sans_mp4);
+        assert_eq!(
+            tricky_rgb.len(),
+            320 * 180 * 3,
+            "unexpected decoded frame size"
+        );
+        assert_eq!(
+            tricky_rgb, safe_rgb,
+            "escaped Unicode/metacharacter font path did not load the same DejaVu Serif face"
+        );
+        assert_ne!(
+            safe_rgb, sans_rgb,
+            "reference Serif and Sans renders must differ so font selection is observable"
+        );
+
+        if let Some(dir) = &evidence {
+            std::fs::copy(&tricky_mp4, dir.join("tricky-font.mp4")).unwrap();
+            std::fs::copy(&safe_mp4, dir.join("safe-font.mp4")).unwrap();
+            std::fs::copy(&sans_mp4, dir.join("sans-font.mp4")).unwrap();
+            let observed = serde_json::json!({
+                "fontPath": tricky_font.to_string_lossy(),
+                "escapedFontOption": tricky_option,
+                "trickyFfmpegExit": tricky_output.status.code(),
+                "filterScript": tricky_script_text,
+                "trickyProbe": tricky_probe,
+                "safeProbe": safe_probe,
+                "frameBytes": tricky_rgb.len(),
+                "trickyRgbSha256": hex::encode(Sha256::digest(&tricky_rgb)),
+                "safeRgbSha256": hex::encode(Sha256::digest(&safe_rgb)),
+                "sansRgbSha256": hex::encode(Sha256::digest(&sans_rgb)),
+                "escapedPathMatchesSafeFontPixels": tricky_rgb == safe_rgb,
+                "serifDiffersFromSansPixels": safe_rgb != sans_rgb,
+                "trickyMp4Sha256": sha256_file(&tricky_mp4),
+                "safeMp4Sha256": sha256_file(&safe_mp4),
+                "sansMp4Sha256": sha256_file(&sans_mp4),
+            });
+            std::fs::write(
+                dir.join("font-path-observed.json"),
+                serde_json::to_vec_pretty(&observed).unwrap(),
+            )
+            .unwrap();
+            std::fs::write(
+                dir.join("font-path-ffmpeg.log"),
+                format!(
+                    "font={}\nescapedFontOption={}\nffmpegExit=0\nffprobe=tricky/safe valid H.264 320x180\npixelMatch=serif\nfilterScript=\n{}",
+                    tricky_font.display(),
+                    tricky_option,
+                    tricky_script_text,
+                ),
+            )
+            .unwrap();
+            std::fs::write(dir.join("font-path-ffmpeg.exit"), "0\n").unwrap();
+        }
+
+        let _ = std::fs::remove_dir_all(&work);
     }
 }
