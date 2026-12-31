@@ -3093,6 +3093,15 @@ fn atempo_prime_sec(speed: f64) -> f64 {
     windows * ATEMPO_HALF_WINDOW_SEC
 }
 
+/// `adelay` defaults to whole milliseconds, which quantizes a clip start by
+/// up to 24 samples at 48 kHz. Emit an explicit sample count so contiguous
+/// split segments land on the audio sample grid instead of overlapping (a
+/// peak-doubling pop) or leaving silent holes at the seam.
+fn audio_delay_samples_arg(seconds: f64) -> Option<String> {
+    let samples = (seconds.max(0.0) * 48_000.0).round() as u64;
+    (samples > 0).then(|| format!("{samples}S:all=1"))
+}
+
 /// FFmpeg's accurate `-ss` seek keeps the first video frame whose PTS is at or
 /// after the requested time. Snap the clip in-point to that frame so video and
 /// audio consume the same source instant. A 0.1 ms guard keeps container
@@ -3552,9 +3561,8 @@ impl<'a> RenderGraph<'a> {
             ));
         }
         chain.push_str(",aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo");
-        let delay = (clip.start.max(0.0) * 1000.0).round() as u64;
-        if delay > 0 {
-            chain.push_str(&format!(",adelay={delay}:all=1"));
+        if let Some(delay) = audio_delay_samples_arg(clip.start) {
+            chain.push_str(&format!(",adelay={delay}"));
         }
         let label = self.label("a");
         self.parts.push(format!("{chain}[{label}]"));
@@ -6568,6 +6576,16 @@ mod tests {
     }
 
     #[test]
+    fn audio_delay_uses_exact_48k_sample_counts() {
+        assert_eq!(audio_delay_samples_arg(0.0), None);
+        assert_eq!(audio_delay_samples_arg(-0.5), None);
+        assert_eq!(audio_delay_samples_arg(0.5005).as_deref(), Some("24024S:all=1"));
+        assert_eq!(audio_delay_samples_arg(1.0010).as_deref(), Some("48048S:all=1"));
+        assert_eq!(audio_delay_samples_arg(1.5015).as_deref(), Some("72072S:all=1"));
+        assert_eq!(audio_delay_samples_arg(2.0).as_deref(), Some("96000S:all=1"));
+    }
+
+    #[test]
     fn speed_clip_graph_aligns_video_in_point_and_primes_audio() {
         let job = scratch_dir("speed-align-graph");
         let mut clip = video_clip("speed", Some("vid"), 0.0, 2.0);
@@ -8255,6 +8273,82 @@ mod tests {
         }
     }
 
+    /// Decode a rendered MP4 to interleaved 48 kHz stereo f32 samples so the
+    /// regression can compare sample placement rather than clamped loudness.
+    fn ffmpeg_decode_stereo_f32(path: &Path) -> Vec<f32> {
+        let output = std::process::Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-i"])
+            .arg(path)
+            .args([
+                "-vn",
+                "-ac",
+                "2",
+                "-ar",
+                "48000",
+                "-f",
+                "f32le",
+                "-acodec",
+                "pcm_f32le",
+                "-",
+            ])
+            .output()
+            .expect("ffmpeg stereo float decode failed to start");
+        assert!(
+            output.status.success(),
+            "ffmpeg stereo float decode failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output
+            .stdout
+            .chunks_exact(4)
+            .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+            .collect()
+    }
+
+    fn stereo_window_peak(samples: &[f32], center: f64, half_width: f64) -> f64 {
+        let frames = samples.len() / 2;
+        let start = ((center - half_width).max(0.0) * 48_000.0).floor() as usize;
+        let end = (((center + half_width).max(0.0) * 48_000.0).ceil() as usize).min(frames);
+        let mut peak = 0.0_f64;
+        for frame in start..end {
+            for channel in 0..2 {
+                peak = peak.max((samples[frame * 2 + channel] as f64).abs());
+            }
+        }
+        peak
+    }
+
+    fn stereo_window_rms_diff(
+        reference: &[f32],
+        candidate: &[f32],
+        center: f64,
+        half_width: f64,
+    ) -> f64 {
+        let frames = (reference.len() / 2).min(candidate.len() / 2);
+        let start = ((center - half_width).max(0.0) * 48_000.0).floor() as usize;
+        let end = (((center + half_width).max(0.0) * 48_000.0).ceil() as usize).min(frames);
+        if end <= start {
+            return 0.0;
+        }
+        let mut sum = 0.0_f64;
+        for frame in start..end {
+            for channel in 0..2 {
+                let index = frame * 2 + channel;
+                let delta = reference[index] as f64 - candidate[index] as f64;
+                sum += delta * delta;
+            }
+        }
+        (sum / ((end - start) * 2) as f64).sqrt()
+    }
+
+    fn linear_to_db(level: f64) -> f64 {
+        if level > 0.0 && level.is_finite() {
+            20.0 * level.log10()
+        } else {
+            -120.0
+        }
+    }
+
     /// EBU R128 4x-oversampled true peak from the decoded final AAC stream.
     fn ffmpeg_true_peak_db(path: &Path) -> f64 {
         let output = std::process::Command::new("ffmpeg")
@@ -8732,6 +8826,345 @@ mod tests {
             }
         }
         (flashes, beeps)
+    }
+
+    /// Contiguous split clips used to round their timeline starts to whole
+    /// milliseconds in `build_audio_node()`. At 48 kHz that moves a seam by up
+    /// to 24 samples: adjacent segments overlap (doubling the tone peak) or
+    /// leave silent holes. Render an unsplit reference and four contiguous
+    /// split clips through the production export path, then compare decoded
+    /// stereo PCM so the seam placement is measured sample-by-sample.
+    #[tokio::test]
+    async fn split_audio_segments_keep_sample_exact_seams() {
+        let root = scratch_dir("split-audio-delay-root");
+        let fixtures = scratch_dir("split-audio-delay-fixtures");
+        let outputs = scratch_dir("split-audio-delay-outputs");
+        let source = fixtures.join("tone-2k.wav");
+        let fixture = std::process::Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-nostdin",
+                "-y",
+                "-threads",
+                "1",
+                "-filter_threads",
+                "1",
+                "-f",
+                "lavfi",
+                "-i",
+                "aevalsrc=exprs='0.3*sin(2*PI*2000*t)|0.3*sin(2*PI*2000*t)':s=48000:d=2.1",
+                "-c:a",
+                "pcm_s16le",
+                "-ar",
+                "48000",
+                "-ac",
+                "2",
+            ])
+            .arg(&source)
+            .output()
+            .expect("split-audio fixture ffmpeg failed to start");
+        assert!(
+            fixture.status.success(),
+            "split-audio fixture generation failed: {}",
+            String::from_utf8_lossy(&fixture.stderr)
+        );
+
+        let assets = imported_assets(&root, &fixtures, &["tone-2k.wav"]).await;
+        let asset_id = assets[0].id.clone();
+        let project_for = |id: &str, segments: &[(f64, f64)]| {
+            let mut track = StudioTrack {
+                id: "t-audio".into(),
+                kind: StudioTrackKind::Audio,
+                name: "Audio".into(),
+                ..StudioTrack::default()
+            };
+            for (index, (start, duration)) in segments.iter().enumerate() {
+                let mut clip = audio_clip(
+                    &format!("seg{index}"),
+                    &asset_id,
+                    *start,
+                    *duration,
+                );
+                clip.source_start = *start;
+                clip.source_span = *duration;
+                clip.volume = 1.0;
+                clip.normalize = false;
+                clip.ducking = false;
+                clip.fade_in = 0.0;
+                clip.fade_out = 0.0;
+                clip.crossfade = 0.0;
+                clip.transition = StudioTransition::None;
+                track.clips.push(clip);
+            }
+            let mut project = base_project(id, 640, 360, 30);
+            project.assets = assets.clone();
+            project.tracks.push(track);
+            normalize_project(&mut project);
+            project
+        };
+        let reference = project_for("split-audio-reference", &[(0.0, 2.002)]);
+        // 0.5 ms = 24 samples at 48 kHz. The integer-ms `adelay` path rounds
+        // 0.5005s -> 500ms (-24 samples), 1.0010s -> 1001ms and 1.5015s ->
+        // 1502ms (+24 samples), leaving one 24-sample overlap and two
+        // 24-sample gaps at the seams.
+        let segments = [
+            (0.0, 0.5005),
+            (0.5005, 0.5005),
+            (1.0010, 0.5005),
+            (1.5015, 0.5005),
+        ];
+        let split = project_for("split-audio-split", &segments);
+
+        let make_request = |project: StudioProject, name: &str| {
+            let destination = outputs.join(format!("{name}.mp4"));
+            let request = StudioRenderRequest {
+                project,
+                preset: "local".into(),
+                codec: StudioCodec::H264,
+                width: 640,
+                height: 360,
+                fps: 30,
+                cap_mb: None,
+                bitrate_kbps: 2_000,
+                destination: Some(destination.to_string_lossy().into_owned()),
+            };
+            (destination, request)
+        };
+        let (reference_destination, reference_request) = make_request(reference, "reference");
+        let (split_destination, split_request) = make_request(split, "split");
+        let reference_result = render_core(&reference_request, &root, |_| {})
+            .await
+            .expect("split-audio reference render failed");
+        let split_result = render_core(&split_request, &root, |_| {})
+            .await
+            .expect("split-audio split render failed");
+        let reference_filter =
+            std::fs::read_to_string(&reference_result.filter_graph_path).unwrap();
+        let split_filter = std::fs::read_to_string(&split_result.filter_graph_path).unwrap();
+
+        let reference_samples = ffmpeg_decode_stereo_f32(&reference_destination);
+        let split_samples = ffmpeg_decode_stereo_f32(&split_destination);
+        let reference_frames = reference_samples.len() / 2;
+        let split_frames = split_samples.len() / 2;
+        let common = reference_samples.len().min(split_samples.len());
+        let mut max_abs_diff = 0.0_f64;
+        let mut sum_sq = 0.0_f64;
+        for index in 0..common {
+            let delta = reference_samples[index] as f64 - split_samples[index] as f64;
+            max_abs_diff = max_abs_diff.max(delta.abs());
+            sum_sq += delta * delta;
+        }
+        let rms_diff = if common > 0 {
+            (sum_sq / common as f64).sqrt()
+        } else {
+            f64::NAN
+        };
+        let global_reference_peak = reference_samples
+            .iter()
+            .fold(0.0_f64, |peak, sample| peak.max((*sample as f64).abs()));
+        let global_split_peak = split_samples
+            .iter()
+            .fold(0.0_f64, |peak, sample| peak.max((*sample as f64).abs()));
+
+        let seam_half_width = 0.0015_f64;
+        let mut seam_rows = Vec::new();
+        let mut max_seam_peak_delta_db = 0.0_f64;
+        let mut max_seam_rms_diff = 0.0_f64;
+        for seam in [0.5005_f64, 1.0010, 1.5015] {
+            let reference_peak = stereo_window_peak(&reference_samples, seam, seam_half_width);
+            let split_peak = stereo_window_peak(&split_samples, seam, seam_half_width);
+            let peak_delta_db =
+                (linear_to_db(split_peak) - linear_to_db(reference_peak)).abs();
+            let seam_rms =
+                stereo_window_rms_diff(&reference_samples, &split_samples, seam, seam_half_width);
+            max_seam_peak_delta_db = max_seam_peak_delta_db.max(peak_delta_db);
+            max_seam_rms_diff = max_seam_rms_diff.max(seam_rms);
+            seam_rows.push(serde_json::json!({
+                "time": seam,
+                "referencePeak": reference_peak,
+                "splitPeak": split_peak,
+                "referencePeakDb": linear_to_db(reference_peak),
+                "splitPeakDb": linear_to_db(split_peak),
+                "peakDeltaDb": peak_delta_db,
+                "rmsDiff": seam_rms,
+            }));
+        }
+
+        let reference_probe = ffprobe_info(&reference_destination);
+        let split_probe = ffprobe_info(&split_destination);
+        let stream_summary = |probe: &serde_json::Value| -> serde_json::Value {
+            let streams = probe["streams"].as_array().cloned().unwrap_or_default();
+            let video = streams.iter().find(|stream| stream["codec_type"] == "video");
+            let audio = streams.iter().find(|stream| stream["codec_type"] == "audio");
+            serde_json::json!({
+                "videoCodec": video.map(|stream| stream["codec_name"].clone()),
+                "audioCodec": audio.map(|stream| stream["codec_name"].clone()),
+                "audioChannels": audio.map(|stream| stream["channels"].clone()),
+                "audioSampleRate": audio.map(|stream| stream["sample_rate"].clone()),
+                "formatDuration": probe["format"]["duration"].clone(),
+            })
+        };
+        let reference_streams = stream_summary(&reference_probe);
+        let split_streams = stream_summary(&split_probe);
+        let parse_duration = |probe: &serde_json::Value| -> f64 {
+            probe["format"]["duration"]
+                .as_str()
+                .and_then(|raw| raw.parse::<f64>().ok())
+                .unwrap_or(f64::NAN)
+        };
+        let format_duration_delta =
+            (parse_duration(&reference_probe) - parse_duration(&split_probe)).abs();
+        let frame_delta = (reference_frames as i64 - split_frames as i64).abs();
+        let streams_match = reference_streams["videoCodec"] == "h264"
+            && split_streams["videoCodec"] == "h264"
+            && reference_streams["audioCodec"] == "aac"
+            && split_streams["audioCodec"] == "aac"
+            && format_duration_delta <= 0.005;
+
+        let max_abs_diff_allowed = 0.02_f64;
+        let rms_diff_allowed = 0.005_f64;
+        let max_seam_peak_delta_allowed = 1.0_f64;
+        let max_seam_rms_diff_allowed = 0.01_f64;
+        let max_frame_delta_allowed = 480_i64;
+        let pass = streams_match
+            && max_abs_diff <= max_abs_diff_allowed
+            && rms_diff <= rms_diff_allowed
+            && max_seam_peak_delta_db <= max_seam_peak_delta_allowed
+            && max_seam_rms_diff <= max_seam_rms_diff_allowed
+            && frame_delta <= max_frame_delta_allowed;
+
+        let split_delay_lines = split_filter
+            .lines()
+            .filter(|line| line.contains("adelay="))
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        let summary = serde_json::json!({
+            "at": now_iso(),
+            "purpose": "sample-exact placement of contiguous split audio clips",
+            "fixture": {
+                "path": source.to_string_lossy(),
+                "toneHz": 2000.0,
+                "amplitude": 0.3,
+                "sampleRate": 48000,
+                "channels": 2,
+            },
+            "segments": segments.iter().enumerate().map(|(index, (start, duration))| {
+                serde_json::json!({
+                    "id": format!("seg{index}"),
+                    "timelineStart": start,
+                    "duration": duration,
+                    "startSamples": (start * 48000.0).round() as u64,
+                    "startMs": start * 1000.0,
+                    "roundedDelayMs": (start * 1000.0).round() as u64,
+                })
+            }).collect::<Vec<_>>(),
+            "graph": {
+                "referenceDelays": reference_filter
+                    .lines()
+                    .filter(|line| line.contains("adelay="))
+                    .collect::<Vec<_>>(),
+                "splitDelays": split_delay_lines,
+            },
+            "streams": {
+                "reference": reference_streams,
+                "split": split_streams,
+                "formatDurationDelta": format_duration_delta,
+                "decodedFrames": {
+                    "reference": reference_frames,
+                    "split": split_frames,
+                    "delta": frame_delta,
+                },
+                "match": streams_match,
+            },
+            "measurement": {
+                "maxAbsDiff": max_abs_diff,
+                "rmsDiff": rms_diff,
+                "globalReferencePeak": global_reference_peak,
+                "globalSplitPeak": global_split_peak,
+                "globalReferencePeakDb": linear_to_db(global_reference_peak),
+                "globalSplitPeakDb": linear_to_db(global_split_peak),
+                "globalPeakDeltaDb": (linear_to_db(global_split_peak) - linear_to_db(global_reference_peak)).abs(),
+                "seamWindowHalfWidth": seam_half_width,
+                "seams": seam_rows,
+                "maxSeamPeakDeltaDb": max_seam_peak_delta_db,
+                "maxSeamRmsDiff": max_seam_rms_diff,
+                "referenceAudioTrim": reference_result.audio_trim,
+                "splitAudioTrim": split_result.audio_trim,
+            },
+            "tolerances": {
+                "maxAbsDiff": max_abs_diff_allowed,
+                "rmsDiff": rms_diff_allowed,
+                "maxSeamPeakDeltaDb": max_seam_peak_delta_allowed,
+                "maxSeamRmsDiff": max_seam_rms_diff_allowed,
+                "maxFrameDelta": max_frame_delta_allowed,
+                "maxFormatDurationDelta": 0.005,
+            },
+            "pass": pass,
+        });
+
+        if let Ok(tag) = std::env::var("FULLMOON_STUDIO_EVIDENCE_TAG") {
+            let evidence = evidence_dir().join("split-audio-delay").join(tag);
+            std::fs::create_dir_all(&evidence).unwrap();
+            std::fs::copy(&reference_destination, evidence.join("reference.mp4")).unwrap();
+            std::fs::copy(&split_destination, evidence.join("split.mp4")).unwrap();
+            std::fs::copy(&source, evidence.join("tone-2k.wav")).unwrap();
+            std::fs::write(evidence.join("reference.filter.txt"), &reference_filter).unwrap();
+            std::fs::write(evidence.join("split.filter.txt"), &split_filter).unwrap();
+            std::fs::write(
+                evidence.join("reference.ffprobe.json"),
+                serde_json::to_vec_pretty(&reference_probe).unwrap(),
+            )
+            .unwrap();
+            std::fs::write(
+                evidence.join("split.ffprobe.json"),
+                serde_json::to_vec_pretty(&split_probe).unwrap(),
+            )
+            .unwrap();
+            std::fs::write(
+                evidence.join("reference.render-result.json"),
+                serde_json::to_vec_pretty(&reference_result).unwrap(),
+            )
+            .unwrap();
+            std::fs::write(
+                evidence.join("split.render-result.json"),
+                serde_json::to_vec_pretty(&split_result).unwrap(),
+            )
+            .unwrap();
+            std::fs::write(
+                evidence.join("summary.json"),
+                serde_json::to_vec_pretty(&summary).unwrap(),
+            )
+            .unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&fixtures);
+        let _ = std::fs::remove_dir_all(&outputs);
+
+        eprintln!(
+            "split audio delay regression: maxAbsDiff={:.4} rmsDiff={:.5} maxSeamPeakDeltaDb={:.2} maxSeamRmsDiff={:.5} frameDelta={} referencePeak={:.2}dB splitPeak={:.2}dB",
+            max_abs_diff,
+            rms_diff,
+            max_seam_peak_delta_db,
+            max_seam_rms_diff,
+            frame_delta,
+            linear_to_db(global_reference_peak),
+            linear_to_db(global_split_peak)
+        );
+        assert!(
+            pass,
+            "split audio seams diverged from the unsplit reference:\n{}",
+            serde_json::to_string_pretty(&summary).unwrap()
+        );
+        // Lock the fixed graph to sample-domain delays: 0.5005s = 24024
+        // samples, 1.0010s = 48048 samples, 1.5015s = 72072 samples.
+        assert!(
+            split_filter.contains("adelay=24024S:all=1")
+                && split_filter.contains("adelay=48048S:all=1")
+                && split_filter.contains("adelay=72072S:all=1"),
+            "split audio graph did not use sample-accurate delays:\n{split_filter}"
+        );
     }
 
     #[tokio::test]

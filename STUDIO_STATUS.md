@@ -1330,3 +1330,29 @@ E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 �
   - 실측은 640×360@30 H.264/AAC 12초 합성 소재의 4세그먼트 수동 트림·speed `0.8/1.0/1.25/1.5`·freeze 조합이며, UI 드래그 E2E나 실사 소재 전체 구간 검증은 아니다.
   - 비디오 인점을 다음 프레임(`ceil`)으로 정렬하므로 비정렬 트림에서는 기존 비디오 출력과 동일하게 최대 1프레임 trim phase가 이동할 수 있다. 이번 수정은 그 프레임에 오디오를 맞추는 방향이며, WSOLA 잔여 오차는 실측 최대 **10.44ms**(오디오) / **17.23ms**(A/V) 수준이다(허용 임계 15ms/25ms).
   - 극단 speed `0.25/4.0`의 다단 `atempo` priming은 단위 테스트로만 확인했고 실제 FFmpeg 디코드 실측은 하지 않았다.
+
+### 실결함 수정: 연속 분할 오디오 세그먼트의 정수 ms 지연 반올림으로 인한 팝·구간 중첩/공백 (2026-12-31)
+
+- **원인**:
+  - `build_audio_node()`가 클립의 타임라인 시작 지연을 `(clip.start * 1000.0).round()`로 계산해 `adelay=<정수 ms>:all=1`에 넣었다. 48 kHz 파이프라인에서 1 ms는 48 samples이므로, ms 정수가 아닌 시작점은 최대 **24 samples(0.5 ms)**까지 반올림됐다.
+  - 연속 분할된 클립이 `0.5005s / 1.0010s / 1.5015s` 같은 비정수 ms 시작점을 가지면 `adelay`가 `500 / 1001 / 1502 ms`로 바뀐다. 앞 세그먼트의 실제 끝과 다음 세그먼트의 실제 시작이 어긋나 첫 seam에서는 **24 samples 겹쳐 톤 피크가 약 +6 dB** 튀고, 뒤 두 seam에서는 **24 samples 무음 구멍**이 생겼다.
+  - 수정 전 그래프(`pre-fix/split.filter.txt`)의 실제 지연은 `adelay=500:all=1`, `adelay=1001:all=1`, `adelay=1502:all=1`이었고, 수정 전 실제 FFmpeg 7.1.5 렌더(`pre-fix/split.mp4`)를 디코딩하면 2000 Hz 톤의 seam 피크가 참조 `-10.46 dB`에서 `-4.53 dB`로 상승했다.
+- **수정(`launcher/src-tauri/src/studio.rs`만 변경, Rust 프로덕션 그래프 + 테스트)**:
+  - `audio_delay_samples_arg(seconds)`를 추가해 타임라인 시작을 48 kHz 샘플 그리드로 반올림하고 `adelay=<samples>S:all=1` 형식으로 출력한다. FFmpeg의 `S` 접미사는 지연을 ms가 아닌 samples 단위로 해석하므로 `0.5005s → 24024S`, `1.0010s → 48048S`, `1.5015s → 72072S`가 정확히 들어간다.
+  - `build_audio_node()`의 최종 클립 배치 지연만 샘플 단위로 바꿨다. `atempo` priming과 `atrim`/`apad` 경로는 변경하지 않았다.
+  - non-ignored 회귀 테스트 `split_audio_segments_keep_sample_exact_seams` 추가: 48 kHz stereo 2000 Hz·진폭 0.3 WAV를 2.002초 참조 1클립과 4개 연속 분할 클립으로 각각 실제 `render_core()` H.264/AAC 내보내기한 뒤, 디코딩한 stereo f32 PCM을 샘플 단위로 비교한다. seam 피크·seam RMS·전체 max/RMS 차이·디코드 프레임 수·ffprobe 스트림과 길이를 측정한다. 빠른 단위 테스트 `audio_delay_uses_exact_48k_sample_counts`도 추가했다.
+- **수정 전/후 실측** (`/mnt/ssd120/evidence/fullmoon-studio/split-audio-delay/`):
+  - fixture: 640×360@30 H.264 + 48 kHz stereo AAC, 2.002초, 2000 Hz 사인 진폭 0.3, 세그먼트 `start/duration = 0/0.5005, 0.5005/0.5005, 1.0010/0.5005, 1.5015/0.5005`. `audioTrim`은 양쪽 모두 `1.0`.
+  - 수정 전(`pre-fix/summary.json`, `pre-fix-test.log`): `maxAbsDiff=0.3017`, `rmsDiff=0.00579`, `maxSeamPeakDeltaDb=5.93`, `maxSeamRmsDiff=0.08748`, 전역 피크 `-9.65 dB` vs `-4.53 dB`(Δ`5.12 dB`). seam 0.5005초 피크 `0.3000 → 0.5936`(Δ`5.93 dB`), 디코드 프레임은 `96256` vs `96256`(Δ0), 길이 차이 `0.0s`, 비디오 `h264`·오디오 `aac` 2ch/48 kHz. `pass=false` — 회귀 테스트 **FAILED**.
+  - 수정 후(`post-fix/summary.json`, `post-fix-test.log`): `adelay=24024S/48048S/72072S`, `maxAbsDiff=0.0`, `rmsDiff=0.0`, `maxSeamPeakDeltaDb=0.0`, `maxSeamRmsDiff=0.0`, 전역 피크 `-9.65 dB` 동일, 디코드 프레임 `96256` vs `96256`, 길이 차이 `0.0s`, 스트림 동일. 참조와 분할 렌더의 디코딩 PCM이 **완전히 일치**했고 `pass=true` — 회귀 테스트 **PASS**.
+  - 증거 파일: `pre-fix/`·`post-fix/`의 `reference.mp4`, `split.mp4`, `reference.filter.txt`, `split.filter.txt`, `tone-2k.wav`, `*.ffprobe.json`, `*.render-result.json`, `summary.json`, 그리고 `pre-fix-test.log`, `post-fix-test.log`.
+- **검증**:
+  - `cargo test --offline -j 2 studio` → **39 passed / 0 failed / 21 ignored**(`cargo-test-studio.log`; 신규 단위·실렌더 회귀 2건 포함).
+  - `PATH=/opt/node22/bin:$PATH npm test` → **171 passed / 0 failed**(`npm-test.log`).
+  - `npx tsc --noEmit` → 통과, 출력 0바이트(`tsc.log`).
+  - `PATH=/opt/node22/bin:$PATH npm run build` → 통과(`index-D5swCzU-.js` 497.09 kB / gzip 157.52 kB, `npm-build.log`).
+  - `git diff --check` 통과. 테스트용 Vite/Chromium/FFmpeg/ffprobe 잔여 프로세스 0개. `release/client-1231-rc`·메인 저장소·타 레인·Opus·push·프로덕션 무접촉.
+- **한계(정직)**:
+  - 실측은 2.002초 640×360 합성 H.264/AAC와 4개 오디오 트랙 분할 클립 기준이다. 비디오 클립 내장 오디오를 UI에서 마우스로 분할하는 E2E나 실사 소재 전체 구간 검증은 아니다.
+  - 이번 패치는 클립 **시작 지연의 정수 ms 반올림**을 고쳤다. 테스트 시작점은 0.5 ms(24 samples) 그리드에 정확히 놓인 값이며, UI가 만드는 0.1 ms 미만 임의 시각은 기존 `atrim`/`apad`의 `{:.4}` 필터 문자열 정밀도(최대 0.05 ms)를 그대로 거친다.
+  - 0% 볼륨 세그먼트, 급격한 크로스페이드 전환, 전 구간 음소거 시 오디오 스트림 존재 여부는 이번 수정·실측 범위에 포함하지 않았다. 선택한 실제 결함은 연속 분할 seam 중첩/공백 팝이다.
