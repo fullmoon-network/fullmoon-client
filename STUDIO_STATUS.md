@@ -1382,3 +1382,31 @@ E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 �
 - **한계(정직)**:
   - 정상적으로 `has_audio=false`로 import된 무음 클립 혼합은 수정 전 HEAD에서도 대부분 통과했다. 이번 결함은 stale/legacy 프로젝트 메타데이터와 audio track에 들어간 무음 클립 경로에서 재현·수정한 것이다.
   - 실측은 320×320 2초 합성 무음 H.264와 2초 440 Hz WAV의 실제 FFmpeg 렌더이며, UI에서 무음 녹화본을 드래그해 혼합 배치하는 브라우저 E2E는 포함하지 않았다.
+
+### 실결함 수정: 저프레임 원본의 꼬리 프리즈 헤드 트림이 마지막 프레임 대신 캔버스로 내보내지던 문제 (2026-12-31)
+
+- **원인**:
+  - `trimClip()`으로 클립 헤드를 tail freeze 안쪽까지 당기면 `sourceStart=원본 끝(2.0s)`, `sourceSpan=0`, `freeze=1.5`, `duration=1.5`인 프리즈 전용 클립이 된다(위 `effective_source_range()` 수정으로 export도 `trim=end_frame=1,tpad=stop_mode=clone` 경로를 탄다).
+  - 그러나 `clip_source_timing()`은 freeze-only 클립에서도 `sourceStart`를 `duration - 0.001`로 클램프해 FFmpeg `-ss`에 넣었다. 15fps 2초 원본의 마지막 디코더블 프레임은 `1.9333s`인데 `-ss 1.999`는 사실상 EOF를 넘어가, `trim=end_frame=1`이 빈 입력을 받고 `tpad=stop_mode=clone`이 복제할 프레임 없이 **다크 캔버스 `[7,11,26]`** 만 1.5초간 출력했다(수정 전 실제 디코드 RGB `[6,10,25]`).
+  - 같은 이유로 컨테이너 오디오가 비디오보다 길게 남는 파일은 `ffprobe format.duration`(= 오디오 끝)으로 마지막 프레임을 계산하면 60fps에서도 비디오 EOF를 넘을 수 있었다.
+- **수정(TS/Rust)**:
+  - `launcher/src-tauri/src/studio.rs`:
+    - `last_video_frame_time(duration, fps)`: 상수 프레임률 원본의 마지막 디코더블 프레임 타임스탬프 `(floor(duration*fps + 1e-3) - 1) / fps`.
+    - `clip_source_timing()`: freeze-only 클립(`source_span<=0.0001 && freeze>0.002 && duration<=freeze+0.06`)은 `sourceStart`를 마지막 프레임으로 클램프한 뒤 기존 프레임 정렬(`align_source_start_to_frame`)을 적용한다. 소스 중간에 있는 freeze-only 클립(예: `sourceStart=1.0`)은 그대로다.
+    - `MediaProbe`/`ResolvedMedia`에 ffprobe **video stream duration**(`video_duration_sec`)을 추가해 freeze 클램프에는 비디오 스트림 길이(없으면 컨테이너 길이)를 사용한다. 클립/소스 경계(`duration_sec`)는 기존 컨테이너 길이를 유지한다.
+    - 단위 테스트 `freeze_only_clip_seeks_to_last_frame_at_source_end`(15/30/60fps + 60fps 비디오 2s·컨테이너 30s 오디오 오버행), 실제 FFmpeg 회귀 테스트 `freeze_only_head_trim_keeps_held_frame_for_low_fps_sources` 추가. 후자는 15fps 640×360 2초 H.264/AAC(앞 1초 빨강, 마지막 프레임 초록)를 실제로 만들고 production `resolve_project_media()` + `render_core()`로 내보내 RGB·길이·코덱·무음·그래프·SHA256을 기록한다.
+  - `launcher/src/studio/model.ts` / `launcher/src/screens/StudioPreview.tsx`: `lastFrameTimestamp()`·`previewSourceTarget()`를 추가해 프리뷰도 freeze-only 홀드를 같은 마지막 소스 프레임으로 클램프한다. `launcher/scripts/studio-contract.test.ts`에 `E3: preview source target clamps freeze-only holds to the last source frame` 계약 테스트를 추가.
+- **수정 전/후 실측** (`/mnt/ssd120/evidence/fullmoon-studio/freeze-eof-tail-trim/`, `SHA256SUMS` 포함):
+  - 픽스처: `freeze-eof-15fps.mp4` 640×360@15fps 2.0s(30프레임, 마지막 프레임 `1.9333s` 초록 평균 RGB `[0,177,0]`), H.264/AAC 48kHz stereo. 픽스처 sha256 `4b78af12…c42a34e2`(재생성 일치 확인).
+  - 수정 전(`pre-fix/`, `pre-fix-test.log`; `fd2e21d` 프로덕션 코드에 동일 테스트 적용): `plannedInputStart=1.9990`, 그래프는 동일하게 `trim=end_frame=1`+`tpad=stop_mode=clone`+`anullsrc`, 출력 `H.264+AAC 2ch/48kHz`, 비디오/오디오 `1.5s/1.5s`, 오디오 피크 `-120.0 dB`였지만 0.25s·1.00s 프레임 RGB가 모두 `[6,10,25]`(캔버스)로 `frames=false` → **회귀 테스트 FAILED, `pass=false`**, 출력 sha256 `70e67445…d02fe73`.
+  - 수정 후(`post-fix/`, `post-fix-test.log`): `plannedInputStart=1.9332`(=`29/15 - 0.0001`), 필터그래프 구조는 동일(해시 `7f6a9d69…2e782c5`)하고 입력 `-ss`만 마지막 프레임으로 이동했다. 0.25s·1.00s 프레임 RGB 모두 `[0,175,0]`(기대 `[0,177,0]`, 오차 ≤24), 출력 H.264+AAC 2ch/48kHz, 비디오/오디오 `1.5s/1.5s`, 오디오 피크 `-120.0 dB` → **회귀 테스트 PASS, `pass=true`**, 출력 sha256 `deb31947…dba41649d`.
+- **검증** (Haswell 4 logical cores, FFmpeg 7.1.5, Node v22.23.5):
+  - `cargo test --offline -j 2 studio` → **42 passed / 0 failed / 21 ignored**(`cargo-test-studio.log`).
+  - `npm test` → **172 passed / 0 failed**(`npm-test.log`).
+  - `npx tsc --noEmit` → 통과, 출력 0바이트(`tsc.log`).
+  - `npm run build` → 통과(`index-gBBZhCoo.js` 497.41 kB / gzip 157.64 kB, `npm-build.log`).
+  - `git diff --check` 통과. 테스트용 FFmpeg/ffprobe/Vite/Chromium 잔여 프로세스 0개. `release/client-1231-rc`·메인 저장소·타 레인·Opus·push·프로덕션 무접촉.
+- **한계(정직)**:
+  - 실측은 640×360@15fps 2초 합성 H.264/AAC 픽스처의 production `render_core()` 내보내기이며, UI 드래그 트림 E2E나 실사 가변 프레임률(VFR) 소재 검증은 아니다.
+  - 프리뷰 클램프는 브라우저 메타데이터의 `asset.durationSec`(컨테이너 길이)를 쓰고, Rust는 ffprobe 비디오 스트림 길이를 쓴다. 오디오가 비디오보다 긴 컨테이너에서 freeze-only 클립의 프리뷰 `<video>` seek가 export보다 뒤로 갈 수 있으나, 이번 실측 범위의 15fps 2s 픽스처에서는 동일하다.
+  - ≥20fps 소재는 수정 전과 같은 프레임(`(frames-1)/fps - 0.0001`)으로 시킹한다. 이번 수정은 20fps 미만에서 50ms end guard가 마지막 프레임을 넘어서던 경우를 없앤다.

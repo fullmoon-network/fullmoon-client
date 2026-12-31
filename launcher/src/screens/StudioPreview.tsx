@@ -21,6 +21,7 @@ import {
   peakFromBuckets,
   previewAudioSignature,
   previewMediaRate,
+  previewSourceTarget,
   projectHasAudio,
   STUDIO_LIMITER_OVERSAMPLE,
   stereoDownmixTaps,
@@ -199,11 +200,7 @@ const PreviewMedia = memo(function PreviewMedia({
   const tr = transformAt(clip, localTime, siblings);
   const base = baseDuration(clip);
   const frozen = clip.freeze > 0 && localTime >= base;
-  const sourceAt = Math.min(
-    Math.max(0, clip.sourceSpan - 0.04),
-    Math.max(0, Math.min(localTime, base) * clip.speed),
-  );
-  const target = clip.sourceStart + sourceAt;
+  const target = previewSourceTarget(clip, localTime, asset);
 
   const mediaRate = previewMediaRate(clip.speed, playbackRate);
   const reverse = playing && playbackRate < 0;

@@ -2332,6 +2332,46 @@ test("E3: trimming the in-point into a tail freeze preserves the real source end
   assert.ok(Math.abs(clip.freeze - 1) < 1e-6);
 });
 
+test("E3: preview source target clamps freeze-only holds to the last source frame", () => {
+  const asset = {
+    id: "a-freeze-preview",
+    name: "freeze-preview.mp4",
+    kind: "video" as const,
+    path: "/freeze-preview.mp4",
+    durationSec: 2,
+    width: 640,
+    height: 360,
+    fps: 15,
+    hasAudio: false,
+    sizeBytes: 10,
+  };
+  let project = model.createBlankProject("freeze-preview");
+  project.assets = [asset];
+  const trackId = project.tracks[0].id;
+  project = model.addClip(project, trackId, model.mediaClipFromAsset(asset, "video", 0, "f1"));
+  project = model.setClipFreeze(project, "f1", 5);
+  // 2s source + 5s tail freeze = 7s; trimming 3.5s into the head leaves a
+  // freeze-only clip whose sourceStart sits at the exclusive source end.
+  project = model.trimClip(project, "f1", "start", 3.5);
+  const clip = model.locateClip(project, "f1")!.clip;
+  assert.ok(Math.abs(clip.sourceStart - 2) < 1e-6);
+  assert.ok(Math.abs(clip.sourceSpan) < 1e-6);
+  assert.ok(clip.freeze > 3);
+  const lastFrame = 29 / 15;
+  assert.ok(Math.abs(model.lastFrameTimestamp(2, 15) - lastFrame) < 1e-9);
+  const target = model.previewSourceTarget(clip, 0, asset);
+  assert.ok(
+    Math.abs(target - lastFrame) < 1e-9,
+    `freeze-only preview must stay on the last frame, got ${target}`,
+  );
+  // A freeze-only hold inside a longer source keeps its requested in-point.
+  const mid = { ...clip, sourceStart: 1.0 };
+  assert.equal(model.previewSourceTarget(mid, 0, asset), 1.0);
+  // Normal playback inside the source is unchanged.
+  const normal = { ...clip, sourceStart: 0, sourceSpan: 2, freeze: 0, duration: 2 };
+  assert.equal(model.previewSourceTarget(normal, 1.0, asset), 1.0);
+});
+
 test("E3: inspector duration edits keep source span and freeze consistent", () => {
   const asset = {
     id: "dur-asset",

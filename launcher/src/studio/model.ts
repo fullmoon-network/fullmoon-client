@@ -917,6 +917,38 @@ function baseDuration(clip: StudioClip): number {
   return Math.max(0, clip.duration - clip.freeze);
 }
 
+/** Last decodable frame timestamp for a constant-frame-rate asset. Mirrors
+ *  Rust `last_video_frame_time()` so preview and export hold the same frame
+ *  after a head trim has consumed the whole source (freeze-only clip). */
+export function lastFrameTimestamp(durationSec: number, fps: number): number {
+  if (!Number.isFinite(durationSec) || durationSec <= 0) return 0;
+  if (Number.isFinite(fps) && fps > 0) {
+    const frames = Math.max(1, Math.floor(durationSec * fps + 1e-3));
+    return Math.max(0, (frames - 1) / fps);
+  }
+  return Math.max(0, durationSec - 0.1);
+}
+
+/** Source seek target for preview media elements. A freeze-only clip whose
+ *  in-point was trimmed through the source end must stay on the last decodable
+ *  frame instead of seeking at/past EOF, matching Rust `clip_source_timing()`. */
+export function previewSourceTarget(
+  clip: StudioClip,
+  localTime: number,
+  asset?: Pick<StudioAsset, "durationSec" | "fps">,
+): number {
+  const base = baseDuration(clip);
+  const sourceAt = Math.min(
+    Math.max(0, clip.sourceSpan - 0.04),
+    Math.max(0, Math.min(localTime, base) * clip.speed),
+  );
+  const target = clip.sourceStart + sourceAt;
+  if (clip.sourceSpan <= 0.0001 && clip.freeze > 0.002 && asset && asset.durationSec > 0) {
+    return Math.min(target, lastFrameTimestamp(asset.durationSec, asset.fps));
+  }
+  return target;
+}
+
 export function splitClipAt(
   project: StudioProject,
   clipId: string,

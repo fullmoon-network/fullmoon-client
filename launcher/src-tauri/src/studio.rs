@@ -1490,7 +1490,12 @@ fn extension_kind(path: &Path) -> Option<(String, StudioAssetKind)> {
 #[derive(Debug, Clone)]
 struct MediaProbe {
     kind: StudioAssetKind,
+    /// Container duration (the longest stream). Used for clip/source bounds.
     duration_sec: f64,
+    /// Video stream duration when ffprobe reports one; 0 when there is no
+    /// video stream. Freeze-only clips use this so a longer audio stream in
+    /// the same container cannot push the held-frame seek past video EOF.
+    video_duration_sec: f64,
     width: u32,
     height: u32,
     fps: f64,
@@ -1560,6 +1565,7 @@ async fn probe_media(settings: &crate::model::ClipSettings, path: &Path, kind: S
     let mut has_video = false;
     let mut channels = 0u32;
     let mut stream_duration = 0.0f64;
+    let mut video_duration_sec = 0.0f64;
     for stream in &streams {
         let codec_type = stream["codec_type"].as_str().unwrap_or("");
         if codec_type == "video" {
@@ -1571,6 +1577,14 @@ async fn probe_media(settings: &crate::model::ClipSettings, path: &Path, kind: S
                 let r = stream["r_frame_rate"].as_str().unwrap_or("");
                 let parsed = parse_rate(avg);
                 fps = if parsed > 0.0 { parsed } else { parse_rate(r) };
+                if let Some(d) = stream["duration"]
+                    .as_str()
+                    .and_then(|value| value.parse::<f64>().ok())
+                {
+                    if d.is_finite() && d > 0.0 {
+                        video_duration_sec = d;
+                    }
+                }
             }
         }
         if codec_type == "audio" {
@@ -1599,6 +1613,7 @@ async fn probe_media(settings: &crate::model::ClipSettings, path: &Path, kind: S
     match kind {
         StudioAssetKind::Image => {
             duration = 5.0;
+            video_duration_sec = 0.0;
             fps = 0.0;
             has_audio = false;
             channels = 0;
@@ -1606,12 +1621,17 @@ async fn probe_media(settings: &crate::model::ClipSettings, path: &Path, kind: S
         StudioAssetKind::Audio => {
             width = 0;
             height = 0;
+            video_duration_sec = 0.0;
             fps = 0.0;
             // `has_audio` keeps the ffprobe stream truth: a video-only file
             // labelled audio by a stale project must not claim an audio
             // stream, or export would reference `[i:a]` and fail to bind.
         }
-        StudioAssetKind::Video => {}
+        StudioAssetKind::Video => {
+            if video_duration_sec <= 0.0 {
+                video_duration_sec = duration;
+            }
+        }
     }
     if duration <= 0.0 {
         return Err(Error::Invalid(format!(
@@ -1622,6 +1642,7 @@ async fn probe_media(settings: &crate::model::ClipSettings, path: &Path, kind: S
     Ok(MediaProbe {
         kind,
         duration_sec: duration,
+        video_duration_sec,
         width,
         height,
         fps: if fps.is_finite() { fps } else { 0.0 },
@@ -2343,6 +2364,8 @@ struct ResolvedMedia {
     path: PathBuf,
     kind: StudioAssetKind,
     duration_sec: f64,
+    /// Video stream duration from ffprobe (container duration fallback).
+    video_duration_sec: f64,
     /// Native video frame rate from ffprobe. Media clip in-points are snapped
     /// to this grid so FFmpeg's accurate seek starts audio and video on the
     /// same source frame instead of leaving audio up to one frame ahead.
@@ -3142,13 +3165,51 @@ fn render_clip_timing(clip: &StudioClip, asset: &ResolvedMedia) -> ClipSourceTim
     clip_source_timing(clip, asset, align_to_video)
 }
 
+/// Timestamp of the last frame a constant-frame-rate video of `duration` and
+/// `fps` can expose. Used by freeze-only clips whose `source_start` points at
+/// the exclusive source end: seeking there can land past EOF, most visibly
+/// below 20 fps where the 50 ms end guard spans more than a whole frame.
+fn last_video_frame_time(duration: f64, fps: f64) -> f64 {
+    if !duration.is_finite() || duration <= 0.0 {
+        return 0.0;
+    }
+    if fps.is_finite() && fps > 0.0 {
+        let frames = ((duration * fps) + 1e-3).floor().max(1.0);
+        ((frames - 1.0) / fps).max(0.0)
+    } else {
+        (duration - 0.1).max(0.0)
+    }
+}
+
 fn clip_source_timing(
     clip: &StudioClip,
     asset: &ResolvedMedia,
     align_to_video: bool,
 ) -> ClipSourceTiming {
     let (requested_start, source_span) = effective_source_range(clip, asset);
-    let source_start = if align_to_video {
+    let freeze_only = clip.source_span <= 0.0001
+        && clip.freeze > 0.002
+        && clip.duration <= clip.freeze + 0.06;
+    let source_start = if freeze_only {
+        // A head trim that consumed the whole source leaves `source_start`
+        // at the exclusive source end. Clamp the held frame to the last
+        // decodable frame so export never seeks past EOF and renders only the
+        // canvas; higher frame rates keep the same frame as before.
+        let video_duration = if asset.video_duration_sec > 0.0 {
+            asset.video_duration_sec
+        } else {
+            asset.duration_sec
+        };
+        let clamped = clip
+            .source_start
+            .min(last_video_frame_time(video_duration, asset.fps));
+        if align_to_video {
+            align_source_start_to_frame(clamped, asset.fps)
+                .min((asset.duration_sec - 0.001).max(0.0))
+        } else {
+            clamped
+        }
+    } else if align_to_video {
         align_source_start_to_frame(requested_start, asset.fps)
             .min((asset.duration_sec - 0.001).max(0.0))
     } else {
@@ -5361,6 +5422,7 @@ async fn resolve_project_media(
                 path,
                 kind: probe.kind,
                 duration_sec: probe.duration_sec,
+                video_duration_sec: probe.video_duration_sec,
                 fps: probe.fps,
                 has_audio: probe.has_audio,
                 peak,
@@ -6411,6 +6473,7 @@ mod tests {
                 kind: StudioAssetKind::Video,
                 fps: 30.0,
                 duration_sec: 0.5,
+                video_duration_sec: 0.5,
                 has_audio: false,
                 peak: 0.0,
             },
@@ -6647,6 +6710,7 @@ mod tests {
                 kind: StudioAssetKind::Video,
                 fps: 30.0,
                 duration_sec: 12.0,
+                video_duration_sec: 12.0,
                 has_audio: true,
                 peak: 0.0,
             },
@@ -6767,6 +6831,7 @@ mod tests {
                 kind: StudioAssetKind::Video,
                 fps: 30.0,
                 duration_sec: 4.0,
+                video_duration_sec: 4.0,
                 has_audio: true,
                 peak: 0.0,
             },
@@ -7120,6 +7185,7 @@ mod tests {
                 kind: StudioAssetKind::Audio,
                 fps: 0.0,
                 duration_sec: 8.0,
+                video_duration_sec: 8.0,
                 has_audio: true,
                 peak: 0.25,
             },
@@ -7207,6 +7273,7 @@ mod tests {
                 kind: StudioAssetKind::Audio,
                 fps: 0.0,
                 duration_sec: 8.0,
+                video_duration_sec: 8.0,
                 has_audio: true,
                 peak: 0.5,
             },
@@ -7257,6 +7324,7 @@ mod tests {
                 kind: StudioAssetKind::Video,
                 fps: 30.0,
                 duration_sec: 30.0,
+                video_duration_sec: 30.0,
                 has_audio: true,
                 peak: 0.25,
             },
@@ -7279,6 +7347,76 @@ mod tests {
     }
 
     #[test]
+    fn freeze_only_clip_seeks_to_last_frame_at_source_end() {
+        let resolved = ResolvedMedia {
+            path: PathBuf::from("/tmp/freeze-eof.mp4"),
+            kind: StudioAssetKind::Video,
+            duration_sec: 2.0,
+            video_duration_sec: 2.0,
+            fps: 15.0,
+            has_audio: false,
+            peak: 0.0,
+        };
+        let mut clip = video_clip("hold", Some("vid"), 0.0, 1.5);
+        clip.source_start = 2.0;
+        clip.source_span = 0.0;
+        clip.freeze = 1.5;
+        let timing = render_clip_timing(&clip, &resolved);
+        let last_frame = 29.0 / 15.0;
+        assert!(
+            timing.input_start() <= last_frame + 1e-9,
+            "15 fps freeze-only input must not seek past the last frame: {} > {last_frame}",
+            timing.input_start()
+        );
+        assert!(
+            timing.input_start() >= last_frame - 0.01,
+            "15 fps freeze-only input should land on the last frame, got {}",
+            timing.input_start()
+        );
+
+        // Freeze-only holds that still sit inside the source keep their
+        // requested in-point (frame-aligned), unchanged by the EOF guard.
+        clip.source_start = 1.0;
+        let mid = render_clip_timing(&clip, &resolved);
+        assert!(
+            (mid.input_start() - 1.0).abs() < 0.01,
+            "mid-source freeze-only clip must keep its in-point, got {}",
+            mid.input_start()
+        );
+
+        // 30 fps clips keep the exact same last-frame seek as before.
+        let mut fast = resolved.clone();
+        fast.fps = 30.0;
+        clip.source_start = 2.0;
+        let timing = render_clip_timing(&clip, &fast);
+        assert!(
+            (timing.input_start() - (59.0 / 30.0 - 0.0001)).abs() < 1e-9,
+            "30 fps last frame changed: {}",
+            timing.input_start()
+        );
+
+        // A container whose audio stream outlives the video stream reports
+        // the longer container duration. The held frame must follow the video
+        // stream duration (last video frame), not the container tail.
+        let mut overhang = resolved;
+        overhang.duration_sec = 30.0;
+        overhang.video_duration_sec = 2.0;
+        overhang.fps = 60.0;
+        clip.source_start = 2.0;
+        let timing = render_clip_timing(&clip, &overhang);
+        assert!(
+            timing.input_start() <= 119.0 / 60.0 + 1e-9,
+            "audio overhang pushed the held frame past video EOF: {}",
+            timing.input_start()
+        );
+        assert!(
+            (timing.input_start() - (119.0 / 60.0 - 0.0001)).abs() < 1e-6,
+            "60 fps video-stream last frame changed: {}",
+            timing.input_start()
+        );
+    }
+
+    #[test]
     fn tiny_positive_source_span_and_legacy_zero_are_distinguished() {
         let job = scratch_dir("freeze-span-contract");
         let mut resolved = HashMap::new();
@@ -7289,6 +7427,7 @@ mod tests {
                 kind: StudioAssetKind::Video,
                 fps: 30.0,
                 duration_sec: 30.0,
+                video_duration_sec: 30.0,
                 has_audio: true,
                 peak: 0.25,
             },
@@ -7439,6 +7578,7 @@ mod tests {
                 kind: StudioAssetKind::Video,
                 fps: 30.0,
                 duration_sec: 6.0,
+                video_duration_sec: 6.0,
                 has_audio: true,
                 peak: 0.5,
             },
@@ -7450,6 +7590,7 @@ mod tests {
                 kind: StudioAssetKind::Image,
                 fps: 0.0,
                 duration_sec: 5.0,
+                video_duration_sec: 5.0,
                 has_audio: false,
                 peak: 0.0,
             },
@@ -7461,6 +7602,7 @@ mod tests {
                 kind: StudioAssetKind::Audio,
                 fps: 0.0,
                 duration_sec: 8.0,
+                video_duration_sec: 8.0,
                 has_audio: true,
                 peak: 0.5,
             },
@@ -7584,6 +7726,7 @@ mod tests {
                 kind: StudioAssetKind::Video,
                 fps: 30.0,
                 duration_sec: 6.0,
+                video_duration_sec: 6.0,
                 has_audio: false,
                 peak: 0.0,
             },
@@ -7880,6 +8023,7 @@ mod tests {
                 kind: StudioAssetKind::Image,
                 fps: 0.0,
                 duration_sec: 5.0,
+                video_duration_sec: 5.0,
                 has_audio: false,
                 peak: 0.0,
             },
@@ -9620,6 +9764,277 @@ mod tests {
         );
     }
 
+    /// Trimming the head of a clip into its tail freeze leaves a freeze-only
+    /// clip (`sourceSpan = 0`, `sourceStart` at the source end). Export must
+    /// keep holding the last decodable source frame regardless of frame rate.
+    /// For <20 fps sources the 50 ms end guard was rounded up onto or past the
+    /// last frame, so the input seek landed beyond EOF and FFmpeg rendered only
+    /// the dark canvas instead of the frozen picture.
+    #[tokio::test]
+    async fn freeze_only_head_trim_keeps_held_frame_for_low_fps_sources() {
+        let root = scratch_dir("freeze-eof-root");
+        let fixtures = scratch_dir("freeze-eof-fixtures");
+        let outputs = scratch_dir("freeze-eof-outputs");
+        std::fs::create_dir_all(&fixtures).unwrap();
+        std::fs::create_dir_all(&outputs).unwrap();
+        let source = fixtures.join("freeze-eof-15fps.mp4");
+        // 2 s at 15 fps: red for the first second, green for the last. The
+        // final decodable frame (1.9333 s) is green; the timeline canvas is
+        // dark navy, so a missing layer cannot pass as a held frame.
+        let fixture = std::process::Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-nostdin",
+                "-y",
+                "-threads",
+                "1",
+                "-filter_threads",
+                "1",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=red:s=640x360:r=15:d=2,hue=h='mod(floor(t),3)*120'",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000:duration=2",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-ar",
+                "48000",
+                "-ac",
+                "2",
+                "-shortest",
+            ])
+            .arg(&source)
+            .output()
+            .expect("freeze fixture ffmpeg failed to start");
+        assert!(
+            fixture.status.success(),
+            "could not create freeze fixture: {}",
+            String::from_utf8_lossy(&fixture.stderr)
+        );
+
+        let assets = imported_assets(&root, &fixtures, &["freeze-eof-15fps.mp4"]).await;
+        let asset = asset_by_name(&assets, "freeze-eof-15fps.mp4").clone();
+        assert!(
+            (asset.fps - 15.0).abs() < 0.5,
+            "fixture must be 15 fps, got {}",
+            asset.fps
+        );
+        let frame_count = ((asset.duration_sec * asset.fps) + 1e-3).floor().max(1.0);
+        let last_frame_time = ((frame_count - 1.0) / asset.fps).max(0.0);
+        let sample_at = (last_frame_time - 0.001).max(0.0);
+        let expected_rgb = rgb_at_from_mp4(&source, &format!("{sample_at:.4}"), 320, 180);
+
+        // Exact state produced by trimClip(project, id, "start", ...) 2 s into
+        // a tail freeze: the head trim consumed the remaining source frames,
+        // sourceStart stops at the real source end, and the remaining clip is
+        // one continuous freeze hold.
+        let clip = StudioClip {
+            id: "hold".into(),
+            kind: StudioClipKind::Media,
+            asset_id: Some(asset.id.clone()),
+            name: "hold".into(),
+            start: 0.0,
+            duration: 1.5,
+            source_start: asset.duration_sec,
+            source_span: 0.0,
+            freeze: 1.5,
+            volume: 1.0,
+            ..StudioClip::default()
+        };
+        let mut project = base_project("freeze-eof", 640, 360, 30);
+        project.assets = assets;
+        project.tracks.push(StudioTrack {
+            id: "video".into(),
+            kind: StudioTrackKind::Video,
+            name: "Video".into(),
+            clips: vec![clip],
+            ..StudioTrack::default()
+        });
+        normalize_project(&mut project);
+        // Use the production resolver (ffprobe -> MediaProbe -> ResolvedMedia)
+        // so the recorded seek matches the graph `render_core()` builds.
+        let settings = clips::load_settings().await;
+        let resolved_map = resolve_project_media(&root, &project, &settings)
+            .await
+            .expect("freeze fixture must resolve");
+        let resolved_clip = &project
+            .tracks
+            .iter()
+            .find(|track| track.id == "video")
+            .unwrap()
+            .clips[0];
+        let planned_input_start =
+            render_clip_timing(resolved_clip, resolved_map.get(&asset.id).unwrap()).input_start();
+        let destination = outputs.join("freeze-eof.mp4");
+        let request = StudioRenderRequest {
+            project,
+            preset: "local".into(),
+            codec: StudioCodec::H264,
+            width: 640,
+            height: 360,
+            fps: 30,
+            cap_mb: None,
+            bitrate_kbps: 1500,
+            destination: Some(destination.to_string_lossy().into_owned()),
+        };
+        let render = render_core(&request, &root, |_| {}).await;
+
+        let mut summary = serde_json::json!({
+            "at": now_iso(),
+            "purpose": "head-trimmed tail freeze must hold the last decodable source frame at low fps",
+            "clip": {
+                "sourceStart": asset.duration_sec,
+                "sourceSpan": 0.0,
+                "freeze": 1.5,
+                "duration": 1.5,
+            },
+            "fixture": {
+                "file": "freeze-eof-15fps.mp4",
+                "fps": asset.fps,
+                "durationSec": asset.duration_sec,
+                "frameCount": frame_count,
+                "lastFrameTime": last_frame_time,
+                "expectedRgb": expected_rgb,
+                "canvasRgb": [7, 11, 26],
+                "sha256": sha256_file(&source),
+            },
+            "plannedInputStart": planned_input_start,
+            "pass": false,
+        });
+
+        let mut pass = false;
+        if let Ok(rendered) = &render {
+            let graph = std::fs::read_to_string(&rendered.filter_graph_path).unwrap_or_default();
+            let probe = ffprobe_info(&destination);
+            let streams = probe["streams"].as_array().cloned().unwrap_or_default();
+            let video = streams.iter().find(|stream| stream["codec_type"] == "video");
+            let audio = streams.iter().find(|stream| stream["codec_type"] == "audio");
+            let parse_seconds = |value: &serde_json::Value| {
+                value
+                    .as_str()
+                    .and_then(|raw| raw.parse::<f64>().ok())
+                    .unwrap_or(f64::NAN)
+            };
+            let video_duration = video.map(|stream| parse_seconds(&stream["duration"]));
+            let audio_duration = audio.map(|stream| parse_seconds(&stream["duration"]));
+            let video_codec = video.and_then(|stream| stream["codec_name"].as_str()).unwrap_or("");
+            let audio_codec = audio.and_then(|stream| stream["codec_name"].as_str()).unwrap_or("");
+            let audio_channels = audio.and_then(|stream| stream["channels"].as_u64());
+            let audio_sample_rate = audio
+                .and_then(|stream| stream["sample_rate"].as_str())
+                .unwrap_or("");
+            let rgb_at_025 = rgb_at_from_mp4(&destination, "0.25", 320, 180);
+            let rgb_at_100 = rgb_at_from_mp4(&destination, "1.00", 320, 180);
+            let audio_peak_db = ffmpeg_decoded_peak_db(&destination);
+            let near_expected = |rgb: [u8; 3]| {
+                rgb.iter()
+                    .zip(expected_rgb.iter())
+                    .all(|(a, b)| (*a as i32 - *b as i32).abs() <= 24)
+            };
+            let not_canvas = |rgb: [u8; 3]| {
+                (rgb[0] as i32 - 6).abs() > 12
+                    || (rgb[1] as i32 - 10).abs() > 12
+                    || (rgb[2] as i32 - 25).abs() > 12
+            };
+            let graph_freezes = graph.contains("trim=end_frame=1")
+                && graph.contains("tpad=stop_mode=clone");
+            let graph_silence = graph.contains("anullsrc=");
+            let streams_ok = video_codec == "h264"
+                && audio_codec == "aac"
+                && audio_channels == Some(2)
+                && audio_sample_rate == "48000";
+            let durations_ok = video_duration.is_some_and(|d| (d - 1.5).abs() <= 0.12)
+                && audio_duration.is_some_and(|d| (d - 1.5).abs() <= 0.12);
+            let frame_ok = near_expected(rgb_at_025)
+                && near_expected(rgb_at_100)
+                && not_canvas(rgb_at_025)
+                && not_canvas(rgb_at_100);
+            let audio_silent = audio_peak_db <= -60.0;
+            pass = graph_freezes
+                && graph_silence
+                && streams_ok
+                && durations_ok
+                && frame_ok
+                && audio_silent;
+            summary["pass"] = serde_json::json!(pass);
+            summary["render"] = serde_json::json!({
+                "videoCodec": video_codec,
+                "audioCodec": audio_codec,
+                "audioChannels": audio_channels,
+                "audioSampleRate": audio_sample_rate,
+                "videoDuration": video_duration,
+                "audioDuration": audio_duration,
+                "rgbAt025": rgb_at_025,
+                "rgbAt100": rgb_at_100,
+                "audioPeakDb": audio_peak_db,
+                "audioTrim": rendered.audio_trim,
+                "graphFreezes": graph_freezes,
+                "graphSilence": graph_silence,
+                "outputSha256": sha256_file(&destination),
+                "checks": {
+                    "streams": streams_ok,
+                    "durations": durations_ok,
+                    "frames": frame_ok,
+                    "audioSilent": audio_silent,
+                },
+            });
+            summary["filterGraphSha256"] =
+                serde_json::json!(sha256_file(Path::new(&rendered.filter_graph_path)));
+        } else {
+            summary["error"] = serde_json::json!(render.as_ref().err().map(|e| e.to_string()));
+        }
+
+        if let Ok(tag) = std::env::var("FULLMOON_STUDIO_EVIDENCE_TAG") {
+            let evidence = evidence_dir().join("freeze-eof-tail-trim").join(tag);
+            std::fs::create_dir_all(&evidence).unwrap();
+            std::fs::write(
+                evidence.join("summary.json"),
+                serde_json::to_vec_pretty(&summary).unwrap(),
+            )
+            .unwrap();
+            if let Ok(rendered) = &render {
+                let _ = std::fs::copy(&rendered.filter_graph_path, evidence.join("filter.txt"));
+                let _ = std::fs::write(
+                    evidence.join("source.ffprobe.json"),
+                    serde_json::to_vec_pretty(&ffprobe_info(&source)).unwrap(),
+                );
+                if destination.is_file() {
+                    let _ = std::fs::copy(&destination, evidence.join("freeze-eof.mp4"));
+                    let _ = std::fs::write(
+                        evidence.join("output.ffprobe.json"),
+                        serde_json::to_vec_pretty(&ffprobe_info(&destination)).unwrap(),
+                    );
+                }
+                let _ = std::fs::write(
+                    evidence.join("render-result.json"),
+                    serde_json::to_vec_pretty(rendered).unwrap(),
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&fixtures);
+        let _ = std::fs::remove_dir_all(&outputs);
+        eprintln!(
+            "freeze-only low-fps export: plannedInputStart={planned_input_start:.4} lastFrame={last_frame_time:.4} pass={pass}"
+        );
+        assert!(
+            pass,
+            "freeze-only clip lost its held frame:\n{}",
+            serde_json::to_string_pretty(&summary).unwrap()
+        );
+    }
+
     #[tokio::test]
     async fn multisegment_trim_speed_crossfade_keeps_av_in_sync() {
         let root = scratch_dir("av-sync-regression-root");
@@ -9951,6 +10366,7 @@ mod tests {
                 kind: StudioAssetKind::Video,
                 fps: 30.0,
                 duration_sec: 0.5,
+                video_duration_sec: 0.5,
                 has_audio: false,
                 peak: 0.0,
             },
@@ -11776,6 +12192,7 @@ mod tests {
                 kind: StudioAssetKind::Audio,
                 fps: 0.0,
                 duration_sec: 8.0,
+                video_duration_sec: 8.0,
                 has_audio: true,
                 peak: 0.25,
             },
@@ -11787,6 +12204,7 @@ mod tests {
                 kind: StudioAssetKind::Audio,
                 fps: 0.0,
                 duration_sec: 8.0,
+                video_duration_sec: 8.0,
                 has_audio: true,
                 peak: 0.25,
             },
@@ -12014,6 +12432,7 @@ mod tests {
                 kind: StudioAssetKind::Video,
                 fps: 30.0,
                 duration_sec: 30.0,
+                video_duration_sec: 30.0,
                 has_audio: true,
                 peak: 0.5,
             },
@@ -13441,6 +13860,7 @@ mod tests {
                 kind: StudioAssetKind::Video,
                 fps: 30.0,
                 duration_sec: 6.0,
+                video_duration_sec: 6.0,
                 has_audio: true,
                 peak: 0.125,
             },
