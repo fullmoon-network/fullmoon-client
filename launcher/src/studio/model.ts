@@ -949,6 +949,99 @@ export function previewSourceTarget(
   return target;
 }
 
+type KeyframeSample = StudioTransform & { easing: StudioEasing };
+
+/** Exact keyframe match at `at`, using the same 1 ms edit-point tolerance as
+ *  normalizeProject() so remapped keyframes cannot collide with a sampled one. */
+function findKeyframeAt(keyframes: StudioKeyframe[], at: number): StudioKeyframe | null {
+  let match: StudioKeyframe | null = null;
+  let best = Infinity;
+  for (const keyframe of keyframes) {
+    const distance = Math.abs(keyframe.at - at);
+    if (distance <= KEYFRAME_TIME_EPSILON && distance < best) {
+      match = keyframe;
+      best = distance;
+    }
+  }
+  return match;
+}
+
+/** Transform + outgoing easing of the keyframe curve at `at`, without the
+ *  clip-level fades/transitions that transformAt() multiplies in. */
+function sampleKeyframeAt(keyframes: StudioKeyframe[], at: number): KeyframeSample | null {
+  if (keyframes.length === 0) return null;
+  const sorted = [...keyframes].sort((a, b) => a.at - b.at);
+  const first = sorted[0];
+  const last = sorted[sorted.length - 1];
+  if (sorted.length === 1 || at <= first.at) {
+    return {
+      posX: first.posX,
+      posY: first.posY,
+      scale: first.scale,
+      rotation: first.rotation,
+      opacity: first.opacity,
+      easing: first.easing,
+    };
+  }
+  if (at >= last.at) {
+    return {
+      posX: last.posX,
+      posY: last.posY,
+      scale: last.scale,
+      rotation: last.rotation,
+      opacity: last.opacity,
+      easing: last.easing,
+    };
+  }
+  let i = 0;
+  while (i + 1 < sorted.length && sorted[i + 1].at < at) i++;
+  const a = sorted[i];
+  const b = sorted[i + 1];
+  const span = Math.max(1e-6, b.at - a.at);
+  const eased = easingValue(clamp((at - a.at) / span, 0, 1), a.easing);
+  const mix = (x: number, y: number) => x + (y - x) * eased;
+  return {
+    posX: mix(a.posX, b.posX),
+    posY: mix(a.posY, b.posY),
+    scale: mix(a.scale, b.scale),
+    rotation: mix(a.rotation, b.rotation),
+    opacity: mix(a.opacity, b.opacity),
+    easing: a.easing,
+  };
+}
+
+/** Re-anchor clip-local keyframes after a start trim. `delta` is the signed
+ *  local shift (positive trims in, negative reveals/pads the head). Surviving
+ *  keyframes keep their ids; a cut between keyframes gets a fresh sampled
+ *  boundary keyframe at local 0 so the animation never jumps or flattens. */
+function remapHeadKeyframes(
+  keyframes: StudioKeyframe[],
+  delta: number,
+  duration: number,
+): StudioKeyframe[] {
+  if (keyframes.length === 0 || Math.abs(delta) <= 1e-12) return keyframes;
+  if (delta < 0) {
+    const shift = -delta;
+    return keyframes
+      .map((keyframe) => ({ ...keyframe, at: clamp(keyframe.at + shift, 0, duration) }))
+      .sort((a, b) => a.at - b.at);
+  }
+  const boundary = findKeyframeAt(keyframes, delta);
+  const sample = boundary ?? sampleKeyframeAt(keyframes, delta);
+  const remapped: StudioKeyframe[] = [];
+  if (boundary) {
+    remapped.push({ ...boundary, at: 0 });
+  } else if (sample) {
+    remapped.push({ id: uid("kf"), at: 0, ...sample });
+  }
+  for (const keyframe of keyframes) {
+    if (keyframe.at > delta + KEYFRAME_TIME_EPSILON) {
+      remapped.push({ ...keyframe, at: clamp(keyframe.at - delta, 0, duration) });
+    }
+  }
+  return remapped.sort((a, b) => a.at - b.at);
+}
+
 export function splitClipAt(
   project: StudioProject,
   clipId: string,
@@ -971,10 +1064,13 @@ export function splitClipAt(
     // inventing a second zero-length source range.
     return { project, rightId: null };
   }
-  // Keyframes sitting exactly on the cut belong to both halves: the left keeps
-  // the value at its final frame and the right starts with a fresh copy at 0.
-  // Previously both filters were strict (< / >) and silently dropped them.
-  const boundaryKeys = clip.keyframes.filter((k) => Math.abs(k.at - local) <= eps);
+  // The cut is an animation boundary for BOTH halves. A keyframe sitting on
+  // the cut is duplicated with a fresh id on the right; a cut between
+  // keyframes samples the exact transform that was on screen there. Without
+  // the sampled boundary the right half held the *next* keyframe's value from
+  // frame 0 and the left half held the previous one at its final frame.
+  const boundaryKey = findKeyframeAt(clip.keyframes, local);
+  const cutter = boundaryKey ?? sampleKeyframeAt(clip.keyframes, local);
   const right = JSON.parse(JSON.stringify(clip)) as StudioClip;
   right.id = uid("clip");
   right.start = at;
@@ -986,9 +1082,15 @@ export function splitClipAt(
   // seam introduced a dip to zero opacity/gain at every split.
   right.fadeIn = 0;
   right.keyframes = clip.keyframes
-    .filter((k) => k.at > local + eps)
+    .filter((k) => k.at > local + KEYFRAME_TIME_EPSILON)
     .map((k) => ({ ...k, id: uid("kf"), at: clamp(k.at - local, 0, right.duration) }));
-  for (const k of boundaryKeys) right.keyframes.push({ ...k, id: uid("kf"), at: 0 });
+  if (cutter) {
+    right.keyframes.push(
+      boundaryKey
+        ? { ...boundaryKey, id: uid("kf"), at: 0 }
+        : { ...cutter, id: uid("kf"), at: 0 },
+    );
+  }
   right.keyframes.sort((a, b) => a.at - b.at);
 
   clip.duration = local;
@@ -996,9 +1098,15 @@ export function splitClipAt(
   clip.fadeOut = 0;
   clip.transition = "none";
   clip.keyframes = clip.keyframes
-    .filter((k) => k.at < local - eps)
+    .filter((k) => k.at < local - KEYFRAME_TIME_EPSILON)
     .map((k) => ({ ...k, at: clamp(k.at, 0, local) }));
-  for (const k of boundaryKeys) clip.keyframes.push({ ...k, at: local });
+  if (cutter) {
+    clip.keyframes.push(
+      boundaryKey
+        ? { ...boundaryKey, at: local }
+        : { id: uid("kf"), at: local, ...cutter },
+    );
+  }
   clip.keyframes.sort((a, b) => a.at - b.at);
 
   if (clip.kind === "media" || clip.kind === "audio") {
@@ -1060,6 +1168,11 @@ export function trimClip(
     }
     clip.start = start;
     clip.duration = nextDuration;
+    // Keyframe times are clip-local, so trimming the head must remap the
+    // animation instead of leaving every keyframe on its old local time.
+    // Without this, normalizeProject clamped the old tail onto the new end
+    // and flattened the curve, while the frame on screen at the cut changed.
+    clip.keyframes = remapHeadKeyframes(clip.keyframes, delta, nextDuration);
   } else {
     const maxDuration =
       clip.kind === "media" || clip.kind === "audio"

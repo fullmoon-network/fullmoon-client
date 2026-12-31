@@ -1909,6 +1909,95 @@ test("E3: split exactly on a keyframe keeps the boundary keyframe on both halves
   assert.equal(left.keyframes.length + right.keyframes.length, base.keyframes.length + 1);
 });
 
+test("E3: head trimming a keyframed clip keeps the animation anchored at the cut", () => {
+  let project = model.createBlankProject("kf-head-cut");
+  const trackId = project.tracks[0].id;
+  const base = model.blankClip({ id: "kf-cut", start: 0, duration: 4 });
+  base.keyframes = [
+    { ...model.makeKeyframe(0, { scale: 0.3 }), id: "k0", easing: "linear" },
+    { ...model.makeKeyframe(2, { scale: 0.9 }), id: "k1", easing: "linear" },
+    { ...model.makeKeyframe(4, { scale: 0.3 }), id: "k2", easing: "linear" },
+  ];
+  project = model.addClip(project, trackId, base);
+
+  // Head trim on a keyframe boundary must equal splitClipAt() + discard-left:
+  // the animation stays glued to the same timeline/source moments instead of
+  // sliding later, and keyframes past the new duration must not collapse onto
+  // the last frame (the pre-fix trim left [0,2,4] in place, so normalizeProject
+  // clamped the 4s keyframe onto 2s and flattened the whole curve to 0.3).
+  const trimmed = model.trimClip(project, "kf-cut", "start", 2);
+  const trimmedClip = model.locateClip(trimmed, "kf-cut")!.clip;
+  assert.equal(trimmedClip.start, 2);
+  assert.ok(Math.abs(trimmedClip.duration - 2) < 1e-9);
+  assert.deepEqual(trimmedClip.keyframes.map((k) => k.at), [0, 2]);
+  assert.deepEqual(trimmedClip.keyframes.map((k) => k.scale), [0.9, 0.3]);
+  assert.deepEqual(trimmedClip.keyframes.map((k) => k.id), ["k1", "k2"], "surviving keyframes keep their ids");
+  const split = model.splitClipAt(project, "kf-cut", 2);
+  const splitRight = model.locateClip(split.project, split.rightId!)!.clip;
+  assert.deepEqual(
+    trimmedClip.keyframes.map((k) => [k.at, k.scale]),
+    splitRight.keyframes.map((k) => [k.at, k.scale]),
+    "head trim must match the split right half",
+  );
+  for (const t of [2, 2.5, 3, 3.5]) {
+    assert.ok(
+      Math.abs(model.transformAt(trimmedClip, t - 2).scale - model.transformAt(base, t).scale) < 1e-9,
+      `trimmed animation drifted from the source at timeline ${t}`,
+    );
+  }
+
+  // Trimming between keyframes samples the in-point value so the first frame
+  // keeps what the clip showed there (pre-fix it snapped to the last keyframe).
+  const between = model.trimClip(project, "kf-cut", "start", 2.5);
+  const betweenClip = model.locateClip(between, "kf-cut")!.clip;
+  assert.deepEqual(betweenClip.keyframes.map((k) => k.at), [0, 1.5]);
+  assert.ok(Math.abs(betweenClip.keyframes[0].scale - 0.75) < 1e-9);
+  assert.ok(Math.abs(betweenClip.keyframes[1].scale - 0.3) < 1e-9);
+  assert.equal(betweenClip.keyframes[0].easing, "linear", "sampled in-point keeps the segment easing");
+  for (const t of [2.5, 3, 3.5]) {
+    assert.ok(
+      Math.abs(model.transformAt(betweenClip, t - 2.5).scale - model.transformAt(base, t).scale) < 1e-9,
+      `between-keyframe trim drifted at timeline ${t}`,
+    );
+  }
+  // The split right half of the same cut starts with the same sampled value.
+  const splitBetween = model.splitClipAt(project, "kf-cut", 2.5);
+  const splitBetweenRight = model.locateClip(splitBetween.project, splitBetween.rightId!)!.clip;
+  assert.ok(Math.abs(model.transformAt(splitBetweenRight, 0).scale - 0.75) < 1e-9);
+  assert.ok(Math.abs(model.transformAt(splitBetweenRight, 0.5).scale - 0.6) < 1e-9);
+
+  // Trimming past the last keyframe keeps the value at the new in-point and
+  // preserves the remaining half second of the original curve to the tail.
+  const tail = model.trimClip(project, "kf-cut", "start", 3.5);
+  const tailClip = model.locateClip(tail, "kf-cut")!.clip;
+  assert.deepEqual(tailClip.keyframes.map((k) => k.at), [0, 0.5]);
+  assert.ok(Math.abs(tailClip.keyframes[0].scale - model.transformAt(base, 3.5).scale) < 1e-9);
+  assert.ok(Math.abs(tailClip.keyframes[1].scale - 0.3) < 1e-9);
+
+  // Extending a non-media head back shifts the surviving keyframes later so
+  // they stay on the same timeline moments instead of jumping left.
+  const textBase = model.blankClip({ id: "kf-text", kind: "text", start: 0, duration: 4 });
+  textBase.keyframes = [
+    { ...model.makeKeyframe(0, { scale: 0.3 }), easing: "linear" },
+    { ...model.makeKeyframe(2, { scale: 0.9 }), easing: "linear" },
+    { ...model.makeKeyframe(4, { scale: 0.3 }), easing: "linear" },
+  ];
+  let textProject = model.addClip(project, trackId, textBase);
+  textProject = model.trimClip(textProject, "kf-text", "start", 2);
+  textProject = model.trimClip(textProject, "kf-text", "start", 1);
+  const extended = model.locateClip(textProject, "kf-text")!.clip;
+  assert.equal(extended.start, 1);
+  assert.ok(Math.abs(extended.duration - 3) < 1e-9);
+  assert.deepEqual(extended.keyframes.map((k) => k.at), [1, 3]);
+  assert.ok(Math.abs(model.transformAt(extended, 1).scale - 0.9) < 1e-9, "timeline 2 keeps the 0.9 keyframe");
+
+  // End trims still anchor keyframes to the clip start (no shift).
+  const endTrimmed = model.trimClip(project, "kf-cut", "end", 3);
+  const endClip = model.locateClip(endTrimmed, "kf-cut")!.clip;
+  assert.deepEqual(endClip.keyframes.map((k) => k.at), [0, 2, 3]);
+  assert.ok(Math.abs(model.transformAt(endClip, 2).scale - 0.9) < 1e-9);
+});
+
 test("E3: adding a keyframe at an existing time reuses it instead of creating a duplicate", () => {
   let project = model.createBlankProject("dup-keyframes");
   const trackId = project.tracks[0].id;

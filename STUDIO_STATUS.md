@@ -1489,3 +1489,33 @@ E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 �
   - 실측은 16:9·정지 재생(플레이헤드 0s)·정사각 PNG 클립 1개 조건이다. 16:9에서의 영상 배경 레이어 재생 동기화, 다중 클립·키프레임 스케일 변형 중 바 픽셀, 4K 캔버스는 이번 범위에서 렌더 실측하지 않았다(같은 마운트 경로와 기존 9:16 영상 동기화 테스트가 커버).
   - CSS `blur(7.90px)`와 FFmpeg `boxblur=8`은 반지름 정규화 계수가 완전히 같지는 않아(24/1080 vs 0.0185185) 경계 근처 픽셀은 수 RGB 차이가 남는다. 바 내부 평균은 3~4 수준으로 일치했다.
   - 제품 문구(`쇼츠 배경 블러`)는 그대로다. 이제 16:9에서도 실제로 보이고 내보내기와 일치하지만, 라벨을 "배경 블러"로 바꾸는 카피 변경은 이번 최소 수정 범위 밖이다.
+
+### 실결함 수정: 헤드 트림 시 키프레임 애니메이션이 재매핑되지 않아 프리뷰·FFmpeg 내보내기가 어긋나던 문제 (2027-01-01)
+
+- **원인**:
+  - `trimClip(project, clipId, "start", t)`는 클립의 `start`·`duration`·`sourceStart`만 조정하고 `clip.keyframes`의 클립 로컬 시각을 전혀 이동·샘플링하지 않았다. 키프레임은 클립 시작 기준 초 단위이므로, 헤드를 `t`만큼 자르면 남는 애니메이션도 같은 타임라인/소스 순간에 고정되도록 전부 `-t` 재매핑되고 절단점 값은 `at=0` 경계로 샘플링돼야 한다.
+  - 4초 클립(0s scale 0.3 → 2s 0.9 → 4s 0.3, linear)을 2초 헤드 트림하면 기대값은 `[0s:0.9, 2s:0.3]`다. 수정 전에는 키프레임이 `[0,2,4]`로 남은 뒤 `normalizeProject()`가 4초 키프레임을 새 duration 2초로 clamp하고 같은 시각의 0.9를 0.3으로 덮어써 `[0s:0.3, 2s:0.3]`가 됐다. 2.5초에서 자르면 원래 0.75로 시작해야 하는데 0.3으로 시작했고, 3.5초에서는 마지막 값이 유지되지 않았다.
+  - 같은 컷의 `splitClipAt()` 오른쪽 절반은 `[0s:0.9, 2s:0.3]`로 올바르게 움직였으므로, "헤드 트림 = split 후 왼쪽 폐기"라는 비파괴 편집 계약과도 불일치했다. 또한 키프레임 **사이**를 자를 때 `splitClipAt()`은 경계값을 샘플링하지 않아 오른쪽 절반이 첫 프레임부터 다음 키프레임 값으로 튀었고, 왼쪽 절반도 컷 프레임에서 이전 키프레임 값을 유지했다.
+- **수정(`launcher/src/studio/model.ts` + 계약 테스트 + Rust ignored 증거 테스트; Rust 프로덕션 코드 무변경)**:
+  - `findKeyframeAt()`·`sampleKeyframeAt()`·`remapHeadKeyframes()`를 추가했다. `sampleKeyframeAt()`은 클립 페이드/전환을 곱하지 않는 키프레임 기준 `posX/posY/scale/rotation/opacity`와 구간의 outgoing easing을 `transformAt()`과 같은 `easingValue()` 규칙으로 보간한다.
+  - `trimClip(..., "start", ...)`는 미디어 소스 공개(clamp 포함) 후 실제 `delta = start - prevStart`를 사용해 키프레임을 재매핑한다. 절단점에 키프레임이 정확히 있으면 1 ms 정규화 허용오차로 찾아 id를 보존한 채 `at=0`으로 옮기고, 키프레임 사이면 보간한 새 경계 키프레임을 `at=0`에 만들며, 이후 생존 키프레임은 `at - delta`로 이동한다. 마지막 키프레임 이후를 자르면 절단점 샘플을 `at=0`에 두고 남은 꼬리 구간을 보존한다. 비미디어 헤드 확장처럼 `delta < 0`이면 생존 키프레임을 `-delta`만큼 뒤로 밀어 같은 타임라인 순간을 유지한다. 엔드 트림 동작은 바꾸지 않았다.
+  - `splitClipAt()`도 같은 `findKeyframeAt()`/`sampleKeyframeAt()`을 사용해 정확한 키프레임 경계는 양쪽에 복제(오른쪽은 새 id)하고, 키프레임 사이 컷은 양쪽의 컷 프레임에 샘플 경계 키프레임을 넣는다. 이제 `trimClip(head)` 결과와 `splitClipAt(right)` 결과가 동일한 애니메이션 계약을 따른다.
+  - 계약 테스트 `E3: head trimming a keyframed clip keeps the animation anchored at the cut` 추가: 키프레임 경계 트림의 시각·스케일·id 보존, `splitClipAt()` 오른쪽 절반과의 일치, 2.5초 경계 샘플(0.75)과 구간 easing 유지, 3.5초 꼬리 보존, 비미디어 헤드 확장 시 키프레임 지연, 엔드 트림 비변경을 단언한다.
+  - 실제 FFmpeg 증거 테스트 `keyframe_head_trim_parity_evidence`(ignored) 추가: TS 모델이 생성한 `reference.project.json`과 `trimmed.project.json`을 `render_core()`로 각각 H.264/libx264 렌더하고, 같은 타임라인 프레임(2.0/2.5/3.0/3.5s)의 초록 사각형 bounding box를 비교한다.
+- **재현·실측** (`/mnt/ssd120/evidence/fullmoon-studio/kf-head-trim/`, `comparison.json`·`SHA256SUMS` 포함):
+  - 픽스처: 320×320 단색 `#22C55E` PNG(`fixtures/keyframe-square.png`), 640×360@30·16:9·4초 이미지 클립 1개, linear 키프레임 `0s=0.3 / 2s=0.9 / 4s=0.3`, `youtube-1080p60` 프리셋 요청을 640×360@30·3,500 kbps로 스케일다운한 실제 `render_core()` 렌더. 샘플 시각 2.0/2.5/3.0/3.5s의 참조 스케일은 0.9/0.75/0.6/0.45다.
+  - 모델 수정 전(`pre-fix/model.json`): 헤드 트림 키프레임 `[k0@0=0.3, k2@2=0.3]`, 샘플 스케일 `0.3/0.3/0.3/0.3`, `maxTrimVsReferenceScaleDelta=0.6`, `trimmedMatchesSplit=false`(split right는 `0.9/0.75/0.6/0.45`). 계약 테스트 수정 전(`pre-fix/contract-test.log`): **117 pass / 1 fail** — `E3: head trimming a keyframed clip keeps the animation anchored at the cut`.
+  - 모델 수정 후(`post-fix/model.json`): 헤드 트림 키프레임 `[k1@0=0.9, k2@2=0.3]`(id 보존), 샘플 스케일 `0.9/0.75/0.6/0.45`, `maxTrimVsReferenceScaleDelta=1.11e-16`, `trimmedMatchesSplit=true`. 계약 테스트 수정 후(`post-fix/contract-test.log`): **118 pass / 0 fail**.
+  - 실제 FFmpeg 수정 전(`pre-fix/ffmpeg.json`, `kf-head-trim-pre-fix.mp4`, `kf-head-trim-reference.mp4`): 초록 박스 폭이 참조 **323 / 268 / 216 / 161 px**인데 헤드 트림은 **108 / 108 / 108 / 108 px**로 평탄했다. `maxWidthDeltaPx=215`, `maxHeightDeltaPx=215`, `referenceWidthSpanPx=162` vs `trimmedWidthSpanPx=0`, `pass=true`(불일치 재현). 렌더 로그상 첫 프레임부터 0.3 스케일이 유지됐다.
+  - 실제 FFmpeg 수정 후(`post-fix/ffmpeg.json`, `kf-head-trim-post-fix.mp4`, `kf-head-trim-reference.mp4`): 참조·트림 모두 **323 / 268 / 216 / 161 px**다. `maxWidthDeltaPx=0`, `maxHeightDeltaPx=1`, `referenceWidthSpanPx=162`, `trimmedWidthSpanPx=162`, `pass=true`(일치 확인). 두 단계 모두 640×360·30fps·`libx264`·`gpu=false`·ffprobe `h264` 1스트림이다.
+  - `comparison.json`에 전/후 모델·FFmpeg 요약과 주요 산출물 SHA256을 기록했고, `SHA256SUMS`로 모든 증거 파일을 검증했다.
+- **검증** (Haswell 4 logical cores Intel i5-4460, FFmpeg 7.1.5, Node v22.23.5, Rust/Cargo 1.100.0; `verification/environment.txt`):
+  - `npm test` → **174 passed / 0 failed**(`verification/npm-test.log`).
+  - `npx tsc --noEmit` → 통과, 출력 0바이트(`verification/tsc.log`).
+  - `npm run build` → 통과(`index-C7kRgvqF.js` 498.55 kB / gzip 158.06 kB, `verification/npm-build.log`).
+  - `cargo test --offline -j 2 studio` → **46 passed / 0 failed / 23 ignored**(`verification/cargo-test-studio.log`; 신규 FFmpeg 증거 테스트 1건은 ignored). 별도로 `FULLMOON_KF_TRIM_PHASE=post-fix cargo test ... keyframe_head_trim_parity_evidence -- --ignored` → **1 passed / 0 failed**(`post-fix/ffmpeg-evidence.log`).
+  - `git diff --check` 통과. 테스트용 Vite/Chromium은 사용하지 않았고 실행한 Cargo·rustc·FFmpeg·ffprobe 잔여 프로세스 0개, scratch 디렉터리 정리 확인. `release/client-1231-rc`·메인 저장소·타 레인·Opus·push·프로덕션 무접촉. 로컬 커밋 1건 후 clean 유지.
+- **한계(정직)**:
+  - 실제 FFmpeg 픽셀 실측은 `scale` 키프레임 축(정사각 이미지의 bounding box 폭/높이)과 2.0~3.5초 구간이다. `posX/posY/rotation/opacity`는 같은 `sampleKeyframeAt()` 보간 경로를 쓰지만 각 축을 개별 FFmpeg 렌더로 실측하지는 않았다.
+  - UI에서 트림 핸들을 마우스로 드래그하는 E2E가 아니라 실제 TS `trimClip()`·`splitClipAt()` 함수 호출과 그 결과 프로젝트의 실제 FFmpeg 렌더다. 미디어 소스 공개 clamp·스피드·프리즈가 결합된 헤드 확장은 모델 계약 테스트 범위이며 별도 FFmpeg 실측은 하지 않았다.
+  - 엔드 트림은 기존 `normalizeProject()`의 duration clamp 동작을 그대로 둔다. 이번 수정은 헤드 트림·비파괴 분할의 애니메이션 앵커 정합성에 한정된다.
