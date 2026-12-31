@@ -54,6 +54,20 @@ const STATIC_MOTION_MAX: f32 = 1.0;
 /// Consecutive moving frames that end a non-gameplay screen before a fresh
 /// baseline is learned.
 const ALIVE_SCREEN_FRAMES: u8 = 3;
+/// Whole-frame mean luma above `baseline * BRIGHT_SPIKE_SCALE + BRIGHT_SPIKE_OFFSET`
+/// is a bright transient (flashbang whiteout, explosion, muzzle flash), not a
+/// new scene brightness. Folding those frames into the quiet luma baseline
+/// would make the normal in-match frame that returns afterwards read as
+/// "darkened", so a kill banner during flash recovery is mistaken for the
+/// dark death overlay and arms the kill-attribution hold for the rest of the
+/// match.
+const BRIGHT_SPIKE_SCALE: f32 = 1.45;
+const BRIGHT_SPIKE_OFFSET: f32 = 16.0;
+/// Consecutive bright frames after which the scene really is brighter (for
+/// example moving out of a dark building) and the baseline re-anchors. A
+/// PUBG flashbang whiteout fades well before this, so it never pollutes the
+/// baseline.
+const BRIGHT_SPIKE_COMMIT_FRAMES: u8 = 24;
 /// A wholesale scene replacement (lobby, loading screen, map change): most
 /// visible samples change and the new frame keeps almost none of the previous
 /// scene's structure. The death overlay only darkens the same scene, so its
@@ -162,6 +176,9 @@ pub struct Vision {
     /// Horizontal squeeze of the window's HUD axes in the canonical grid
     /// (see `hud_squeeze_for_size`). 1.0 for 16:9 and narrower windows.
     hud_squeeze: f32,
+    /// Last physical window size reported by the capture geometry. Any size
+    /// change re-seats the HUD model even when the clamped squeeze is equal.
+    window_size: Option<(u32, u32)>,
     /// Frames left to re-learn the background model after the ROI mapping was
     /// re-anchored mid-session. Detections are held while this is non-zero.
     reseat_warmup: u8,
@@ -174,6 +191,9 @@ pub struct Vision {
     /// survival HUD (lobby menu, loading title + tip). Treat it as menu UI
     /// while it persists so rotating tips are not read as fresh banners.
     cut_menu: bool,
+    /// Consecutive whole-frame bright-spike frames held out of the luma
+    /// baseline (a flashbang whiteout or explosion).
+    bright_frames: u8,
     /// Consecutive moving frames while a non-gameplay screen is leaving.
     alive_frames: u8,
     /// True while the captured window is a recognised lobby/loading screen.
@@ -444,10 +464,12 @@ impl Vision {
             dead_until: None,
             content,
             hud_squeeze: 1.0,
+            window_size: None,
             reseat_warmup: 0,
             static_frames: 0,
             menu_frames: 0,
             cut_menu: false,
+            bright_frames: 0,
             alive_frames: 0,
             non_gameplay: false,
             cut_pending: false,
@@ -474,6 +496,7 @@ impl Vision {
             self.menu_frames = 0;
             self.cut_menu = false;
             self.alive_frames = 0;
+            self.bright_frames = 0;
         }
     }
 
@@ -490,6 +513,7 @@ impl Vision {
         self.menu_frames = 0;
         self.cut_menu = false;
         self.alive_frames = 0;
+        self.bright_frames = 0;
     }
 
     fn enter_non_gameplay(&mut self) {
@@ -557,9 +581,26 @@ impl Vision {
     }
 
     /// Record the physical size of the captured game window so ultrawide HUD
-    /// geometry is normalised back to the 16:9 calibration.
+    /// geometry is normalised back to the 16:9 calibration. Changing the
+    /// aspect changes the normalised feature scale, so re-learn the quiet
+    /// model over the same short warm-up used for a content re-seat while
+    /// keeping session state such as the death hold intact.
     fn set_window_size(&mut self, width: u32, height: u32) {
-        self.hud_squeeze = hud_squeeze_for_size(width, height);
+        let size = Some((width, height));
+        let squeeze = hud_squeeze_for_size(width, height);
+        if self.window_size == size && (self.hud_squeeze - squeeze).abs() <= f32::EPSILON {
+            return;
+        }
+        self.window_size = size;
+        self.hud_squeeze = squeeze;
+        if self.frames > 0 {
+            self.reseat_warmup = RESEAT_WARMUP_FRAMES;
+            self.static_frames = 0;
+            self.menu_frames = 0;
+            self.cut_menu = false;
+            self.alive_frames = 0;
+            self.bright_frames = 0;
+        }
     }
 
     fn sample_canonical(&mut self, frame: &Frame) -> Option<()> {
@@ -908,10 +949,10 @@ impl Vision {
                 // The old background model and in-flight HUD state describe a
                 // different scene, so re-learn before attributing anything.
                 // The death hold is kept: the killcam/spectator view begins
-                // with the same kind of cut. A still replacement with UI text
-                // and no survival HUD is classified immediately; an animated
-                // lobby/loading screen is caught by the persistent menu-text
-                // latch below.
+                // with the same kind of cut. A still replacement with centred
+                // UI text and no survival HUD is classified immediately; an
+                // animated lobby/loading screen is caught by the persistent
+                // menu-text latch below.
                 self.reset_hud_state();
                 self.non_gameplay = false;
                 self.cut_pending = true;
@@ -921,10 +962,15 @@ impl Vision {
                 return Vec::new();
             }
             let still = motion < STATIC_MOTION_MAX;
-            let ui_text = feed.bands > 0 || center.bands > 0;
+            // A kill-feed row in the top-right ROI is match HUD (the killer's
+            // row lingers into the death cam), never a lobby/loading
+            // signature. Only centred UI text marks a menu/loading screen; a
+            // feed row alone must not latch non-gameplay and drop the death
+            // hold.
+            let centered_text = center.bands > 0;
             if self.cut_pending {
                 self.cut_pending = false;
-                if still && ui_text && !darkened && !alive_hud {
+                if still && centered_text && !darkened && !alive_hud {
                     self.enter_non_gameplay();
                 } else if menu_headline {
                     self.cut_menu = true;
@@ -935,11 +981,12 @@ impl Vision {
             }
             if !self.non_gameplay {
                 if !darkened && !alive_hud {
-                    // Static lobby/loading screen: still for 6 frames with UI
-                    // text. Never while the survival HUD says we are still in
-                    // a match: a still spectated camera with a lingering feed
-                    // row must not latch the lobby state and drop the hold.
-                    if still && ui_text {
+                    // Static lobby/loading screen: still for 6 frames with
+                    // centred UI text. Never while the survival HUD says we
+                    // are still in a match, and never from a lingering
+                    // kill-feed row alone: a still spectated or death-cam
+                    // frame must not latch the lobby state and drop the hold.
+                    if still && centered_text {
                         self.static_frames = self.static_frames.saturating_add(1);
                         if self.static_frames >= STATIC_SCREEN_FRAMES {
                             self.enter_non_gameplay();
@@ -980,6 +1027,7 @@ impl Vision {
                     self.menu_frames = 0;
                     self.cut_menu = false;
                     self.dead_until = None;
+                    self.bright_frames = 0;
                     self.reseat_warmup = RESEAT_WARMUP_FRAMES;
                     std::mem::swap(&mut self.previous, &mut self.luma);
                     self.frames += 1;
@@ -1153,8 +1201,25 @@ impl Vision {
             // frame, or `darkened` would clear while the overlay is still
             // shown and its red text could be read as a kill banner.
             if !death_visual && !center_present {
-                self.baseline.global_luma =
-                    self.baseline.global_luma * 0.97 + cur_luma * 0.03;
+                let spike = cur_luma
+                    > self.baseline.global_luma * BRIGHT_SPIKE_SCALE + BRIGHT_SPIKE_OFFSET;
+                if spike && self.bright_frames < BRIGHT_SPIKE_COMMIT_FRAMES {
+                    // Flashbang whiteout / explosion: keep the quiet model at
+                    // the scene brightness in play before the flash so the
+                    // return to normal does not read as a darkened death
+                    // overlay.
+                    self.bright_frames = self.bright_frames.saturating_add(1);
+                } else {
+                    if self.bright_frames >= BRIGHT_SPIKE_COMMIT_FRAMES {
+                        // Sustained new brightness: re-anchor once and follow
+                        // the scene from there.
+                        self.baseline.global_luma = cur_luma;
+                    } else {
+                        self.baseline.global_luma =
+                            self.baseline.global_luma * 0.97 + cur_luma * 0.03;
+                    }
+                    self.bright_frames = 0;
+                }
             }
         }
         // The current luma becomes the reference for the next frame.
@@ -1614,8 +1679,8 @@ struct CaptureGeometry {
 async fn analyse_stream(
     stdout: &mut tokio::process::ChildStdout,
     geometry: Option<Arc<Mutex<CaptureGeometry>>>,
+    vision: &mut Vision,
 ) {
-    let mut vision = Vision::new();
     let mut frame = vec![0u8; FRAME_BYTES];
     loop {
         let read = tokio::time::timeout(
@@ -1728,6 +1793,10 @@ async fn run_screen_target(exe: &Path, target: &CaptureTarget, pid: u32) -> Resu
     let mut target = target.clone();
     let mut window = x11_window_id(&target);
     let mut failures = 0u32;
+    // The detector model belongs to the game session. A capture-reader
+    // restart after a resize, unmap or window replacement must not forget a
+    // death hold and start attributing the spectated player's kills.
+    let mut vision = Vision::new();
     loop {
         // Wait for the replay buffer to be recording before reading screen
         // frames; a paused capture must not keep a screen reader alive.
@@ -1803,18 +1872,18 @@ async fn run_screen_target(exe: &Path, target: &CaptureTarget, pid: u32) -> Resu
         #[cfg(target_os = "linux")]
         let changed = match (window, initial) {
             (Some(window), Some(state)) => tokio::select! {
-                _ = analyse_stream(&mut stdout, screen_geometry.clone()) => false,
+                _ = analyse_stream(&mut stdout, screen_geometry.clone(), &mut vision) => false,
                 _ = wait_x11_window_change(window, state) => true,
             },
             _ => {
-                analyse_stream(&mut stdout, screen_geometry).await;
+                analyse_stream(&mut stdout, screen_geometry, &mut vision).await;
                 false
             }
         };
         #[cfg(not(target_os = "linux"))]
         let changed = {
             let _ = initial;
-            analyse_stream(&mut stdout, screen_geometry).await;
+            analyse_stream(&mut stdout, screen_geometry, &mut vision).await;
             false
         };
         let _ = child.kill().await;
@@ -1891,6 +1960,9 @@ async fn run_wayland_target(
         return Err(Error::Invalid("Wayland capture target expected".into()));
     }
     let mut failures = 0u32;
+    // Keep one detector across output-mode/connection rebuilds so a resize or
+    // output change cannot silently release the PUBG death hold.
+    let mut vision = Vision::new();
     loop {
         while crate::recorder::playing()
             && crate::recorder::game_kind() == Some(GameKind::Pubg)
@@ -2074,7 +2146,7 @@ async fn run_wayland_target(
                 }
                 Ok(None)
             });
-        analyse_stream(&mut stdout, Some(geometry.clone())).await;
+        analyse_stream(&mut stdout, Some(geometry.clone()), &mut vision).await;
         stop.store(true, Ordering::Relaxed);
         let _ = child.kill().await;
         let _ = child.wait().await;
@@ -4707,6 +4779,34 @@ mod tests {
     }
 
     #[test]
+    fn vision_window_resize_reseats_features_without_clearing_death_hold() {
+        let content = plain_content(0, 0, 320, 180);
+        let warm = with_window_background(320, 180, content);
+        let mut vision = Vision::with_content(Some(content));
+        vision.set_window_size(1920, 1080);
+        assert_eq!(vision.reseat_warmup, 0, "initial geometry must not warm up");
+        let now = Instant::now();
+        for _ in 0..3 {
+            let _ = vision.analyze(
+                &Frame {
+                    width: 320,
+                    height: 180,
+                    rgb: &warm,
+                },
+                now,
+            );
+        }
+        let hold = now + DEATH_KILL_HOLD;
+        vision.dead_until = Some(hold);
+        // 16:9 and 4:3 both clamp to a 1.0 squeeze, but the HUD is stretched
+        // by the aspect change and its quiet model must still be re-learned.
+        vision.set_window_size(1024, 768);
+        assert_eq!(vision.reseat_warmup, RESEAT_WARMUP_FRAMES);
+        assert_eq!(vision.dead_until, Some(hold));
+        assert_eq!(vision.hud_squeeze, 1.0);
+    }
+
+    #[test]
     fn vision_reseat_keeps_in_flight_state_and_detects_new_events() {
         let full = plain_content(0, 0, 320, 180);
         let moved = plain_content(40, 45, 240, 135);
@@ -5703,6 +5803,166 @@ mod tests {
         println!(
             "wayland_disable_event alive_disabled={alive_disabled} alive_resumed={alive_resumed} restarts={} output={output}",
             restarts - before
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs Xvfb and CAPTURE_EVENT_BIN, a screen-reading PUBG fixture window"]
+    async fn real_x11_window_resize_preserves_pubg_death_hold() {
+        assert!(std::env::var_os("FULLMOON_DATA_ROOT").is_some());
+        assert!(std::env::var_os("DISPLAY").is_some());
+        let helper = std::env::var("CAPTURE_EVENT_BIN").expect("CAPTURE_EVENT_BIN");
+        let phase = std::env::temp_dir().join(format!(
+            "fullmoon-pubg-event-phase-{}-{}.txt",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::write(&phase, "world").expect("seed fixture phase");
+        let settings = serde_json::json!({
+            "automatic": false,
+            "enabled": true,
+            "obs_url": "ws://127.0.0.1:4455",
+            "obs_password": "",
+            "hotkey": "F8",
+            "ffmpeg_path": null
+        });
+        crate::paths::ensure_dir(&crate::paths::clips_dir())
+            .await
+            .expect("clips dir");
+        std::fs::write(
+            crate::paths::clips_settings_file(),
+            serde_json::to_vec_pretty(&settings).expect("settings json"),
+        )
+        .expect("write clip settings");
+
+        let mut client = tokio::process::Command::new(&helper)
+            .arg(&phase)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("PUBG fixture window");
+        let pid = client.id().unwrap_or(0);
+        let mut window = None;
+        for _ in 0..80 {
+            window = tokio::task::spawn_blocking(move || {
+                crate::recorder::xreplay_window(pid, GameKind::Pubg)
+            })
+            .await
+            .unwrap();
+            if window.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let window = window.expect("PUBG fixture window did not map");
+        let win = format!("{window}");
+        let ffmpeg = clips::tool_for(&clips::load_settings().await, "ffmpeg");
+        crate::recorder::set_test_session(true, Some(GameKind::Pubg), 2);
+        reset_session();
+        let (target, _) = select_linux_target(pid, GameKind::Pubg)
+            .await
+            .expect("X11 event target");
+        let CaptureTarget::X11 { window_id, .. } = target else {
+            panic!("expected X11 event target, got {}", target.label());
+        };
+        let before = X11_READER_RESTARTS.load(std::sync::atomic::Ordering::Relaxed);
+        let task = tokio::spawn(async move { run_screen_target(&ffmpeg, &target, pid).await });
+
+        let event_kinds = || -> Vec<EventKind> {
+            TRACK
+                .lock()
+                .unwrap()
+                .events
+                .iter()
+                .map(|event| event.kind)
+                .collect()
+        };
+        let write_phase = |value: &str| {
+            let tmp = phase.with_extension("tmp");
+            std::fs::write(&tmp, value).expect("write fixture phase temp");
+            std::fs::rename(&tmp, &phase).expect("publish fixture phase");
+        };
+
+        // Seed the live baseline, then show the PUBG death overlay. The hold
+        // must suppress the spectated player's kill feed that follows.
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        write_phase("death");
+        let mut death_seen = false;
+        for _ in 0..50 {
+            if event_kinds().contains(&EventKind::Death) {
+                death_seen = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(death_seen, "death overlay was not detected: {:?}", event_kinds());
+
+        write_phase("spectator");
+        tokio::time::sleep(Duration::from_millis(1400)).await;
+        let before_resize = event_kinds();
+        assert!(
+            !before_resize.iter().any(|kind| matches!(
+                kind,
+                EventKind::Kill | EventKind::Knock | EventKind::Headshot
+            )),
+            "spectator feed was attributed before the resize: {before_resize:?}"
+        );
+
+        // A window resize/aspect change makes the capture reader restart. The
+        // death hold belongs to the game session, not to one ffmpeg process.
+        let status = tokio::process::Command::new("xdotool")
+            .args(["windowsize", &win, "800", "600"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await
+            .expect("xdotool windowsize");
+        assert!(status.success(), "xdotool windowsize failed");
+        let mut restarted = before;
+        for _ in 0..60 {
+            restarted = X11_READER_RESTARTS.load(std::sync::atomic::Ordering::Relaxed);
+            if restarted > before {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(
+            restarted > before,
+            "event reader did not restart after the resize"
+        );
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+
+        write_phase("feed");
+        tokio::time::sleep(Duration::from_millis(2400)).await;
+        let after_resize = event_kinds();
+
+        crate::recorder::set_test_session(false, None, 0);
+        let stopped = tokio::time::timeout(Duration::from_secs(5), task).await;
+        let _ = client.kill().await;
+        let _ = client.wait().await;
+        let _ = std::fs::remove_file(&phase);
+        reset_session();
+        match stopped {
+            Ok(Ok(Ok(()))) => {}
+            other => panic!("event detector did not stop cleanly after resize: {other:?}"),
+        }
+        println!(
+            "x11_resize_death_hold window={window_id:#x} restarts={} events_after={after_resize:?}",
+            restarted - before
+        );
+        assert!(
+            !after_resize.iter().any(|kind| matches!(
+                kind,
+                EventKind::Kill | EventKind::Knock | EventKind::Headshot
+            )),
+            "window reader restart dropped the PUBG death hold and attributed the spectated kill feed: {after_resize:?}"
         );
     }
 
@@ -6813,6 +7073,189 @@ mod tests {
         );
     }
 
+    fn sample_vision(
+        vision: &mut Vision,
+        clock_ms: &std::cell::Cell<u64>,
+        start: Instant,
+        w: usize,
+        h: usize,
+        bytes: &[u8],
+    ) -> Vec<EventKind> {
+        let now = clock_ms.get() + 333;
+        clock_ms.set(now);
+        vision
+            .analyze(
+                &Frame {
+                    width: w,
+                    height: h,
+                    rgb: bytes,
+                },
+                start + Duration::from_millis(now),
+            )
+            .into_iter()
+            .map(|d| d.kind)
+            .collect()
+    }
+
+    fn scale_rgb(bytes: &[u8], factor: f32) -> Vec<u8> {
+        bytes
+            .iter()
+            .map(|&v| (v as f32 * factor).min(255.0) as u8)
+            .collect()
+    }
+
+    fn draw_dead_text(frame: &mut [u8], w: usize) {
+        let s = w / CANON_W;
+        text(
+            frame,
+            w,
+            ((CANON_W - 12 * 6) / 2) * s,
+            76 * s,
+            s,
+            "YOU ARE DEAD",
+            [235, 70, 62],
+        );
+    }
+
+    /// Flashbang whiteout: the whole frame saturates for seconds and then
+    /// fades back to the in-match scene. The whiteout must never be averaged
+    /// into the moving luma baseline; otherwise the normal frame that returns
+    /// afterwards reads as "darkened", a red kill banner during flash recovery
+    /// is classified as the dark death overlay, and the armed death hold
+    /// silences every kill for the rest of the match.
+    #[test]
+    fn flashbang_whiteout_recovery_keeps_the_kill_and_never_arms_a_death_hold() {
+        let (w, h) = (1920, 1080);
+        let start = Instant::now();
+        let clock = std::cell::Cell::new(0u64);
+        let mut vision = Vision::new();
+        for i in 0..6u32 {
+            assert!(sample_vision(
+                &mut vision,
+                &clock,
+                start,
+                w,
+                h,
+                &world(w, h, i * 20)
+            )
+            .is_empty());
+        }
+        // 2 s of full whiteout.
+        let white = vec![250u8; w * h * 3];
+        for _ in 0..6 {
+            let seen = sample_vision(&mut vision, &clock, start, w, h, &white);
+            assert!(seen.is_empty(), "whiteout emitted a false event: {seen:?}");
+        }
+        // A 2 s fade back to the match scene.
+        for (i, alpha) in [0.9f32, 0.7, 0.5, 0.3, 0.15, 0.0].into_iter().enumerate() {
+            let scene = world(w, h, 120 + i as u32 * 10);
+            let frame: Vec<u8> = scene
+                .iter()
+                .map(|&v| (v as f32 * (1.0 - alpha) + 250.0 * alpha).min(255.0) as u8)
+                .collect();
+            let seen = sample_vision(&mut vision, &clock, start, w, h, &frame);
+            assert!(seen.is_empty(), "flash fade emitted a false event: {seen:?}");
+        }
+        // A kill right after the flash: the red banner is a Kill, not Death.
+        let banner = world_banner(w, h, 200, "YOU KILLED ENEMY", [240, 72, 62], 150);
+        let recovered = sample_vision(&mut vision, &clock, start, w, h, &banner);
+        assert!(
+            recovered.contains(&EventKind::Kill),
+            "flash recovery kill banner missed: {recovered:?}"
+        );
+        assert!(
+            !recovered.contains(&EventKind::Death),
+            "flash recovery kill banner was read as Death: {recovered:?}"
+        );
+        assert!(
+            vision.dead_until.is_none(),
+            "flash recovery armed the kill-attribution death hold"
+        );
+        // The kill feed after the flash must still be attributed.
+        let feed = world_feed(w, h, 220, "ALPHA/BETA/GAMMA/DELTA", false, true);
+        let mut next = Vec::new();
+        for _ in 0..3 {
+            next.extend(sample_vision(&mut vision, &clock, start, w, h, &feed));
+        }
+        assert!(
+            next.contains(&EventKind::Knock),
+            "kill feed after a flashbang was suppressed: {next:?}"
+        );
+    }
+
+    /// The defensive baseline freeze must not hide a real death during flash
+    /// recovery: the death overlay still darkens the scene and draws its red
+    /// banner.
+    #[test]
+    fn a_real_death_after_a_flashbang_whiteout_is_still_detected() {
+        let (w, h) = (1920, 1080);
+        let start = Instant::now();
+        let clock = std::cell::Cell::new(0u64);
+        let mut vision = Vision::new();
+        for i in 0..6u32 {
+            let _ = sample_vision(&mut vision, &clock, start, w, h, &world(w, h, i * 20));
+        }
+        let white = vec![250u8; w * h * 3];
+        for _ in 0..6 {
+            let _ = sample_vision(&mut vision, &clock, start, w, h, &white);
+        }
+        for i in 0..4u32 {
+            let _ = sample_vision(&mut vision, &clock, start, w, h, &world(w, h, 120 + i * 20));
+        }
+        let mut dead = Vec::new();
+        for _ in 0..3 {
+            dead.extend(sample_vision(
+                &mut vision,
+                &clock,
+                start,
+                w,
+                h,
+                &world_death(w, h, 200),
+            ));
+        }
+        assert!(
+            dead.contains(&EventKind::Death),
+            "a real death after the flashbang whiteout was missed: {dead:?}"
+        );
+    }
+
+    /// A real move into a brighter area (e.g. leaving a dark building) is not
+    /// a flash: after the commit window the baseline re-anchors, so a death
+    /// overlay on that brighter scene is still recognised as darkened.
+    #[test]
+    fn a_sustained_brighter_scene_reanchors_the_luma_baseline() {
+        let (w, h) = (1920, 1080);
+        let start = Instant::now();
+        let clock = std::cell::Cell::new(0u64);
+        let mut vision = Vision::new();
+        // Warm up on the same scene the brighter area is derived from, so the
+        // change is purely brightness (no scene cut re-seeds the baseline).
+        for _ in 0..6 {
+            let _ = sample_vision(&mut vision, &clock, start, w, h, &world(w, h, 140));
+        }
+        let bright = scale_rgb(&world(w, h, 140), 4.0);
+        // 24 is the production commit window; two extra frames past it.
+        for _ in 0..26 {
+            let _ = sample_vision(&mut vision, &clock, start, w, h, &bright);
+        }
+        let baseline = vision.baseline.global_luma;
+        assert!(
+            baseline > 80.0,
+            "the baseline stayed anchored to the dark scene: {baseline}"
+        );
+        // The dark death overlay on the bright scene is 0.6x of it.
+        let mut dead = scale_rgb(&backdrop(w, h, 140), 4.0 * 0.6);
+        draw_dead_text(&mut dead, w);
+        let mut seen = Vec::new();
+        for _ in 0..3 {
+            seen.extend(sample_vision(&mut vision, &clock, start, w, h, &dead));
+        }
+        assert!(
+            seen.contains(&EventKind::Death),
+            "death overlay after a sustained bright scene was missed: {seen:?}"
+        );
+    }
+
     #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore = "needs sway headless outputs and a native Wayland HUD window moved or resized mid-session"]
@@ -6842,4 +7285,149 @@ mod tests {
         })
         .await;
     }
+
+    /// Killer-POV death-cam frame: the panning world plus the killer's
+    /// kill-feed row at the top right, without the local survival HUD (the
+    /// death cam does not draw the spectated player's health bar).
+    fn deathcam_feed(w: usize, h: usize, phase: u32, names: &str, headshot: bool) -> Vec<u8> {
+        let mut f = backdrop(w, h, phase);
+        let s = w / CANON_W;
+        let part: Vec<&str> = names.split('/').collect();
+        fill(&mut f, w, 208 * s, 4 * s, 108 * s, 42 * s, [8, 12, 18]);
+        text(&mut f, w, 216 * s, 9 * s, s, part[0], [245, 245, 245]);
+        text(&mut f, w, 268 * s, 9 * s, s, part[1], [245, 245, 245]);
+        if headshot {
+            fill(&mut f, w, 252 * s, 8 * s, 5 * s, 8 * s, [255, 190, 55]);
+        }
+        text(&mut f, w, 222 * s, 23 * s, s, part[2], [245, 245, 245]);
+        text(&mut f, w, 276 * s, 23 * s, s, part[3], [245, 245, 245]);
+        f
+    }
+
+    #[test]
+    fn killcam_transition_with_a_lingering_feed_row_keeps_the_death_hold() {
+        // Regression: after the death overlay the death cam opens with a
+        // scene cut. Its first frames can be still, draw no survival HUD,
+        // and still show the killer's lingering kill-feed row. The post-cut
+        // classifier used to treat any sampled-ROI text — including that
+        // feed row — as a lobby/loading screen, drop the death hold, and
+        // then attribute the moving death cam's kill feed to the local
+        // player as Headshot/Kill.
+        let (w, h) = (1920, 1080);
+        let start = Instant::now();
+        let at_ms = std::cell::Cell::new(0u64);
+        let mut vision = Vision::new();
+        let step = |vision: &mut Vision, bytes: &[u8]| -> Vec<EventKind> {
+            let now = at_ms.get() + 333;
+            at_ms.set(now);
+            vision
+                .analyze(
+                    &Frame {
+                        width: w,
+                        height: h,
+                        rgb: bytes,
+                    },
+                    start + Duration::from_millis(now),
+                )
+                .into_iter()
+                .map(|d| d.kind)
+                .collect()
+        };
+        let mut phase = 0u32;
+        for _ in 0..6 {
+            phase += 20;
+            assert!(step(&mut vision, &world(w, h, phase)).is_empty());
+        }
+        let dead = world_death(w, h, phase);
+        let mut death_seen = Vec::new();
+        for _ in 0..3 {
+            death_seen.extend(step(&mut vision, &dead));
+        }
+        assert!(
+            death_seen.contains(&EventKind::Death),
+            "death overlay was not detected: {death_seen:?}"
+        );
+        assert!(
+            vision.dead_until.is_some(),
+            "death overlay did not arm the kill-attribution hold"
+        );
+
+        // Death cam opens: scene cut to a still killer view with the
+        // lingering kill-feed row and no survival HUD. Hold it still past
+        // STATIC_SCREEN_FRAMES so both the post-cut and stillness latches
+        // see the same row.
+        let still_cam = deathcam_feed(w, h, 140, "ALPHA/BETA/GAMMA/DELTA", false);
+        let mut stray = Vec::new();
+        for _ in 0..(STATIC_SCREEN_FRAMES as usize + 3) {
+            stray.extend(step(&mut vision, &still_cam));
+        }
+        assert!(
+            stray.is_empty(),
+            "a kill-cam transition frame emitted a match event: {stray:?}"
+        );
+        assert!(
+            !vision.non_gameplay,
+            "a kill-cam feed row was latched as a lobby/loading screen"
+        );
+        assert!(
+            vision.dead_until.is_some(),
+            "the death hold was dropped by the kill-cam transition"
+        );
+
+        // Playback starts moving and the killer's further kills scroll
+        // through the feed; none of them belong to the local player.
+        let mut leaked = Vec::new();
+        for _ in 0..12u32 {
+            phase += 20;
+            leaked.extend(step(
+                &mut vision,
+                &deathcam_feed(w, h, phase, "OMEGA/SIGMA/THETA/GAMMA", true),
+            ));
+        }
+        assert!(
+            !leaked.iter().any(|k| matches!(
+                k,
+                EventKind::Kill | EventKind::Knock | EventKind::Headshot
+            )),
+            "kill-cam feed rows were attributed as local player kills: {leaked:?}"
+        );
+        assert!(
+            vision.dead_until.is_some(),
+            "the death hold expired inside the kill cam"
+        );
+
+        // Returning to the lobby (centred white menu text, no survival HUD)
+        // still ends the hold so the next match is attributed again.
+        let menu = lobby(w, h, false);
+        for _ in 0..10 {
+            let _ = step(&mut vision, &menu);
+        }
+        assert!(
+            vision.non_gameplay,
+            "a lobby with centred menu text was not recognised"
+        );
+        assert!(
+            vision.dead_until.is_none(),
+            "the lobby did not clear the death hold"
+        );
+        let mut live = Vec::new();
+        for _ in 0..8 {
+            phase += 20;
+            live.extend(step(&mut vision, &world(w, h, phase)));
+        }
+        assert!(
+            live.is_empty(),
+            "quiet match start after the lobby emitted: {live:?}"
+        );
+        let feed = world_feed(w, h, phase, "ALPHA/BETA/GAMMA/DELTA", false, true);
+        let mut recovered = Vec::new();
+        for _ in 0..3 {
+            recovered.extend(step(&mut vision, &feed));
+        }
+        assert!(
+            recovered.contains(&EventKind::Knock),
+            "the next match's kill feed stayed suppressed: {recovered:?}"
+        );
+    }
+
 }
