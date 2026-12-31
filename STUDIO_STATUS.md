@@ -1226,3 +1226,27 @@ E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 �
 - **한계(정직)**:
   - 페이드가 걸린 구간 한가운데를 자르는 경우(예: 2초 페이드아웃 중간에서 스플릿), 현재 클립 스키마는 클립 끝 기준 길이만 표현할 수 있어 원래의 부분 알파를 정확히 재현할 수 없다. 이번 수정은 컷에 새 페이드를 만들지 않고 바깥 경계 페이드를 원래 조각에 남기는 계약이며, 실측은 페이드가 컷과 겹치지 않는 2.5초 컷으로 검증했다.
   - FFmpeg 실측은 `build_render_plan()`을 직접 렌더한 것이고 Tauri UI에서 마우스로 스플릿하는 E2E는 아니다. `split_fade_render_evidence`는 `split-fade-probe.mjs`가 만든 증거 디렉터리의 프로젝트 JSON을 입력으로 사용한다.
+
+### 실결함 수정: 노멀라이즈/더킹 AAC 트림 캐시가 전환·자동 크로스페이드 엔벨로프를 무시하던 문제 (2026-12-31)
+
+- **원인**:
+  - 직전 오디오 크로스페이드 수정(`d665b2f`)에서 `clipAudioGain()`이 명시적 페이드뿐 아니라 `transitionAlpha()`의 원클릭 전환(`transition`/`transitionDuration`)과 겹침 자동 크로스페이드(`autoCrossfade`→`crossfade`)까지 노멀라이즈·더킹 전 신호 엔벨로프에 적용하게 됐다.
+  - 그러나 프리뷰 AAC 납품 트림 캐시 키인 `previewAudioSignature()`는 기존 `fadeIn`/`fadeOut`만 해시하고 `project.autoCrossfade`, `clip.transition`, `clip.transitionDuration`, `clip.crossfade`를 빠뜨렸다. 전환/크로스페이드를 바꾸면 실제 믹스와 `studio_preview_trim` FFmpeg 프로브 결과가 달라지는데도 캐시가 적중해, 프리뷰는 이전 트림을 계속 적용하고 내보내기는 새 트림을 적용했다.
+  - 실제 FFmpeg 7.1.5 `preview_trim_core` 실측에서 노멀라이즈된 16kHz 톤 2클립의 트림은 전환 none **0.850242**→fade **0.922086**(Δ**0.7046 dB**), 노멀라이즈+더킹 베드/보이스 자동 크로스페이드 off **0.860540**→on **0.932763**(Δ**0.7000 dB**)로 바뀐다. 즉 수정 전에는 두 경우 모두 서명이 동일해 프리뷰가 납품 믹스보다 약 **0.70 dB** 낮게 재생될 수 있었다.
+- **수정(TS 모델 한정, 프로덕션 Rust 무변경)**:
+  - `launcher/src/studio/model.ts` `previewAudioSignature()`에 `project.autoCrossfade`, `clip.transition`, `clip.transitionDuration`, `clip.crossfade`를 추가했다. 이제 `clipAudioGain()`의 입력이 바뀌면 `previewTrimCache`가 미스되어 `core.studio_preview_trim`이 새 FFmpeg AAC 트림을 재측정하고 `StudioPreview`의 마스터 trim GainNode가 내보내기와 같은 값을 적용한다.
+- **회귀 테스트·실측**:
+  - `launcher/scripts/studio-contract.test.ts`: `E3: normalized/ducked AAC trim cache invalidates on fade-envelope edits` 추가. 노멀라이즈+더킹 베드/보이스 픽스처에서 `transition`, `transitionDuration`, `autoCrossfade` 변경 시 `previewAudioSignature()`가 달라져야 함을 단언한다.
+  - `launcher/src-tauri/src/studio.rs`: ignored 증거 테스트 `audio_trim_envelope_evidence` 추가. 실제 `tone16k-4s.wav`로 전환 none/fade, 더킹 자동 크로스페이드 off/on 4케이스를 `preview_trim_core`와 `render_core`로 각각 FFmpeg 7.1.5 AAC 160k/H.264 렌더하고, 프리뷰 트림=내보내기 트림·AAC/ffprobe·true peak·필터 그래프(`volume=0.2800:enable='...'`, `afade=t=out`)를 기록한다.
+  - 수정 전: 새 TS 테스트 실패(`one-click transition must invalidate the normalized/ducking AAC trim probe`, 169 passed / 1 failed, `audio-trim-envelope-npm-test-before.log`), `audio-trim-envelope-before.probe.json`은 `signatureChanged={transition:false, transitionDuration:false, autoCrossfade:false}`, `pass=false`; 같은 시점 FFmpeg 실측은 위 두 쌍의 트림 차이 Δ0.7046/0.7000 dB를 기록(`audio-trim-envelope-before.ffmpeg.json`).
+  - 수정 후: `npm test` **170 passed / 0 failed**(`audio-trim-envelope-npm-test-after.log`), `audio-trim-envelope-after.probe.json`은 `signatureChanged` 3개 모두 `true`·`pass=true`; 실제 FFmpeg 7.1.5 4케이스 렌더의 preview/export 트림 일치(`trimsMatch=true`), true peak **-0.8 / -0.6 / -0.3 / -0.6 dBFS**, ffprobe AAC 비트레이트 **159701 / 142981 / 159377 / 158930 bps**, 길이 **8 / 8 / 6 / 6 s** (`audio-trim-envelope-after.ffmpeg.json`, `outputs/audio-trim-envelope-after-*.mp4`, `.filter.txt`).
+- **검증**:
+  - `PATH=/opt/node22/bin:$PATH npm test` → **170 passed / 0 failed**.
+  - `npx tsc --noEmit` → 통과, 출력 0바이트(`audio-trim-envelope-tsc.log`).
+  - `npm run build` → 통과, `index-0rjuNRWQ.js` **497.08 kB / gzip 157.51 kB**(`audio-trim-envelope-build.log`).
+  - `cargo test --offline -j 2 studio` → **34 passed / 0 failed / 19 ignored**(`audio-trim-envelope-cargo-studio.log`).
+  - ignored 실렌더 `audio_trim_envelope_evidence` before/after 각각 **1 passed**(`audio-trim-envelope-rust-before.log`, `audio-trim-envelope-rust-after.log`).
+  - `git diff --check` 통과. 본 레인에서 띄운 Vite/Chromium/FFmpeg 잔여 프로세스 0개(타 레인·`release/client-1231-rc` 무접촉).
+- **한계(정직)**:
+  - 이번 실측은 TS `previewAudioSignature()`/model 계약과 Rust `preview_trim_core`·`render_core` FFmpeg 7.1.5 렌더를 결합한 것이며, Tauri 풀 셸에서 전환 슬라이더를 조작한 뒤 IPC `studio_preview_trim` 왕복을 브라우저 E2E로 재측정하지는 않았다.
+  - `previewAudioSignature()`는 여전히 에셋별 정적 메타데이터(`channels`/`hasAudio`)와 peak 캐시 값 자체를 해시하지 않는다. 같은 asset id로 소스 파일이 교체되지 않는다는 현재 import 계약에서는 정적이지만, 향후 미디어 교체 기능을 추가하면 함께 키에 넣어야 한다.

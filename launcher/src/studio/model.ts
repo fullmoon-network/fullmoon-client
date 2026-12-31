@@ -1779,8 +1779,11 @@ export function audioMeterLevel(gain: number, playing: boolean): StudioAudioMete
 }
 
 /** Audio-mix fingerprint used to cache the preview's AAC delivery-trim probe.
- *  Visual edits (captions, transitions, effects) keep the fingerprint stable
- *  so the preview does not re-run the FFmpeg probe for an unchanged mix. */
+ *  Visual edits (captions, colors, effects) keep the fingerprint stable so the
+ *  preview does not re-run the FFmpeg probe for an unchanged mix. Any field
+ *  that changes `clipAudioGain()` must be present: explicit fades, one-click
+ *  transitions and overlap auto-crossfades all feed the same normalized /
+ *  ducked audio envelope probed by `core.studio_preview_trim`. */
 export function previewAudioSignature(project: StudioProject, capped: boolean): string {
   const tracks = project.tracks.map((track) => [
     track.kind,
@@ -1798,11 +1801,14 @@ export function previewAudioSignature(project: StudioProject, capped: boolean): 
       clip.volume.toFixed(4),
       clip.fadeIn.toFixed(4),
       clip.fadeOut.toFixed(4),
+      clip.transition,
+      clip.transitionDuration.toFixed(4),
+      clip.crossfade.toFixed(4),
       clip.normalize ? 1 : 0,
       clip.ducking ? 1 : 0,
     ]),
   ]);
-  return JSON.stringify([capped ? 1 : 0, tracks]);
+  return JSON.stringify([capped ? 1 : 0, project.autoCrossfade ? 1 : 0, tracks]);
 }
 
 /** True when at least one audible clip can contribute to the preview mix. */

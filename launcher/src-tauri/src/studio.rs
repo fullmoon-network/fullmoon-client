@@ -11732,4 +11732,216 @@ mod tests {
             "split render diverged from the unsplit reference: maxMeanAbsRgbDiff={max_mean_abs_diff:.3}, maxChannelDiff={max_channel_diff}, maxSeamMeanAbsRgbDiff={max_seam_mean_abs_diff:.3}, maxAudioDiffDb={max_audio_diff_db:.2}\n{split_script}"
         );
     }
+
+    /// Real FFmpeg 7.1.5 evidence for the preview AAC delivery-trim cache key.
+    /// `transitionAlpha()` and Rust `clip_fades()` apply explicit fades,
+    /// one-click transitionDuration and auto-crossfade to the normalized /
+    /// ducked audio envelope, so `previewAudioSignature()` must hash all of
+    /// them. This measures the trims that a stale cache would keep versus the
+    /// freshly probed export trim.
+    #[tokio::test]
+    #[ignore = "runs real FFmpeg AAC trim probes and renders normalized/ducked envelope cases"]
+    async fn audio_trim_envelope_evidence() {
+        let phase = std::env::var("FULLMOON_TRIM_ENVELOPE_PHASE").unwrap_or_else(|_| "after".into());
+        assert!(
+            phase == "before" || phase == "after",
+            "FULLMOON_TRIM_ENVELOPE_PHASE must be before or after, got {phase}"
+        );
+        let evidence = evidence_dir();
+        let fixtures = evidence.join("fixtures");
+        ensure_fixtures(&fixtures);
+        let outputs = evidence.join("outputs");
+        std::fs::create_dir_all(&outputs).unwrap();
+        let root = scratch_dir("audio-trim-envelope");
+        let assets = imported_assets(&root, &fixtures, &["tone16k-4s.wav"]).await;
+        let tone_id = asset_by_name(&assets, "tone16k-4s.wav").id.clone();
+
+        let project_for = |id: &str,
+                           transition: StudioTransition,
+                           transition_duration: f64,
+                           auto_crossfade: bool,
+                           duck_overlap: bool| {
+            let mut project = base_project(id, 640, 360, 30);
+            project.name = format!("audio trim envelope {id}");
+            project.assets = assets.clone();
+            project.auto_crossfade = auto_crossfade;
+            let (voice_start, bed_ducking) = if duck_overlap { (2.0, true) } else { (4.0, false) };
+            let mut bed = audio_clip("bed", &tone_id, 0.0, 4.0);
+            bed.normalize = true;
+            bed.volume = 1.0;
+            bed.ducking = bed_ducking;
+            bed.transition = transition;
+            bed.transition_duration = transition_duration;
+            let mut voice = audio_clip("voice", &tone_id, voice_start, 4.0);
+            voice.normalize = true;
+            voice.volume = 1.0;
+            voice.ducking = false;
+            voice.transition = transition;
+            voice.transition_duration = transition_duration;
+            project.tracks = vec![StudioTrack {
+                id: "t-audio".into(),
+                kind: StudioTrackKind::Audio,
+                name: "Audio".into(),
+                clips: vec![bed, voice],
+                ..StudioTrack::default()
+            }];
+            normalize_project(&mut project);
+            project
+        };
+
+        let cases = vec![
+            (
+                "normalized-transition-none",
+                project_for(
+                    "transition-none",
+                    StudioTransition::None,
+                    0.35,
+                    false,
+                    false,
+                ),
+            ),
+            (
+                "normalized-transition-fade",
+                project_for(
+                    "transition-fade",
+                    StudioTransition::Fade,
+                    4.0,
+                    false,
+                    false,
+                ),
+            ),
+            (
+                "normalized-duck-crossfade-off",
+                project_for(
+                    "crossfade-off",
+                    StudioTransition::None,
+                    0.35,
+                    false,
+                    true,
+                ),
+            ),
+            (
+                "normalized-duck-crossfade-on",
+                project_for(
+                    "crossfade-on",
+                    StudioTransition::None,
+                    0.35,
+                    true,
+                    true,
+                ),
+            ),
+        ];
+
+        let mut rows = Vec::new();
+        let mut trims: HashMap<String, f64> = HashMap::new();
+        for (name, project) in cases {
+            let destination = outputs.join(format!("audio-trim-envelope-{phase}-{name}.mp4"));
+            let _ = std::fs::remove_file(&destination);
+            let preview = preview_trim_core(&project, false, &root).await.unwrap();
+            assert!(preview.probed, "{name}: AAC trim probe did not run");
+            assert!(preview.has_audio, "{name}: AAC trim probe missed audio");
+            let req = StudioRenderRequest {
+                project,
+                preset: "local".into(),
+                codec: StudioCodec::H264,
+                width: 640,
+                height: 360,
+                fps: 30,
+                cap_mb: None,
+                bitrate_kbps: 1000,
+                destination: Some(destination.to_string_lossy().into_owned()),
+            };
+            let rendered = render_core(&req, &root, |_| {}).await.unwrap();
+            assert!(
+                (preview.audio_trim - rendered.audio_trim).abs() < 1e-12,
+                "{name}: preview trim {} != export trim {}",
+                preview.audio_trim,
+                rendered.audio_trim
+            );
+            let graph = std::fs::read_to_string(&rendered.filter_graph_path).unwrap();
+            let graph_copy = outputs.join(format!("audio-trim-envelope-{phase}-{name}.filter.txt"));
+            std::fs::write(&graph_copy, &graph).unwrap();
+            let probe = ffprobe_info(&destination);
+            let audio_stream = probe["streams"]
+                .as_array()
+                .and_then(|streams| streams.iter().find(|s| s["codec_type"] == "audio"))
+                .cloned()
+                .unwrap_or(serde_json::Value::Null);
+            let true_peak = ffmpeg_true_peak_db(&destination);
+            assert!(
+                true_peak < 0.0,
+                "{name}: rendered AAC true peak {true_peak} dBFS must stay below 0 dBFS"
+            );
+            trims.insert(name.to_string(), rendered.audio_trim);
+            rows.push(serde_json::json!({
+                "case": name,
+                "previewTrim": preview.audio_trim,
+                "exportTrim": rendered.audio_trim,
+                "trimsMatch": (preview.audio_trim - rendered.audio_trim).abs() < 1e-12,
+                "probed": preview.probed,
+                "hasDuckEnable": graph.contains("volume=0.2800:enable='"),
+                "hasTransitionFadeOut": graph.contains("afade=t=out:"),
+                "truePeakDb": true_peak,
+                "audioCodec": audio_stream["codec_name"],
+                "audioBitrate": audio_stream["bit_rate"],
+                "audioDuration": audio_stream["duration"],
+                "sizeBytes": rendered.size_bytes,
+                "output": destination.to_string_lossy(),
+                "filterGraph": graph_copy.to_string_lossy(),
+            }));
+        }
+        let transition_delta_db = 20.0
+            * (trims["normalized-transition-fade"] / trims["normalized-transition-none"])
+                .abs()
+                .log10();
+        let crossfade_delta_db = 20.0
+            * (trims["normalized-duck-crossfade-on"]
+                / trims["normalized-duck-crossfade-off"])
+                .abs()
+                .log10();
+        let ffmpeg_version = std::process::Command::new("ffmpeg")
+            .arg("-version")
+            .output()
+            .ok()
+            .and_then(|out| String::from_utf8(out.stdout).ok())
+            .and_then(|text| text.lines().next().map(str::to_string))
+            .unwrap_or_default();
+        let summary = serde_json::json!({
+            "at": now_iso(),
+            "phase": phase,
+            "ffmpegVersion": ffmpeg_version,
+            "renderer": "preview_trim_core / render_core real FFmpeg AAC 160k + H.264",
+            "fixture": "tone16k-4s.wav (16 kHz sine, 48 kHz PCM, peak ~0.2165)",
+            "cases": rows,
+            "pairs": {
+                "transitionFadeVsNone": {
+                    "falseKeyTriggers": ["clip.transition", "clip.transitionDuration"],
+                    "trimNone": trims["normalized-transition-none"],
+                    "trimFade": trims["normalized-transition-fade"],
+                    "trimDeltaDb": transition_delta_db
+                },
+                "autoCrossfadeOnVsOff": {
+                    "falseKeyTriggers": ["project.autoCrossfade", "clip.crossfade"],
+                    "trimOff": trims["normalized-duck-crossfade-off"],
+                    "trimOn": trims["normalized-duck-crossfade-on"],
+                    "trimDeltaDb": crossfade_delta_db
+                }
+            },
+            "pass": transition_delta_db > 0.25 && crossfade_delta_db > 0.25
+        });
+        std::fs::write(
+            evidence.join(format!("audio-trim-envelope-{phase}.ffmpeg.json")),
+            serde_json::to_vec_pretty(&summary).unwrap(),
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(
+            transition_delta_db > 0.25,
+            "transition envelope must change the FFmpeg AAC trim, got {transition_delta_db:.3} dB"
+        );
+        assert!(
+            crossfade_delta_db > 0.25,
+            "auto-crossfade envelope must change the FFmpeg AAC trim, got {crossfade_delta_db:.3} dB"
+        );
+    }
 }

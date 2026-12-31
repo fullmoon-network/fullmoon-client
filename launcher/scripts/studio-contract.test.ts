@@ -3370,6 +3370,67 @@ test("E3: preview AAC trim probe is keyed by the audio mix and delivery tier", (
   assert.equal(model.projectHasAudio(muted, assets), false, "muted audio tracks must not trigger a probe");
 });
 
+test("E3: normalized/ducked AAC trim cache invalidates on fade-envelope edits", () => {
+  let project = model.createBlankProject("trim-envelope-signature");
+  project.autoCrossfade = false;
+  const audioTrack = project.tracks.find((track) => track.kind === "audio")!;
+  // A normalized ducking bed under a normalized voice clip. Rust
+  // `clip_fades()` / preview `transitionAlpha()` feed all four envelope fields
+  // below into the same graph that `preview_trim_core` probes through FFmpeg.
+  project = model.addClip(project, audioTrack.id, {
+    ...model.blankClip({ id: "bed", start: 0, duration: 4 }),
+    kind: "audio",
+    assetId: "asset-a",
+    sourceSpan: 4,
+    volume: 1,
+    normalize: true,
+    ducking: true,
+  });
+  project = model.addClip(project, audioTrack.id, {
+    ...model.blankClip({ id: "voice", start: 2, duration: 4 }),
+    kind: "audio",
+    assetId: "asset-b",
+    sourceSpan: 4,
+    volume: 1,
+    normalize: true,
+    ducking: false,
+  });
+  const base = model.previewAudioSignature(project, false);
+  const fade = model.updateClip(
+    model.updateClip(project, "bed", { transition: "fade", transitionDuration: 2 }),
+    "voice",
+    { transition: "fade", transitionDuration: 2 },
+  );
+  const fadeShort = model.updateClip(
+    model.updateClip(project, "bed", { transition: "fade", transitionDuration: 0.75 }),
+    "voice",
+    { transition: "fade", transitionDuration: 0.75 },
+  );
+  assert.notEqual(
+    model.previewAudioSignature(fade, false),
+    base,
+    "one-click transition must invalidate the normalized/ducking AAC trim probe",
+  );
+  assert.notEqual(
+    model.previewAudioSignature(fadeShort, false),
+    model.previewAudioSignature(fade, false),
+    "transitionDuration must invalidate the normalized/ducking AAC trim probe",
+  );
+  const autoCrossfade = model.normalizeProject({
+    ...model.cloneProject(project),
+    autoCrossfade: true,
+  });
+  assert.ok(
+    autoCrossfade.tracks.find((track) => track.id === audioTrack.id)!.clips.some((clip) => clip.crossfade > 0),
+    "the regression fixture must derive a real overlap crossfade",
+  );
+  assert.notEqual(
+    model.previewAudioSignature(autoCrossfade, false),
+    base,
+    "auto-crossfade/crossfade must invalidate the normalized/ducking AAC trim probe",
+  );
+});
+
 test("E3: paused frame stepping seeks the preview video immediately", () => {
   const project = model.createBlankProject("frame-step");
   const step = 1 / project.fps;
