@@ -1306,9 +1306,14 @@ impl Vision {
         // Ultrawide windows keep the 16:9 HUD height but squeeze the
         // horizontal extent; a smaller in-game HUD scale shrinks both axes.
         // The 16:9 thresholds assume the default 7-row text, so normalise
-        // area-like fractions by qx*qy and edge/span by qx, where qx is the
-        // aspect squeeze times the text scale estimated from the tallest text
-        // band. Quiet frames and 1-2 row decorative bars keep the 1.0 scale.
+        // area-like fractions (foreground, colour, change and adjacent
+        // foreground edge pairs) by qx*qy and the horizontal span by qx,
+        // where qx is the aspect squeeze times the text scale estimated from
+        // the tallest text band. Edge pairs count foreground pixels that have
+        // a foreground neighbour, so they shrink with glyph area at small HUD
+        // scales rather than with its linear extent; dividing them by qx left
+        // 60% HUD banners under-normalised and dropped at 1440p, 4K and 21:9.
+        // Quiet frames and 1-2 row decorative bars keep the 1.0 scale.
         let text_scale = if tallest_band < 3 {
             1.0
         } else {
@@ -1329,7 +1334,7 @@ impl Vision {
             gold: normalise_area(feature_gold as f32 / count),
             red: normalise_area(red as f32 / count),
             cyan: normalise_area(feature_cyan as f32 / count),
-            edge: normalise_line(edges as f32 / count),
+            edge: normalise_area(edges as f32 / count),
             solid,
             span_x: normalise_line(span_x),
             bands,
@@ -4416,6 +4421,64 @@ mod tests {
                 "{tag} quiet scene must stay quiet"
             );
         }
+    }
+
+    #[test]
+    fn min_hud_scale_1440p_4k_ultrawide_banners_are_detected() {
+        // PUBG's HUD scale slider reaches 60%. At 1440p, 4K and 21:9 the
+        // captured centre banner shrinks on both axes; its foreground and
+        // adjacent-foreground edge pairs shrink with the glyph area, so the
+        // ROI scaling contract must normalise edge by the same area scale as
+        // foreground or the 60% kill/knock/death banners are dropped.
+        let cases: [(&str, (u32, u32), f32); 4] = [
+            ("1440p", (2560, 1440), 0.6),
+            ("4K", (3840, 2160), 0.6),
+            ("21:9 1440p", (3440, 1440), 0.6),
+            ("21:9 1080p", (2560, 1080), 0.6),
+        ];
+        let (fw, fh) = (640usize, 360usize);
+        let mut failures: Vec<String> = Vec::new();
+        for (label, (ww, wh), hud) in cases {
+            let qy = hud;
+            let qx = ((16.0 / 9.0) / (ww as f32 / wh as f32)) * hud;
+            let warm: Vec<Vec<u8>> = (0..4).map(|_| scene(fw, fh)).collect();
+            let probes: [(&str, Vec<u8>, EventKind); 3] = [
+                (
+                    "kill-banner",
+                    ui_banner(fw, fh, qx, qy, "YOU KILLED ENEMY", [240, 72, 62], 150.0),
+                    EventKind::Kill,
+                ),
+                (
+                    "knock-banner",
+                    ui_banner(fw, fh, qx, qy, "ENEMY KNOCKED OUT", [238, 242, 246], 160.0),
+                    EventKind::Knock,
+                ),
+                (
+                    "death-overlay",
+                    ui_death(fw, fh, qx, qy),
+                    EventKind::Death,
+                ),
+            ];
+            for (probe, frame, expected) in probes {
+                let got = analyze_window_frame((ww, wh), fw, fh, &warm, Some(&frame));
+                if !got.contains(&expected) {
+                    failures.push(format!(
+                        "{label} {ww}x{wh} {probe}: expected {expected:?}, got {got:?}"
+                    ));
+                }
+            }
+            let quiet = analyze_window_frame((ww, wh), fw, fh, &warm, None);
+            if !quiet.is_empty() {
+                failures.push(format!(
+                    "{label} {ww}x{wh} quiet: expected no events, got {quiet:?}"
+                ));
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "HUD 0.60 ROI scaling missed events: {}",
+            failures.join("; ")
+        );
     }
 
     #[test]
