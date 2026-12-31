@@ -1711,19 +1711,26 @@ impl Tracker {
         }
         self.events.push_back(TimedEvent { at: now, kind });
 
-        let cooling = self
+        // A consecutive highlight can arrive while the 10 s auto-save
+        // cooldown is still open. Keep its post-roll pending until the
+        // cooldown boundary instead of recording the marker with no due time
+        // and losing the clip forever. When the event lands late in the
+        // cooldown, its full post-roll still wins over the cooldown floor.
+        let cooldown_due = self
             .last_save
-            .is_some_and(|saved| now.duration_since(saved) < AUTO_SAVE_COOLDOWN);
-        if !cooling {
-            let candidate = now + POST_ROLL;
-            let first = self.first_due.get_or_insert(candidate);
-            // Extend a coalesced burst up to three seconds past its first
-            // event, so post-roll stays three seconds even when a chicken
-            // banner follows a kill.
-            let latest = *first + Duration::from_secs(6);
-            let next = candidate.min(latest);
-            self.due = Some(self.due.map_or(candidate, |old| old.max(next)));
+            .and_then(|saved| saved.checked_add(AUTO_SAVE_COOLDOWN))
+            .filter(|due| *due > now);
+        let mut candidate = now + POST_ROLL;
+        if let Some(cooldown_due) = cooldown_due {
+            candidate = candidate.max(cooldown_due);
         }
+        let first = self.first_due.get_or_insert(candidate);
+        // Extend a coalesced burst up to six seconds past its first
+        // post-roll deadline, so a chicken banner following a kill shares
+        // the same clip instead of starting another save immediately.
+        let latest = *first + Duration::from_secs(6);
+        let next = candidate.min(latest);
+        self.due = Some(self.due.map_or(candidate, |old| old.max(next)));
         Push::Added
     }
 
@@ -6133,9 +6140,152 @@ mod tests {
         assert!(m.iter().any(|e| e.kind == "kill"));
         assert!(m.iter().any(|e| e.kind == "headshot"));
         assert!(m.iter().any(|e| e.kind == "knock"));
-        // A save cools down auto-saving, but still records the marker.
-        assert_eq!(t.push(start + Duration::from_secs(8), EventKind::Kill), Push::Added);
-        assert!(t.pending_due().is_none());
+        // A save still records a marker arriving inside the cooldown, and
+        // now keeps it queued for the cooldown boundary instead of dropping
+        // the next auto-save forever.
+        assert_eq!(
+            t.push(start + Duration::from_secs(8), EventKind::Kill),
+            Push::Added
+        );
+        assert_eq!(
+            t.pending_due(),
+            Some(start + Duration::from_secs(7) + AUTO_SAVE_COOLDOWN)
+        );
+    }
+
+    #[test]
+    fn tracker_queues_consecutive_bursts_during_auto_save_cooldown() {
+        let start = Instant::now();
+        let mut t = Tracker::default();
+        assert_eq!(
+            t.push_from(start, EventKind::Kill, KILLFEED_SOURCE),
+            Push::Added
+        );
+        let first_save = start + POST_ROLL;
+        assert!(t.take_due(first_save));
+
+        // A second fight 5 s after the first auto-save falls inside the 10 s
+        // cooldown. Its marker is recorded, but the save must remain pending
+        // and mature when the cooldown opens instead of being forgotten.
+        let during = first_save + Duration::from_secs(5);
+        assert_eq!(
+            t.push_from(during, EventKind::Kill, KILLFEED_SOURCE),
+            Push::Added
+        );
+        let cooldown_due = first_save + AUTO_SAVE_COOLDOWN;
+        assert_eq!(t.pending_due(), Some(cooldown_due));
+        assert!(!t.take_due(cooldown_due - Duration::from_millis(1)));
+        assert!(t.take_due(cooldown_due));
+        assert_eq!(
+            t.markers(cooldown_due, 30.0)
+                .iter()
+                .filter(|marker| marker.kind == "kill")
+                .count(),
+            2,
+            "the post-cooldown clip must retain both highlight markers"
+        );
+
+        // An event late in the cooldown keeps a full post-roll after itself;
+        // the cooldown floor must not shorten that post-roll.
+        let mut late = Tracker::default();
+        assert_eq!(
+            late.push_from(start, EventKind::Knock, KILLFEED_SOURCE),
+            Push::Added
+        );
+        assert!(late.take_due(first_save));
+        let second = first_save + Duration::from_secs(9);
+        assert_eq!(
+            late.push_from(second, EventKind::Knock, KILLFEED_SOURCE),
+            Push::Added
+        );
+        assert_eq!(late.pending_due(), Some(second + POST_ROLL));
+    }
+
+    #[test]
+    fn synthetic_frame_burst_during_auto_save_cooldown_is_not_dropped() {
+        let (w, h) = (1920, 1080);
+        let start = Instant::now();
+        let clock = std::cell::Cell::new(0u64);
+        let mut vision = Vision::new();
+        let mut tracker = Tracker::default();
+        let step =
+            |vision: &mut Vision, tracker: &mut Tracker, bytes: &[u8]| -> (u64, Vec<EventKind>) {
+                let ms = clock.get() + 333;
+                clock.set(ms);
+                let now = start + Duration::from_millis(ms);
+                let mut added = Vec::new();
+                for detection in vision.analyze(
+                    &Frame {
+                        width: w,
+                        height: h,
+                        rgb: bytes,
+                    },
+                    now,
+                ) {
+                    if tracker.push_from(now, detection.kind, detection.roi) == Push::Added {
+                        added.push(detection.kind);
+                    }
+                }
+                (ms, added)
+            };
+
+        for phase in 100..106 {
+            let (_, added) = step(&mut vision, &mut tracker, &world(w, h, phase));
+            assert!(added.is_empty(), "quiet baseline must not emit: {added:?}");
+        }
+        let first = world_feed(w, h, 140, "ALPHA/BETA/GAMMA/DELTA", false, false);
+        let (first_ms, first_added) = step(&mut vision, &mut tracker, &first);
+        assert!(
+            first_added.contains(&EventKind::Kill),
+            "first killfeed row was missed: {first_added:?}"
+        );
+        let first_save = start + Duration::from_millis(first_ms) + POST_ROLL;
+        assert!(tracker.take_due(first_save), "first auto-save due missing");
+
+        // Three quiet samples clear Vision's in-flight row so the next fight
+        // is classified as a fresh row rather than the same lingering feed.
+        for phase in 141..144 {
+            let (_, added) = step(&mut vision, &mut tracker, &world(w, h, phase));
+            assert!(added.is_empty(), "quiet gap must not emit: {added:?}");
+        }
+
+        // Jump to five seconds after the first save, inside the auto-save
+        // cooldown, and show a genuinely distinct killfeed row.
+        let second_ms = first_ms + POST_ROLL.as_millis() as u64 + 5000;
+        clock.set(second_ms - 333);
+        let second = world_feed_shifted(w, h, 145, "OMEGA/SIGMA/THETA/PHI/CHI/PSI", false, false);
+        let (second_ms, second_added) = step(&mut vision, &mut tracker, &second);
+        assert!(
+            second_added.contains(&EventKind::Kill),
+            "second killfeed row was missed: {second_added:?}"
+        );
+        let due = tracker
+            .pending_due()
+            .expect("a cooldown burst must keep a pending auto-save");
+        let expected_due = first_save + AUTO_SAVE_COOLDOWN;
+        assert_eq!(due, expected_due, "cooldown boundary due mismatch");
+        assert!(tracker.take_due(due), "queued auto-save did not mature");
+        assert_eq!(
+            tracker
+                .markers(due, 30.0)
+                .iter()
+                .filter(|marker| marker.kind == "kill")
+                .count(),
+            2,
+            "the clip saved at the cooldown boundary lost a kill marker"
+        );
+        eprintln!(
+            "PUBG_COOLDOWN_MEASURE {}",
+            serde_json::json!({
+                "resolution": format!("{w}x{h}"),
+                "first_event_ms": first_ms,
+                "first_save_ms": (first_save - start).as_millis() as u64,
+                "second_event_ms": second_ms,
+                "cooldown_due_ms": (due - start).as_millis() as u64,
+                "cooldown_ms": AUTO_SAVE_COOLDOWN.as_millis() as u64,
+                "post_roll_ms": POST_ROLL.as_millis() as u64,
+            })
+        );
     }
 
     #[test]

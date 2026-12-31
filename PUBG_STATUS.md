@@ -1,7 +1,7 @@
 # Fullmoon PUBG 클립 지원 — 최종 검증 및 마감 상태
 
 - 작성 시각: 2026-12-27 KST
-- 최종 갱신: 2026-12-31 KST (3.43 킬피드 페이드 중복 이벤트 수정)
+- 최종 갱신: 2026-12-31 KST (3.44 자동 저장 쿨다운 경계 연속 하이라이트 누락 수정)
 - 워크트리: `/mnt/ssd120/lane-fullmoon-pubg` (branch `feat/clips-pubg`)
 - 빌드 타겟: `launch.sh` 미지정으로 `CARGO_TARGET_DIR=/mnt/ssd240/build/cargo-target/fullmoon-pubg`
 - 작업 영역: `launcher/src-tauri` (Rust core), `launcher/src` (Tauri webview UI)
@@ -497,6 +497,16 @@
 - 전체 게이트: `cargo-test.log` **211 passed / 0 failed / 54 ignored**(34.88 s; `pubg_events::tests` 45 passed / 20 ignored), `npm-test.log` **65 passed / 0 failed**(662.8 ms), `tsc-exit.txt` **exit 0**(`tsc.log` 0 B), `invasive-scan.txt` Rust 41 + web 43 파일 프로덕션 매치 **0**·변경 파일 전체 매치 **0**, `measure.log` 합성 1080p/1440p 정확도 **7/7·오탐 0**(debug profile, analyze avg 12.66/12.03 ms, max 17.48 ms). `gate.txt`에서 최종 테스트 직후 load=2.75, io some avg10=4.23, MemAvailable=14416372 kB를 기록했다.
 - 한계(정직): 1920×1080 합성 킬피드의 균일 알파 페이드만 단위 검증했다. 실제 PUBG/Steam/Proton/BattlEye 라이브 경기, PUBG 고유의 행별 페이드 곡선·이징·HUD 애니메이션, 영상 압축/모션 블러, HDR/톤매핑, 실기 4K 소스는 미검증이다. 피크 luma 급락은 페이드로 간주하므로, 게임 HUD 자체가 갑자기 어두워지는 별도 연출이 있다면 새 행 판정과의 상호작용을 실기에서 재확인해야 한다.
 
+### 3.44 자동 저장 쿨다운 경계에서 연속 하이라이트 이벤트 누락
+
+- 발견: `Tracker::push_from`은 직전 자동 저장 후 `AUTO_SAVE_COOLDOWN`(10 s) 안에 들어온 이벤트를 타임라인에는 추가했지만 저장 예약(`due`)을 만들지 않았다. 그래서 첫 킬 클립 저장 5 s 뒤 발생한 두 번째 킬은 마커만 남고 `pending_due`가 `None`이 되어, 쿨다운이 끝나도 자동 저장되지 않았다. 합성 1920×1080 `world_feed`/`world_feed_shifted` 프레임을 `Vision`→`Tracker`로 흘린 실측에서 두 번째 `Kill` 뒤 `pending_due`가 `None`이었다.
+- 수정: `Tracker::push_from`은 쿨다운 중 이벤트에도 저장 후보를 계산한다. 후보는 `max(이벤트 시각 + POST_ROLL 3 s, 마지막 저장 + AUTO_SAVE_COOLDOWN 10 s)`이며, 기존 버스트 병합 상한(첫 예약 후 6 s) 안에서 `due`를 연장한다. 따라서 10 s 저장 간격은 지켜지고, 쿨다운 늦은 시점의 이벤트는 자신의 3 s post-roll을 온전히 확보한다. 기존 `take_due`/`saved`/`dismiss_due`/세션 리셋 계약은 유지한다.
+- 회귀 테스트: `tracker_queues_consecutive_bursts_during_auto_save_cooldown`은 저장 5 s 뒤 이벤트가 쿨다운 경계(+10 s)에 예약되고 1 ms 전에는 실행되지 않으며 두 킬 마커가 모두 남는지, 저장 9 s 뒤 이벤트는 `이벤트+3 s`에 예약되는지 검증한다. `synthetic_frame_burst_during_auto_save_cooldown_is_not_dropped`는 1920×1080 합성 킬피드 두 건을 `Vision`으로 검출해 `Tracker`까지 전달하고 `first_event=2331 ms`, `first_save=5331 ms`, `second_event=10331 ms`, `cooldown_due=15331 ms`, `kill markers=2`를 확인한다.
+- fix-first 실측: `pre-fix-cooldown.log` **0 passed / 1 failed**(`left: None`, `right: Some(...)`), `pre-fix-synthetic-frame.log` **0 passed / 1 failed**(`a cooldown burst must keep a pending auto-save`); `post-fix-cooldown.log` 및 `post-fix-synthetic-frame.log` 각 **1 passed / 0 failed**.
+- 전체 게이트: `cargo-test.log` **213 passed / 0 failed / 54 ignored**(31.95 s; `pubg_events::tests` 47 passed / 20 ignored), `npm-test.log` **65 passed / 0 failed**(876.2 ms), `tsc-exit.txt` **exit 0**(`tsc.log` 0 B), `invasive-scan.txt` Rust 41 + web 43 파일 프로덕션 매치 **0**·변경 파일 전체 매치 **0**, `measure.log` 합성 1080p/1440p 정확도 **7/7·오탐 0**(debug profile, analyze avg 12.49/13.49 ms, p95 12.99/17.14 ms, max 13.15/52.72 ms). `gate.txt`에서 최종 테스트 직후 load=2.23, io some avg10=0.03, MemAvailable=14180196 kB를 기록했다.
+- 게이트 참고: 첫 전체 `cargo test`에서 변경과 무관한 기존 `hud::tests::what_the_launcher_writes_is_the_file_the_mod_opens`가 1회 실패했고, 단독 재실행과 전체 재실행 모두 통과했다(`hud-retry.log`, `cargo-test.log`).
+- 한계(정직): 시간 기반 `Tracker` 계약과 합성 1920×1080 킬피드 2건만 검증했다. 실제 PUBG/Steam/Proton/BattlEye 라이브 경기에서 10 s 이내 연속 교전이 어떤 클립으로 저장되는지, 실제 OBS/RAM replay-buffer 지연·GOP 경계에서 쿨다운 경계 저장이 원하는 장면을 모두 포함하는지, HDR/톤매핑·실기 4K 소스는 미검증이다. 쿨다운 중 이벤트를 최대 7 s 뒤 경계까지 기다렸다 저장하므로, 연속 교전 빈도에 따른 클립 저장 간격·길이 정책은 실기에서 재확인해야 한다.
+
 ## 4. 최종 테스트/빌드 게이트
 
 | 게이트 | 결과 | 증거 |
@@ -513,7 +523,8 @@
 - **3.41 최신 게이트(2026-12-31):** `cargo test` **209 passed / 0 failed / 54 ignored**(20.44 s), `pubg_events::tests` **43 passed / 20 ignored**, Node 22 `npm test` **65 passed / 0 failed**, `npx tsc --noEmit` **exit 0**, 비침투 스캔 **0/0**. 증거는 `pubg-multikill-tracker/{cargo-test.log,pubg-events-tests.log,npm-test.log,tsc-exit.txt,invasive-scan.txt,measure.log,gate.txt}`이며, `gate.txt`에서 테스트 직후 load=4.00·io some avg10=0.04·MemAvailable=13331224 kB를 기록했다.
 - **3.42 최신 게이트(2026-12-31):** `cargo test` **210 passed / 0 failed / 54 ignored**(24.91 s), `pubg_events::tests` **44 passed / 20 ignored**, Node 22 `npm test` **65 passed / 0 failed**, `npx tsc --noEmit` **exit 0**, 비침투 스캔 **0/0**. 증거는 `pubg-knock-finish-marker/{cargo-test.log,pubg-events-tests.log,npm-test.log,tsc-exit.txt,invasive-scan.txt,measure.log,gate.txt}`이며, `gate.txt`에서 최종 테스트 직후 load=2.62·io some avg10=0.15·MemAvailable=13692688 kB를 기록했다.
 - **3.43 최신 게이트(2026-12-31):** `cargo test` **211 passed / 0 failed / 54 ignored**(34.88 s), `pubg_events::tests` **45 passed / 20 ignored**, Node 22 `npm test` **65 passed / 0 failed**, `npx tsc --noEmit` **exit 0**, 비침투 스캔 **0/0**. 증거는 `pubg-feed-fade-duplicate/{pre-fix-feed-fade.log,post-fix-feed-fade.log,pubg-events-tests.log,cargo-test.log,npm-test.log,tsc-exit.txt,invasive-scan.txt,measure.log,gate.txt}`이며, `gate.txt`에서 최종 테스트 직후 load=2.75·io some avg10=4.23·MemAvailable=14416372 kB를 기록했다.
-- 초기 56-test 로그(`final-npm-*`, `final-npm-gate.log`)는 select 회귀 테스트 추가 전 기록이고, 57-test 로그(`native-theme-npm-gate.log`/`native-theme-cargo-gate.log`)는 미리보기 프록시 회귀 테스트 추가 전 기록이다. 58-test `wayland-triple-crop` 기록은 3.39 기준이고, 3.43 후속 수정 이후 최신 기준은 `cargo test` 211개(54 ignored)·`npm test` 65개다. 3.39에서 Node 22 `npm test` 58/58(1006.2 ms)과 Vite build(2.11 s)를 재확인했다.
+- **3.44 최신 게이트(2026-12-31):** `cargo test` **213 passed / 0 failed / 54 ignored**(31.95 s), `pubg_events::tests` **47 passed / 20 ignored**, Node 22 `npm test` **65 passed / 0 failed**, `npx tsc --noEmit` **exit 0**, 비침투 스캔 **0/0**. 증거는 `pubg-autosave-cooldown/{pre-fix-cooldown.log,post-fix-cooldown.log,pre-fix-synthetic-frame.log,post-fix-synthetic-frame.log,pubg-events-tests.log,cargo-test.log,npm-test.log,tsc-exit.txt,invasive-scan.txt,measure.log,gate.txt}`이며, `gate.txt`에서 최종 테스트 직후 load=2.23·io some avg10=0.03·MemAvailable=14180196 kB를 기록했다.
+- 초기 56-test 로그(`final-npm-*`, `final-npm-gate.log`)는 select 회귀 테스트 추가 전 기록이고, 57-test 로그(`native-theme-npm-gate.log`/`native-theme-cargo-gate.log`)는 미리보기 프록시 회귀 테스트 추가 전 기록이다. 58-test `wayland-triple-crop` 기록은 3.39 기준이고, 3.44 후속 수정 이후 최신 기준은 `cargo test` 213개(54 ignored)·`npm test` 65개다. 3.39에서 Node 22 `npm test` 58/58(1006.2 ms)과 Vite build(2.11 s)를 재확인했다.
 
 ## 5. 증거 파일 목록 (`/mnt/ssd120/evidence/fullmoon-pubg/`)
 
@@ -572,6 +583,7 @@
 - `pubg-multikill-tracker/{pre-fix-multikill.log,post-fix-multikill.log,pubg-events-tests.log,cargo-test.log,cargo-exit.txt,npm-test.log,npm-exit.txt,node-version.txt,tsc.log,tsc-exit.txt,invasive-scan.txt,invasive_scan.py,measure.log,gate.txt,summary.md,commit.txt,diff-stat.txt,git-status.txt,sha256.txt}` — 3 Hz 다중 킬·헤드샷 버스트 Tracker 쿨다운 이벤트 병합(pre 0/1→post 1/0), 전체 cargo/npm/tsc/비침투 게이트
 - `pubg-knock-finish-marker/{pre-fix-knock-finish.log,post-fix-knock-finish.log,pubg-events-tests.log,cargo-test.log,cargo-exit.txt,npm-test.log,npm-exit.txt,node-version.txt,tsc.log,tsc-exit.txt,invasive-scan.txt,invasive_scan.py,measure.log,measure-exit.txt,gate.txt,summary.md,commit.txt,diff-stat.txt,git-status.txt,sha256.txt}` — 킬피드 이전 행 cyan/gold 마커의 새 finish 킬 행 오귀속(pre 0/1→post 1/0), 전체 cargo/npm/tsc/비침투 게이트
 - `pubg-feed-fade-duplicate/{pre-fix-feed-fade.log,post-fix-feed-fade.log,pubg-events-tests.log,cargo-test.log,cargo-exit.txt,npm-test.log,npm-exit.txt,node-version.txt,tsc.log,tsc-exit.txt,invasive-scan.txt,invasive_scan.py,measure.log,measure-exit.txt,gate.txt,summary.md,commit.txt,diff-stat.txt,git-status.txt,sha256.txt}` — 킬피드 페이드/부분 투명도에서 같은 행의 중복 Kill 재방출(pre 0/1→post 1/0), 전체 cargo/npm/tsc/비침투 게이트
+- `pubg-autosave-cooldown/{pre-fix-cooldown.log,pre-fix-cooldown-exit.txt,post-fix-cooldown.log,post-fix-cooldown-exit.txt,pre-fix-synthetic-frame.log,pre-fix-synthetic-frame-exit.txt,post-fix-synthetic-frame.log,post-fix-synthetic-frame-exit.txt,pubg-events-tests.log,pubg-events-tests-exit.txt,cargo-test.log,cargo-exit.txt,hud-retry.log,hud-retry-exit.txt,npm-test.log,npm-exit.txt,node-version.txt,tsc.log,tsc-exit.txt,invasive-scan.txt,invasive_scan.py,measure.log,measure-exit.txt,gate.txt,summary.md,commit.txt,diff-stat.txt,git-status.txt,sha256.txt}` — 자동 저장 쿨다운 경계에서 연속 하이라이트 이벤트 누락(pre 0/1→post 1/0, 합성 1920×1080 프레임 실측 포함), 전체 cargo/npm/tsc/비침투 게이트
 
 ## 6. 남은 한계 (미검증으로 명시)
 
@@ -580,6 +592,7 @@
 - 3.41의 다중 킬/헤드샷 Tracker 수정은 합성 1920×1080 킬피드 프레임과 단위 시계 기준이다. 실제 PUBG 킬피드 페이드/애니메이션, 배너·킬피드 비동기 감지, HDR/톤매핑, 실기 4K 소스·라이브 세션은 미검증이며, 교차 ROI 중복 억제는 시간 기반 1.4 s/0.9 s 쿨다운 한계를 유지한다.
 - 3.42의 킬피드 마커 오귀속 수정은 합성 1920×1080 3행 킬피드 프레임만 단위 검증했다. 실제 PUBG/Steam/Proton/BattlEye 라이브 경기, 킬피드 페이드·애니메이션, ROI 밖으로 밀려나는 행/부분 가시 행, 비동기 ROI 감지, HDR/톤매핑, 실기 4K 소스는 미검증이며, 상단 텍스트 밴드에 마커가 함께 렌더링된다는 가정을 유지한다.
 - 3.43의 킬피드 페이드 중복 수정은 합성 1920×1080 균일 알파 페이드만 단위 검증했다. 실제 PUBG/Steam/Proton/BattlEye 라이브 경기, 행별 페이드 곡선·이징·HUD 애니메이션, 영상 압축/모션 블러, HDR/톤매핑, 실기 4K 소스는 미검증이며, 피크 luma 급락을 페이드로 간주하는 보수적 규칙을 유지한다.
+- 3.44의 자동 저장 쿨다운 경계 수정은 단위 시계와 합성 1920×1080 킬피드 2건으로만 검증했다. 실제 PUBG/Steam/Proton/BattlEye 라이브 연속 교전, OBS/RAM replay-buffer 지연·GOP 경계에서의 실제 클립 범위, HDR/톤매핑·실기 4K 소스는 미검증이며, 쿨다운 경계 저장으로 인한 실제 저장 간격·클립 길이 정책은 실기에서 재확인해야 한다.
 - Windows/macOS 실기 런타임, Windows NSIS 패키지, 실제 GPU 인코더 경로는 미검증이다.
 - 실제 Oracle `fullmoon.ink` 업로드, DB 저장, 실제 Discord webhook 전송은 미검증이다(순수 v2 검증기 + 로컬 HTTP E2E까지만 검증).
 - UI E2E 40화면은 headless Chromium + MockCore다. 패키징 Tauri WebKitGTK 실창은 클립 편집기 select 닫힘·팝업 테마와 캐시 Blob 프록시 미리보기 재생의 두 경계만 검증했으며, 오디오 청취·시킹 프레임 정확도·전체 화면·Windows/macOS WebView 실측은 아니다.
