@@ -1250,3 +1250,33 @@ E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 �
 - **한계(정직)**:
   - 이번 실측은 TS `previewAudioSignature()`/model 계약과 Rust `preview_trim_core`·`render_core` FFmpeg 7.1.5 렌더를 결합한 것이며, Tauri 풀 셸에서 전환 슬라이더를 조작한 뒤 IPC `studio_preview_trim` 왕복을 브라우저 E2E로 재측정하지는 않았다.
   - `previewAudioSignature()`는 여전히 에셋별 정적 메타데이터(`channels`/`hasAudio`)와 peak 캐시 값 자체를 해시하지 않는다. 같은 asset id로 소스 파일이 교체되지 않는다는 현재 import 계약에서는 정적이지만, 향후 미디어 교체 기능을 추가하면 함께 키에 넣어야 한다.
+
+### 실결함 수정: uncapped HEVC/AV1 내보내기가 프리셋 비트레이트 상한을 무시하던 문제 (2026-12-31)
+
+- **원인**:
+  - `EXPORT_PRESETS`의 YouTube 1080p60(12,000 kbps), YouTube 4K60(40,000 kbps), Shorts 9:16(10,000 kbps) 요청은 `StudioRenderRequest.bitrateKbps`로 Rust `codec_args()`에 전달된다. H.264 uncapped 경로는 `-crf 20 -maxrate {rate}k -bufsize {2*rate}k`로 프리셋 상한을 걸지만, `libx265` uncapped 경로는 `-crf 24`만, `libaom-av1` uncapped 경로는 `-crf 30 -b:v 0`만 받아 **HEVC/AV1을 고르면 비트레이트 상한이 완전히 무시됐다.**
+  - 고엔트로피 `testsrc2+noise` 1280×720@30 2초 픽스처를 프로덕션 `render_core`로 렌더하고 `bitrateKbps=1,000`을 요청한 수정 전 실측: HEVC **4,028,928 bps** (`1,013,831 B`), AV1 **2,742,620 bps** (`689,370 B`)로 둘 다 2× VBV 허용치(2,000,000 bps)를 초과했다. 수정 전 Rust 단위 테스트도 `-maxrate`/`-bufsize` 부재로 실패했다.
+- **수정(Rust `launcher/src-tauri/src/studio.rs`)**:
+  - `codec_args()` `libx265` uncapped: `-crf 24`를 유지하면서 `-maxrate {rate}k -bufsize {2*rate}k`를 추가해 HEVC CRF+VBV 상한을 적용했다.
+  - `codec_args()` `libaom-av1` uncapped: libaom은 `-b:v 0`과 `-maxrate`를 함께 주면 `Rate control parameters set without a bitrate`로 실패하므로, `-crf 30 -b:v {rate}k -maxrate {rate}k -bufsize {2*rate}k` 제약 품질(constrained quality) 모드로 바꿔 CRF 품질을 유지하면서 프리셋 비트레이트를 지키게 했다.
+  - H.264 및 capped 경로는 변경하지 않았다. TS 프리셋 모델·UI는 이미 `bitrateKbps`를 전달하고 있어 TS 변경이 필요 없었다.
+  - 회귀 테스트: `ffmpeg_args_probe_helpers_and_two_pass_codec_flags`에 HEVC/AV1 uncapped `-maxrate`/`-bufsize` 단언 추가, ignored 실렌더 `uncapped_codec_bitrate_ceiling_evidence` 추가.
+- **수정 전/후 실측** (`export-presets/outputs/codec-bitrate-ceiling-{before,after}.json`, `export-codec-ceiling-*`, `pre-fix-*.log`, `post-fix-*.log`):
+  - 수정 전: `pass=false`; HEVC **4,028,928 bps**, AV1 **2,742,620 bps** (요청 1,000 kbps, 임계 2,000,000 bps). 당시 단위 테스트 실패.
+  - 수정 후: `pass=true`; HEVC **1,229,272 bps**(`314,032 B`), AV1 **678,428 bps**(`173,322 B`)로 각각 상한 이내. 단위 테스트 통과.
+- **프리셋 4종 실제 FFmpeg 7.1.5 · ffprobe 실측** (`export-presets/export-presets-summary.json`):
+  - YouTube 1080p60: **1920×1080@60**, H.264 High L4.2, yuv420p, video **3,354,496 bps**, 1.5s, **661,475 B**.
+  - YouTube 4K60: **3840×2160@60**, H.264 High L5.2, yuv420p, video **8,624,544 bps**, 0.75s, **826,409 B**.
+  - Shorts/Reels 9:16: **1080×1920@60**, DAR **9:16**, H.264 High L4.2, 배경 블러 `boxblur=24:2` 확인, video **1,952,389 bps**, 1.5s, **398,580 B**.
+  - Discord 8MB: **1280×720@30**, libx264 2-pass, **7,490,907 B (<8,000,000 B)**, 12.0s; Discord 25MB: **1920×1080@30**, libx264 2-pass, **23,385,052 B (<25,000,000 B)**, 12.0s. 두 케이스 모두 상한이 실제로 걸리도록 30,000 kbps 프로브를 사용했고(UI 모델은 4,000/10,000 kbps로 상한 예산보다 낮음), `run_evidence_render`가 크기 상한을 실측 검증했다.
+  - 코덱 분기: HEVC **`hvc1`**/Main/`libx265`, AV1 **`av01`**/Main/`libaom-av1`; 모든 케이스 AAC LC 48kHz stereo, 해상도·`r_frame_rate`·`avg_frame_rate`·DAR을 ffprobe로 일치 확인.
+- **검증**:
+  - `PATH=/opt/node22/bin:$PATH npm test` → **170 passed / 0 failed** (`export-presets/npm-test.log`).
+  - `npx tsc --noEmit` → 통과, 출력 0바이트 (`export-presets/tsc.log`).
+  - `PATH=/opt/node22/bin:$PATH npm run build` → 통과(`index-0rjuNRWQ.js` 497.08 kB / gzip 157.51 kB, `export-presets/npm-build.log`).
+  - `cargo test --offline -j 2 studio` → **34 passed / 0 failed / 20 ignored** (`export-presets/cargo-test-studio.log`).
+  - ignored 실렌더: `uncapped_codec_bitrate_ceiling_evidence` 수정 전 **1 failed** / 수정 후 **1 passed**; `real_export_presets_and_codecs_evidence` **1 passed** (132.85s, `export-presets-ffmpeg.log`).
+  - `git diff --check` 통과. 테스트용 Vite/Chromium/FFmpeg 잔여 프로세스 없음. `release/client-1231-rc`·메인 저장소·타 레인·Opus·push·프로덕션 무접촉.
+- **한계(정직)**:
+  - 비트레이트 회귀 실측은 2초 720p30 고엔트로피 픽스처에서 1,000 kbps 경계를 분리 검증한 것이다. 프리셋 4종 실측은 짧은 `testsrc2` 픽스처(12초 Discord 포함) 기준이므로 장편 실사 소재의 VBV 수렴·품질은 별도 측정이 필요하다.
+  - 2초 VBV 버퍼는 클립 시작에서 1초분 버스트를 허용하므로 회귀 임계는 요청의 2배로 두었다. HEVC/AV1 하드웨어 인코더(NVENC/QSV/AMF/VideoToolbox/VA-API) 경로는 이번 소프트웨어 실측 범위 밖이다.

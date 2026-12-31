@@ -4763,12 +4763,19 @@ fn codec_args(
                     "-b:v".into(),
                     maxrate.clone(),
                     "-maxrate".into(),
+                    maxrate.clone(),
+                    "-bufsize".into(),
+                    bufsize.clone(),
+                ]);
+            } else {
+                args.extend([
+                    "-crf".into(),
+                    "24".into(),
+                    "-maxrate".into(),
                     maxrate,
                     "-bufsize".into(),
                     bufsize,
                 ]);
-            } else {
-                args.extend(["-crf".into(), "24".into()]);
             }
         }
         "libaom-av1" => {
@@ -4787,12 +4794,23 @@ fn codec_args(
                     "-b:v".into(),
                     maxrate.clone(),
                     "-maxrate".into(),
+                    maxrate.clone(),
+                    "-bufsize".into(),
+                    bufsize.clone(),
+                ]);
+            } else {
+                // libaom rejects -maxrate with -b:v 0. Constrained-quality mode
+                // keeps CRF for normal footage while enforcing the preset rate.
+                args.extend([
+                    "-crf".into(),
+                    "30".into(),
+                    "-b:v".into(),
+                    maxrate.clone(),
+                    "-maxrate".into(),
                     maxrate,
                     "-bufsize".into(),
                     bufsize,
                 ]);
-            } else {
-                args.extend(["-crf".into(), "30".into(), "-b:v".into(), "0".into()]);
             }
         }
         other => {
@@ -6366,8 +6384,18 @@ mod tests {
         assert!(uncapped.contains("-crf 20"));
         let hevc = codec_args("libx265", StudioCodec::Hevc, 3000, false, 0, log).join(" ");
         assert!(hevc.contains("-c:v libx265") && hevc.contains("-tag:v hvc1"));
+        assert!(
+            hevc.contains("-maxrate 3000k") && hevc.contains("-bufsize 6000k"),
+            "uncapped HEVC must keep the preset bitrate ceiling: {hevc}"
+        );
         let av1 = codec_args("libaom-av1", StudioCodec::Av1, 3000, false, 0, log).join(" ");
         assert!(av1.contains("-c:v libaom-av1") && av1.contains("-cpu-used 7"));
+        assert!(
+            av1.contains("-b:v 3000k")
+                && av1.contains("-maxrate 3000k")
+                && av1.contains("-bufsize 6000k"),
+            "uncapped AV1 must use constrained quality at the preset bitrate ceiling: {av1}"
+        );
         assert_eq!(gpu_encoder_candidates(StudioCodec::H264)[0], "h264_nvenc");
         assert!(gpu_encoder_candidates(StudioCodec::H264).contains(&"h264_vaapi"));
         assert!(gpu_encoder_candidates(StudioCodec::Hevc).contains(&"hevc_vaapi"));
@@ -7789,6 +7817,39 @@ mod tests {
         }
     }
 
+    fn ensure_noisy_preset_fixture(dir: &Path) -> PathBuf {
+        std::fs::create_dir_all(dir).unwrap();
+        let path = dir.join("noise-720p30-2s.mp4");
+        if path.is_file() && std::fs::metadata(&path).map(|m| m.len() > 0).unwrap_or(false) {
+            return path;
+        }
+        let status = std::process::Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=s=1280x720:r=30:d=2,noise=alls=30:allf=t+u",
+                "-an",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "veryfast",
+                "-crf",
+                "16",
+                "-pix_fmt",
+                "yuv420p",
+            ])
+            .arg(&path)
+            .status()
+            .expect("ffmpeg noisy preset fixture failed to start");
+        assert!(status.success(), "noisy preset fixture failed for {}", path.display());
+        path
+    }
+
     fn sha256_file(path: &Path) -> String {
         let mut hasher = Sha256::new();
         hasher.update(std::fs::read(path).unwrap());
@@ -7860,6 +7921,20 @@ mod tests {
             .expect("ffprobe failed");
         assert!(output.status.success(), "ffprobe rejected {}", path.display());
         serde_json::from_slice(&output.stdout).unwrap()
+    }
+
+    fn ffprobe_video_stream(probe: &serde_json::Value) -> &serde_json::Value {
+        probe["streams"]
+            .as_array()
+            .and_then(|streams| streams.iter().find(|stream| stream["codec_type"] == "video"))
+            .expect("ffprobe output has no video stream")
+    }
+
+    fn ffprobe_stream_bit_rate(stream: &serde_json::Value) -> u64 {
+        stream["bit_rate"]
+            .as_str()
+            .and_then(|raw| raw.parse::<u64>().ok())
+            .unwrap_or(0)
     }
 
     fn ffmpeg_mean_max_db(path: &Path) -> (f64, f64) {
@@ -8217,6 +8292,18 @@ mod tests {
 
     fn simple_project(assets: &[StudioAsset], width: u32, height: u32, fps: u32, duration: f64, repeats: usize) -> StudioProject {
         let clip_a = asset_by_name(assets, "clip_a.mp4");
+        simple_project_with_asset(assets, clip_a, width, height, fps, duration, repeats)
+    }
+
+    fn simple_project_with_asset(
+        assets: &[StudioAsset],
+        clip_a: &StudioAsset,
+        width: u32,
+        height: u32,
+        fps: u32,
+        duration: f64,
+        repeats: usize,
+    ) -> StudioProject {
         let mut track = StudioTrack {
             id: "t-video".into(),
             kind: StudioTrackKind::Video,
@@ -10650,11 +10737,98 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "runs a real FFmpeg HEVC/AV1 uncapped bitrate-ceiling probe"]
+    async fn uncapped_codec_bitrate_ceiling_evidence() {
+        let evidence_root = evidence_dir();
+        let fixtures = evidence_root.join("fixtures");
+        ensure_fixtures(&fixtures);
+        ensure_noisy_preset_fixture(&fixtures);
+        let evidence = evidence_root.join("export-presets");
+        let outputs = evidence.join("outputs");
+        std::fs::create_dir_all(&outputs).unwrap();
+        let root = evidence.join("codec-ceiling-root");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let assets = imported_assets(&root, &fixtures, &["noise-720p30-2s.mp4"]).await;
+        let noise = asset_by_name(&assets, "noise-720p30-2s.mp4");
+        let tag = std::env::var("FULLMOON_STUDIO_EVIDENCE_TAG").unwrap_or_else(|_| "latest".into());
+        let requested_kbps = 1_000u32;
+        // A 2s clip with a 2s VBV buffer can borrow one second of headroom.
+        // Anything above 2x proves the encoder never received a rate ceiling.
+        let ceiling_bps = u64::from(requested_kbps) * 1_000 * 2;
+        let mut log = Vec::new();
+        let mut cases = Vec::new();
+        let mut failures = Vec::new();
+
+        for (label, codec, encoder) in [
+            ("hevc", StudioCodec::Hevc, "libx265"),
+            ("av1", StudioCodec::Av1, "libaom-av1"),
+        ] {
+            let name = format!("export-codec-ceiling-{tag}-{label}");
+            let destination = outputs.join(format!("{name}.mp4"));
+            let _ = std::fs::remove_file(&destination);
+            let req = StudioRenderRequest {
+                project: simple_project_with_asset(&assets, noise, 1280, 720, 30, 2.0, 1),
+                preset: "local".into(),
+                codec,
+                width: 1280,
+                height: 720,
+                fps: 30,
+                cap_mb: None,
+                bitrate_kbps: requested_kbps,
+                destination: Some(destination.to_string_lossy().into_owned()),
+            };
+            let result = run_evidence_render(&root, &outputs, &name, &req, &mut log).await;
+            assert_eq!(result.encoder, encoder, "{label} must use its software encoder");
+            let probe = ffprobe_info(&destination);
+            let video = ffprobe_video_stream(&probe);
+            let video_bps = ffprobe_stream_bit_rate(video);
+            let format_bps = probe["format"]["bit_rate"]
+                .as_str()
+                .and_then(|raw| raw.parse::<u64>().ok())
+                .unwrap_or(0);
+            cases.push(serde_json::json!({
+                "case": name,
+                "codec": label,
+                "encoder": result.encoder,
+                "requestedBitrateKbps": requested_kbps,
+                "videoBitRateBps": video_bps,
+                "formatBitRateBps": format_bps,
+                "sizeBytes": result.size_bytes,
+                "ffprobe": probe,
+            }));
+            if video_bps > ceiling_bps {
+                failures.push(format!(
+                    "{label} video {video_bps} bps > {ceiling_bps} bps (2x {requested_kbps} kbps)"
+                ));
+            }
+        }
+        let summary = serde_json::json!({
+            "tag": tag,
+            "purpose": "uncapped HEVC/AV1 codec branch shared by YouTube/Shorts presets",
+            "fixture": "noise-720p30-2s.mp4",
+            "requestedBitrateKbps": requested_kbps,
+            "thresholdBps": ceiling_bps,
+            "cases": cases,
+            "renderLog": log,
+            "pass": failures.is_empty(),
+            "failures": failures,
+        });
+        std::fs::write(
+            outputs.join(format!("codec-bitrate-ceiling-{tag}.json")),
+            serde_json::to_vec_pretty(&summary).unwrap(),
+        )
+        .unwrap();
+        assert!(failures.is_empty(), "uncapped codec bitrate ceiling failed: {}", failures.join("; "));
+    }
+
+    #[tokio::test]
     #[ignore = "runs export preset, codec and size-cap FFmpeg benchmarks"]
     async fn real_export_presets_and_codecs_evidence() {
-        let evidence = evidence_dir();
-        let fixtures = evidence.join("fixtures");
+        let evidence_root = evidence_dir();
+        let fixtures = evidence_root.join("fixtures");
         ensure_fixtures(&fixtures);
+        let evidence = evidence_root.join("export-presets");
         let outputs = evidence.join("outputs");
         std::fs::create_dir_all(&outputs).unwrap();
         let root = evidence.join("preset-render-root");
@@ -10676,6 +10850,8 @@ mod tests {
                 }
                 p
             }, StudioCodec::H264, 1080, 1920, 60, None, 10_000),
+            // 30 Mbps is intentionally above the cap budget so the 8/25 MB ceilings
+            // actually bind. The UI presets request 4/10 Mbps, which are below budget.
             ("discord-8mb", simple_project(&assets, 1280, 720, 30, 12.0, 3), StudioCodec::H264, 1280, 720, 30, Some(8), 30_000),
             ("discord-25mb", simple_project(&assets, 1920, 1080, 30, 12.0, 3), StudioCodec::H264, 1920, 1080, 30, Some(25), 30_000),
             ("clip-sns-300mb", simple_project(&assets, 1280, 720, 60, 2.0, 1), StudioCodec::H264, 1280, 720, 60, Some(300), 12_000),
@@ -10684,7 +10860,8 @@ mod tests {
         ];
 
         for (name, project, codec, width, height, fps, cap_mb, bitrate_kbps) in cases {
-            let destination = outputs.join(format!("export-{name}.mp4"));
+            let case_name = format!("export-{name}");
+            let destination = outputs.join(format!("{case_name}.mp4"));
             let _ = std::fs::remove_file(&destination);
             let req = StudioRenderRequest {
                 project,
@@ -10697,13 +10874,35 @@ mod tests {
                 bitrate_kbps,
                 destination: Some(destination.to_string_lossy().into_owned()),
             };
-            let result = run_evidence_render(&root, &outputs, &format!("export-{name}"), &req, &mut log).await;
-            if cap_mb.is_some() {
-                if result.gpu {
-                    assert_eq!(result.passes, 1, "{name} capped GPU export is single-pass VBR");
-                } else {
-                    assert_eq!(result.passes, 2, "{name} must use H.264 two-pass");
-                }
+            let result = run_evidence_render(&root, &outputs, &case_name, &req, &mut log).await;
+            let probe = ffprobe_info(&destination);
+            let video = ffprobe_video_stream(&probe);
+            let audio = probe["streams"]
+                .as_array()
+                .and_then(|streams| streams.iter().find(|stream| stream["codec_type"] == "audio"))
+                .expect("ffprobe output has no AAC audio stream");
+            assert_eq!(video["width"].as_u64(), Some(u64::from(width)), "{name} width");
+            assert_eq!(video["height"].as_u64(), Some(u64::from(height)), "{name} height");
+            let expected_fps = format!("{fps}/1");
+            assert_eq!(video["r_frame_rate"].as_str(), Some(expected_fps.as_str()), "{name} r_frame_rate");
+            assert_eq!(video["avg_frame_rate"].as_str(), Some(expected_fps.as_str()), "{name} avg_frame_rate");
+            let expected_codec = match codec {
+                StudioCodec::H264 => "h264",
+                StudioCodec::Hevc => "hevc",
+                StudioCodec::Av1 => "av1",
+            };
+            assert_eq!(video["codec_name"].as_str(), Some(expected_codec), "{name} codec");
+            let expected_dar = if height > width { "9:16" } else { "16:9" };
+            assert_eq!(video["display_aspect_ratio"].as_str(), Some(expected_dar), "{name} display aspect");
+            assert_eq!(audio["codec_name"].as_str(), Some("aac"), "{name} audio codec");
+            assert_eq!(audio["sample_rate"].as_str(), Some("48000"), "{name} audio sample rate");
+            assert_eq!(audio["channels"].as_u64(), Some(2), "{name} audio channels");
+            if name == "youtube-4k60" {
+                assert!(video["level"].as_u64().unwrap_or(0) >= 51, "4K60 H.264 level: {video}");
+            }
+            if name == "shorts-9x16" {
+                let graph = std::fs::read_to_string(outputs.join("export-shorts-9x16.filter.txt")).unwrap();
+                assert!(graph.contains("boxblur=24:2"), "Shorts preset must export the blurred cover background");
             }
             if name == "codec-hevc" {
                 assert!(
@@ -10711,6 +10910,7 @@ mod tests {
                     "unexpected hevc encoder {}",
                     result.encoder
                 );
+                assert_eq!(video["codec_tag_string"].as_str(), Some("hvc1"), "HEVC MP4 tag");
             }
             if name == "codec-av1" {
                 assert!(
@@ -10718,11 +10918,48 @@ mod tests {
                     "unexpected av1 encoder {}",
                     result.encoder
                 );
+                assert_eq!(video["codec_tag_string"].as_str(), Some("av01"), "AV1 MP4 tag");
+            }
+            if cap_mb.is_some() {
+                if result.gpu {
+                    assert_eq!(result.passes, 1, "{name} capped GPU export is single-pass VBR");
+                } else {
+                    assert_eq!(result.passes, 2, "{name} must use H.264 two-pass");
+                }
+            }
+            if let Some(entry) = log.last_mut() {
+                entry["preset"] = serde_json::json!(req.preset);
+                entry["requestedBitrateKbps"] = serde_json::json!(bitrate_kbps);
+                entry["capMb"] = serde_json::json!(cap_mb);
+                entry["videoBitRateBps"] = serde_json::json!(ffprobe_stream_bit_rate(video));
+                entry["formatBitRateBps"] = serde_json::json!(probe["format"]["bit_rate"]
+                    .as_str()
+                    .and_then(|raw| raw.parse::<u64>().ok())
+                    .unwrap_or(0));
+                entry["ffprobeSummary"] = serde_json::json!({
+                    "width": video["width"],
+                    "height": video["height"],
+                    "rFrameRate": video["r_frame_rate"],
+                    "avgFrameRate": video["avg_frame_rate"],
+                    "codecName": video["codec_name"],
+                    "codecTag": video["codec_tag_string"],
+                    "profile": video["profile"],
+                    "level": video["level"],
+                    "pixFmt": video["pix_fmt"],
+                    "displayAspectRatio": video["display_aspect_ratio"],
+                    "audioCodec": audio["codec_name"],
+                    "audioSampleRate": audio["sample_rate"],
+                    "audioChannels": audio["channels"],
+                });
             }
         }
+        let summary = serde_json::json!({
+            "note": "Discord probes set 30 Mbps to force the 8/25 MB cap budget; the UI model requests 4/10 Mbps, both below the cap budget.",
+            "cases": log,
+        });
         std::fs::write(
-            outputs.join("export-presets-summary.json"),
-            serde_json::to_vec_pretty(&serde_json::json!({ "cases": log })).unwrap(),
+            evidence.join("export-presets-summary.json"),
+            serde_json::to_vec_pretty(&summary).unwrap(),
         )
         .unwrap();
     }
