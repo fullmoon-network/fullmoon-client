@@ -116,6 +116,12 @@ const BRIGHT_SPIKE_COMMIT_FRAMES: u8 = 24;
 const SCENE_CUT_CHANGE_MIN: f32 = 0.65;
 const SCENE_CUT_CORR_MAX: f32 = 0.30;
 const SCENE_CUT_VAR_MIN: f32 = 40.0;
+/// Luma ceiling for "background" pixels when checking whether a darkened
+/// frame kept the previous scene behind its bright centre text.
+const SCENE_CUT_DARK_BG_MAX: u8 = 96;
+/// Minimum background correlation for a darkened frame to be treated as a
+/// same-scene overlay (death banner) instead of a scene cut.
+const SCENE_CUT_OVERLAY_CORR_MIN: f32 = 0.80;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -177,6 +183,11 @@ struct Features {
     gold: f32,
     red: f32,
     cyan: f32,
+    /// Normalised fraction of centre-ROI samples in the warm accent hue
+    /// family (gold/amber/orange/pink/magenta). PUBG's colour-blind modes
+    /// recolour the chicken-dinner gold and death-overlay red into these
+    /// hues, which the fixed `gold`/`red` gates alone miss.
+    warm: f32,
     edge: f32,
     /// Fraction of foreground cells whose four cardinal neighbours are all
     /// foreground. Thin HUD glyphs are low; opaque/translucent smoke banks
@@ -653,14 +664,14 @@ fn hue_sat_val(r: u8, g: u8, b: u8) -> (f32, f32, f32) {
     (if hue < 0.0 { hue + 360.0 } else { hue }, sat, max)
 }
 
-/// Kill-feed highlight accents across the default and colour-blind palettes.
-/// PUBG's Protanopia / Deuteranopia modes shift the gold headshot highlight
-/// toward amber/orange and the cyan knock highlight toward deeper blue or
-/// violet; Tritanopia replaces the blue/yellow pair with pink/magenta
-/// (headshot) and teal/green (knock). Classifying by hue family instead of
-/// fixed RGB thresholds keeps a recoloured marker attached to the right
-/// event kind. Returns `(headshot_accent, knock_accent)`.
-fn feed_accent(r: u8, g: u8, b: u8) -> (bool, bool) {
+/// HUD accent hues across the default and colour-blind palettes. PUBG's
+/// Protanopia / Deuteranopia modes shift the gold headshot highlight and
+/// chicken-dinner banner toward amber/orange and the cyan knock highlight
+/// toward deeper blue or violet; Tritanopia replaces the blue/yellow pair
+/// with pink/magenta (warm) and teal/green (cool). Classifying by hue family
+/// instead of fixed RGB thresholds keeps a recoloured accent attached to the
+/// right event kind. Returns `(warm_accent, cool_accent)`.
+fn hud_accent(r: u8, g: u8, b: u8) -> (bool, bool) {
     let max = r.max(g).max(b);
     let min = r.min(g).min(b);
     if max < 120 || max.saturating_sub(min) < 45 {
@@ -963,6 +974,49 @@ impl Vision {
         ))
     }
 
+    /// Pearson correlation of the non-bright background pixels between the
+    /// previous and current canonical luma. A darkened death overlay keeps
+    /// the same scene behind its bright centre text, so the background still
+    /// tracks the previous frame even when bright colour-blind text (amber /
+    /// pink / white) lifts the frame variance and drags the whole-frame
+    /// correlation below the scene-cut threshold. Returns `None` when either
+    /// background lacks enough variance to judge.
+    fn dark_background_corr(&self) -> Option<f32> {
+        let (mut n, mut sa, mut sb) = (0usize, 0.0f64, 0.0f64);
+        let (mut sa2, mut sb2, mut sab) = (0.0f64, 0.0f64, 0.0f64);
+        for y in (0..CANON_H).step_by(2) {
+            for x in (0..CANON_W).step_by(2) {
+                let i = y * CANON_W + x;
+                let b = self.luma[i];
+                if b >= SCENE_CUT_DARK_BG_MAX {
+                    continue;
+                }
+                let a = self.previous[i] as f64;
+                let bf = b as f64;
+                n += 1;
+                sa += a;
+                sb += bf;
+                sa2 += a * a;
+                sb2 += bf * bf;
+                sab += a * bf;
+            }
+        }
+        if n == 0 {
+            return None;
+        }
+        let nf = n as f64;
+        let ma = sa / nf;
+        let mb = sb / nf;
+        let va = (sa2 / nf - ma * ma).max(0.0);
+        let vb = (sb2 / nf - mb * mb).max(0.0);
+        if va > 1.0 && vb > 1.0 {
+            let cov = sab / nf - ma * mb;
+            Some((cov / (va.sqrt() * vb.sqrt())) as f32)
+        } else {
+            None
+        }
+    }
+
     /// Record the physical size of the captured game window so ultrawide HUD
     /// geometry is normalised back to the 16:9 calibration. Changing the
     /// aspect changes the normalised feature scale, so re-learn the quiet
@@ -1109,6 +1163,7 @@ impl Vision {
         let mut gold = 0usize;
         let mut red = 0usize;
         let mut cyan = 0usize;
+        let mut warm = 0usize;
         let mut edges = 0usize;
         let mut changed = 0usize;
         let mut min_x = roi.w;
@@ -1230,7 +1285,9 @@ impl Vision {
                 rows[yy] = rows[yy].saturating_add(cell_fg as u16);
                 let mut cell_gold = 0u16;
                 let mut cell_cyan = 0u16;
+                let mut cell_warm = 0u16;
                 let mut cell_peak = 0u8;
+                let is_center = roi == CENTER_ROI;
                 for sub_y in 0..SUB {
                     for sub_x in 0..SUB {
                         let Some((r, g, b, _)) = sample_pixel(xx, yy, sub_x, sub_y) else {
@@ -1239,15 +1296,24 @@ impl Vision {
                         let (_, w, go, re, cya) = classify(r, g, b, fg_floor);
                         white += w as usize;
                         red += re as usize;
-                        // The kill feed uses colour-blind-tolerant accent
-                        // detection; centre banners keep the fixed gates.
-                        let (feed_headshot, feed_knock) = if roi == FEED_ROI {
-                            feed_accent(r, g, b)
+                        // The kill feed ORs the colour-blind-tolerant accent
+                        // into its gold/cyan marker counts. Centre banners
+                        // keep those fixed gates for the default palette and
+                        // separately count the warm accent hue family so
+                        // recoloured chicken-dinner / death banners are not
+                        // missed (or read as a plain Kill).
+                        let (warm_accent, cool_accent) = if roi == FEED_ROI || is_center {
+                            hud_accent(r, g, b)
                         } else {
                             (false, false)
                         };
-                        cell_gold = cell_gold.saturating_add((go || feed_headshot) as u16);
-                        cell_cyan = cell_cyan.saturating_add((cya || feed_knock) as u16);
+                        if is_center {
+                            cell_warm = cell_warm.saturating_add(warm_accent as u16);
+                        }
+                        cell_gold = cell_gold
+                            .saturating_add((go || (roi == FEED_ROI && warm_accent)) as u16);
+                        cell_cyan = cell_cyan
+                            .saturating_add((cya || (roi == FEED_ROI && cool_accent)) as u16);
                         if roi == FEED_ROI {
                             cell_peak = cell_peak.max(luma(r, g, b));
                         }
@@ -1255,6 +1321,7 @@ impl Vision {
                 }
                 gold += cell_gold as usize;
                 cyan += cell_cyan as usize;
+                warm += cell_warm as usize;
                 gold_rows[yy] = gold_rows[yy].saturating_add(cell_gold);
                 cyan_rows[yy] = cyan_rows[yy].saturating_add(cell_cyan);
                 if roi == FEED_ROI {
@@ -1541,6 +1608,7 @@ impl Vision {
             gold: normalise_area(feature_gold as f32 / count),
             red: normalise_area(red as f32 / count),
             cyan: normalise_area(feature_cyan as f32 / count),
+            warm: normalise_area(warm as f32 / count),
             edge: normalise_area(edges as f32 / count),
             solid,
             span_x: normalise_line(span_x),
@@ -1635,7 +1703,8 @@ impl Vision {
             && center.white > 0.010
             && center.red < 0.002
             && center.cyan < 0.0025
-            && center.gold < 0.010;
+            && center.gold < 0.010
+            && center.warm < 0.010;
         // A menu frame has no survival HUD; during spectating the survival
         // HUD is still on screen (the spectated player's health bar), so a
         // white knockout banner can never read as a menu.
@@ -1645,9 +1714,19 @@ impl Vision {
         // single-line in-match kill/knock banner.
         let menu_headline = menu_frame && center.bands >= 2;
         if let Some((changed, corr, motion, cur_var)) = self.frame_delta(self.content) {
+            // A darkened death overlay keeps the same scene behind its bright
+            // centre text. Brighter colour-blind death text lifts the frame
+            // variance enough to drag the whole-frame correlation below the
+            // cut threshold, so also require that the dark background itself
+            // no longer tracks the previous frame before calling a cut.
+            let kept_scene = darkened
+                && self
+                    .dark_background_corr()
+                    .is_some_and(|bg| bg >= SCENE_CUT_OVERLAY_CORR_MIN);
             if changed >= SCENE_CUT_CHANGE_MIN
                 && corr < SCENE_CUT_CORR_MAX
                 && cur_var >= SCENE_CUT_VAR_MIN
+                && !kept_scene
             {
                 // A lobby, loading screen or map change replaced the screen.
                 // The old background model and in-flight HUD state describe a
@@ -1770,7 +1849,7 @@ impl Vision {
             && center.bands >= 1
             && center.edge >= center_edge_min
             && center.fg >= center_fg_min
-            && (center.white > 0.003 || center.red > 0.003)
+            && (center.white > 0.003 || center.red > 0.003 || center.warm > 0.003)
             && center.changed > 0.055;
         if death_visual {
             // The player is dead. Hold kill attribution across the killcam and
@@ -1793,10 +1872,14 @@ impl Vision {
             None
         } else if death_visual {
             Some((EventKind::Death, (0.62 + (-global_delta / 100.0)).min(0.97), "visibility"))
-        } else if center_present && center.gold > 0.010 && center.fg > 0.045 && center.span_x > 0.42 {
+        } else if center_present
+            && (center.gold > 0.010 || center.warm > 0.010)
+            && center.fg > 0.045
+            && center.span_x > 0.42
+        {
             Some((
                 EventKind::ChickenDinner,
-                (0.62 + center.gold * 10.0).min(0.99),
+                (0.62 + center.gold.max(center.warm) * 10.0).min(0.99),
                 "banner",
             ))
         } else if center_present
@@ -3435,6 +3518,26 @@ mod tests {
     }
 
     fn world_death(w: usize, h: usize, phase: u32) -> Vec<u8> {
+        world_death_colored(w, h, phase, [235, 70, 62])
+    }
+
+    /// Match-end victory banner over an in-match backdrop, with the accent
+    /// recoloured to the colour-blind palette under test.
+    fn world_chicken_colored(w: usize, h: usize, phase: u32, accent: [u8; 3]) -> Vec<u8> {
+        let mut f = backdrop(w, h, phase);
+        let s = w / CANON_W;
+        let px = s.max(1);
+        let msg = "WINNER WINNER CHICKEN DINNER!";
+        let tw = msg.chars().count() * 6 * px;
+        let x = w.saturating_sub(tw) / 2;
+        fill(&mut f, w, w / 5, 62 * s, w * 3 / 5, 40 * s, [20, 16, 8]);
+        fill(&mut f, w, w / 5, 62 * s, w * 3 / 5, 2 * s, accent);
+        fill(&mut f, w, w / 5, 100 * s, w * 3 / 5, 2 * s, accent);
+        text(&mut f, w, x, 77 * s, px, msg, accent);
+        f
+    }
+
+    fn world_death_colored(w: usize, h: usize, phase: u32, color: [u8; 3]) -> Vec<u8> {
         // The death overlay hides the survival HUD and darkens the same
         // scene; scale every channel so the frame keeps its structure (a high
         // frame-delta correlation) and is not mistaken for a scene cut.
@@ -3452,7 +3555,7 @@ mod tests {
             76 * s,
             s,
             "YOU ARE DEAD",
-            [235, 70, 62],
+            color,
         );
         f
     }
@@ -6548,6 +6651,17 @@ mod tests {
     }
 
     fn ui_chicken(fw: usize, fh: usize, qx: f32, qy: f32) -> Vec<u8> {
+        ui_chicken_colored(fw, fh, qx, qy, [255, 196, 62], [255, 205, 72])
+    }
+
+    fn ui_chicken_colored(
+        fw: usize,
+        fh: usize,
+        qx: f32,
+        qy: f32,
+        bar: [u8; 3],
+        color: [u8; 3],
+    ) -> Vec<u8> {
         let mut f = scene(fw, fh);
         let msg = "WINNER WINNER CHICKEN DINNER!";
         let tw = msg.chars().count() as f32 * 6.0 * qx;
@@ -6574,7 +6688,7 @@ mod tests {
             top,
             (320.0 + bw) / 2.0,
             top + 2.0 * qy,
-            [255, 196, 62],
+            bar,
         );
         ui_rect(
             &mut f,
@@ -6584,13 +6698,23 @@ mod tests {
             bottom - 2.0 * qy,
             (320.0 + bw) / 2.0,
             bottom,
-            [255, 196, 62],
+            bar,
         );
-        ui_text(&mut f, fw, fh, x, 80.5 - 3.5 * qy, qx, qy, msg, [255, 205, 72]);
+        ui_text(&mut f, fw, fh, x, 80.5 - 3.5 * qy, qx, qy, msg, color);
         f
     }
 
     fn ui_death(fw: usize, fh: usize, qx: f32, qy: f32) -> Vec<u8> {
+        ui_death_colored(fw, fh, qx, qy, [235, 70, 62])
+    }
+
+    fn ui_death_colored(
+        fw: usize,
+        fh: usize,
+        qx: f32,
+        qy: f32,
+        color: [u8; 3],
+    ) -> Vec<u8> {
         let mut f = scene(fw, fh);
         for i in (0..f.len()).step_by(3) {
             f[i] /= 4;
@@ -6608,7 +6732,7 @@ mod tests {
             qx,
             qy,
             msg,
-            [235, 70, 62],
+            color,
         );
         f
     }
@@ -10096,4 +10220,168 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn colorblind_mode_center_chicken_and_death_banners_keep_their_event_kind() {
+        // Regression: PUBG's colour-blind modes also recolour the centre
+        // victory (chicken dinner) and death/match-end banners away from the
+        // default gold (r>=160, g>=105, b<=115) and red (r>=130, g<=135)
+        // gates. Protanopia / Deuteranopia shift the gold banner toward
+        // orange/amber, Tritanopia turns it pink/magenta, and the death
+        // banner's red can shift to amber. The fixed RGB gates missed the
+        // recoloured accents: a colour-blind chicken banner was reported as
+        // a plain Kill (its orange/magenta text still tripped the red gate)
+        // and an amber death overlay produced no event at all, at every HUD
+        // scale and window aspect (60% HUD at 1440p/4K, 21:9, 32:9, 4:3).
+        let (w, h) = (1920, 1080);
+        // (palette, chicken accent, death text)
+        let palettes: [(&str, [u8; 3], [u8; 3]); 5] = [
+            ("default", [255, 205, 72], [235, 70, 62]),
+            ("protanopia", [255, 96, 12], [255, 170, 60]),
+            ("deuteranopia", [255, 100, 40], [255, 180, 76]),
+            ("tritanopia", [232, 92, 176], [232, 92, 176]),
+            // Standard ColorBrewer Dark2 colour-blind-safe magenta.
+            ("dark2", [231, 41, 138], [231, 41, 138]),
+        ];
+        for (name, chicken_accent, death_color) in palettes {
+            let start = Instant::now();
+            let clock = std::cell::Cell::new(0u64);
+            let mut vision = Vision::new();
+            let mut quiet = Vec::new();
+            for phase in 100..106 {
+                quiet.extend(sample_vision(
+                    &mut vision,
+                    &clock,
+                    start,
+                    w,
+                    h,
+                    &world(w, h, phase),
+                ));
+            }
+            assert!(
+                quiet.is_empty(),
+                "{name}: quiet in-match frames emitted {quiet:?}"
+            );
+            assert!(!vision.non_gameplay, "{name}: quiet frames latched a menu");
+
+            let mut chicken_events = Vec::new();
+            for phase in 140..143 {
+                let frame = world_chicken_colored(w, h, phase, chicken_accent);
+                chicken_events.extend(sample_vision(&mut vision, &clock, start, w, h, &frame));
+            }
+            println!(
+                "PUBG_COLORBLIND_CENTER_MEASURE {}",
+                serde_json::json!({
+                    "palette": name,
+                    "chicken_accent": chicken_accent,
+                    "chicken_events": chicken_events.iter().map(|k| k.as_str()).collect::<Vec<_>>(),
+                    "death_color": death_color,
+                })
+            );
+            assert_eq!(
+                chicken_events,
+                vec![EventKind::ChickenDinner],
+                "{name}: recoloured chicken-dinner banner lost its event kind"
+            );
+            assert!(
+                !vision.non_gameplay,
+                "{name}: colour-blind chicken banner latched a menu"
+            );
+
+            // Three quiet samples clear the in-flight centre banner state so
+            // the death overlay is evaluated as a fresh banner.
+            for phase in 110..114 {
+                let _ = sample_vision(&mut vision, &clock, start, w, h, &world(w, h, phase));
+            }
+            let mut death_events = Vec::new();
+            for phase in 150..153 {
+                let frame = world_death_colored(w, h, phase, death_color);
+                death_events.extend(sample_vision(&mut vision, &clock, start, w, h, &frame));
+            }
+            println!(
+                "PUBG_COLORBLIND_CENTER_MEASURE {}",
+                serde_json::json!({
+                    "palette": name,
+                    "death_color": death_color,
+                    "death_events": death_events.iter().map(|k| k.as_str()).collect::<Vec<_>>(),
+                    "non_gameplay": vision.non_gameplay,
+                })
+            );
+            assert_eq!(
+                death_events,
+                vec![EventKind::Death],
+                "{name}: recoloured death banner lost its event kind"
+            );
+            assert!(
+                !vision.non_gameplay,
+                "{name}: colour-blind death banner latched a menu"
+            );
+        }
+
+        // HUD scale / resolution variants of both banners with the same
+        // palettes: the hue accent must normalise with the HUD area scale
+        // just like the fixed colour fractions, and quiet scenes must stay
+        // quiet.
+        let (fw, fh) = (640usize, 360usize);
+        let cases: [(&str, (u32, u32), f32); 6] = [
+            ("1080p-hud100", (1920, 1080), 1.0),
+            ("1440p-hud60", (2560, 1440), 0.6),
+            ("4k-hud60", (3840, 2160), 0.6),
+            ("21:9-hud60", (2560, 1080), 0.6),
+            ("32:9-hud60", (5120, 1440), 0.6),
+            ("4:3-hud60", (1024, 768), 0.6),
+        ];
+        let mut failures: Vec<String> = Vec::new();
+        for (label, (ww, wh), hud) in cases {
+            let qy = hud;
+            let qx = ((16.0 / 9.0) / (ww as f32 / wh as f32)) * hud;
+            let warm: Vec<Vec<u8>> = (0..4).map(|_| scene(fw, fh)).collect();
+            for (name, chicken_accent, death_color) in palettes {
+                let chicken =
+                    ui_chicken_colored(fw, fh, qx, qy, chicken_accent, chicken_accent);
+                let got = analyze_window_frame((ww, wh), fw, fh, &warm, Some(&chicken));
+                if !got.contains(&EventKind::ChickenDinner) || got.contains(&EventKind::Kill) {
+                    failures.push(format!(
+                        "{label} {ww}x{wh} {name} chicken: got {got:?}"
+                    ));
+                }
+                let death = ui_death_colored(fw, fh, qx, qy, death_color);
+                let got = analyze_window_frame((ww, wh), fw, fh, &warm, Some(&death));
+                if !got.contains(&EventKind::Death)
+                    || got.contains(&EventKind::ChickenDinner)
+                    || got.contains(&EventKind::Kill)
+                {
+                    failures.push(format!(
+                        "{label} {ww}x{wh} {name} death: got {got:?}"
+                    ));
+                }
+            }
+            // A recoloured plain kill banner must not become a chicken
+            // dinner, and a white knock banner must keep its kind.
+            let kill = ui_banner(fw, fh, qx, qy, "YOU KILLED ENEMY", [255, 96, 12], 150.0);
+            let got = analyze_window_frame((ww, wh), fw, fh, &warm, Some(&kill));
+            if !got.contains(&EventKind::Kill) || got.contains(&EventKind::ChickenDinner) {
+                failures.push(format!("{label} {ww}x{wh} orange kill banner: got {got:?}"));
+            }
+            let knock = ui_banner(fw, fh, qx, qy, "ENEMY KNOCKED OUT", [238, 242, 246], 160.0);
+            let got = analyze_window_frame((ww, wh), fw, fh, &warm, Some(&knock));
+            if !got.contains(&EventKind::Knock)
+                || got.contains(&EventKind::ChickenDinner)
+                || got.contains(&EventKind::Death)
+            {
+                failures.push(format!("{label} {ww}x{wh} white knock banner: got {got:?}"));
+            }
+            let quiet = analyze_window_frame((ww, wh), fw, fh, &warm, None);
+            if !quiet.is_empty() {
+                failures.push(format!("{label} {ww}x{wh} quiet: got {quiet:?}"));
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "colour-blind centre banners across HUD scales missed: {}",
+            failures.join("; ")
+        );
+    }
+
+
 }
