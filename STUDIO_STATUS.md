@@ -1550,3 +1550,31 @@ E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 �
   - 실제 FFmpeg 실측은 이미지 2클립+톤 2클립(640×360@30, 4초) 단일 레거시 문서와 그 TS 저장 파일이다. 레거시 필드가 실제로 어떤 조합으로 누락됐는지는 빌드 이력에 따라 다르며, 이번 수정은 7개 이펙트 필드의 누락·오문자열을 모두 같은 기본값으로 정규화한다.
   - 프리뷰 쪽 실측은 실제 브라우저 렌더가 아니라 TS 모델의 `transitionAlpha()`·`transformAt()`·`clipAudioGain()`·`visiblePreviewClipsAt()` 값과 실제 FFmpeg 렌더 픽셀/피크의 비교다. Chromium 픽셀 캡처나 UI 조작 E2E는 이번 범위가 아니다.
   - `clip.kind`·`assetId`·`name` 등 Rust serde 기본값이 있는 다른 클립 필드는 이번 이펙트 필드 결함 범위 밖이라 정규화를 추가하지 않았다.
+
+
+### 실결함 수정: 레거시 크로마키 기본값이 TS 디코더와 Rust/FFmpeg에서 서로 달라 같은 파일의 키 알파가 어긋나던 문제 (2027-01-01)
+
+- **원인**:
+  - Rust `StudioChromaKey::default()`는 `similarity=0.25`, `blend=0.12`다. `StudioClip`/`StudioChromaKey`가 `#[serde(default)]`라 `"chromaKey":{"enabled":true,"color":"#00FF00"}`처럼 두 필드가 빠진 레거시 JSON을 네이티브 디코더와 `render_core()`가 읽으면 0.25/0.12가 채워진다.
+  - 반면 TS `normalizeProject()`, `blankClip()`, `chromaKeyRamp()`의 NaN/누락 fallback은 0.28/0.08이었다. 같은 레거시 문서가 브라우저(mock) 코어에서는 0.28/0.08, 네이티브 로드/직접 FFmpeg 경로에서는 0.25/0.12로 디코드되어 키 알파가 달라지고, TS가 다시 저장한 `.fmproj`에는 0.28/0.08이 고정됐다.
+  - `#C0FFC0` 고체 이미지를 키 `#00FF00`로 뺄 때 한계 거리 0.29535 기준 예상 알파는 0.28/0.08에서 **0.1918**, 0.25/0.12에서 **0.3779**로 약 **0.186** 차이다.
+- **수정(TS 프로덕션 코드만 변경, Rust 프로덕션 무변경 + 계약/증거 테스트 추가)**:
+  - `launcher/src/studio/chroma.ts`에 `CHROMA_KEY_DEFAULT_SIMILARITY=0.25`, `CHROMA_KEY_DEFAULT_BLEND=0.12`를 공용 상수로 선언하고 `chromaKeyRamp()`의 누락/NaN fallback에 사용한다.
+  - `launcher/src/studio/model.ts`의 `blankClip()` 기본 블록과 `normalizeProject()`의 누락/NaN fallback을 같은 상수로 통일해 Rust `StudioChromaKey::default()`와 일치시킨다. 명시적으로 저장된 유효 similarity/blend 값은 그대로 보존한다.
+  - 계약 테스트 `E3: legacy partial chroma-key blocks adopt the native FFmpeg defaults`를 추가하고 기존 크로마 정규화 기대값을 0.25/0.12로 갱신했다. 수정 전에는 부분 블록 디코드가 `0.28/0.08`을 내 1건 실패했고(`pre-fix/contract-test.log`), 수정 후 통과했다(`post-fix/contract-test.log`).
+  - Rust ignored 증거 테스트 `chroma_key_legacy_defaults_ffmpeg_evidence`를 추가해 raw 레거시 JSON과 TS 정규화 JSON을 모두 `render_core()`로 실제 H.264 렌더한다. Rust 프로덕션 코드는 바꾸지 않았다.
+- **재현·실측** (`/mnt/ssd120/evidence/fullmoon-studio/chroma-legacy-defaults/`, `comparison.json`·`SHA256SUMS` 포함):
+  - 픽스처: 640×360 `#C0FFC0` PNG + 투명 PNG, 640×360@30·16:9·이미지 클립 1개(0~1초), `autoCrossfade=false`. 레거시 raw는 `chromaKey`에 `enabled/color`만 남긴 문서다. 실제 렌더는 640×360·30fps·H.264/libx264·`gpu=false`, opaque(크로마 OFF)·canvas(투명)·raw 레거시·TS 정규화 4종이며, 중앙 RGB에서 `P = α·opaque + (1−α)·canvas` 최소제곱으로 α를 역산했다.
+  - 수정 전 TS 디코드(`pre-fix/model.json`): `similarity=0.28`, `blend=0.08`, 예상 프리뷰 알파 **0.19182**. 실제 FFmpeg에서 raw/네이티브 경로는 `chromakey=0x00FF00:0.2500:0.1200`으로 **α=0.38242**(중앙 RGB `[77,104,88]`), TS 정규화 경로는 `chromakey=0x00FF00:0.2800:0.0800`으로 **α=0.19602**(`[42,58,58]`), **차이 0.18639**. 예상 알파 대비 실측 오차는 TS 0.00421·Rust 기본 0.00454로 필터 수식이 맞고 기본값만 어긋났음을 확인했다.
+  - 수정 후 TS 디코드(`post-fix/model.json`): `similarity=0.25`, `blend=0.12`, 예상 프리뷰 알파 **0.37788**. raw·TS 정규화 렌더 모두 `chromakey=0x00FF00:0.2500:0.1200`, 실측 **α=0.38242**(`[77,104,88]`), **차이 0.00000**, 프리뷰 예측 오차 0.00454. 두 단계 모두 `ffmpeg.json`의 `pass=true`(수정 전은 불일치 재현, 수정 후는 일치 확인).
+  - 계약 테스트 수정 전 `node --experimental-strip-types --test --test-name-pattern='legacy partial chroma-key' scripts/studio-contract.test.ts` → **0 pass / 1 fail**(actual 0.28/0.08 vs expected 0.25/0.12), 수정 후 같은 명령 → **1 pass / 0 fail**.
+- **검증** (Haswell 4 logical cores Intel i5-4460, FFmpeg 7.1.5, Node v22.23.5, Rust/Cargo 1.100.0; `verification/environment.txt`):
+  - `npm test` → **176 passed / 0 failed**(`verification/npm-test.log`).
+  - `npx tsc --noEmit` → 통과, 출력 0바이트(`verification/tsc.log`).
+  - `npm run build` → 통과(`index-BP2bcjVe.js` 498.97 kB / gzip 158.23 kB, `verification/npm-build.log`).
+  - `cargo test --offline -j 2 studio` → **46 passed / 0 failed / 25 ignored**(`verification/cargo-test-studio.log`; 신규 FFmpeg 증거 테스트 1건은 ignored). 별도로 `FULLMOON_CHROMA_PHASE=pre-fix|post-fix cargo test --offline -j 2 chroma_key_legacy_defaults_ffmpeg_evidence -- --ignored` → 각각 **1 passed / 0 failed**(`pre-fix/ffmpeg-evidence.log`, `post-fix/ffmpeg-evidence.log`).
+  - `git diff --check` 통과. 테스트용 Vite/Chromium은 사용하지 않았고 실행한 Cargo·rustc·FFmpeg·ffprobe 잔여 프로세스 0개 확인. 이번 run의 scratch 디렉터리는 테스트 종료 시 정리됐다. `release/client-1231-rc`·메인 저장소·타 레인·Opus·push·프로덕션 무접촉. 로컬 커밋 1건 후 clean 유지.
+- **한계(정직)**:
+  - FFmpeg 실측은 640×360 고체 `#C0FFC0` 이미지 1클립(1초)의 중앙 내부 픽셀 1개 조건이다. 텍스처·경계·3×3 이웃 평균·키 색상별 민감도와 4K 캔버스는 별도 실측하지 않았다.
+  - 프리뷰 예측은 실제 Chromium 렌더 픽셀이 아니라 `chromaKeyMatrix()`/`CHROMA_SQUARE_TABLE`/`chromaKeyRamp()`를 고체 픽셀에 적용한 TS 수식 값이며, 실제 FFmpeg H.264 디코드 프레임의 알파와 비교했다. UI 조작 E2E는 이번 범위가 아니다.
+  - 수정은 누락/NaN 크로마 필드의 기본값 정합성에 한정된다. 사용자가 명시적으로 저장한 0.28/0.08 등 유효 값은 의도대로 유지한다.

@@ -15635,4 +15635,266 @@ mod tests {
             serde_json::to_string_pretty(&rows).unwrap()
         );
     }
+
+    /// Real FFmpeg evidence for the legacy chroma-key default mismatch. A
+    /// project that persisted only `{enabled, color}` is decoded by Rust with
+    /// `StudioChromaKey::default()` (similarity 0.25, blend 0.12). Pre-fix TS
+    /// normalized the same file to 0.28/0.08, so the TS-normalized project
+    /// rendered with FFmpeg produced a visibly different keyed alpha than the
+    /// raw legacy document/native decoder path. This test renders opaque and
+    /// canvas references plus the raw and TS-normalized project through
+    /// `render_core()`, derives the measured alpha from the real H.264 frames,
+    /// and checks the TS preview prediction against each export.
+    #[tokio::test]
+    #[ignore = "runs real FFmpeg chroma-key renders and compares TS legacy defaults with native defaults"]
+    async fn chroma_key_legacy_defaults_ffmpeg_evidence() {
+        let phase = std::env::var("FULLMOON_CHROMA_PHASE").unwrap_or_else(|_| "post-fix".into());
+        assert!(
+            phase == "pre-fix" || phase == "post-fix",
+            "FULLMOON_CHROMA_PHASE must be pre-fix or post-fix, got {phase}"
+        );
+        let evidence = evidence_dir().join("chroma-legacy-defaults");
+        let fixture_dir = evidence.join("fixtures");
+        let out_dir = evidence.join(&phase);
+        for fixture in ["chroma-foreground.png", "chroma-transparent.png"] {
+            let path = fixture_dir.join(fixture);
+            assert!(path.is_file(), "missing fixture {}", path.display());
+        }
+
+        let model: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(out_dir.join("model.json")).unwrap())
+                .unwrap();
+
+        let root = scratch_dir("chroma-legacy-defaults-evidence");
+        let assets = imported_assets(
+            &root,
+            &fixture_dir,
+            &["chroma-foreground.png", "chroma-transparent.png"],
+        )
+        .await;
+
+        let read_project = |name: &str| -> StudioProject {
+            let path = out_dir.join(name);
+            let text = std::fs::read_to_string(&path)
+                .unwrap_or_else(|error| panic!("could not read {}: {error}", path.display()));
+            serde_json::from_str(&text)
+                .unwrap_or_else(|error| panic!("could not parse {}: {error}", path.display()))
+        };
+        let prepare = |source: &StudioProject| -> StudioProject {
+            let mut project = source.clone();
+            let names: HashMap<String, String> = source
+                .assets
+                .iter()
+                .map(|asset| (asset.id.clone(), asset.name.clone()))
+                .collect();
+            project.assets = assets.clone();
+            for track in &mut project.tracks {
+                for clip in &mut track.clips {
+                    if let Some(name) = clip.asset_id.as_deref().and_then(|id| names.get(id)) {
+                        if let Some(imported) = assets.iter().find(|asset| asset.name == *name) {
+                            clip.asset_id = Some(imported.id.clone());
+                        }
+                    }
+                }
+            }
+            project
+        };
+        // Native decode must keep Rust's canonical defaults in both phases.
+        let raw_bytes = std::fs::read(out_dir.join("raw.project.json")).unwrap();
+        let raw_project = decode_project_file(&raw_bytes).expect("native decode raw legacy project");
+        let native_key = raw_project
+            .tracks
+            .iter()
+            .flat_map(|track| track.clips.iter())
+            .find(|clip| clip.id == "clip-chroma")
+            .expect("clip-chroma")
+            .chroma_key
+            .clone();
+        let native_defaults_ok = !native_key.enabled
+            || ((native_key.similarity - 0.25).abs() < 1e-9
+                && (native_key.blend - 0.12).abs() < 1e-9);
+        assert!(
+            native_defaults_ok,
+            "native decoder did not apply 0.25/0.12, got {}/{}",
+            native_key.similarity, native_key.blend
+        );
+
+        let ts_project = read_project("ts-normalized.project.json");
+        let ts_key = ts_project
+            .tracks
+            .iter()
+            .flat_map(|track| track.clips.iter())
+            .find(|clip| clip.id == "clip-chroma")
+            .expect("clip-chroma")
+            .chroma_key
+            .clone();
+        let ts_similarity = ts_key.similarity;
+        let ts_blend = ts_key.blend;
+
+        let opaque_project = prepare(&read_project("opaque.project.json"));
+        let canvas_project = prepare(&read_project("canvas.project.json"));
+        let raw_prepared = prepare(&raw_project);
+        let ts_prepared = prepare(&ts_project);
+
+        let mut log = Vec::new();
+        let (_, opaque_mp4) = render_legacy_evidence_case(
+            &root,
+            &out_dir,
+            "chroma-legacy-defaults-opaque",
+            opaque_project,
+            &mut log,
+        )
+        .await;
+        let (_, canvas_mp4) = render_legacy_evidence_case(
+            &root,
+            &out_dir,
+            "chroma-legacy-defaults-canvas",
+            canvas_project,
+            &mut log,
+        )
+        .await;
+        let (_, raw_mp4) = render_legacy_evidence_case(
+            &root,
+            &out_dir,
+            "chroma-legacy-defaults-raw",
+            raw_prepared,
+            &mut log,
+        )
+        .await;
+        let (_, ts_mp4) = render_legacy_evidence_case(
+            &root,
+            &out_dir,
+            "chroma-legacy-defaults-ts-normalized",
+            ts_prepared,
+            &mut log,
+        )
+        .await;
+
+        let raw_filter = std::fs::read_to_string(
+            out_dir.join("chroma-legacy-defaults-raw.filter.txt"),
+        )
+        .expect("raw filter graph");
+        let ts_filter = std::fs::read_to_string(
+            out_dir.join("chroma-legacy-defaults-ts-normalized.filter.txt"),
+        )
+        .expect("ts filter graph");
+        let raw_key_filter = "chromakey=0x00FF00:0.2500:0.1200";
+        let expected_ts_filter = format!("chromakey=0x00FF00:{ts_similarity:.4}:{ts_blend:.4}");
+        assert!(
+            raw_filter.contains(raw_key_filter),
+            "raw legacy filter did not use Rust defaults:\n{raw_filter}"
+        );
+        assert!(
+            ts_filter.contains(&expected_ts_filter),
+            "TS-normalized filter {} did not match decoded key {expected_ts_filter}:\n{ts_filter}",
+            ts_filter
+        );
+
+        let center_rgb = |path: &Path| -> [f64; 3] {
+            let frame = rgb_frame_from_mp4(path, 15, 640, 360);
+            mean_rgb_in_region(&frame, 640, 360, 0.45, 0.55, 0.45, 0.55)
+        };
+        let opaque_rgb = center_rgb(&opaque_mp4);
+        let canvas_rgb = center_rgb(&canvas_mp4);
+        let raw_rgb = center_rgb(&raw_mp4);
+        let ts_rgb = center_rgb(&ts_mp4);
+
+        // P = alpha * opaque + (1 - alpha) * canvas; least-squares projection
+        // over all three channels removes H.264 RGB quantization noise.
+        let alpha_of = |p: [f64; 3]| -> f64 {
+            let mut num = 0.0_f64;
+            let mut den = 0.0_f64;
+            for channel in 0..3 {
+                let fg = opaque_rgb[channel] - canvas_rgb[channel];
+                num += (p[channel] - canvas_rgb[channel]) * fg;
+                den += fg * fg;
+            }
+            if den > 1e-6 { num / den } else { 0.0 }
+        };
+        let raw_alpha = alpha_of(raw_rgb);
+        let ts_alpha = alpha_of(ts_rgb);
+        let alpha_delta = (raw_alpha - ts_alpha).abs();
+
+        let predicted_ts_alpha = model["predictedAlpha"].as_f64().expect("predictedAlpha");
+        let canonical_alpha = model["canonicalPreviewAlpha"]
+            .as_f64()
+            .expect("canonicalPreviewAlpha");
+        let ts_preview_mismatch = (ts_alpha - predicted_ts_alpha).abs();
+        let rust_default_mismatch = (raw_alpha - canonical_alpha).abs();
+
+        let pass = if phase == "pre-fix" {
+            (ts_similarity - 0.28).abs() < 1e-9
+                && (ts_blend - 0.08).abs() < 1e-9
+                && alpha_delta >= 0.15
+                && ts_preview_mismatch <= 0.03
+                && rust_default_mismatch <= 0.03
+        } else {
+            (ts_similarity - 0.25).abs() < 1e-9
+                && (ts_blend - 0.12).abs() < 1e-9
+                && alpha_delta <= 0.02
+                && ts_preview_mismatch <= 0.03
+                && rust_default_mismatch <= 0.03
+        };
+
+        let summary = serde_json::json!({
+            "at": now_iso(),
+            "phase": phase,
+            "purpose": "legacy chroma-key partial block: TS decode/preview defaults must match Rust StudioChromaKey::default()/FFmpeg",
+            "model": out_dir.join("model.json").to_string_lossy(),
+            "outputs": {
+                "opaque": opaque_mp4.to_string_lossy(),
+                "canvas": canvas_mp4.to_string_lossy(),
+                "raw": raw_mp4.to_string_lossy(),
+                "tsNormalized": ts_mp4.to_string_lossy(),
+            },
+            "nativeDecode": {
+                "similarity": native_key.similarity,
+                "blend": native_key.blend,
+                "defaultsOk": native_defaults_ok,
+            },
+            "tsDecode": {
+                "similarity": ts_similarity,
+                "blend": ts_blend,
+                "usesRustDefaults": (ts_similarity - 0.25).abs() < 1e-9
+                    && (ts_blend - 0.12).abs() < 1e-9,
+            },
+            "filterGraph": {
+                "rawChroma": raw_key_filter,
+                "tsChroma": expected_ts_filter,
+                "rawHasRustDefaults": raw_filter.contains(raw_key_filter),
+                "tsHasDecodedValues": ts_filter.contains(&expected_ts_filter),
+            },
+            "measurement": {
+                "opaqueCenterRgb": opaque_rgb,
+                "canvasCenterRgb": canvas_rgb,
+                "rawCenterRgb": raw_rgb,
+                "tsCenterRgb": ts_rgb,
+                "rawAlpha": raw_alpha,
+                "tsAlpha": ts_alpha,
+                "alphaDelta": alpha_delta,
+                "predictedTsPreviewAlpha": predicted_ts_alpha,
+                "canonicalRustDefaultPreviewAlpha": canonical_alpha,
+                "tsPreviewMismatch": ts_preview_mismatch,
+                "rustDefaultMismatch": rust_default_mismatch,
+            },
+            "tolerances": {
+                "preFixMinAlphaDelta": 0.15,
+                "postFixMaxAlphaDelta": 0.02,
+                "maxPreviewMismatch": 0.03,
+            },
+            "renderLog": log,
+            "pass": pass,
+        });
+        std::fs::write(
+            out_dir.join("ffmpeg.json"),
+            serde_json::to_vec_pretty(&summary).unwrap(),
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(
+            pass,
+            "chroma legacy defaults evidence failed for phase {phase}: ts={ts_similarity}/{ts_blend}, alpha raw={raw_alpha:.4} ts={ts_alpha:.4} delta={alpha_delta:.4}, previewMismatch={ts_preview_mismatch:.4}, rustDefaultMismatch={rust_default_mismatch:.4}\n{}",
+            serde_json::to_string_pretty(&summary).unwrap()
+        );
+    }
 }

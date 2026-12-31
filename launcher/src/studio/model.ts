@@ -25,7 +25,11 @@ import type {
   StudioTransform,
   StudioTransition,
 } from "./types.ts";
-import { normalizeChromaColor } from "./chroma.ts";
+import {
+  CHROMA_KEY_DEFAULT_BLEND,
+  CHROMA_KEY_DEFAULT_SIMILARITY,
+  normalizeChromaColor,
+} from "./chroma.ts";
 
 export const MIN_CLIP_SEC = 0.1;
 export const MIN_SPEED = 0.25;
@@ -236,7 +240,12 @@ export function blankClip(patch: Partial<StudioClip> = {}): StudioClip {
     posY: 0,
     opacity: 1,
     keyframes: [],
-    chromaKey: { enabled: false, color: "#00FF00", similarity: 0.28, blend: 0.08 },
+    chromaKey: {
+      enabled: false,
+      color: "#00FF00",
+      similarity: CHROMA_KEY_DEFAULT_SIMILARITY,
+      blend: CHROMA_KEY_DEFAULT_BLEND,
+    },
     blend: "normal",
     fit: "contain",
     colorPreset: "none",
@@ -1451,6 +1460,8 @@ export function normalizeProject(project: StudioProject): StudioProject {
       // Chroma-key settings are persisted too: a missing block crashed the
       // preview (`clip.chromaKey.enabled`), and null/NaN reads from imported
       // JSON wrote "NaN" into the SVG filter ramp and keyed the wrong hue.
+      // Missing similarity/blend fall back to Rust `StudioChromaKey::default()`
+      // (0.25/0.12) so the same legacy file keys identically in both decoders.
       const rawChroma = (clip.chromaKey && typeof clip.chromaKey === "object"
         ? clip.chromaKey
         : {}) as Partial<StudioChromaKey>;
@@ -1460,12 +1471,14 @@ export function normalizeProject(project: StudioProject): StudioProject {
         similarity: clamp(
           typeof rawChroma.similarity === "number" && !Number.isNaN(rawChroma.similarity)
             ? rawChroma.similarity
-            : 0.28,
+            : CHROMA_KEY_DEFAULT_SIMILARITY,
           0.01,
           0.8,
         ),
         blend: clamp(
-          typeof rawChroma.blend === "number" && !Number.isNaN(rawChroma.blend) ? rawChroma.blend : 0.08,
+          typeof rawChroma.blend === "number" && !Number.isNaN(rawChroma.blend)
+            ? rawChroma.blend
+            : CHROMA_KEY_DEFAULT_BLEND,
           0,
           1,
         ),

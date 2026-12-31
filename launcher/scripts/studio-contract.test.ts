@@ -3119,7 +3119,7 @@ test("E3: persisted chroma-key settings are normalized before the preview filter
   assert.deepEqual(normalized.chromaKey, {
     enabled: true,
     color: "#00FF00",
-    similarity: 0.28,
+    similarity: 0.25,
     blend: 1,
   });
   const ramp = chroma.chromaKeyRamp(normalized.chromaKey.similarity, normalized.chromaKey.blend);
@@ -3130,7 +3130,7 @@ test("E3: persisted chroma-key settings are normalized before the preview filter
   const dirtyClip = model.locateClip(dirty, "keyed")!.clip;
   delete (dirtyClip as unknown as Record<string, unknown>).chromaKey;
   const repaired = model.locateClip(model.normalizeProject(dirty), "keyed")!.clip;
-  assert.deepEqual(repaired.chromaKey, { enabled: false, color: "#00FF00", similarity: 0.28, blend: 0.08 });
+  assert.deepEqual(repaired.chromaKey, { enabled: false, color: "#00FF00", similarity: 0.25, blend: 0.12 });
   const outOfRange = model.normalizeProject({
     ...dirty,
     tracks: dirty.tracks.map((t) => ({
@@ -3150,12 +3150,69 @@ test("E3: persisted chroma-key settings are normalized before the preview filter
 
   // The key math itself never emits NaN into SVG feComponentTransfer attributes,
   // and CSS shorthand keys expand to the 6-digit hex both renderers expect.
-  assert.deepEqual(chroma.chromaKeyRamp(Number.NaN, Number.NaN), { slope: "12.5000000", intercept: "-3.5000000" });
+  assert.deepEqual(chroma.chromaKeyRamp(Number.NaN, Number.NaN), { slope: "8.3333333", intercept: "-2.0833333" });
   assert.deepEqual(chroma.chromaKeyRamp(Number.POSITIVE_INFINITY, 0), { slope: "10000.0000000", intercept: "-8000.0000000" });
   assert.deepEqual(chroma.ffmpegChromaKeyUV("#0f0"), chroma.ffmpegChromaKeyUV("#00FF00"));
   assert.equal(chroma.normalizeChromaColor("#0f0"), "#00FF00");
   assert.equal(chroma.normalizeChromaColor("#abc"), "#AABBCC");
   assert.equal(chroma.normalizeChromaColor("bogus"), "#00FF00");
+});
+
+test("E3: legacy partial chroma-key blocks adopt the native FFmpeg defaults", () => {
+  // Rust's StudioChromaKey::default() fills absent similarity/blend with
+  // 0.25/0.12. The TS decoder must produce the same pair for a legacy file
+  // that only persisted enabled/color, otherwise the same document previews
+  // and exports a different keyed alpha depending on which core decoded it.
+  const base = model.createBlankProject("chroma-legacy-defaults");
+  const clip = model.blankClip({
+    id: "legacy-chroma",
+    kind: "image",
+    start: 0,
+    duration: 1,
+    chromaKey: { enabled: true, color: "#00FF00", similarity: 0.25, blend: 0.12 },
+  });
+  const withClip = model.addClip(base, base.tracks[0].id, clip);
+  const raw = model.cloneProject(withClip) as unknown as {
+    tracks: Array<{ clips: Array<Record<string, unknown>> }>;
+  };
+  const rawKey = raw.tracks[0].clips[0].chromaKey as Record<string, unknown>;
+  delete rawKey.similarity;
+  delete rawKey.blend;
+  const decoded = projectFile.decodeProjectValue(raw);
+  assert.equal(decoded.ok, true);
+  if (!decoded.ok) return;
+  assert.deepEqual(decoded.project.tracks[0].clips[0].chromaKey, {
+    enabled: true,
+    color: "#00FF00",
+    similarity: 0.25,
+    blend: 0.12,
+  });
+
+  const missing = model.cloneProject(withClip) as unknown as {
+    tracks: Array<{ clips: Array<Record<string, unknown>> }>;
+  };
+  delete missing.tracks[0].clips[0].chromaKey;
+  const missingDecoded = projectFile.decodeProjectValue(missing);
+  assert.equal(missingDecoded.ok, true);
+  if (!missingDecoded.ok) return;
+  assert.deepEqual(missingDecoded.project.tracks[0].clips[0].chromaKey, {
+    enabled: false,
+    color: "#00FF00",
+    similarity: 0.25,
+    blend: 0.12,
+  });
+
+  // New clips and the SVG math fallback share the canonical pair too.
+  assert.deepEqual(model.blankClip().chromaKey, {
+    enabled: false,
+    color: "#00FF00",
+    similarity: 0.25,
+    blend: 0.12,
+  });
+  assert.deepEqual(
+    chroma.chromaKeyRamp(Number.NaN, Number.NaN),
+    chroma.chromaKeyRamp(0.25, 0.12),
+  );
 });
 
 test("E3: shorts background blur mirrors media transport and clip fades", () => {
