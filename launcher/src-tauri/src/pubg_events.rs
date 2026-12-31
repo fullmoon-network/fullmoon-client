@@ -2126,11 +2126,16 @@ impl Tracker {
             if last.source != source {
                 // The centre banner and its kill-feed row can classify the
                 // same kill from two ROIs one sample apart. Keep the longer
-                // cross-source duplicate guard, but remember the feed as the
-                // active observer so a genuinely distinct following feed row
-                // is not rejected as a cross-source duplicate.
+                // cross-source duplicate guard, but only ever promote the
+                // feed as the active observer: a feed row classified before
+                // its matching banner must not be demoted back to the banner,
+                // or the next genuinely distinct feed row one 3 Hz sample
+                // later would hit the longer cross-source cooldown and be
+                // merged away.
                 if elapsed < kind.cooldown() {
-                    last.source = source;
+                    if source == KILLFEED_SOURCE {
+                        last.source = source;
+                    }
                     return Push::Duplicate;
                 }
             } else if elapsed < same_source_cooldown {
@@ -10627,6 +10632,239 @@ mod tests {
             "colour-blind kill/knock banners across HUD scales missed: {}",
             failures.join("; ")
         );
+    }
+
+    #[test]
+    fn feed_row_before_matching_banner_does_not_merge_next_consecutive_event() {
+        // Regression: when a kill-feed Knock row is classified one sample
+        // before the matching centre Knock banner for the same event, the
+        // banner push is a cross-ROI duplicate. Tracker::push_from used to
+        // overwrite the remembered observer with the banner source, so the
+        // next genuinely distinct Knock feed row one held 3 Hz sample later
+        // (666 ms after the first row) hit the longer 1.4 s cross-source
+        // cooldown and was merged away. Consecutive knocks (or kills) where
+        // the feed row lands first lost the second event from the timeline
+        // and the auto-save burst.
+        let (w, h) = (1920, 1080);
+        let start = Instant::now();
+        let clock = std::cell::Cell::new(0u64);
+        let mut vision = Vision::new();
+        let mut tracker = Tracker::default();
+        let step = |vision: &mut Vision,
+                    tracker: &mut Tracker,
+                    bytes: &[u8]|
+         -> (
+            Vec<(EventKind, &'static str)>,
+            Vec<(EventKind, &'static str)>,
+        ) {
+            let ms = clock.get() + 333;
+            clock.set(ms);
+            let now = start + Duration::from_millis(ms);
+            let mut raw = Vec::new();
+            let mut accepted = Vec::new();
+            for detection in vision.analyze(
+                &Frame {
+                    width: w,
+                    height: h,
+                    rgb: bytes,
+                },
+                now,
+            ) {
+                raw.push((detection.kind, detection.roi));
+                if tracker.push_from(now, detection.kind, detection.roi) == Push::Added {
+                    accepted.push((detection.kind, detection.roi));
+                }
+            }
+            (raw, accepted)
+        };
+
+        for phase in 100..106 {
+            let (raw, accepted) = step(&mut vision, &mut tracker, &world(w, h, phase));
+            assert!(
+                raw.is_empty() && accepted.is_empty(),
+                "quiet pre-feed baseline must not emit: raw={raw:?} accepted={accepted:?}"
+            );
+        }
+
+        // First Knock: the feed row is classified on its own before the
+        // matching centre banner.
+        let first = world_feed(w, h, 140, "ALPHA/BETA/GAMMA/DELTA", false, true);
+        let (first_raw, first_seen) = step(&mut vision, &mut tracker, &first);
+        assert!(
+            first_seen.contains(&(EventKind::Knock, KILLFEED_SOURCE)),
+            "first knock feed row was not detected: {first_seen:?}"
+        );
+
+        // One sample later the same row is still on screen and the matching
+        // centre Knock banner appears: one event from two ROIs.
+        let mut both = first.clone();
+        let s = w / CANON_W;
+        let msg = "ENEMY KNOCKED OUT";
+        let tw = msg.chars().count() * 6 * s;
+        fill(
+            &mut both,
+            w,
+            (w - 160 * s) / 2,
+            66 * s,
+            160 * s,
+            34 * s,
+            [7, 10, 14],
+        );
+        text(
+            &mut both,
+            w,
+            w.saturating_sub(tw) / 2,
+            72 * s,
+            s,
+            msg,
+            [238, 242, 246],
+        );
+        let (banner_raw, banner_seen) = step(&mut vision, &mut tracker, &both);
+        assert!(
+            banner_seen.is_empty(),
+            "matching centre banner was not merged with its feed row: {banner_seen:?}"
+        );
+
+        // One more held 3 Hz sample later (666 ms after the first feed row)
+        // a genuinely distinct second Knock row scrolls in at the top.
+        let second = world_feed_shifted(
+            w,
+            h,
+            140,
+            "OMEGA/SIGMA/THETA/PHI/CHI/PSI",
+            false,
+            true,
+        );
+        let (second_raw, second_seen) = step(&mut vision, &mut tracker, &second);
+        let show = |list: &[(EventKind, &'static str)]| -> Vec<Vec<&'static str>> {
+            list.iter()
+                .map(|(kind, roi)| vec![kind.as_str(), *roi])
+                .collect()
+        };
+        println!(
+            "PUBG_CONSECUTIVE_KNOCK_MEASURE {}",
+            serde_json::json!({
+                "first_raw": show(&first_raw),
+                "first_accepted": show(&first_seen),
+                "banner_raw": show(&banner_raw),
+                "banner_accepted": show(&banner_seen),
+                "second_raw": show(&second_raw),
+                "second_accepted": show(&second_seen),
+            })
+        );
+        assert!(
+            second_seen.contains(&(EventKind::Knock, KILLFEED_SOURCE)),
+            "consecutive knock row was merged after the matching centre banner: {second_seen:?}"
+        );
+
+        let last_at = start + Duration::from_millis(clock.get());
+        let markers = tracker.markers(last_at, 30.0);
+        assert_eq!(
+            markers.iter().filter(|m| m.kind == "knock").count(),
+            2,
+            "consecutive knock markers were merged: {markers:?}"
+        );
+        assert!(
+            !vision.non_gameplay,
+            "consecutive knock feed rows latched a menu"
+        );
+
+        // Same defect for a consecutive Kill pair: the first feed row lands
+        // before the matching red centre Kill banner and a distinct second
+        // Kill row follows one held 3 Hz sample later.
+        let mut kill_vision = Vision::new();
+        let mut kill_tracker = Tracker::default();
+        for phase in 100..106 {
+            let (raw, accepted) = step(&mut kill_vision, &mut kill_tracker, &world(w, h, phase));
+            assert!(
+                raw.is_empty() && accepted.is_empty(),
+                "quiet pre-kill baseline must not emit: raw={raw:?} accepted={accepted:?}"
+            );
+        }
+        let first_kill = world_feed(w, h, 141, "ALPHA/BETA/GAMMA/DELTA", false, false);
+        let (first_raw, first_seen) = step(&mut kill_vision, &mut kill_tracker, &first_kill);
+        assert!(
+            first_seen.contains(&(EventKind::Kill, KILLFEED_SOURCE)),
+            "first kill feed row was not detected: {first_seen:?}"
+        );
+        let mut both_kill = first_kill.clone();
+        let msg = "YOU KILLED ENEMY";
+        let tw = msg.chars().count() * 6 * s;
+        fill(
+            &mut both_kill,
+            w,
+            (w - 150 * s) / 2,
+            66 * s,
+            150 * s,
+            34 * s,
+            [7, 10, 14],
+        );
+        text(
+            &mut both_kill,
+            w,
+            w.saturating_sub(tw) / 2,
+            72 * s,
+            s,
+            msg,
+            [240, 72, 62],
+        );
+        let (banner_raw, banner_seen) = step(&mut kill_vision, &mut kill_tracker, &both_kill);
+        assert!(
+            banner_seen.is_empty(),
+            "matching red kill banner was not merged with its feed row: {banner_seen:?}"
+        );
+        let second_kill = world_feed_shifted(
+            w,
+            h,
+            141,
+            "OMEGA/SIGMA/THETA/PHI/CHI/PSI",
+            false,
+            false,
+        );
+        let (second_raw, second_seen) = step(&mut kill_vision, &mut kill_tracker, &second_kill);
+        println!(
+            "PUBG_CONSECUTIVE_KILL_MEASURE {}",
+            serde_json::json!({
+                "first_raw": show(&first_raw),
+                "first_accepted": show(&first_seen),
+                "banner_raw": show(&banner_raw),
+                "banner_accepted": show(&banner_seen),
+                "second_raw": show(&second_raw),
+                "second_accepted": show(&second_seen),
+            })
+        );
+        assert!(
+            second_seen.contains(&(EventKind::Kill, KILLFEED_SOURCE)),
+            "consecutive kill row was merged after the matching centre banner: {second_seen:?}"
+        );
+        let last_at = start + Duration::from_millis(clock.get());
+        let kill_markers = kill_tracker.markers(last_at, 30.0);
+        assert_eq!(
+            kill_markers.iter().filter(|m| m.kind == "kill").count(),
+            2,
+            "consecutive kill markers were merged: {kill_markers:?}"
+        );
+
+        // Cross-source observer symmetry for both kinds at the Tracker
+        // boundary.
+        for kind in [EventKind::Kill, EventKind::Knock] {
+            let mut t = Tracker::default();
+            assert_eq!(
+                t.push_from(start, kind, KILLFEED_SOURCE),
+                Push::Added,
+                "{kind:?}: first feed row was not tracked"
+            );
+            assert_eq!(
+                t.push_from(start + Duration::from_millis(333), kind, "banner"),
+                Push::Duplicate,
+                "{kind:?}: matching centre banner was not merged"
+            );
+            assert_eq!(
+                t.push_from(start + Duration::from_millis(666), kind, KILLFEED_SOURCE),
+                Push::Added,
+                "{kind:?}: feed row before its matching banner merged the next row"
+            );
+        }
     }
 
 }
