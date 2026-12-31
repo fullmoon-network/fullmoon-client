@@ -15287,4 +15287,352 @@ mod tests {
             "auto-crossfade envelope must change the FFmpeg AAC trim, got {crossfade_delta_db:.3} dB"
         );
     }
+
+    async fn render_legacy_evidence_case(
+        root: &Path,
+        out_dir: &Path,
+        name: &str,
+        project: StudioProject,
+        log: &mut Vec<serde_json::Value>,
+    ) -> (StudioRenderResult, PathBuf) {
+        let mp4 = out_dir.join(format!("{name}.mp4"));
+        let _ = std::fs::remove_file(&mp4);
+        let req = StudioRenderRequest {
+            project,
+            preset: "local".into(),
+            codec: StudioCodec::H264,
+            width: 640,
+            height: 360,
+            fps: 30,
+            cap_mb: None,
+            bitrate_kbps: 1_500,
+            destination: Some(mp4.to_string_lossy().into_owned()),
+        };
+        let result = run_evidence_render(root, out_dir, name, &req, log).await;
+        assert_eq!((result.width, result.height), (640, 360));
+        (result, mp4)
+    }
+
+    /// Real FFmpeg evidence for the legacy clip effect defaults. A v0 project
+    /// written before blend/fit/colorPreset/transition/backgroundBlur/
+    /// normalize/ducking existed is decoded by the TS codec and by Rust. Rust
+    /// serde fills the absent keys with Normal/Contain/None/false, so the
+    /// FFmpeg render has no transition fade; pre-fix TS left them `undefined`,
+    /// and `transitionAlpha()` read `clip.transition !== "none"` as an active
+    /// transition, fading preview opacity and audio gain over the last 0.35 s.
+    /// Renders the explicit reference and the raw legacy JSON through
+    /// `render_core()`, samples the tail frames and audio level, and compares
+    /// them with the TS preview envelope recorded in `<phase>/model.json`.
+    /// Also replays the TS-encoded `.fmproj` saves through the native decoder:
+    /// pre-fix the invalid-enum save is rejected (`unknown variant`), post-fix
+    /// it clamps to the defaults, decodes and renders.
+    #[tokio::test]
+    #[ignore = "runs real FFmpeg renders of a legacy project and its TS-reencoded .fmproj saves"]
+    async fn legacy_clip_defaults_ffmpeg_evidence() {
+        let phase = std::env::var("FULLMOON_LEGACY_PHASE").unwrap_or_else(|_| "post-fix".into());
+        assert!(
+            phase == "pre-fix" || phase == "post-fix",
+            "FULLMOON_LEGACY_PHASE must be pre-fix or post-fix, got {phase}"
+        );
+        let evidence = evidence_dir().join("legacy-clip-defaults");
+        let fixture_dir = evidence.join("fixtures");
+        let out_dir = evidence.join(&phase);
+        let fixture = fixture_dir.join("legacy-green.png");
+        assert!(fixture.is_file(), "missing fixture {}", fixture.display());
+
+        let read_project = |path: &Path| -> StudioProject {
+            let text = std::fs::read_to_string(path)
+                .unwrap_or_else(|error| panic!("could not read {}: {error}", path.display()));
+            serde_json::from_str(&text)
+                .unwrap_or_else(|error| panic!("could not parse {}: {error}", path.display()))
+        };
+        let model: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(out_dir.join("model.json")).unwrap())
+                .unwrap();
+
+        let root = scratch_dir("legacy-clip-defaults-evidence");
+        let assets = imported_assets(
+            &root,
+            &fixture_dir,
+            &["legacy-green.png", "legacy-blue.png", "tone-4s.wav"],
+        )
+        .await;
+        let prepare = |source: &StudioProject| -> StudioProject {
+            let mut project = source.clone();
+            let names: HashMap<String, String> = source
+                .assets
+                .iter()
+                .map(|asset| (asset.id.clone(), asset.name.clone()))
+                .collect();
+            project.assets = assets.clone();
+            for track in &mut project.tracks {
+                for clip in &mut track.clips {
+                    if let Some(name) = clip.asset_id.as_deref().and_then(|id| names.get(id)) {
+                        if let Some(imported) = assets.iter().find(|asset| asset.name == *name) {
+                            clip.asset_id = Some(imported.id.clone());
+                        }
+                    }
+                }
+            }
+            project
+        };
+
+        let reference = prepare(&read_project(&evidence.join("reference.project.json")));
+        let legacy = prepare(&read_project(&out_dir.join("legacy.project.json")));
+
+        let mut log = Vec::new();
+        let (_, reference_mp4) = render_legacy_evidence_case(
+            &root,
+            &out_dir,
+            "legacy-clip-defaults-reference",
+            reference,
+            &mut log,
+        )
+        .await;
+        let (_, legacy_mp4) = render_legacy_evidence_case(
+            &root,
+            &out_dir,
+            "legacy-clip-defaults-legacy",
+            legacy,
+            &mut log,
+        )
+        .await;
+
+        let green_at = |path: &Path, frame: u32| -> f64 {
+            let rgb = rgb_frame_from_mp4(path, frame, 640, 360);
+            mean_rgb_in_region(&rgb, 640, 360, 0.44, 0.56, 0.40, 0.60)[1]
+        };
+        let samples = model["samples"].as_array().expect("model.json samples").clone();
+        let steady_frame = samples[0]["frame"].as_u64().unwrap() as u32;
+        let steady_legacy = green_at(&legacy_mp4, steady_frame);
+        let steady_reference = green_at(&reference_mp4, steady_frame);
+        assert!(
+            steady_legacy > 150.0,
+            "legacy export steady green {steady_legacy} is not the fixture colour"
+        );
+        let steady_peak = ffmpeg_segment_peak_db(&legacy_mp4, 0.95, 0.1);
+
+        let mut rows = Vec::new();
+        let mut max_video_mismatch = 0.0_f64;
+        let mut max_reference_delta = 0.0_f64;
+        let mut min_export_ratio = 1.0_f64;
+        let mut max_audio_mismatch_db = 0.0_f64;
+        let mut audio_windows = 0usize;
+        for sample in &samples {
+            let time = sample["time"].as_f64().unwrap();
+            let frame = sample["frame"].as_u64().unwrap() as u32;
+            let export_ratio = green_at(&legacy_mp4, frame) / steady_legacy;
+            let reference_ratio = green_at(&reference_mp4, frame) / steady_reference;
+            let preview_alpha = sample["previewAlpha"].as_f64().unwrap();
+            let video_mismatch = (preview_alpha - export_ratio).abs();
+            max_video_mismatch = max_video_mismatch.max(video_mismatch);
+            max_reference_delta = max_reference_delta.max((export_ratio - reference_ratio).abs());
+            min_export_ratio = min_export_ratio.min(export_ratio);
+            let mut audio_db_mismatch = None;
+            if (1.65..=1.95).contains(&time) {
+                let tail_peak = ffmpeg_segment_peak_db(&legacy_mp4, time - 0.05, 0.1);
+                let measured_db = tail_peak - steady_peak;
+                let preview_gain = sample["previewAudioGain"].as_f64().unwrap();
+                let preview_db = 20.0 * preview_gain.max(1e-6).log10();
+                let mismatch = (preview_db - measured_db).abs();
+                max_audio_mismatch_db = max_audio_mismatch_db.max(mismatch);
+                audio_windows += 1;
+                audio_db_mismatch = Some(mismatch);
+            }
+            rows.push(serde_json::json!({
+                "time": time,
+                "frame": frame,
+                "previewAlpha": preview_alpha,
+                "referenceAlpha": sample["referenceAlpha"].as_f64().unwrap(),
+                "exportOpacityRatio": export_ratio,
+                "referenceOpacityRatio": reference_ratio,
+                "videoMismatch": video_mismatch,
+                "previewAudioGain": sample["previewAudioGain"].as_f64().unwrap(),
+                "audioDbMismatch": audio_db_mismatch,
+            }));
+        }
+
+        // TS save -> native decode. `decode_project_file` runs the same serde
+        // defaults as the loader, so the missing-key save loads in both phases
+        // while the invalid-enum save only loads once TS clamps the strings.
+        let legacy_save = std::fs::read_to_string(out_dir.join("ts-reencoded-legacy.fmproj"))
+            .expect("ts-reencoded-legacy.fmproj");
+        let legacy_decode = decode_project_file(legacy_save.as_bytes());
+        let legacy_decode_ok = legacy_decode.is_ok();
+        let legacy_decode_fields = legacy_decode.as_ref().ok().map(|project| {
+            let clip = &project.tracks[0].clips[0];
+            serde_json::json!({
+                "blend": format!("{:?}", clip.blend),
+                "fit": format!("{:?}", clip.fit),
+                "colorPreset": format!("{:?}", clip.color_preset),
+                "transition": format!("{:?}", clip.transition),
+                "transitionDuration": clip.transition_duration,
+                "backgroundBlur": clip.background_blur,
+                "normalize": clip.normalize,
+                "ducking": clip.ducking,
+            })
+        });
+        let invalid_save = std::fs::read_to_string(out_dir.join("ts-reencoded-invalid.fmproj"))
+            .expect("ts-reencoded-invalid.fmproj");
+        let invalid_decode = decode_project_file(invalid_save.as_bytes());
+        let invalid_decode_ok = invalid_decode.is_ok();
+        let invalid_decode_error = invalid_decode
+            .as_ref()
+            .err()
+            .map(|error| format!("{}: {error}", error.code()));
+        let invalid_decode_fields = invalid_decode.as_ref().ok().map(|project| {
+            let clip = &project.tracks[0].clips[0];
+            serde_json::json!({
+                "blend": format!("{:?}", clip.blend),
+                "fit": format!("{:?}", clip.fit),
+                "colorPreset": format!("{:?}", clip.color_preset),
+                "transition": format!("{:?}", clip.transition),
+                "backgroundBlur": clip.background_blur,
+                "normalize": clip.normalize,
+                "ducking": clip.ducking,
+            })
+        });
+        let defaults_ok = legacy_decode_fields
+            .as_ref()
+            .map(|fields| {
+                fields["blend"] == "Normal"
+                    && fields["fit"] == "Contain"
+                    && fields["colorPreset"] == "None"
+                    && fields["transition"] == "None"
+                    && fields["backgroundBlur"] == false
+                    && fields["normalize"] == false
+                    && fields["ducking"] == false
+            })
+            .unwrap_or(false);
+        let invalid_defaults_ok = invalid_decode_fields
+            .as_ref()
+            .map(|fields| {
+                fields["blend"] == "Normal"
+                    && fields["fit"] == "Contain"
+                    && fields["colorPreset"] == "None"
+                    && fields["transition"] == "None"
+                    && fields["backgroundBlur"] == false
+                    && fields["normalize"] == false
+                    && fields["ducking"] == false
+            })
+            .unwrap_or(false);
+
+        let mut reencoded_cases = Vec::new();
+        let mut reencoded_pass = true;
+        match legacy_decode {
+            Ok(project) => {
+                let (_, mp4) = render_legacy_evidence_case(
+                    &root,
+                    &out_dir,
+                    "legacy-clip-defaults-reencoded-legacy",
+                    prepare(&project),
+                    &mut log,
+                )
+                .await;
+                let tail_ratio = green_at(&mp4, 59) / green_at(&mp4, 30);
+                reencoded_pass &= tail_ratio >= 0.97;
+                reencoded_cases.push(serde_json::json!({
+                    "case": "ts-reencoded-legacy.fmproj",
+                    "tailOpacityRatio": tail_ratio,
+                    "tailKeepsClipOpacity": tail_ratio >= 0.97,
+                }));
+            }
+            Err(_) => reencoded_pass = false,
+        }
+        match invalid_decode {
+            Ok(project) => {
+                let (_, mp4) = render_legacy_evidence_case(
+                    &root,
+                    &out_dir,
+                    "legacy-clip-defaults-reencoded-invalid",
+                    prepare(&project),
+                    &mut log,
+                )
+                .await;
+                let tail_ratio = green_at(&mp4, 59) / green_at(&mp4, 30);
+                reencoded_pass &= tail_ratio >= 0.97;
+                reencoded_cases.push(serde_json::json!({
+                    "case": "ts-reencoded-invalid.fmproj",
+                    "tailOpacityRatio": tail_ratio,
+                    "tailKeepsClipOpacity": tail_ratio >= 0.97,
+                }));
+            }
+            Err(_) => {}
+        }
+
+        let export_clean = min_export_ratio >= 0.97 && max_reference_delta <= 0.03;
+        let pass = if phase == "pre-fix" {
+            // Pre-fix: TS preview applies the ghost 0.35 s fade while the real
+            // FFmpeg export stays at full opacity/level, and the TS save of a
+            // project with unknown enum strings is a .fmproj the native
+            // decoder rejects.
+            export_clean
+                && max_video_mismatch >= 0.25
+                && max_audio_mismatch_db >= 5.0
+                && legacy_decode_ok
+                && defaults_ok
+                && !invalid_decode_ok
+                && reencoded_pass
+        } else {
+            export_clean
+                && max_video_mismatch <= 0.03
+                && max_audio_mismatch_db <= 1.5
+                && legacy_decode_ok
+                && defaults_ok
+                && invalid_decode_ok
+                && invalid_defaults_ok
+                && reencoded_pass
+        };
+
+        let summary = serde_json::json!({
+            "at": now_iso(),
+            "phase": phase,
+            "purpose": "legacy clip effect defaults: TS preview envelope must match the Rust serde defaults the FFmpeg export uses",
+            "model": out_dir.join("model.json").to_string_lossy(),
+            "outputs": {
+                "reference": reference_mp4.to_string_lossy(),
+                "legacy": legacy_mp4.to_string_lossy(),
+            },
+            "measurement": {
+                "steadyGreen": steady_legacy,
+                "steadyReferenceGreen": steady_reference,
+                "steadyPeakDb": steady_peak,
+                "frames": rows,
+                "maxVideoMismatch": max_video_mismatch,
+                "maxReferenceDelta": max_reference_delta,
+                "minExportOpacityRatio": min_export_ratio,
+                "maxAudioMismatchDb": max_audio_mismatch_db,
+                "audioWindows": audio_windows,
+            },
+            "nativeDecode": {
+                "tsReencodedLegacy": { "ok": legacy_decode_ok, "fields": legacy_decode_fields },
+                "tsReencodedInvalid": {
+                    "ok": invalid_decode_ok,
+                    "error": invalid_decode_error,
+                    "fields": invalid_decode_fields,
+                },
+                "reencodedRenderCases": reencoded_cases,
+            },
+            "tolerances": {
+                "postFixMaxVideoMismatch": 0.03,
+                "postFixMaxAudioMismatchDb": 1.5,
+                "preFixMinVideoMismatch": 0.25,
+                "preFixMinAudioMismatchDb": 5.0,
+                "minExportOpacityRatio": 0.97,
+            },
+            "renderLog": log,
+            "pass": pass,
+        });
+        std::fs::write(
+            out_dir.join("ffmpeg.json"),
+            serde_json::to_vec_pretty(&summary).unwrap(),
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(
+            pass,
+            "legacy clip defaults evidence failed for phase {phase}: minExportOpacity={min_export_ratio:.3}, maxVideoMismatch={max_video_mismatch:.3}, maxAudioMismatchDb={max_audio_mismatch_db:.2}, legacyDecode={legacy_decode_ok}, invalidDecode={invalid_decode_ok}, reencodedPass={reencoded_pass}\n{}",
+            serde_json::to_string_pretty(&rows).unwrap()
+        );
+    }
 }

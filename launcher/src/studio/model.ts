@@ -12,6 +12,7 @@ import type {
   StudioEffect,
   StudioExportPreset,
   StudioExportPresetId,
+  StudioFit,
   StudioHistory,
   StudioKeyframe,
   StudioMarker,
@@ -22,6 +23,7 @@ import type {
   StudioTrack,
   StudioTrackKind,
   StudioTransform,
+  StudioTransition,
 } from "./types.ts";
 import { normalizeChromaColor } from "./chroma.ts";
 
@@ -47,6 +49,12 @@ export const TRACK_KINDS: StudioTrackKind[] = [
 ];
 
 export const SPEED_PRESETS = [0.25, 0.5, 1, 1.5, 2, 4] as const;
+
+/** Enum vocabulary mirrored by Rust `StudioBlend` / `StudioTransition` (serde
+ *  `lowercase`) and the Inspector dropdowns. `normalizeProject()` clamps legacy
+ *  or hand-edited values onto these lists so preview and FFmpeg never disagree. */
+export const STUDIO_BLENDS: StudioBlend[] = ["normal", "screen", "multiply", "overlay", "lighten"];
+export const STUDIO_TRANSITIONS: StudioTransition[] = ["none", "fade", "dissolve", "slide", "zoom", "wipe"];
 
 export const COLOR_PRESETS: Array<{
   id: StudioColorPreset;
@@ -1423,6 +1431,23 @@ export function normalizeProject(project: StudioProject): StudioProject {
       );
       clip.fadeIn = clamp(Number.isFinite(clip.fadeIn) ? clip.fadeIn : 0, 0, 5);
       clip.fadeOut = clamp(Number.isFinite(clip.fadeOut) ? clip.fadeOut : 0, 0, 5);
+      // Legacy/imported clips predate the universal effect fields (or carry
+      // hand-edited strings). Rust serde fills absent keys with
+      // Normal/Contain/None/false, and `transitionAlpha()` treats anything
+      // other than "none" as an active transition, so an absent legacy
+      // `transition` added a ghost 0.35 s fade-out to preview opacity and
+      // audio gain that the FFmpeg export never applied. Clamp every
+      // enum/boolean to the same defaults the renderer uses (and so a
+      // save/recovery round-trip writes values the native decoder accepts).
+      clip.blend = STUDIO_BLENDS.includes(clip.blend) ? clip.blend : "normal";
+      clip.fit = clip.fit === "cover" ? "cover" : "contain";
+      clip.colorPreset = COLOR_PRESETS.some((preset) => preset.id === clip.colorPreset)
+        ? clip.colorPreset
+        : "none";
+      clip.transition = STUDIO_TRANSITIONS.includes(clip.transition) ? clip.transition : "none";
+      clip.backgroundBlur = clip.backgroundBlur === true;
+      clip.normalize = clip.normalize === true;
+      clip.ducking = clip.ducking === true;
       // Chroma-key settings are persisted too: a missing block crashed the
       // preview (`clip.chromaKey.enabled`), and null/NaN reads from imported
       // JSON wrote "NaN" into the SVG filter ramp and keyed the wrong hue.

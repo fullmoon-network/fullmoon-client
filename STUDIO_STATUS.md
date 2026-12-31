@@ -1519,3 +1519,34 @@ E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 �
   - 실제 FFmpeg 픽셀 실측은 `scale` 키프레임 축(정사각 이미지의 bounding box 폭/높이)과 2.0~3.5초 구간이다. `posX/posY/rotation/opacity`는 같은 `sampleKeyframeAt()` 보간 경로를 쓰지만 각 축을 개별 FFmpeg 렌더로 실측하지는 않았다.
   - UI에서 트림 핸들을 마우스로 드래그하는 E2E가 아니라 실제 TS `trimClip()`·`splitClipAt()` 함수 호출과 그 결과 프로젝트의 실제 FFmpeg 렌더다. 미디어 소스 공개 clamp·스피드·프리즈가 결합된 헤드 확장은 모델 계약 테스트 범위이며 별도 FFmpeg 실측은 하지 않았다.
   - 엔드 트림은 기존 `normalizeProject()`의 duration clamp 동작을 그대로 둔다. 이번 수정은 헤드 트림·비파괴 분할의 애니메이션 앵커 정합성에 한정된다.
+
+### 실결함 수정: 레거시 프로젝트의 미기록 클립 이펙트 필드가 프리뷰 유령 페이드와 네이티브에서 깨지는 저장 파일을 만들던 문제 (2027-01-01)
+
+- **원인**:
+  - `normalizeProject()`는 클립의 수치·키프레임·크로마키·캡션/스티커는 정규화했지만, 범용 이펙트 필드 `blend`/`fit`/`colorPreset`/`transition`/`backgroundBlur`/`normalize`/`ducking`은 손대지 않았다. Rust `StudioClip`은 `#[serde(default)]`로 같은 키가 없는 파일을 `Normal/Contain/None/false`로 채우지만(예: `StudioBlend::Normal`, `StudioFit::Contain`, `StudioTransition::None`), TS는 v0·레거시/복구 JSON을 읽어도 이 필드들을 `undefined`로 남겼다.
+  - `transitionAlpha()`의 게이트가 `clip.transition !== "none"`이라 **필드가 없는 레거시 클립**을 활성 트랜지션으로 오판했다. 트랙에 클립이 2개 이상이면 `fadeOut = max(fadeOut, transitionDuration=0.35)`가 켜져 프리뷰의 `opacity`와 `clipAudioGain()`(=`volume × transitionAlpha`)이 클립 끝 0.35초 동안 1→0으로 페이드됐다. 같은 문서를 FFmpeg로 내보내면 Rust `clip_fades()`가 `transition.is_active()==false`(serde 기본 None)라 페이드가 없다 → 프리뷰↔내보내기 불일치.
+  - 같은 `undefined`가 `coversPreviewStage()`의 `clip.fit === "contain"` 분기를 건너뛰어, 9:16 스테이지의 16:9 MP4(contain, 레터박스)를 "풀프레임 커버"로 오인해 아래 트랙을 프리뷰에서 마운트하지 않았다(FFmpeg는 `StudioFit::Contain` 기본값으로 아래 트랙을 그린다).
+  - 손상·수기 편집·복구 파일의 enum 문자열(`"blend":"sparkle"`, `"transition":"spin"` 등)도 `decodeProjectValue()`가 받아들여 그대로 두었다. TS `encodeProjectFile()`은 이를 저장 파일에 그대로 다시 써서, 네이티브 `decode_project_file()`(`serde_json::from_value`)이 `unknown variant`로 거부하는 `.fmproj`를 만들어냈다(네이티브 프로젝트 목록에서도 사라진다).
+- **수정(`launcher/src/studio/model.ts` + 계약 테스트 + Rust ignored 증거 테스트; Rust 프로덕션 코드 무변경)**:
+  - `STUDIO_BLENDS`/`STUDIO_TRANSITIONS` 목록을 추가하고 `normalizeProject()` 클립 루프에서 7개 이펙트 필드를 Rust serde 기본값과 동일하게 정규화한다: `blend∈{normal,screen,multiply,overlay,lighten}→normal`, `fit∈{contain,cover}→contain`, `colorPreset∈COLOR_PRESETS→none`, `transition∈{none,fade,dissolve,slide,zoom,wipe}→none`, `backgroundBlur/normalize/ducking === true`만 true.
+  - 계약 테스트 `E1: legacy clip effect enums normalize to preview/Rust defaults` 추가: 레거시 키 누락 JSON의 7개 기본값, 1.7~1.9667초 프리뷰 alpha/transform opacity/audio gain=1(명시적 `transition:"none"` 참조와 동일), 잘못된 enum·boolean 문자열 clamp, `.fmproj` 저장→재로드 정규값 유지, `fit` 누락 9:16 컷팅이 아래 트랙을 유지함을 단언한다.
+  - Rust ignored 증거 테스트 `legacy_clip_defaults_ffmpeg_evidence` 추가: TS 모델이 만든 `reference.project.json`·`legacy.project.json`을 `render_core()`로 실제 H.264 렌더하고, 1.0~1.9667초 테일 프레임의 초록 채널 비율과 1.7~1.933초 오디오 `volumedetect` 피크를 TS 프리뷰 엔벨로프와 비교한다. TS가 실제로 저장한 `ts-reencoded-*.fmproj`는 Rust `decode_project_file()`로 다시 읽고 렌더한다.
+- **재현·실측** (`/mnt/ssd120/evidence/fullmoon-studio/legacy-clip-defaults/`, `comparison.json`·`SHA256SUMS` 포함):
+  - 픽스처: 320×320 `#22C55E`/`#2563EB` PNG 2장 + 440 Hz 4초 WAV, 640×360@30·16:9·비디오 트랙 이미지 2클립(0–2/2–4초)·오디오 트랙 톤 2클립(0–2/2–4초), `autoCrossfade=false`. 레거시 raw JSON은 현대 기본값이 명시된 참조 프로젝트에서 클립 이펙트 키 8개를 지운 형태다(`legacy.project.json` sha256 `9ca80f82…e705d4`, 전/후 단계 동일).
+  - 모델 수정 전(`pre-fix/model.json`): 디코드 결과 `blend/fit/colorPreset/transition/backgroundBlur/normalize/ducking=undefined`. 프리뷰 alpha·audio gain = **0.8571/0.5714/0.2857/0.1905/0.0952**(1.7/1.8/1.9/1.9333/1.9667초). `fit` 누락 9:16 컷팅 테스트는 참조 `["clip-lower","clip-top"]` 대비 **`["clip-top"]`**만 보였다. 잘못된 enum raw는 `blend="sparkle"`/`transition="spin"` 그대로 디코드되고 `transitionAlpha@1.9=0.2857`이었다.
+  - 계약 테스트 수정 전(`pre-fix/contract-test.log`): **118 pass / 1 fail** — `E1: legacy clip effect enums normalize to preview/Rust defaults`가 `undefined !== "normal"`로 실패.
+  - 실제 FFmpeg 수정 전(`pre-fix/ffmpeg.json`, `legacy-clip-defaults-legacy.mp4`): 레거시 raw를 Rust가 디코드하면 serde 기본값으로 전 테일 프레임 `exportOpacityRatio=1.000`(정상 그린 195.0), 참조 렌더와 `maxReferenceDelta=0.0`, `minExportOpacityRatio=1.000`, 오디오 테일 피크 델타 0 dB 유지 → **프리뷰 예측과 비교해 `maxVideoMismatch=0.9048`, `maxAudioMismatchDb=14.50 dB`** 불일치. TS가 저장한 `ts-reencoded-legacy.fmproj`는 네이티브 디코드 OK(`Normal/Contain/None/false`)+테일 1.0, `ts-reencoded-invalid.fmproj`는 네이티브 디코드 **거부**(`invalid-project: unknown variant 'sparkle', expected one of normal, screen, multiply, overlay, lighten`), `pass=true`(결함 재현).
+  - 모델 수정 후(`post-fix/model.json`): 7개 필드가 `normal/contain/none/none, false,false,false`, 프리뷰 alpha·audio gain 전 샘플 **1.000**, 잘못된 enum raw도 기본값으로 clamp(`transitionAlpha@1.9=1.000`), `fit` 누락 컷팅도 참조와 같은 `["clip-lower","clip-top"]`·`fit=contain`.
+  - 계약 테스트 수정 후(`post-fix/contract-test.log`): **119 pass / 0 fail**.
+  - 실제 FFmpeg 수정 후(`post-fix/ffmpeg.json`, `legacy-clip-defaults-legacy.mp4`): 같은 레거시 raw 렌더의 테일 `exportOpacityRatio=1.000`, 참조 델타 0.0, `maxVideoMismatch=0.000`, `maxAudioMismatchDb=0.10 dB`, `minExportOpacityRatio=1.000`. `ts-reencoded-legacy.fmproj`·`ts-reencoded-invalid.fmproj` 모두 네이티브 디코드 OK(후자는 `Normal/Contain/None/false`로 clamp)이고 두 렌더의 테일 비율 1.0, `pass=true`(일치 확인). 두 단계 모두 640×360·30fps·H.264/libx264·`gpu=false`.
+  - `comparison.json`에 전/후 모델·FFmpeg 요약과 주요 산출물 SHA256을 기록했고 `SHA256SUMS`로 모든 증거 파일을 검증했다.
+- **검증** (Haswell 4 logical cores Intel i5-4460, FFmpeg 7.1.5, Node v22.23.5, Rust/Cargo 1.100.0; `verification/environment.txt`):
+  - `npm test` → **175 passed / 0 failed**(`verification/npm-test.log`).
+  - `npx tsc --noEmit` → 통과, 출력 0바이트(`verification/tsc.log`).
+  - `npm run build` → 통과(`index-BGb6ScjQ.js` 498.96 kB / gzip 158.21 kB, `verification/npm-build.log`).
+  - `cargo test --offline -j 2 studio` → **46 passed / 0 failed / 24 ignored**(`verification/cargo-test-studio.log`; 신규 FFmpeg 증거 테스트 1건은 ignored). 별도로 `FULLMOON_LEGACY_PHASE=pre-fix|post-fix cargo test ... legacy_clip_defaults_ffmpeg_evidence -- --ignored` → 각각 **1 passed / 0 failed**(`pre-fix/ffmpeg-evidence.log`, `post-fix/ffmpeg-evidence.log`).
+  - `git diff --check` 통과. 테스트용 Vite/Chromium 서버는 사용하지 않았고, 실행한 Cargo·rustc·FFmpeg·ffprobe 잔여 프로세스 0개, 이번 run이 만든 scratch 디렉터리 정리 확인. `release/client-1231-rc`·메인 저장소·타 레인·Opus·push·프로덕션 무접촉. 로컬 커밋 1건 후 clean 유지.
+- **한계(정직)**:
+  - 실제 FFmpeg 실측은 이미지 2클립+톤 2클립(640×360@30, 4초) 단일 레거시 문서와 그 TS 저장 파일이다. 레거시 필드가 실제로 어떤 조합으로 누락됐는지는 빌드 이력에 따라 다르며, 이번 수정은 7개 이펙트 필드의 누락·오문자열을 모두 같은 기본값으로 정규화한다.
+  - 프리뷰 쪽 실측은 실제 브라우저 렌더가 아니라 TS 모델의 `transitionAlpha()`·`transformAt()`·`clipAudioGain()`·`visiblePreviewClipsAt()` 값과 실제 FFmpeg 렌더 픽셀/피크의 비교다. Chromium 픽셀 캡처나 UI 조작 E2E는 이번 범위가 아니다.
+  - `clip.kind`·`assetId`·`name` 등 Rust serde 기본값이 있는 다른 클립 필드는 이번 이펙트 필드 결함 범위 밖이라 정규화를 추가하지 않았다.

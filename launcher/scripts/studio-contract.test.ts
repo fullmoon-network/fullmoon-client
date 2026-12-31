@@ -823,6 +823,174 @@ test("E1: .fmproj codec rejects corrupt/partial/future files and migrates legacy
   assert.match(mock, /studio project store is corrupt/);
 });
 
+test("E1: legacy clip effect enums normalize to preview/Rust defaults", () => {
+  // v0/legacy project JSON predates the universal effect fields. Rust's
+  // serde defaults fill absent keys (Normal/Contain/None/false); the TS
+  // loader must canonicalize the same values so the preview envelope never
+  // reads `undefined` as an active effect.
+  const LEGACY_EFFECT_KEYS = [
+    "blend",
+    "fit",
+    "colorPreset",
+    "transition",
+    "transitionDuration",
+    "backgroundBlur",
+    "normalize",
+    "ducking",
+  ] as const;
+  const makeProject = () => {
+    let project = model.createBlankProject("legacy-effects");
+    project.width = 640;
+    project.height = 360;
+    project.fps = 30;
+    project.aspect = "16:9";
+    project.autoCrossfade = false;
+    const track = project.tracks.find((item) => item.kind === "video")!;
+    project = model.addClip(project, track.id, model.blankClip({ id: "v1", start: 0, duration: 2 }));
+    project = model.addClip(project, track.id, model.blankClip({ id: "v2", start: 2, duration: 2 }));
+    return project;
+  };
+  const reference = makeProject();
+  const referenceSiblings = reference.tracks[0].clips;
+  const referenceClip = referenceSiblings.find((clip) => clip.id === "v1")!;
+
+  const raw = JSON.parse(JSON.stringify(reference)) as {
+    tracks: Array<{ clips: Array<Record<string, unknown>> }>;
+  };
+  for (const track of raw.tracks) {
+    for (const clip of track.clips) {
+      for (const key of LEGACY_EFFECT_KEYS) delete clip[key];
+    }
+  }
+  const decoded = projectFile.decodeProjectValue(raw);
+  if (!decoded.ok) assert.fail(`legacy decode failed: ${decoded.code}: ${decoded.message}`);
+  const legacyTrack = decoded.project.tracks[0];
+  const legacyClip = legacyTrack.clips.find((clip) => clip.id === "v1")!;
+  assert.equal(legacyClip.blend, "normal");
+  assert.equal(legacyClip.fit, "contain");
+  assert.equal(legacyClip.colorPreset, "none");
+  assert.equal(legacyClip.transition, "none");
+  assert.equal(legacyClip.transitionDuration, 0.35);
+  assert.equal(legacyClip.backgroundBlur, false);
+  assert.equal(legacyClip.normalize, false);
+  assert.equal(legacyClip.ducking, false);
+
+  // A missing transition used to trip `clip.transition !== "none"`, adding a
+  // 0.35 s fade-out to the preview opacity and audio gain of every non-final
+  // clip while Rust `clip_fades()` (Transition::None) exported no fade.
+  for (const time of [0, 0.4, 1.7, 1.8, 1.9, 1.9667]) {
+    const expected = model.transitionAlpha(referenceClip, referenceSiblings, time);
+    assert.equal(expected, 1, `reference clip must stay opaque at ${time}`);
+    assert.equal(model.transitionAlpha(legacyClip, legacyTrack.clips, time), expected, `legacy alpha at ${time}`);
+    assert.equal(model.transformAt(legacyClip, time, legacyTrack.clips).opacity, 1, `legacy opacity at ${time}`);
+    assert.equal(model.clipAudioGain(legacyClip, time, false, 0, legacyTrack.clips), 1, `legacy gain at ${time}`);
+  }
+
+  // Unknown enum strings survive the shape check too. Rust serde rejects the
+  // whole file (`unknown variant`), so a TS save/recovery of such a project
+  // must clamp them to the same defaults instead of echoing them back.
+  const invalidRaw = JSON.parse(JSON.stringify(reference)) as typeof raw;
+  for (const track of invalidRaw.tracks) {
+    for (const clip of track.clips) {
+      clip.blend = "sparkle";
+      clip.fit = "stretch";
+      clip.colorPreset = "neon";
+      clip.transition = "spin";
+      clip.backgroundBlur = "yes";
+      clip.normalize = 1;
+      clip.ducking = "true";
+    }
+  }
+  const invalid = projectFile.decodeProjectValue(invalidRaw);
+  if (!invalid.ok) assert.fail(`invalid enum decode failed: ${invalid.code}: ${invalid.message}`);
+  const invalidClip = invalid.project.tracks[0].clips.find((clip) => clip.id === "v1")!;
+  assert.equal(invalidClip.blend, "normal");
+  assert.equal(invalidClip.fit, "contain");
+  assert.equal(invalidClip.colorPreset, "none");
+  assert.equal(invalidClip.transition, "none");
+  assert.equal(invalidClip.backgroundBlur, false);
+  assert.equal(invalidClip.normalize, false);
+  assert.equal(invalidClip.ducking, false);
+  assert.equal(model.transitionAlpha(invalidClip, invalid.project.tracks[0].clips, 1.9), 1);
+
+  // Save -> reload keeps the canonical values in the .fmproj envelope.
+  const savedLegacy = projectFile.encodeProjectFile(decoded.project);
+  assert.match(savedLegacy, /"transition": "none"/);
+  assert.match(savedLegacy, /"fit": "contain"/);
+  const reloaded = projectFile.decodeProjectFile(savedLegacy);
+  if (!reloaded.ok) assert.fail(`legacy reload failed: ${reloaded.code}: ${reloaded.message}`);
+  const reloadedClip = reloaded.project.tracks[0].clips.find((clip) => clip.id === "v1")!;
+  assert.equal(reloadedClip.blend, "normal");
+  assert.equal(reloadedClip.fit, "contain");
+  assert.equal(reloadedClip.colorPreset, "none");
+  assert.equal(reloadedClip.transition, "none");
+  assert.equal(reloadedClip.backgroundBlur, false);
+  assert.equal(reloadedClip.normalize, false);
+  assert.equal(reloadedClip.ducking, false);
+  const savedInvalid = projectFile.encodeProjectFile(invalid.project);
+  for (const bad of ["sparkle", "stretch", "neon", "spin", '"backgroundBlur": "yes"', '"normalize": 1']) {
+    assert.equal(savedInvalid.includes(bad), false, `saved project echoed ${bad}`);
+  }
+
+  // The same missing `fit` mis-culled lower tracks in the preview: a 16:9
+  // mp4 on a 9:16 stage is contain-fitted (letterboxed), yet without `fit`
+  // coversPreviewStage() fell through to the cover path and dropped the
+  // track below it, while FFmpeg (StudioFit::Contain default) draws it.
+  let layered = model.createBlankProject("legacy-fit-occlusion");
+  layered.width = 640;
+  layered.height = 360;
+  layered.fps = 30;
+  layered.aspect = "9:16";
+  layered.autoCrossfade = false;
+  const mp4: StudioAsset = {
+    id: "asset-top-mp4", name: "top.mp4", kind: "video", path: "/media/top.mp4", url: "blob:top",
+    durationSec: 4, width: 1920, height: 1080, fps: 30, hasAudio: false, sizeBytes: 1,
+  };
+  const still: StudioAsset = {
+    id: "asset-lower-img", name: "lower.png", kind: "image", path: "/media/lower.png",
+    durationSec: 4, width: 320, height: 320, fps: 0, hasAudio: false, sizeBytes: 1,
+  };
+  layered.assets = [mp4, still];
+  const topTrack = layered.tracks[0];
+  layered = model.addClip(layered, topTrack.id, model.blankClip({
+    id: "clip-top", kind: "media", assetId: "asset-top-mp4", name: "top.mp4", start: 0, duration: 2, sourceSpan: 2, keyframes: [],
+  }));
+  layered = model.addTrack(layered, "video", "Lower");
+  const lowerTrack = layered.tracks.find((track) => track.name === "Lower")!;
+  layered = model.addClip(layered, lowerTrack.id, model.blankClip({
+    id: "clip-lower", kind: "image", assetId: "asset-lower-img", name: "lower.png", start: 0, duration: 2, sourceSpan: 0, keyframes: [],
+  }));
+  const layeredAssets = Object.fromEntries(layered.assets.map((asset) => [asset.id, asset]));
+  // Decoded projects drop transient asset.url handles; the preview resolves
+  // them through the session URL map (StudioPreview's assetUrls argument).
+  const previewUrls = { "asset-top-mp4": mp4.url! };
+  assert.deepEqual(
+    model.visiblePreviewClipsAt(layered, 1, layeredAssets, previewUrls).map((item) => item.clip.id),
+    ["clip-lower", "clip-top"],
+    "explicit contain keeps both layers",
+  );
+  const occludedRaw = JSON.parse(JSON.stringify(layered)) as typeof raw;
+  for (const track of occludedRaw.tracks) {
+    for (const clip of track.clips) delete clip.fit;
+  }
+  const occluded = projectFile.decodeProjectValue(occludedRaw);
+  if (!occluded.ok) assert.fail(`occlusion decode failed: ${occluded.code}: ${occluded.message}`);
+  assert.equal(occluded.project.tracks[0].clips[0].fit, "contain");
+  const occludedAssets = Object.fromEntries(occluded.project.assets.map((asset) => [asset.id, asset]));
+  assert.deepEqual(
+    model.visiblePreviewClipsAt(occluded.project, 1, occludedAssets, previewUrls).map((item) => item.clip.id),
+    ["clip-lower", "clip-top"],
+    "a legacy clip without fit must stay contain-fitted and keep the lower track",
+  );
+
+  // Rust mirrors the same serde defaults for the missing-key legacy shape.
+  const production = studioRs.slice(0, studioRs.indexOf("#[cfg(test)]"));
+  assert.ok(production.includes("pub blend: StudioBlend,"));
+  assert.ok(production.includes("pub fit: StudioFit,"));
+  assert.ok(production.includes("pub transition: StudioTransition,"));
+  assert.ok(production.includes("Self::Normal") && production.includes("Self::Contain"));
+});
+
 test("E1: native .fmproj persistence mirrors the TS envelope and keeps legacy JSON readable", () => {
   const production = studioRs.slice(0, studioRs.indexOf("#[cfg(test)]"));
 
