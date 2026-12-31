@@ -19,6 +19,7 @@
 | **R7** | ReplayMod→Studio 프록시 트랜스코드 취소·시간 초과 시 부분 임시 MP4 잔여물 정리 안정화 | **구현·검증 완료** |
 | **R8** | ReplayMod 다중 동시 인계 시 Studio 미디어 레지스트리 유실 경합 보호 | **구현·검증 완료** |
 | **R9** | Studio drawtext 폰트 경로 FFmpeg 2단계 이스케이핑(한글·공백·특수문자·백슬래시) 안정화 | **구현·검증 완료** |
+| **R10** | `.mcpr` `markers.json` 개별 손상/필드 누락 항목 복구와 무손실 보존, Studio 인계·실제 FFmpeg 멀티캠 검증 | **구현·검증 완료** |
 
 ## R1 완료 범위
 
@@ -191,6 +192,17 @@
 - [x] 검증: replaymod 24개, Studio drawtext/캡션·R4 멀티캠·R7 프록시·렌더 취소 회귀, `npm test` 297개, `npx tsc --noEmit`, `npm run build`
 - [x] R9 증거: `/mnt/ssd120/evidence/fullmoon-replay/` (`R9_GATE.md`, `R9_pre-fix-fail.log`, `R9_post-fix-pass.log`, `r9-artifacts/`, `R9_SHA256SUMS`)
 
+## R10 안정화 완료 범위
+
+- [x] `.mcpr` `markers.json`의 개별 마커 항목 필드 누락·손상 복구
+  - `realTimestamp`가 없거나 숫자가 아닌 항목, 객체가 아닌 항목이 하나만 있어도 전체 리플레이가 `readable=false`가 되어 탐색·검사·하이라이트·카메라 프리셋·Studio 인계가 모두 막히던 문제
+  - 유효한 마커와 카메라 타임라인·썸네일·`recording.tmcpr`은 그대로 복구하고, 손상된 원본 항목은 raw JSON으로 보존해 다음 무손실 편집 때도 사라지지 않음
+  - ZIP/JSON 문법 오류·최상위 구조 오류·기록/메타 누락은 기존 R5 계약대로 `readable=false`와 편집 거부 유지
+  - 한글·공백 파일명 `.mcpr`에서 복구 → 하이라이트 주입(손상 항목 원문 보존, `.bak` 바이트 일치) → 카메라 프리셋(알 수 없는 타임라인 보존) → 원본 바이트 복원 → Studio 1인칭·3인칭 멀티캠 실제 FFmpeg 렌더 + 실제 `ffprobe`(H.264 640×360, 2.5초, 75프레임)까지 검증
+  - fix-first: 패치 전 `readable=false`·`markers.json contains an invalid timestamp`·Studio 인계 마커 0개(exit 101), 패치 후 동일 테스트 통과(exit 0)
+- [x] 검증: replaymod 25개, R4 멀티캠·R7 프록시·렌더 취소·Studio 배치 가져오기·R9 폰트 회귀, `npm test` 297개, `npx tsc --noEmit`, `npm run build`
+- [x] R10 증거: `/mnt/ssd120/evidence/fullmoon-replay/` (`R10_GATE.md`, `R10_pre-fix-fail.log`, `R10_post-fix-pass.log`, `r10-artifacts/`, `R10_SHA256SUMS`)
+
 ## R2 공개 계약
 
 R2에서 기존 6개 ReplayMod IPC에 아래 2개를 추가했다.
@@ -245,6 +257,7 @@ npm run build
 - R7 안정화 증거: `/mnt/ssd120/evidence/fullmoon-replay/` (프록시 취소 fix-first 실패·통과 로그, 한글 경로 MP4 FFmpeg/ffprobe 실측, 전체 게이트 로그, R7_SHA256SUMS)
 - R8 안정화 증거: `/mnt/ssd120/evidence/fullmoon-replay/` (동시 리플레이 인계 레지스트리 경합 fix-first 실패·통과 로그, 한글 경로 MP4 FFmpeg/ffprobe 실측, 전체 게이트 로그, R8_SHA256SUMS)
 - R9 안정화 증거: `/mnt/ssd120/evidence/fullmoon-replay/` (drawtext 폰트 경로 이스케이핑 fix-first 실패·통과 로그, 실제 FFmpeg drawtext 렌더·ffprobe·픽셀 대조 실측, 전체 게이트 로그, R9_SHA256SUMS)
+- R10 안정화 증거: `/mnt/ssd120/evidence/fullmoon-replay/` (개별 마커 항목 복구 fix-first 실패·통과 로그, 한글·공백 `.mcpr` 무손실 편집·복원, Studio 멀티캠 실제 FFmpeg 렌더·ffprobe 실측, 전체 게이트 로그, R10_SHA256SUMS)
 - R4 통합 검증 증거: `/mnt/ssd240/evidence/fullmoon-replay/r4/` (R4_GATE, 브리지 UI 캡처, `.mcpr` SHA-256 왕복 실측, 멀티캠 FFmpeg 렌더·ffprobe, 전체 명령 로그)
 - R3 브리지 검증 증거: `/mnt/ssd240/evidence/fullmoon-replay/r3/` (Java 테스트·모드 빌드, Rust replaymod 테스트, TS 계약, 의존성 스캔)
 - R2 스크린샷·브라우저 검증 증거: `/mnt/ssd240/evidence/fullmoon-replay/r2-ui/`

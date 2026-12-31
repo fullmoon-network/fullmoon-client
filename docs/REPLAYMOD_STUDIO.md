@@ -187,7 +187,8 @@ Fabric/모드 구조:
   - 구형 `thumb` 매직 헤더를 벗겨 JPEG로 표시하고, 원본 엔트리는 raw copy로 바이트 그대로 보존한다.
   - 알 수 없는 메타 필드·마커 필드·보조 타임라인 키는 편집 후에도 보존된다.
 - 복구·동시성·플랫폼 경로
-  - 손상/잘림/비ZIP/기록 누락/메타 누락/잘못된 JSON: 목록에서 `readable=false`로 표시되고 편집은 거부되며 원본·폴더가 변하지 않는다.
+  - 손상/잘림/비ZIP/기록 누락/메타 누락/JSON 문법 오류·최상위 구조 오류: 목록에서 `readable=false`로 표시되고 편집은 거부되며 원본·폴더가 변하지 않는다.
+  - 선택적 `markers.json` 배열 안의 개별 항목이 객체가 아니거나 `realTimestamp`가 없거나 숫자가 아니면 그 항목만 건너뛰고 나머지 리플레이·마커·카메라·썸네일을 복구한다. 재작성 시 손상된 원본 항목은 raw JSON 그대로 보존한다.
   - 읽기 전용 디렉터리(권한 강제 시): 편집이 `PermissionDenied`로 실패하고 `.bak`·`.part`가 남지 않는다. 읽기 전용 파일 속성은 Unix에서 원자적 교체로 처리되고 Windows에서는 접근 거부 후 재시도 정책으로 보고된다.
   - 디스크 부족 시뮬레이션(`write_rewritten_zip_into`의 실패 sink): 쓰기가 실패하고 임시 파일이 제거되며 원본·백업이 유지된다.
   - 동시 편집 4건: `EDIT_LOCK`으로 직렬화되어 마커·카메라가 모두 반영되고 최초 `.bak`이 원본과 바이트 일치하며 복구 후 원본으로 돌아간다.
@@ -265,7 +266,7 @@ R4 UI: bridge_snapshot_in(active && highlight 존재)일 때만 "게임 중 표�
 R1이 읽고 쓰는 핵심 엔트리:
 
 - `metaData.json`: ReplayMod `ReplayMetaData` (`fileFormat: "MCPR"`, `duration`, `date`, `mcversion`, `serverName`/`customServerName`, `fileFormatVersion`, `protocol`).
-- `markers.json`: 배열. 각 항목은 `realTimestamp`와 `value.name`, `value.position { x, y, z, yaw, pitch, roll }`.
+- `markers.json`: 배열. 각 항목은 `realTimestamp`와 `value.name`, `value.position { x, y, z, yaw, pitch, roll }`. 개별 항목의 `realTimestamp` 누락·비숫자·비객체 손상은 그 항목만 건너뛰어 복구하고, 원본 raw 항목은 무손실 편집 시 보존한다.
 - `timelines.json`: 객체. ReplayMod SimplePathing은 `""` 키를 메인 타임라인으로 읽는다. 값은 `[시간 경로, 카메라 경로]` 배열이며 각 경로는 `keyframes`, `segments`, `interpolators`를 가진다.
 - `thumb.jpg` (또는 레거시 `thumb`, `thumb.png`): 썸네일.
 - `recording.tmcpr`: 패킷 스트림. R1은 내용을 해석하거나 변경하지 않고 raw copy로만 보존한다.

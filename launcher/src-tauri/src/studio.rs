@@ -5459,7 +5459,9 @@ impl Drop for RenderScratchGuard {
     }
 }
 
-async fn render_core<P>(
+/// Shared with the Studio and replaymod integration tests; production IPC
+/// reaches the same code through `render_core_with_cancel`.
+pub(crate) async fn render_core<P>(
     req: &StudioRenderRequest,
     root: &Path,
     progress: P,

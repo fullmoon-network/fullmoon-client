@@ -762,14 +762,21 @@ fn parse_markers(bytes: &[u8]) -> Result<(Vec<ReplayMarker>, Vec<Value>)> {
         .ok_or_else(|| Error::Invalid("markers.json is not an array".into()))?;
     let mut markers = Vec::with_capacity(entries.len());
     for entry in entries {
-        let object = entry
-            .as_object()
-            .ok_or_else(|| Error::Invalid("markers.json contains a non-object marker".into()))?;
-        let time_ms = object
+        // A single incomplete marker entry is recoverable damage: ReplayMod
+        // files edited or merged by other tools can contain an entry without
+        // `realTimestamp` (or a non-object placeholder). Keep every raw entry
+        // in `entries` for lossless rewrites, but expose only the usable
+        // markers so one bad record cannot hide the whole recording.
+        let Some(object) = entry.as_object() else {
+            continue;
+        };
+        let Some(time_ms) = object
             .get("realTimestamp")
             .and_then(json_i64)
             .map(|time| time.max(0) as u64)
-            .ok_or_else(|| Error::Invalid("markers.json contains an invalid timestamp".into()))?;
+        else {
+            continue;
+        };
         let marker_value = object.get("value").and_then(Value::as_object);
         let mut label = marker_value
             .and_then(|value| value.get("name"))
@@ -4634,5 +4641,473 @@ mod tests {
             first_present && second_present,
             "both returned replay assets must remain registered: {registry_names:?}"
         );
+    }
+
+    fn fixture_zip_entry(name: &str) -> Vec<u8> {
+        let mut archive = ZipArchive::new(Cursor::new(VALID_FIXTURE)).unwrap();
+        read_entry(&mut archive, name, MAX_ARCHIVE_ENTRY_BYTES)
+            .unwrap()
+            .unwrap_or_else(|| panic!("fixture entry {name} missing"))
+    }
+
+    /// Regression (R10): one incomplete entry in the optional `markers.json`
+    /// must not make an otherwise valid `.mcpr` unreadable. Valid markers,
+    /// camera timelines and the Studio handoff stay usable, and the damaged
+    /// raw entry is preserved untouched through lossless edits.
+    #[tokio::test]
+    async fn r10_recovers_marker_missing_timestamp_and_renders_studio_handoff() {
+        let workspace = TempWorkspace::new("r10-marker-recovery");
+        let recording_path = workspace
+            .root
+            .join(REPLAY_RECORDINGS_DIR)
+            .join("한글 리플레이 (R10).mcpr");
+        let meta = serde_json::to_vec(&json!({
+            "singleplayer": false,
+            "serverName": "r10.fullmoon.example",
+            "customServerName": "Fullmoon R10",
+            "duration": 2500,
+            "date": 1_798_624_800_000i64,
+            "mcversion": "1.21.4",
+            "fileFormat": "MCPR",
+            "fileFormatVersion": 14,
+            "protocol": 769,
+            "generator": "ReplayMod",
+            "r10UnknownMeta": {"keep": true}
+        }))
+        .unwrap();
+        let malformed_marker = json!({
+            "value": {
+                "name": "손상된 항목",
+                "position": {"x": 1.0, "y": 64.0, "z": 2.0}
+            }
+        });
+        let markers_raw = serde_json::to_vec(&json!([
+            {
+                "realTimestamp": 800,
+                "value": {
+                    "name": "보스 처치",
+                    "position": {
+                        "x": 12.5,
+                        "y": 65.0,
+                        "z": -4.0,
+                        "yaw": 20.0,
+                        "pitch": 5.0,
+                        "roll": 0.0
+                    }
+                }
+            },
+            malformed_marker.clone(),
+            {
+                "realTimestamp": 1900,
+                "value": {
+                    "name": "마지막 클러치",
+                    "position": {
+                        "x": 18.0,
+                        "y": 64.0,
+                        "z": 6.0,
+                        "yaw": 180.0,
+                        "pitch": 0.0,
+                        "roll": 0.0
+                    }
+                },
+                "r10UnknownMarker": true
+            }
+        ]))
+        .unwrap();
+        let timelines_raw = br#"{"":[{"keyframes":[{"time":0,"properties":{"timestamp":0}},{"time":1250,"properties":{"timestamp":1250}},{"time":2500,"properties":{"timestamp":2500}}],"segments":[0,0],"interpolators":[{"type":"linear","properties":["timestamp"]}]},{"keyframes":[{"time":0,"properties":{"camera:position":[10.0,67.0,-2.0],"camera:rotation":[15.0,8.0,0.0]}},{"time":1250,"properties":{"camera:position":[14.0,66.5,4.0],"camera:rotation":[22.0,9.0,0.0]}},{"time":2500,"properties":{"camera:position":[16.0,66.0,10.0],"camera:rotation":[30.0,8.0,0.0]}}],"segments":[0,0],"interpolators":[{"type":"cubic-spline","properties":["camera:position","camera:rotation"]}]}],"secondary":[{"keyframes":[{"time":0,"properties":{"camera:position":[0.0,70.0,0.0],"camera:rotation":[15.0,8.0,0.0]}},{"time":2500,"properties":{"camera:position":[1.0,70.0,1.0],"camera:rotation":[30.0,8.0,0.0]}}],"segments":[0],"interpolators":[{"type":"cubic-spline","properties":["camera:position","camera:rotation"]}]}]}"#;
+        let recording_bytes = fixture_zip_entry(ENTRY_RECORDING);
+        let thumb_bytes = fixture_zip_entry("thumb.jpg");
+        let entries: Vec<(&str, &[u8])> = vec![
+            (ENTRY_META, meta.as_slice()),
+            (ENTRY_MARKERS, markers_raw.as_slice()),
+            (ENTRY_TIMELINES, timelines_raw.as_slice()),
+            (ENTRY_RECORDING, recording_bytes.as_slice()),
+            ("thumb.jpg", thumb_bytes.as_slice()),
+        ];
+        let damaged_zip = build_zip(&entries);
+        std::fs::write(&recording_path, &damaged_zip).unwrap();
+        let original_sha256 = sha256_file_streaming(&recording_path);
+
+        let evidence_dir = std::env::var_os("FULLMOON_R10_EVIDENCE").map(PathBuf::from);
+        if let Some(dir) = &evidence_dir {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+
+        let items = discover_in(&workspace.root).await;
+        let item = items
+            .iter()
+            .find(|item| item.kind == ReplayMediaKind::Recording)
+            .expect("damaged-marker recording must still be listed")
+            .clone();
+        let inspect_attempt = inspect_in(&workspace.root, &item.id).await;
+        let handoff_attempt = send_to_studio_in(
+            &workspace.root,
+            ReplayStudioRequest {
+                id: item.id.clone(),
+            },
+        )
+        .await;
+        let observed_before_edit = json!({
+            "readable": item.readable,
+            "markerCount": item.marker_count,
+            "cameraKeyframeCount": item.camera_keyframe_count,
+            "inspectOk": inspect_attempt.is_ok(),
+            "inspectError": inspect_attempt.as_ref().err().map(|error| error.to_string()),
+            "handoffOk": handoff_attempt.is_ok(),
+            "handoffError": handoff_attempt.as_ref().err().map(|error| error.to_string()),
+            "handoffMarkers": handoff_attempt.as_ref().ok().map(|handoff| {
+                handoff
+                    .markers
+                    .iter()
+                    .map(|marker| json!({
+                        "time": marker.time,
+                        "label": marker.label,
+                        "kind": marker.kind,
+                    }))
+                    .collect::<Vec<_>>()
+            }),
+        });
+        if let Some(dir) = &evidence_dir {
+            std::fs::write(
+                dir.join("marker-recovery-observed.json"),
+                serde_json::to_vec_pretty(&observed_before_edit).unwrap(),
+            )
+            .unwrap();
+        }
+
+        assert!(
+            item.readable,
+            "one marker without realTimestamp must not make the recording unreadable: {observed_before_edit}"
+        );
+        assert_eq!(item.marker_count, 2);
+        assert_eq!(item.camera_keyframe_count, 3);
+
+        let inspection = inspect_attempt.expect("inspection must recover the valid markers");
+        assert_eq!(
+            inspection.metadata.as_ref().unwrap().duration_ms,
+            2500
+        );
+        assert_eq!(inspection.markers.len(), 2);
+        assert_eq!(inspection.markers[0].label, "보스 처치");
+        assert_eq!(inspection.markers[0].time_ms, 800);
+        assert_eq!(inspection.markers[1].label, "마지막 클러치");
+        assert_eq!(inspection.markers[1].time_ms, 1900);
+        assert!(inspection
+            .thumbnail_data_url
+            .as_deref()
+            .unwrap_or("")
+            .starts_with("data:image/jpeg;base64,"));
+
+        let handoff = handoff_attempt.expect("Studio handoff must work for the recovered recording");
+        assert!(handoff.media_bin.assets.is_empty());
+        assert_eq!(handoff.markers.len(), 2);
+        assert_eq!(handoff.markers[0].time, 0.8);
+        assert_eq!(handoff.markers[1].time, 1.9);
+
+        let injected = inject_highlights_in(
+            &workspace.root,
+            ReplayHighlightRequest {
+                id: item.id.clone(),
+                highlights: vec![ReplayHighlight {
+                    kind: "boss".into(),
+                    offset_s: 0.5,
+                    label: None,
+                    position: None,
+                }],
+                clip_offset_ms: 0,
+            },
+        )
+        .await
+        .expect("highlight injection must work on the recovered recording");
+        assert_eq!(injected.markers_added, 1);
+        let backup = injected.backup_path.expect("first edit must create a backup");
+        assert_eq!(
+            std::fs::read(&backup).unwrap(),
+            damaged_zip,
+            "backup must be the original byte-exact archive"
+        );
+        assert_eq!(zip_entry_bytes(&recording_path, ENTRY_META), meta);
+        assert_eq!(
+            zip_entry_bytes(&recording_path, ENTRY_TIMELINES),
+            timelines_raw.as_slice()
+        );
+        assert_eq!(
+            zip_entry_bytes(&recording_path, ENTRY_RECORDING),
+            recording_bytes
+        );
+        assert_eq!(zip_entry_bytes(&recording_path, "thumb.jpg"), thumb_bytes);
+        let rewritten_markers: Value =
+            serde_json::from_slice(&zip_entry_bytes(&recording_path, ENTRY_MARKERS)).unwrap();
+        let rewritten_array = rewritten_markers
+            .as_array()
+            .expect("rewritten markers.json must stay an array");
+        assert_eq!(rewritten_array.len(), 4);
+        assert_eq!(
+            rewritten_array[1], malformed_marker,
+            "the malformed raw marker entry must be preserved verbatim"
+        );
+        assert!(rewritten_array.iter().any(|entry| {
+            entry["value"]["name"] == "Fullmoon · boss" && entry["realTimestamp"] == 500
+        }));
+        let snapshot = snapshot_recording_sync(&recording_path).unwrap();
+        assert_eq!(snapshot.markers.len(), 3);
+        assert!(snapshot
+            .markers
+            .iter()
+            .any(|marker| marker.label == "Fullmoon · boss" && marker.time_ms == 500));
+
+        let preset = apply_preset_in(
+            &workspace.root,
+            ReplayPresetRequest {
+                id: item.id.clone(),
+                preset: ReplayCameraPreset::Orbit,
+                start_ms: None,
+                end_ms: None,
+                focus: None,
+            },
+        )
+        .await
+        .expect("camera preset must work on the recovered recording");
+        assert!(preset.camera_keyframes >= 2);
+        let snapshot = snapshot_recording_sync(&recording_path).unwrap();
+        assert!(
+            snapshot.timelines.contains_key("secondary"),
+            "unknown timeline must survive a preset edit"
+        );
+        assert_eq!(
+            zip_entry_bytes(&recording_path, ENTRY_RECORDING),
+            recording_bytes
+        );
+
+        restore_camera_in(&workspace.root, &item.id)
+            .await
+            .expect("restore must work on the recovered recording");
+        assert_eq!(
+            std::fs::read(&recording_path).unwrap(),
+            damaged_zip,
+            "restore must return the original archive byte-for-byte"
+        );
+
+        let fixtures = workspace.root.join("r10-camera-fixtures");
+        std::fs::create_dir_all(&fixtures).unwrap();
+        let first = fixtures.join("한글 1인칭 캠.mp4");
+        let third = fixtures.join("한글 3인칭 캠.mp4");
+        for (path, source) in [
+            (&first, "testsrc2=s=640x360:r=30:d=2.5"),
+            (&third, "smptebars=s=640x360:r=30:d=2.5"),
+        ] {
+            let status = std::process::Command::new("ffmpeg")
+                .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i"])
+                .arg(source)
+                .args([
+                    "-an",
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "ultrafast",
+                    "-crf",
+                    "30",
+                    "-pix_fmt",
+                    "yuv420p",
+                ])
+                .arg(path)
+                .status()
+                .expect("ffmpeg R10 camera fixture failed to start");
+            assert!(
+                status.success(),
+                "ffmpeg R10 camera fixture generation failed for {}",
+                path.display()
+            );
+        }
+        let imported = studio::import_media_in(
+            &workspace.root,
+            &[
+                first.to_string_lossy().into_owned(),
+                third.to_string_lossy().into_owned(),
+            ],
+        )
+        .await
+        .expect("camera fixtures must import into Studio")
+        .assets;
+        let first_asset = imported
+            .iter()
+            .find(|asset| asset.name == "한글 1인칭 캠.mp4")
+            .expect("first-person asset missing")
+            .clone();
+        let third_asset = imported
+            .iter()
+            .find(|asset| asset.name == "한글 3인칭 캠.mp4")
+            .expect("third-person asset missing")
+            .clone();
+
+        let mut first_clip = studio::StudioClip::default();
+        first_clip.id = "r10-cam-1p".into();
+        first_clip.asset_id = Some(first_asset.id.clone());
+        first_clip.name = "1인칭 캠".into();
+        first_clip.start = 0.0;
+        first_clip.duration = 2.5;
+        first_clip.source_span = 2.5;
+        first_clip.fit = studio::StudioFit::Cover;
+
+        let mut third_clip = studio::StudioClip::default();
+        third_clip.id = "r10-cam-3p".into();
+        third_clip.asset_id = Some(third_asset.id.clone());
+        third_clip.name = "3인칭 캠".into();
+        third_clip.start = 0.0;
+        third_clip.duration = 2.5;
+        third_clip.source_span = 2.5;
+        third_clip.fit = studio::StudioFit::Cover;
+        third_clip.scale = 0.34;
+        third_clip.pos_x = 0.64;
+        third_clip.pos_y = -0.64;
+        third_clip.opacity = 0.96;
+
+        let project = studio::StudioProject {
+            id: "r10-recovered-replay-multicam".into(),
+            name: "R10 복구 리플레이 멀티캠".into(),
+            width: 640,
+            height: 360,
+            fps: 30,
+            assets: imported,
+            tracks: vec![
+                studio::StudioTrack {
+                    id: "track-third".into(),
+                    kind: studio::StudioTrackKind::Overlay,
+                    name: "3인칭 캠".into(),
+                    clips: vec![third_clip],
+                    ..Default::default()
+                },
+                studio::StudioTrack {
+                    id: "track-first".into(),
+                    kind: studio::StudioTrackKind::Video,
+                    name: "1인칭 캠".into(),
+                    clips: vec![first_clip],
+                    ..Default::default()
+                },
+            ],
+            markers: handoff.markers.clone(),
+            ..Default::default()
+        };
+        assert_eq!(project.markers.len(), 2);
+        assert_eq!(project.markers[0].time, 0.8);
+        assert_eq!(project.markers[1].time, 1.9);
+        assert!(project
+            .markers
+            .iter()
+            .all(|marker| marker.time >= 0.0 && marker.time <= 2.5));
+
+        let output_dir = evidence_dir
+            .clone()
+            .unwrap_or_else(|| workspace.root.join("r10-output"));
+        std::fs::create_dir_all(&output_dir).unwrap();
+        let destination = output_dir.join("r10-recovered-multicam.mp4");
+        let _ = std::fs::remove_file(&destination);
+        let request = studio::StudioRenderRequest {
+            project: project.clone(),
+            preset: "local".into(),
+            codec: studio::StudioCodec::H264,
+            width: 640,
+            height: 360,
+            fps: 30,
+            cap_mb: None,
+            bitrate_kbps: 2500,
+            destination: Some(destination.to_string_lossy().into_owned()),
+        };
+        let rendered = studio::render_core(&request, &workspace.root, |_| {})
+            .await
+            .expect("Studio render of the recovered replay handoff failed");
+        assert_eq!(
+            (rendered.width, rendered.height, rendered.fps),
+            (640, 360, 30)
+        );
+        assert!(destination.is_file());
+        assert!(rendered.size_bytes > 5_000);
+        let graph = std::fs::read_to_string(&rendered.filter_graph_path).unwrap();
+        assert!(
+            graph.contains("overlay="),
+            "multicam overlay missing from filter graph"
+        );
+        assert!(
+            graph.contains("scale="),
+            "third-person camera was not scaled"
+        );
+
+        let probe_output = std::process::Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-print_format",
+                "json",
+                "-show_format",
+                "-show_streams",
+            ])
+            .arg(&destination)
+            .output()
+            .expect("ffprobe failed to start");
+        assert!(
+            probe_output.status.success(),
+            "ffprobe failed: {}",
+            String::from_utf8_lossy(&probe_output.stderr)
+        );
+        let probe: Value = serde_json::from_slice(&probe_output.stdout).unwrap();
+        let video = probe["streams"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|stream| stream["codec_type"] == "video")
+            .expect("rendered MP4 has no video stream");
+        assert_eq!(video["codec_name"], "h264");
+        assert_eq!(video["width"], 640);
+        assert_eq!(video["height"], 360);
+        let duration: f64 = probe["format"]["duration"].as_str().unwrap().parse().unwrap();
+        assert!(
+            (duration - 2.5).abs() < 0.25,
+            "unexpected render duration {duration}"
+        );
+        let frames: u64 = video["nb_frames"].as_str().unwrap().parse().unwrap();
+        assert!(frames >= 65, "expected at least 65 rendered frames, got {frames}");
+
+        let evidence = json!({
+            "fixture": "한글 리플레이 (R10).mcpr",
+            "defect": "one markers.json entry without realTimestamp made the entire recording unreadable",
+            "originalSha256": original_sha256,
+            "damagedMarkerEntry": malformed_marker,
+            "recoveredMarkers": inspection.markers.iter().map(|marker| json!({
+                "label": marker.label,
+                "timeMs": marker.time_ms,
+                "hasPosition": marker.position.is_some(),
+            })).collect::<Vec<_>>(),
+            "handoffMarkers": handoff.markers,
+            "malformedRawEntryPreserved": true,
+            "backupByteExact": true,
+            "recordingFingerprintPreserved": true,
+            "restoredByteExact": true,
+            "render": {
+                "width": rendered.width,
+                "height": rendered.height,
+                "fps": rendered.fps,
+                "encoder": rendered.encoder,
+                "gpu": rendered.gpu,
+                "passes": rendered.passes,
+                "durationSec": rendered.duration_sec,
+                "sizeBytes": rendered.size_bytes,
+                "outputPath": destination.to_string_lossy(),
+                "filterGraphHasOverlay": graph.contains("overlay="),
+                "filterGraphHasScale": graph.contains("scale="),
+            },
+            "ffprobe": {
+                "format": probe["format"],
+                "videoStream": video,
+            },
+        });
+        if let Some(dir) = &evidence_dir {
+            std::fs::write(
+                dir.join("marker-recovery-post-fix.json"),
+                serde_json::to_vec_pretty(&evidence).unwrap(),
+            )
+            .unwrap();
+            let _ = std::fs::copy(&rendered.filter_graph_path, dir.join("r10-multicam-filter.txt"));
+            let _ = std::fs::copy(&recording_path, dir.join("r10-input-damaged-marker.mcpr"));
+        }
     }
 }
