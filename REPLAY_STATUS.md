@@ -1,6 +1,6 @@
 # Replay Studio Status
 
-- 기준일: 2026-12-31
+- 기준일: 2027-01-01
 - 레인: `/mnt/ssd240/lane-fullmoon-replay`
 - 브랜치: `feat/clips-replaymod-studio`
 - 릴리즈 격리: **12/31 릴리즈(`release/client-1231-rc`)와 완전 별개.** 메인 저장소, Oracle, 타 레인 수정 없음.
@@ -24,6 +24,7 @@
 | **R12** | ReplayMod 멀티캠/키프레임 타임라인 편집의 0초 미만·클립 길이 초과 타임스탬프와 역순 구간(start ≥ end)이 렌더 크래시·빈 출력으로 이어지던 zoompan pre-fit/pad 결함 수정, 실제 FFmpeg/ffprobe 검증 | **구현·검증 완료** |
 | **R13** | Studio 타임라인에서 원본보다 길게 늘린 미디어 클립의 후반부가 내보내기에서 캔버스 배경으로 사라지던 freeze/tpad 불일치 수정, 실제 FFmpeg/ffprobe 검증 | **구현·검증 완료** |
 | **R14** | Studio 자동 크로스페이드가 2초 초과 겹침에서도 프리뷰는 2초·내보내기는 겹침 전체(최대 5초)로 렌더되던 프리뷰/내보내기 페이드 불일치 수정, 실제 FFmpeg/ffprobe·픽셀 검증 | **구현·검증 완료** |
+| **R15** | Studio 16:9 프로젝트에서도 배경 블러 토글이 내보내기에는 적용되지만 프리뷰에서 9:16으로 제한되어 누락되던 프리뷰/내보내기 불일치 수정, 실제 StudioPreview 렌더·FFmpeg/ffprobe·픽셀 검증 | **구현·검증 완료** |
 
 ## R1 완료 범위
 
@@ -252,6 +253,15 @@
 - [x] 검증: replaymod 26개, R14 자동 크로스페이드 2개, R13 확장 클립 2개, R12 키프레임/멀티캠 2개, R11 극단 경로·R4 멀티캠·R7 프록시·렌더 취소·Studio 배치 가져오기·R9 폰트 회귀, FFmpeg 인자·그래프·키프레임·중복 키프레임·색 프리셋·자막 줄바꿈·오디오 계약 단위, `npm test` 299개, `npx tsc --noEmit`, `npm run build`
 - [x] R14 증거: `/mnt/ssd240/evidence/fullmoon-replay/` (`R14_GATE.md`, `R14_SUMMARY.md`, `R14_pre-fix-fail.log`, `R14_post-fix-pass.log`, `R14_ts-contract-pre-fix-fail.log`, `R14_ts-contract-post-fix-pass.log`, `r14-artifacts/`, `R14_SHA256SUMS`)
 
+## R15 안정화 완료 범위
+
+- [x] Studio 16:9 타임라인에서 배경 블러가 프리뷰에만 빠지고 내보내기에는 적용되던 불일치 수정
+  - 인스펙터의 배경 블러 토글과 라이브러리 원클릭 효과는 프로젝트 비율과 무관하게 `clip.backgroundBlur`를 켜고, 타임라인 `BLUR` 배지와 Rust `RenderGraph::build_media_layer` 내보내기도 비율과 무관하게 1.16× cover + `boxblur` 배경 레이어를 렌더한다. `StudioPreview`는 `shorts && clip.backgroundBlur` 조건 때문에 9:16에서만 `.studio-layer-bg`를 마운트해, 16:9 프로젝트(또는 9:16에서 16:9로 되돌린 프로젝트)의 미리보기와 최종 출력이 서로 달랐다.
+  - 배경 레이어의 `shorts` 게이트를 제거하고 `PreviewMedia` 메모 비교·비디오 동기화 의존성에서 불필요한 `shorts`를 제거해, `backgroundBlur=true`인 media/image 클립은 모든 비율에서 export와 같은 배경 레이어(`0.82 × transitionAlpha`, CSS blur)를 마운트하고 배경 `<video>`도 같은 seek/rate/transport sync를 받는다.
+  - fix-first: 실제 `StudioPreview` 컴포넌트를 SSR 렌더한 계약 테스트가 패치 전 16:9(`aspect=16:9`, `backgroundBlur=true`)에서 `.studio-layer-bg` 누락으로 exit 1, 패치 후 같은 테스트 exit 0. 같은 시나리오의 실제 640×360·15fps 16:9 FFmpeg 렌더는 패치 전후 모두 `scale=742:418:force_original_aspect_ratio=increase,crop=640:360,boxblur=8:2,eq=saturation=1.15,format=rgba,colorchannelmixer=aa=0.8200`과 corner pixel `[211,1,4]`(blur on) / `[6,10,25]`(blur off control)를 보여, 패치 전에는 내보내기만 배경을 칠하던 불일치가 패치 후 프리뷰 마운트와 일치함을 확인했다. 9:16 blur와 blur-off 제어군, foreground center `[253,0,0]`, ffprobe 640×360 H.264 2.000초, 전체 디코드 exit 0도 함께 검증했다.
+- [x] 검증: replaymod 26개, R15 16:9 background blur export 1개, R14 자동 크로스페이드 2개, R13 확장 클립 2개, R12 키프레임/멀티캠 2개, R11 극단 경로·R4 멀티캠·R7 프록시·렌더 취소·Studio 배치 가져오기·R9 폰트 회귀, background blur plan 1개, FFmpeg 인자·그래프·키프레임·중복 키프레임·색 프리셋·자막 줄바꿈·오디오 계약 단위, `npm test` 300개, `npx tsc --noEmit`, `npm run build`
+- [x] R15 증거: `/mnt/ssd240/evidence/fullmoon-replay/` (`R15_GATE.md`, `R15_SUMMARY.md`, `R15_ts-contract-pre-fix-fail.log`, `R15_ts-contract-post-fix-pass.log`, `R15_pre-fix-export.log`, `R15_post-fix-pass.log`, `R15_ts-blur-contract.log`, `r15-artifacts/`, `R15_SHA256SUMS`)
+
 ## R2 공개 계약
 
 R2에서 기존 6개 ReplayMod IPC에 아래 2개를 추가했다.
@@ -311,6 +321,7 @@ npm run build
 - R12 안정화 증거: `/mnt/ssd120/evidence/fullmoon-replay/` (멀티캠/키프레임 범위·zoompan pre-fit fix-first 실패·통과 로그, 실제 멀티캠 FFmpeg 렌더·ffprobe·전체 디코드 실측, 전체 게이트 로그, R12_SHA256SUMS)
 - R13 안정화 증거: `/mnt/ssd120/evidence/fullmoon-replay/` (확장 클립 freeze/tpad fix-first 실패·통과 로그, 실제 FFmpeg 렌더·ffprobe·픽셀·전체 디코드 실측, 전체 게이트 로그, R13_SHA256SUMS)
 - R14 안정화 증거: `/mnt/ssd240/evidence/fullmoon-replay/` (자동 크로스페이드 2초 상한 fix-first 실패·통과 로그, 실제 FFmpeg 렌더·ffprobe·필터그래프·픽셀·전체 디코드 실측, 전체 게이트 로그, R14_SHA256SUMS)
+- R15 안정화 증거: `/mnt/ssd240/evidence/fullmoon-replay/` (16:9 배경 블러 프리뷰 누락 fix-first 실패·통과 로그, 실제 StudioPreview 렌더·FFmpeg 렌더·ffprobe·필터그래프·픽셀·전체 디코드 실측, 전체 게이트 로그, R15_SHA256SUMS)
 - R4 통합 검증 증거: `/mnt/ssd240/evidence/fullmoon-replay/r4/` (R4_GATE, 브리지 UI 캡처, `.mcpr` SHA-256 왕복 실측, 멀티캠 FFmpeg 렌더·ffprobe, 전체 명령 로그)
 - R3 브리지 검증 증거: `/mnt/ssd240/evidence/fullmoon-replay/r3/` (Java 테스트·모드 빌드, Rust replaymod 테스트, TS 계약, 의존성 스캔)
 - R2 스크린샷·브라우저 검증 증거: `/mnt/ssd240/evidence/fullmoon-replay/r2-ui/`

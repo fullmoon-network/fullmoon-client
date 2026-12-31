@@ -12288,4 +12288,243 @@ mod tests {
         assert!(decode_ok, "full decode of the R14 output failed");
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[tokio::test]
+    async fn r15_wide_background_blur_export_evidence() {
+        let root = scratch_dir("r15-wide-blur");
+        let fixtures = root.join("fixtures");
+        std::fs::create_dir_all(&fixtures).unwrap();
+        let red_png = fixtures.join("r15-red.png");
+        ensure_solid_png(&red_png, "0xFF0000", 640, 360);
+        let imported = import_media_in(
+            &root,
+            &[red_png.to_string_lossy().into_owned()],
+        )
+        .await
+        .unwrap()
+        .assets;
+        let red = asset_by_name(&imported, "r15-red.png");
+
+        // R15: a 16:9 project with the per-clip blur toggle enabled and a
+        // half-scale foreground. The editor preview must show the 0.82-alpha
+        // blurred backdrop here, exactly as the exporter does; the control with
+        // the flag off exposes the dark canvas instead.
+        let mut blurred_project = base_project("r15-wide-blur", 640, 360, 15);
+        blurred_project.assets = imported.clone();
+        let mut clip = image_clip("r15-wide", &red.id, 0.0, 2.0);
+        clip.scale = 0.5;
+        clip.fit = StudioFit::Contain;
+        clip.background_blur = true;
+        blurred_project.tracks = vec![StudioTrack {
+            id: "t-video".into(),
+            kind: StudioTrackKind::Video,
+            name: "Video 1".into(),
+            clips: vec![clip],
+            ..StudioTrack::default()
+        }];
+        normalize_project(&mut blurred_project);
+        let mut control_project = blurred_project.clone();
+        control_project.tracks[0].clips[0].background_blur = false;
+
+        let evidence = std::env::var_os("FULLMOON_R15_EVIDENCE").map(PathBuf::from);
+        let output_dir = root.join("output");
+        std::fs::create_dir_all(&output_dir).unwrap();
+
+        let render_one = |project: &StudioProject, name: &str| {
+            let destination = output_dir.join(format!("r15-{name}.mp4"));
+            let _ = std::fs::remove_file(&destination);
+            let req = StudioRenderRequest {
+                project: project.clone(),
+                preset: "local".into(),
+                codec: StudioCodec::H264,
+                width: 640,
+                height: 360,
+                fps: 15,
+                cap_mb: None,
+                bitrate_kbps: 2000,
+                destination: Some(destination.to_string_lossy().into_owned()),
+            };
+            (req, destination)
+        };
+
+        let (blur_req, blur_destination) = render_one(&blurred_project, "wide-blur");
+        let blurred = match render_core(&blur_req, &root, |_| {}).await {
+            Ok(result) => result,
+            Err(error) => {
+                if let Some(dir) = &evidence {
+                    std::fs::create_dir_all(dir).unwrap();
+                    std::fs::write(
+                        dir.join("r15-export-observed.json"),
+                        serde_json::to_vec_pretty(&serde_json::json!({
+                            "renderOk": false,
+                            "error": error.to_string(),
+                            "outputExists": blur_destination.is_file(),
+                        }))
+                        .unwrap(),
+                    )
+                    .unwrap();
+                }
+                let _ = std::fs::remove_dir_all(&root);
+                panic!("R15 wide blur render failed: {error}");
+            }
+        };
+        assert!(blur_destination.is_file(), "R15 wide blur output was not written");
+        assert!(blurred.size_bytes > 1_000, "R15 wide blur output is empty");
+
+        let (control_req, control_destination) = render_one(&control_project, "wide-control");
+        let control = render_core(&control_req, &root, |_| {})
+            .await
+            .expect("R15 wide control render failed");
+        assert!(control_destination.is_file(), "R15 wide control output was not written");
+
+        let blur_probe = ffprobe_info(&blur_destination);
+        let control_probe = ffprobe_info(&control_destination);
+        let blur_video = blur_probe["streams"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|stream| stream["codec_type"] == "video")
+            .expect("blur output has no video stream");
+        assert_eq!(blur_video["codec_name"], "h264");
+        assert_eq!(blur_video["width"], 640);
+        assert_eq!(blur_video["height"], 360);
+        let blur_duration: f64 = blur_probe["format"]["duration"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(
+            (blur_duration - 2.0).abs() < 0.3,
+            "unexpected R15 blur duration {blur_duration}"
+        );
+        assert_eq!(control_probe["streams"][0]["width"], 640);
+
+        let blur_graph = std::fs::read_to_string(&blurred.filter_graph_path).unwrap_or_default();
+        let control_graph = std::fs::read_to_string(&control.filter_graph_path).unwrap_or_default();
+        let blur_chain = "scale=742:418:force_original_aspect_ratio=increase,crop=640:360,boxblur=8:2,eq=saturation=1.15,format=rgba,colorchannelmixer=aa=0.8200";
+        assert!(
+            blur_graph.contains(blur_chain),
+            "16:9 export must use the same blurred backdrop as preview:\n{blur_graph}"
+        );
+        assert!(
+            !control_graph.contains("boxblur="),
+            "backgroundBlur=false control must not emit a blur layer:\n{control_graph}"
+        );
+
+        let sample = |path: &Path, x: u32, y: u32| rgb_at_from_mp4(path, "0.8", x, y);
+        let blur_corner = sample(&blur_destination, 8, 8);
+        let blur_center = sample(&blur_destination, 320, 180);
+        let control_corner = sample(&control_destination, 8, 8);
+        let control_center = sample(&control_destination, 320, 180);
+
+        let blur_decode = std::process::Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-i"])
+            .arg(&blur_destination)
+            .args(["-f", "null", "-"])
+            .output()
+            .expect("R15 blur full decode failed to start");
+        let control_decode = std::process::Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-i"])
+            .arg(&control_destination)
+            .args(["-f", "null", "-"])
+            .output()
+            .expect("R15 control full decode failed to start");
+
+        let observed = serde_json::json!({
+            "test": "R15 16:9 widget background blur export evidence",
+            "aspect": blurred_project.aspect,
+            "canvas": "640x360",
+            "backgroundBlur": blurred_project.tracks[0].clips[0].background_blur,
+            "controlBackgroundBlur": control_project.tracks[0].clips[0].background_blur,
+            "blurGraphHasBoxblur": blur_graph.contains("boxblur=8:2"),
+            "blurGraphHasFullChain": blur_graph.contains(blur_chain),
+            "controlGraphHasBoxblur": control_graph.contains("boxblur="),
+            "blurCornerRgb": blur_corner,
+            "blurCenterRgb": blur_center,
+            "controlCornerRgb": control_corner,
+            "controlCenterRgb": control_center,
+            "blurDecodeOk": blur_decode.status.success(),
+            "controlDecodeOk": control_decode.status.success(),
+            "durationSec": blurred.duration_sec,
+            "ffprobeDuration": blur_duration,
+            "blurOutputSha256": sha256_file(&blur_destination),
+            "controlOutputSha256": sha256_file(&control_destination),
+        });
+        println!("R15 OBSERVED {observed}");
+
+        if let Some(dir) = &evidence {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(
+                dir.join("r15-wide-blur-project.json"),
+                serde_json::to_vec_pretty(&blurred_project).unwrap(),
+            )
+            .unwrap();
+            std::fs::write(
+                dir.join("r15-wide-control-project.json"),
+                serde_json::to_vec_pretty(&control_project).unwrap(),
+            )
+            .unwrap();
+            std::fs::write(
+                dir.join("r15-export-observed.json"),
+                serde_json::to_vec_pretty(&observed).unwrap(),
+            )
+            .unwrap();
+            std::fs::write(
+                dir.join("r15-wide-blur-ffprobe.json"),
+                serde_json::to_vec_pretty(&blur_probe).unwrap(),
+            )
+            .unwrap();
+            std::fs::write(dir.join("r15-wide-blur-filter.txt"), &blur_graph).unwrap();
+            std::fs::write(dir.join("r15-wide-control-filter.txt"), &control_graph).unwrap();
+            let _ = std::fs::copy(&blur_destination, dir.join("r15-wide-blur.mp4"));
+            let _ = std::fs::copy(&control_destination, dir.join("r15-wide-control.mp4"));
+            std::fs::write(
+                dir.join("r15-wide-blur-decode.log"),
+                format!(
+                    "exit={:?}\nstderr={}\n",
+                    blur_decode.status.code(),
+                    String::from_utf8_lossy(&blur_decode.stderr),
+                ),
+            )
+            .unwrap();
+            std::fs::write(
+                dir.join("r15-wide-control-decode.log"),
+                format!(
+                    "exit={:?}\nstderr={}\n",
+                    control_decode.status.code(),
+                    String::from_utf8_lossy(&control_decode.stderr),
+                ),
+            )
+            .unwrap();
+        }
+
+        assert!(
+            blur_decode.status.success(),
+            "full decode of the R15 blur output failed: {}",
+            String::from_utf8_lossy(&blur_decode.stderr)
+        );
+        assert!(
+            control_decode.status.success(),
+            "full decode of the R15 control output failed: {}",
+            String::from_utf8_lossy(&control_decode.stderr)
+        );
+        assert!(
+            blur_corner[0] > 180 && blur_corner[1] < 50 && blur_corner[2] < 50,
+            "wide blur export must paint the red 0.82-alpha backdrop at the corner, got {blur_corner:?}"
+        );
+        assert!(
+            blur_center[0] > 220,
+            "foreground red must remain opaque at center, got {blur_center:?}"
+        );
+        assert!(
+            control_corner.iter().all(|channel| *channel < 50),
+            "backgroundBlur=false control must expose the dark canvas at the corner, got {control_corner:?}"
+        );
+        assert!(
+            control_center[0] > 220,
+            "control foreground red must remain opaque at center, got {control_center:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
 }
