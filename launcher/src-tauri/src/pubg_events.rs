@@ -47,6 +47,13 @@ const HUD_TEXT_ROWS: f32 = 7.0;
 /// stay well below this; a grey smoke bank can match white-text brightness and
 /// edge fractions while having a solid interior above it.
 const HUD_SOLID_MAX: f32 = 0.65;
+/// Minimum fraction of cells in the topmost kill-feed text band whose
+/// foreground occupancy must change for a frame to count as a new row rather
+/// than the same row fading/brightening in place.
+const FEED_SHAPE_CHANGE_MIN: f32 = 0.02;
+/// Maximum drop in the top band's peak foreground luma relative to the
+/// previous frame before it is treated as a fade of the existing row.
+const FEED_FADE_PEAK_RATIO: f32 = 0.90;
 /// Minimum luma separation above the kill-feed ROI's dark background for a
 /// low-contrast glyph to count as foreground. Night maps and fading feed rows
 /// can render neutral text around luma 120-140, below the fixed 145 floor
@@ -165,6 +172,13 @@ struct Features {
     span_x: f32,
     bands: u8,
     changed: f32,
+    /// Fraction of cells in the topmost text band whose foreground occupancy
+    /// differs from the previous frame. A new/shifted row changes glyph
+    /// shapes; an alpha fade leaves the mask intact until brightness collapse.
+    top_shape_changed: f32,
+    /// True when the top band's peak foreground luma fell relative to the
+    /// previous frame, as happens while an existing row fades out.
+    top_fading: bool,
     /// Fraction of the ROI's samples that stayed inside the captured frame.
     /// It drops below 1.0 when only part of a Wayland window is on-screen.
     coverage: f32,
@@ -194,6 +208,13 @@ pub struct Vision {
     /// is still on screen. Keep it so the row can be emitted once the guard
     /// opens instead of being lost when later frames show no pixel change.
     feed_pending: bool,
+    /// Binary foreground occupancy of the previous frame's topmost kill-feed
+    /// text band in FEED_ROI-local coordinates. A new or shifted row changes
+    /// the glyph mask; a fade keeps it and only lowers its brightness.
+    feed_prev_mask: Vec<u8>,
+    /// Peak foreground luma in the previous frame's topmost kill-feed band,
+    /// used to recognise an in-place fade rather than a new row.
+    feed_prev_peak: Option<u8>,
     center_state: Option<EventKind>,
     center_quiet: u8,
     /// Kill attribution is held after the death overlay (killcam / spectator
@@ -601,6 +622,8 @@ impl Vision {
             feed_quiet: 0,
             feed_last_emit: None,
             feed_pending: false,
+            feed_prev_mask: vec![0; FEED_ROI.w * FEED_ROI.h],
+            feed_prev_peak: None,
             center_state: None,
             center_quiet: 0,
             dead_until: None,
@@ -642,6 +665,11 @@ impl Vision {
         }
     }
 
+    fn clear_feed_tracking(&mut self) {
+        self.feed_prev_mask.fill(0);
+        self.feed_prev_peak = None;
+    }
+
     /// Drop in-flight HUD state when a different screen takes over (menu,
     /// loading screen, map change). A geometric ROI re-seat deliberately
     /// keeps this state; a scene replacement must not.
@@ -650,6 +678,7 @@ impl Vision {
         self.feed_quiet = 0;
         self.feed_last_emit = None;
         self.feed_pending = false;
+        self.clear_feed_tracking();
         self.center_state = None;
         self.center_quiet = 0;
         self.static_frames = 0;
@@ -836,13 +865,16 @@ impl Vision {
     }
 
     fn feature(
-        &self,
+        &mut self,
         frame: &Frame,
         roi: Rect,
         content: Option<ContentMap>,
         previous_same: bool,
     ) -> Features {
         if content.is_some_and(|content| map_roi(roi, content).is_none()) {
+            if roi == FEED_ROI {
+                self.clear_feed_tracking();
+            }
             return Features::default();
         }
         let fg_floor = if roi == FEED_ROI {
@@ -959,6 +991,9 @@ impl Vision {
             }
         }
         if sampled == 0 {
+            if roi == FEED_ROI {
+                self.clear_feed_tracking();
+            }
             return Features::default();
         }
         mask_boundary_background(&mut mask[..roi.w * roi.h], roi.w, roi.h, BACKGROUND);
@@ -968,6 +1003,7 @@ impl Vision {
         // Pixel change stays scene-wide so a darkened death overlay or a
         // shifted feed row still registers even when its dark backing is not
         // foreground.
+        let mut row_peak = [0u8; CANON_H];
         for yy in 0..roi.h {
             for xx in 0..roi.w {
                 let idx = yy * roi.w + xx;
@@ -983,6 +1019,7 @@ impl Vision {
                 rows[yy] = rows[yy].saturating_add(cell_fg as u16);
                 let mut cell_gold = 0u16;
                 let mut cell_cyan = 0u16;
+                let mut cell_peak = 0u8;
                 for sub_y in 0..SUB {
                     for sub_x in 0..SUB {
                         let Some((r, g, b, _)) = sample_pixel(xx, yy, sub_x, sub_y) else {
@@ -993,12 +1030,18 @@ impl Vision {
                         red += re as usize;
                         cell_gold = cell_gold.saturating_add(go as u16);
                         cell_cyan = cell_cyan.saturating_add(cya as u16);
+                        if roi == FEED_ROI {
+                            cell_peak = cell_peak.max(luma(r, g, b));
+                        }
                     }
                 }
                 gold += cell_gold as usize;
                 cyan += cell_cyan as usize;
                 gold_rows[yy] = gold_rows[yy].saturating_add(cell_gold);
                 cyan_rows[yy] = cyan_rows[yy].saturating_add(cell_cyan);
+                if roi == FEED_ROI {
+                    row_peak[yy] = row_peak[yy].max(cell_peak);
+                }
             }
         }
 
@@ -1103,6 +1146,50 @@ impl Vision {
                     .sum(),
             )
         });
+        let (top_shape_changed, top_fading) = if roi == FEED_ROI {
+            if let Some((start, end)) = top_band {
+                let mut changed_cells = 0usize;
+                let mut cells = 0usize;
+                for yy in start..end {
+                    for xx in 0..roi.w {
+                        let idx = yy * roi.w + xx;
+                        let current =
+                            (mask[idx] & CELL_FG_MASK) != 0 && (mask[idx] & BACKGROUND) == 0;
+                        let previous = self.feed_prev_mask.get(idx).copied().unwrap_or(0) != 0;
+                        if current != previous {
+                            changed_cells += 1;
+                        }
+                        cells += 1;
+                    }
+                }
+                let peak = row_peak[start..end].iter().copied().max().unwrap_or(0);
+                let shape = if previous_same && cells > 0 {
+                    changed_cells as f32 / cells as f32
+                } else {
+                    0.0
+                };
+                let fading = previous_same
+                    && self.feed_prev_peak.is_some_and(|previous| {
+                        previous > 0 && (peak as f32) < (previous as f32) * FEED_FADE_PEAK_RATIO
+                    });
+                self.feed_prev_mask.fill(0);
+                for yy in start..end {
+                    for xx in 0..roi.w {
+                        let idx = yy * roi.w + xx;
+                        if (mask[idx] & CELL_FG_MASK) != 0 && (mask[idx] & BACKGROUND) == 0 {
+                            self.feed_prev_mask[idx] = 1;
+                        }
+                    }
+                }
+                self.feed_prev_peak = (peak > 0).then_some(peak);
+                (shape, fading)
+            } else {
+                self.clear_feed_tracking();
+                (0.0, false)
+            }
+        } else {
+            (0.0, false)
+        };
         let span_x = if fg > 0 {
             (max_x.saturating_sub(min_x) + 1) as f32 / visible_w as f32
         } else {
@@ -1139,6 +1226,8 @@ impl Vision {
             span_x: normalise_line(span_x),
             bands,
             changed: normalise_area(changed as f32 / count),
+            top_shape_changed,
+            top_fading,
             coverage: (sampled as f32 / SUB_SQ as f32) / (roi.w * roi.h) as f32,
         }
     }
@@ -1150,18 +1239,10 @@ impl Vision {
         let first = self.frames == 0;
         let reseating = self.reseat_warmup > 0;
         let previous_same = !first && !reseating;
-        let (feed, center, alive) = match self.content {
-            Some(content) => (
-                self.feature(frame, FEED_ROI, Some(content), previous_same),
-                self.feature(frame, CENTER_ROI, Some(content), previous_same),
-                self.feature(frame, ALIVE_ROI, Some(content), previous_same),
-            ),
-            None => (
-                self.feature(frame, FEED_ROI, None, previous_same),
-                self.feature(frame, CENTER_ROI, None, previous_same),
-                self.feature(frame, ALIVE_ROI, None, previous_same),
-            ),
-        };
+        let content = self.content;
+        let feed = self.feature(frame, FEED_ROI, content, previous_same);
+        let center = self.feature(frame, CENTER_ROI, content, previous_same);
+        let alive = self.feature(frame, ALIVE_ROI, content, previous_same);
         let cur_luma = self.visible_luma();
         if first {
             // Seed the quiet model from the first real frame so a lobby or
@@ -1450,7 +1531,14 @@ impl Vision {
             && ((feed_energy - feed_bg_energy) > 0.028 || feed.changed > 0.018);
         if feed_candidate {
             let quiet = self.feed_quiet;
-            let new_row = !self.feed_active || feed.changed > 0.075;
+            // A row fading through partial transparency changes most glyph
+            // pixels, so raw `changed` alone looks like a new row. Require a
+            // real change in the top band's glyph mask and reject a frame
+            // whose peak foreground brightness is falling.
+            let new_row = !self.feed_active
+                || (feed.changed > 0.075
+                    && feed.top_shape_changed > FEED_SHAPE_CHANGE_MIN
+                    && !feed.top_fading);
             let spacing_ok = self
                 .feed_last_emit
                 .is_none_or(|last| now.duration_since(last) >= Duration::from_millis(650));
@@ -2866,6 +2954,19 @@ mod tests {
         text(&mut f, w, 222 * s, 33 * s, s, part[4], [245, 245, 245]);
         text(&mut f, w, 276 * s, 33 * s, s, part[5], [245, 245, 245]);
         f
+    }
+
+    /// Blend an opaque synthetic HUD frame over the bare scene to model a
+    /// row fading through partial transparency.
+    fn fade_frame(base: &[u8], overlay: &[u8], alpha: f32) -> Vec<u8> {
+        base.iter()
+            .zip(overlay.iter())
+            .map(|(&bare, &hud)| {
+                (bare as f32 * (1.0 - alpha) + hud as f32 * alpha)
+                    .round()
+                    .clamp(0.0, 255.0) as u8
+            })
+            .collect()
     }
 
     /// Three-row kill feed where the newest row is at the top and older
@@ -5163,6 +5264,104 @@ mod tests {
 
         run_case("knock", [75, 195, 255], EventKind::Knock);
         run_case("headshot", [255, 190, 55], EventKind::Headshot);
+    }
+
+    #[test]
+    fn fading_killfeed_row_does_not_reemit_duplicate_events() {
+        // A kill-feed row fades out over several 3 Hz samples. The fade
+        // changes nearly every glyph pixel in FEED_ROI, so the raw frame
+        // `changed` fraction can cross the new-row threshold and re-emit the
+        // same row as another Kill after the 650 ms spacing guard opens. The
+        // top-band structure did not change, only its opacity.
+        let (w, h) = (1920, 1080);
+        let start = Instant::now();
+        let clock = std::cell::Cell::new(0u64);
+        let mut vision = Vision::new();
+        let mut tracker = Tracker::default();
+        let mut step = |bytes: &[u8]| -> Vec<EventKind> {
+            let ms = clock.get() + 333;
+            clock.set(ms);
+            let now = start + Duration::from_millis(ms);
+            let mut added = Vec::new();
+            for detection in vision.analyze(
+                &Frame {
+                    width: w,
+                    height: h,
+                    rgb: bytes,
+                },
+                now,
+            ) {
+                if tracker.push_from(now, detection.kind, detection.roi) == Push::Added {
+                    added.push(detection.kind);
+                }
+            }
+            added
+        };
+
+        for phase in 100..106 {
+            assert!(
+                step(&world(w, h, phase)).is_empty(),
+                "quiet in-match baseline must not emit"
+            );
+        }
+
+        let base = world(w, h, 140);
+        let opaque = world_feed_stack(
+            w,
+            h,
+            140,
+            ("OMEGA", "SIGMA"),
+            ("ALPHA", "BETA"),
+            ("GAMMA", "DELTA"),
+            None,
+            None,
+        );
+        let first = step(&opaque);
+        assert_eq!(
+            first
+                .iter()
+                .filter(|&&kind| kind == EventKind::Kill)
+                .count(),
+            1,
+            "opaque feed row must emit one Kill: {first:?}"
+        );
+        assert!(
+            !first.contains(&EventKind::Knock) && !first.contains(&EventKind::Headshot),
+            "plain feed row was misclassified: {first:?}"
+        );
+
+        // Model PUBG's row fade-out as alpha blending against the same world.
+        for tenth in 1..=5 {
+            let alpha = 1.0 - tenth as f32 * 0.1;
+            let faded = fade_frame(&base, &opaque, alpha);
+            let added = step(&faded);
+            assert!(
+                added.is_empty(),
+                "fading killfeed row at alpha {alpha:.1} re-emitted: {added:?}"
+            );
+        }
+
+        // The new-row path must stay alive after a fade: a fresh opaque row
+        // with different names still emits exactly one Kill.
+        let next = world_feed_stack(
+            w,
+            h,
+            141,
+            ("QUEBEC", "ROMEO"),
+            ("OMEGA", "SIGMA"),
+            ("ALPHA", "BETA"),
+            None,
+            None,
+        );
+        let later = step(&next);
+        assert!(
+            later.contains(&EventKind::Kill),
+            "a genuine new row after the fade was lost: {later:?}"
+        );
+        assert!(
+            !later.contains(&EventKind::Knock) && !later.contains(&EventKind::Headshot),
+            "the new row after the fade was misclassified: {later:?}"
+        );
     }
 
     #[test]

@@ -1,7 +1,7 @@
 # Fullmoon PUBG 클립 지원 — 최종 검증 및 마감 상태
 
 - 작성 시각: 2026-12-27 KST
-- 최종 갱신: 2026-12-31 KST (3.42 킬피드 이전 행 마커 오귀속 수정)
+- 최종 갱신: 2026-12-31 KST (3.43 킬피드 페이드 중복 이벤트 수정)
 - 워크트리: `/mnt/ssd120/lane-fullmoon-pubg` (branch `feat/clips-pubg`)
 - 빌드 타겟: `launch.sh` 미지정으로 `CARGO_TARGET_DIR=/mnt/ssd240/build/cargo-target/fullmoon-pubg`
 - 작업 영역: `launcher/src-tauri` (Rust core), `launcher/src` (Tauri webview UI)
@@ -488,6 +488,15 @@
 - 전체 게이트: `cargo-test.log` **210 passed / 0 failed / 54 ignored**(24.91 s; `pubg_events::tests` 44 passed / 20 ignored), `npm-test.log` **65 passed / 0 failed**(896.8 ms), `tsc-exit.txt` **exit 0**(`tsc.log` 0 B), `invasive-scan.txt` Rust 41 + web 43 파일 프로덕션 매치 **0**·변경 파일 전체 매치 **0**, `measure.log` 합성 1080p/1440p 정확도 **7/7·오탐 0**(debug profile, analyze avg 13.31/13.30 ms, max 19.32 ms). `gate.txt`에서 최종 테스트 직후 load=2.62, io some avg10=0.15, MemAvailable=13692688 kB를 기록했다.
 - 한계(정직): 1920×1080 합성 3행 킬피드만 단위 검증했다. 실제 PUBG/Steam/Proton/BattlEye 라이브 경기, 킬피드 페이드·애니메이션, ROI 밖으로 밀려나는 행/부분 가시 행, 비동기 ROI 감지, HDR/톤매핑, 실기 4K 소스는 미검증이다. 상단 텍스트 밴드 기반 분류는 최상단 행에 마커가 실제로 붙어 있을 때만 gold/cyan을 수용하는 보수적 규칙이므로, PUBG HUD가 마커를 별도 밴드나 아이콘으로 렌더링하는 경우 후속 조정이 필요하다.
 
+### 3.43 킬피드 페이드/부분 투명도에서 같은 행이 중복 Kill로 재방출
+
+- 발견: PUBG 킬피드 행이 사라지기 전에 부분 투명도로 페이드되면, 3 Hz 샘플 사이에 ROI 안의 글리프 픽셀 대부분이 변한다. 기존 `Vision::analyze`는 `feed.changed > 0.075`만으로 새 행을 판정하므로, 같은 행이 650 ms 간격 뒤 다시 `Kill`로 방출됐다. 합성 1920×1080 3행 킬피드를 0.1 알파 단위로 페이드한 실측에서 alpha 0.8에서 `[Kill]`이 재방출됐다.
+- 수정: `Vision::feature`가 `FEED_ROI` 최상단 텍스트 밴드의 이전 프레임 전경 점유 마스크(`feed_prev_mask`)와 피크 전경 luma(`feed_prev_peak`)를 추적한다. 새 행 판정은 기존 `feed.changed > 0.075`에 더해 최상단 밴드 형상 변화(`top_shape_changed > 0.02`)를 요구하고, 피크 luma가 이전 프레임의 90% 미만으로 떨어진 페이드 프레임(`top_fading`)은 제외한다. 첫 행 방출(`!feed_active`)과 3.42의 최상단 밴드 색상 판정은 유지하며, 장면 전환·메뉴·ROI 이탈 시 추적 상태를 초기화한다.
+- 회귀 테스트: `fading_killfeed_row_does_not_reemit_duplicate_events` — 합성 1920×1080 `world_feed_stack`을 alpha 1.0→0.5로 0.1씩 감소시키며 최초 `Kill` 1건 외 추가 방출이 없는지 검증하고, 페이드 뒤 새 이름의 불투명 행이 다시 `Kill`로 검출되는지도 확인한다.
+- fix-first 실측: `pre-fix-feed-fade.log` **0 passed / 1 failed** — `fading killfeed row at alpha 0.8 re-emitted: [Kill]`; `post-fix-feed-fade.log` **1 passed / 0 failed**.
+- 전체 게이트: `cargo-test.log` **211 passed / 0 failed / 54 ignored**(34.88 s; `pubg_events::tests` 45 passed / 20 ignored), `npm-test.log` **65 passed / 0 failed**(662.8 ms), `tsc-exit.txt` **exit 0**(`tsc.log` 0 B), `invasive-scan.txt` Rust 41 + web 43 파일 프로덕션 매치 **0**·변경 파일 전체 매치 **0**, `measure.log` 합성 1080p/1440p 정확도 **7/7·오탐 0**(debug profile, analyze avg 12.66/12.03 ms, max 17.48 ms). `gate.txt`에서 최종 테스트 직후 load=2.75, io some avg10=4.23, MemAvailable=14416372 kB를 기록했다.
+- 한계(정직): 1920×1080 합성 킬피드의 균일 알파 페이드만 단위 검증했다. 실제 PUBG/Steam/Proton/BattlEye 라이브 경기, PUBG 고유의 행별 페이드 곡선·이징·HUD 애니메이션, 영상 압축/모션 블러, HDR/톤매핑, 실기 4K 소스는 미검증이다. 피크 luma 급락은 페이드로 간주하므로, 게임 HUD 자체가 갑자기 어두워지는 별도 연출이 있다면 새 행 판정과의 상호작용을 실기에서 재확인해야 한다.
+
 ## 4. 최종 테스트/빌드 게이트
 
 | 게이트 | 결과 | 증거 |
@@ -503,7 +512,8 @@
 - **3.40 게이트(2026-12-31):** `cargo test` **207 passed / 0 failed / 54 ignored**(64.49 s), Node 22 `npm test` **65 passed / 0 failed**, `npx tsc --noEmit` **exit 0**, 비침투 스캔 **0/0**. 증거는 `pubg-bright-background/{cargo-test.log,npm-test.log,tsc.log,tsc-exit.txt,invasive-scan.txt,gate.txt,measure.log}`이며, `gate.txt`에서 load1=0.54·io some avg10=1.26·MemAvailable=14021480 kB를 기록했다.
 - **3.41 최신 게이트(2026-12-31):** `cargo test` **209 passed / 0 failed / 54 ignored**(20.44 s), `pubg_events::tests` **43 passed / 20 ignored**, Node 22 `npm test` **65 passed / 0 failed**, `npx tsc --noEmit` **exit 0**, 비침투 스캔 **0/0**. 증거는 `pubg-multikill-tracker/{cargo-test.log,pubg-events-tests.log,npm-test.log,tsc-exit.txt,invasive-scan.txt,measure.log,gate.txt}`이며, `gate.txt`에서 테스트 직후 load=4.00·io some avg10=0.04·MemAvailable=13331224 kB를 기록했다.
 - **3.42 최신 게이트(2026-12-31):** `cargo test` **210 passed / 0 failed / 54 ignored**(24.91 s), `pubg_events::tests` **44 passed / 20 ignored**, Node 22 `npm test` **65 passed / 0 failed**, `npx tsc --noEmit` **exit 0**, 비침투 스캔 **0/0**. 증거는 `pubg-knock-finish-marker/{cargo-test.log,pubg-events-tests.log,npm-test.log,tsc-exit.txt,invasive-scan.txt,measure.log,gate.txt}`이며, `gate.txt`에서 최종 테스트 직후 load=2.62·io some avg10=0.15·MemAvailable=13692688 kB를 기록했다.
-- 초기 56-test 로그(`final-npm-*`, `final-npm-gate.log`)는 select 회귀 테스트 추가 전 기록이고, 57-test 로그(`native-theme-npm-gate.log`/`native-theme-cargo-gate.log`)는 미리보기 프록시 회귀 테스트 추가 전 기록이다. 58-test `wayland-triple-crop` 기록은 3.39 기준이고, 3.41 후속 수정 이후 최신 기준은 `cargo test` 209개(54 ignored)·`npm test` 65개다. 3.39에서 Node 22 `npm test` 58/58(1006.2 ms)과 Vite build(2.11 s)를 재확인했다.
+- **3.43 최신 게이트(2026-12-31):** `cargo test` **211 passed / 0 failed / 54 ignored**(34.88 s), `pubg_events::tests` **45 passed / 20 ignored**, Node 22 `npm test` **65 passed / 0 failed**, `npx tsc --noEmit` **exit 0**, 비침투 스캔 **0/0**. 증거는 `pubg-feed-fade-duplicate/{pre-fix-feed-fade.log,post-fix-feed-fade.log,pubg-events-tests.log,cargo-test.log,npm-test.log,tsc-exit.txt,invasive-scan.txt,measure.log,gate.txt}`이며, `gate.txt`에서 최종 테스트 직후 load=2.75·io some avg10=4.23·MemAvailable=14416372 kB를 기록했다.
+- 초기 56-test 로그(`final-npm-*`, `final-npm-gate.log`)는 select 회귀 테스트 추가 전 기록이고, 57-test 로그(`native-theme-npm-gate.log`/`native-theme-cargo-gate.log`)는 미리보기 프록시 회귀 테스트 추가 전 기록이다. 58-test `wayland-triple-crop` 기록은 3.39 기준이고, 3.43 후속 수정 이후 최신 기준은 `cargo test` 211개(54 ignored)·`npm test` 65개다. 3.39에서 Node 22 `npm test` 58/58(1006.2 ms)과 Vite build(2.11 s)를 재확인했다.
 
 ## 5. 증거 파일 목록 (`/mnt/ssd120/evidence/fullmoon-pubg/`)
 
@@ -561,6 +571,7 @@
 - `pubg-bright-background/{pre-fix-bright-background.log,post-fix-bright-background.log,pubg-events-tests.log,cargo-test.log,cargo-exit.txt,npm-test.log,npm-exit.txt,node-version.txt,tsc.log,tsc-exit.txt,invasive-scan.txt,measure.log,gate.txt,summary.md,commit.txt,diff-stat.txt,git-status.txt,sha256.txt}` — 설원·밝은 하늘 배경에서 단일 킬피드 행·킬 배너 미탐(pre 0/1→post 1/0), 전체 cargo/npm/tsc/비침투 게이트
 - `pubg-multikill-tracker/{pre-fix-multikill.log,post-fix-multikill.log,pubg-events-tests.log,cargo-test.log,cargo-exit.txt,npm-test.log,npm-exit.txt,node-version.txt,tsc.log,tsc-exit.txt,invasive-scan.txt,invasive_scan.py,measure.log,gate.txt,summary.md,commit.txt,diff-stat.txt,git-status.txt,sha256.txt}` — 3 Hz 다중 킬·헤드샷 버스트 Tracker 쿨다운 이벤트 병합(pre 0/1→post 1/0), 전체 cargo/npm/tsc/비침투 게이트
 - `pubg-knock-finish-marker/{pre-fix-knock-finish.log,post-fix-knock-finish.log,pubg-events-tests.log,cargo-test.log,cargo-exit.txt,npm-test.log,npm-exit.txt,node-version.txt,tsc.log,tsc-exit.txt,invasive-scan.txt,invasive_scan.py,measure.log,measure-exit.txt,gate.txt,summary.md,commit.txt,diff-stat.txt,git-status.txt,sha256.txt}` — 킬피드 이전 행 cyan/gold 마커의 새 finish 킬 행 오귀속(pre 0/1→post 1/0), 전체 cargo/npm/tsc/비침투 게이트
+- `pubg-feed-fade-duplicate/{pre-fix-feed-fade.log,post-fix-feed-fade.log,pubg-events-tests.log,cargo-test.log,cargo-exit.txt,npm-test.log,npm-exit.txt,node-version.txt,tsc.log,tsc-exit.txt,invasive-scan.txt,invasive_scan.py,measure.log,measure-exit.txt,gate.txt,summary.md,commit.txt,diff-stat.txt,git-status.txt,sha256.txt}` — 킬피드 페이드/부분 투명도에서 같은 행의 중복 Kill 재방출(pre 0/1→post 1/0), 전체 cargo/npm/tsc/비침투 게이트
 
 ## 6. 남은 한계 (미검증으로 명시)
 
@@ -568,6 +579,7 @@
 - 3.40의 밝은 배경 마스킹은 합성 1920×1080 프레임 기준이다. 실제 Vikendi 설원/하늘의 반투명 HUD 배경·HDR/톤매핑·실기 4K 소스에서의 동작은 미검증이다.
 - 3.41의 다중 킬/헤드샷 Tracker 수정은 합성 1920×1080 킬피드 프레임과 단위 시계 기준이다. 실제 PUBG 킬피드 페이드/애니메이션, 배너·킬피드 비동기 감지, HDR/톤매핑, 실기 4K 소스·라이브 세션은 미검증이며, 교차 ROI 중복 억제는 시간 기반 1.4 s/0.9 s 쿨다운 한계를 유지한다.
 - 3.42의 킬피드 마커 오귀속 수정은 합성 1920×1080 3행 킬피드 프레임만 단위 검증했다. 실제 PUBG/Steam/Proton/BattlEye 라이브 경기, 킬피드 페이드·애니메이션, ROI 밖으로 밀려나는 행/부분 가시 행, 비동기 ROI 감지, HDR/톤매핑, 실기 4K 소스는 미검증이며, 상단 텍스트 밴드에 마커가 함께 렌더링된다는 가정을 유지한다.
+- 3.43의 킬피드 페이드 중복 수정은 합성 1920×1080 균일 알파 페이드만 단위 검증했다. 실제 PUBG/Steam/Proton/BattlEye 라이브 경기, 행별 페이드 곡선·이징·HUD 애니메이션, 영상 압축/모션 블러, HDR/톤매핑, 실기 4K 소스는 미검증이며, 피크 luma 급락을 페이드로 간주하는 보수적 규칙을 유지한다.
 - Windows/macOS 실기 런타임, Windows NSIS 패키지, 실제 GPU 인코더 경로는 미검증이다.
 - 실제 Oracle `fullmoon.ink` 업로드, DB 저장, 실제 Discord webhook 전송은 미검증이다(순수 v2 검증기 + 로컬 HTTP E2E까지만 검증).
 - UI E2E 40화면은 headless Chromium + MockCore다. 패키징 Tauri WebKitGTK 실창은 클립 편집기 select 닫힘·팝업 테마와 캐시 Blob 프록시 미리보기 재생의 두 경계만 검증했으며, 오디오 청취·시킹 프레임 정확도·전체 화면·Windows/macOS WebView 실측은 아니다.
