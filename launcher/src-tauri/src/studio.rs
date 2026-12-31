@@ -3751,10 +3751,17 @@ impl<'a> RenderGraph<'a> {
                 "[{input_index}:v]trim=start=0:duration={source_span:.4},setpts=(PTS-STARTPTS)/{speed:.4},fps={}",
                 self.fps
             );
-            if clip.freeze > 0.002 {
+            // Preview `baseDuration()` plays the trimmed source for
+            // `source_span / speed` seconds and then holds its final frame
+            // until the clip's out-point. Frontend-saved projects clamp
+            // `freeze` to 10 s while leaving an extended `duration` intact, so
+            // padding only `freeze` ended the layer early and exposed the
+            // canvas for the rest of the clip. Pad the actual timeline
+            // remainder (bounded by the clip duration) instead.
+            let tail_hold = (clip_duration - source_span / speed).max(0.0);
+            if tail_hold > 0.002 {
                 chain.push_str(&format!(
-                    ",tpad=stop_mode=clone:stop_duration={:.4}",
-                    clip.freeze.min(30.0)
+                    ",tpad=stop_mode=clone:stop_duration={tail_hold:.4}"
                 ));
             }
             chain.push_str(&format!(
@@ -11759,6 +11766,240 @@ mod tests {
                 ),
             )
             .unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// R13: Studio preview holds the final media frame for the whole clip
+    /// duration (`baseDuration() = sourceSpan / speed`, then frozen). When a
+    /// ReplayMod/Studio clip is extended past its source, `updateClip()` writes
+    /// freeze = duration - base and `normalizeProject()` clamps it to 10 s
+    /// while leaving `duration` longer. The exporter must still cover the full
+    /// clip: before R13 it padded only `freeze` seconds and let the canvas show
+    /// through the rest of the clip.
+    #[test]
+    fn r13_extended_media_clip_tpad_covers_full_duration() {
+        let job = scratch_dir("r13-graph");
+        let mut clip = video_clip("extended", Some("cam"), 0.0, 15.0);
+        clip.source_span = 2.0;
+        // Frontend-normalized project: 2 s source, 15 s clip, freeze clamped
+        // to 10 s (13 s would have been the unclamped hold).
+        clip.freeze = 10.0;
+        clip.fit = StudioFit::Cover;
+        let mut project = base_project("r13-graph", 640, 360, 30);
+        project.tracks = vec![StudioTrack {
+            id: "t-video".into(),
+            kind: StudioTrackKind::Video,
+            name: "1인칭 캠".into(),
+            clips: vec![clip],
+            ..StudioTrack::default()
+        }];
+        normalize_project(&mut project);
+        let clip = &project.tracks[0].clips[0];
+        assert_eq!(clip.duration, 15.0);
+        assert_eq!(clip.freeze, 10.0, "frontend freeze clamp is preserved");
+        assert_eq!(clip.source_span, 2.0);
+
+        let mut resolved = HashMap::new();
+        resolved.insert(
+            "cam".into(),
+            ResolvedMedia {
+                path: PathBuf::from("/tmp/cam.mp4"),
+                kind: StudioAssetKind::Video,
+                duration_sec: 2.0,
+                has_audio: false,
+                peak: 0.0,
+            },
+        );
+        let plan = build_render_plan(&project, &resolved, &job, 640, 360, 30, 15.0).unwrap();
+        let script = &plan.script;
+        assert!(
+            script.contains("tpad=stop_mode=clone:stop_duration=13.0000"),
+            "tail hold must cover 15 s - 2 s source, not only the clamped 10 s freeze: {script}"
+        );
+        assert!(
+            script.contains("trim=duration=15.0000"),
+            "clip duration trim missing: {script}"
+        );
+        let _ = std::fs::remove_dir_all(&job);
+    }
+
+    #[tokio::test]
+    async fn r13_extended_replay_clip_holds_frozen_frame_through_export() {
+        let root = scratch_dir("r13-extended-freeze");
+        let fixtures = root.join("fixtures");
+        std::fs::create_dir_all(&fixtures).unwrap();
+        let red = fixtures.join("red.mp4");
+        let status = std::process::Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i"])
+            .arg("color=c=0xFF0000:s=640x360:r=30:d=2")
+            .args([
+                "-an", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "18",
+                "-pix_fmt", "yuv420p",
+            ])
+            .arg(&red)
+            .status()
+            .expect("ffmpeg fixture generation failed to start");
+        assert!(status.success(), "red fixture generation failed");
+        let imported = import_media_in(&root, &[red.to_string_lossy().into_owned()])
+            .await
+            .unwrap()
+            .assets;
+        let asset = asset_by_name(&imported, "red.mp4");
+
+        // Frontend `updateClip(duration: 15)` on a 2 s ReplayMod capture:
+        // syncClipSpanToDuration writes freeze=13, normalizeProject clamps
+        // freeze to 10 while duration stays 15. Preview holds the final frame
+        // for the whole 15 s clip; before R13 the render stopped after
+        // 2 s source + 10 s tpad = 12 s and painted the canvas background.
+        let mut clip = video_clip("extended-cam", Some(&asset.id), 0.0, 15.0);
+        clip.name = "확장 클립".into();
+        clip.source_span = 2.0;
+        clip.freeze = 10.0;
+        clip.fit = StudioFit::Cover;
+        let mut project = base_project("r13-extended-freeze", 640, 360, 15);
+        project.name = "R13 확장 클립 프리즈".into();
+        project.assets = imported.clone();
+        project.tracks = vec![StudioTrack {
+            id: "t-video".into(),
+            kind: StudioTrackKind::Video,
+            name: "1인칭 캠".into(),
+            clips: vec![clip],
+            ..StudioTrack::default()
+        }];
+        normalize_project(&mut project);
+        let clip = &project.tracks[0].clips[0];
+        assert_eq!(clip.duration, 15.0);
+        assert_eq!(clip.freeze, 10.0);
+        assert_eq!(clip.source_span, 2.0);
+
+        let evidence = std::env::var_os("FULLMOON_R13_EVIDENCE").map(PathBuf::from);
+        let output_dir = root.join("output");
+        std::fs::create_dir_all(&output_dir).unwrap();
+        let destination = output_dir.join("r13-extended-freeze.mp4");
+        let req = StudioRenderRequest {
+            project: project.clone(),
+            preset: "local".into(),
+            codec: StudioCodec::H264,
+            width: 640,
+            height: 360,
+            fps: 15,
+            cap_mb: None,
+            bitrate_kbps: 2000,
+            destination: Some(destination.to_string_lossy().into_owned()),
+        };
+        let result = match render_core(&req, &root, |_| {}).await {
+            Ok(result) => result,
+            Err(error) => {
+                if let Some(dir) = &evidence {
+                    std::fs::write(
+                        dir.join("r13-extended-observed.json"),
+                        serde_json::to_vec_pretty(&serde_json::json!({
+                            "renderOk": false,
+                            "error": error.to_string(),
+                            "outputExists": destination.is_file(),
+                            "outputSize": std::fs::metadata(&destination).map(|m| m.len()).unwrap_or(0),
+                        }))
+                        .unwrap(),
+                    )
+                    .unwrap();
+                }
+                let _ = std::fs::remove_dir_all(&root);
+                panic!("R13 extended clip render failed: {error}");
+            }
+        };
+        assert!(destination.is_file(), "R13 output was not written");
+        assert!(result.size_bytes > 10_000, "R13 output is empty: {}", result.size_bytes);
+        assert!(
+            (result.duration_sec - 15.0).abs() < 0.35,
+            "unexpected duration {}",
+            result.duration_sec
+        );
+
+        let probe = ffprobe_info(&destination);
+        let video = probe["streams"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|stream| stream["codec_type"] == "video")
+            .expect("rendered mp4 has no video stream");
+        assert_eq!(video["codec_name"], "h264");
+        assert_eq!(video["width"], 640);
+        assert_eq!(video["height"], 360);
+        let duration: f64 = video["duration"].as_str().unwrap().parse().unwrap();
+        assert!((duration - 15.0).abs() < 0.35, "ffprobe duration {duration}");
+
+        // Sample before and after the old 12 s layer cutoff (2 s source +
+        // 10 s clamped freeze). Preview freezes at the last frame for all of
+        // them; the pre-R13 export turned the 12-15 s range into canvas blue.
+        let mut samples = Vec::new();
+        for at in ["0.5", "11.5", "12.5", "14.5"] {
+            let rgb = rgb_at_from_mp4(&destination, at, 320, 180);
+            samples.push((at.to_string(), rgb));
+        }
+        let observed = serde_json::json!({
+            "durationSec": result.duration_sec,
+            "ffprobeDuration": duration,
+            "samples": samples.iter().map(|(at, rgb)| serde_json::json!({
+                "at": at,
+                "rgb": rgb,
+                "red": rgb[0] > 200 && rgb[1] < 80 && rgb[2] < 80,
+            })).collect::<Vec<_>>(),
+        });
+        println!("R13 OBSERVED {}", observed);
+        for (at, rgb) in &samples {
+            assert!(
+                rgb[0] > 200 && rgb[1] < 80 && rgb[2] < 80,
+                "expected frozen red frame at t={at}s, got {rgb:?} (clamped-freeze tail dropped)"
+            );
+        }
+
+        let graph = std::fs::read_to_string(&result.filter_graph_path).unwrap();
+        assert!(
+            graph.contains("tpad=stop_mode=clone:stop_duration=13.0000"),
+            "exporter dropped part of the clamped-freeze tail: {graph}"
+        );
+
+        let decode = std::process::Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-i"])
+            .arg(&destination)
+            .args(["-f", "null", "-"])
+            .output()
+            .expect("output full decode failed to start");
+        assert!(
+            decode.status.success(),
+            "full decode failed: {}",
+            String::from_utf8_lossy(&decode.stderr)
+        );
+
+        if let Some(dir) = &evidence {
+            std::fs::write(
+                dir.join("r13-extended-project.json"),
+                serde_json::to_vec_pretty(&project).unwrap(),
+            )
+            .unwrap();
+            std::fs::write(
+                dir.join("r13-extended-observed.json"),
+                serde_json::to_vec_pretty(&observed).unwrap(),
+            )
+            .unwrap();
+            std::fs::write(
+                dir.join("r13-extended-ffprobe.json"),
+                serde_json::to_vec_pretty(&probe).unwrap(),
+            )
+            .unwrap();
+            std::fs::copy(&result.filter_graph_path, dir.join("r13-extended-filter.txt")).unwrap();
+            std::fs::write(
+                dir.join("r13-extended-decode.log"),
+                format!(
+                    "exit={:?}\nstdout={}\nstderr={}\n",
+                    decode.status.code(),
+                    String::from_utf8_lossy(&decode.stdout),
+                    String::from_utf8_lossy(&decode.stderr),
+                ),
+            )
+            .unwrap();
+            std::fs::copy(&destination, dir.join("r13-extended-freeze.mp4")).unwrap();
         }
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -4206,3 +4206,41 @@ test("E3: quad/5.1/7.1 stereo downmix matches FFmpeg before the shared limiter",
   assert.ok(mediaTs.includes("async function browserMediaChannels("));
   assert.ok(mediaTs.includes("channels = await browserMediaChannels(url)"));
 });
+
+
+test("R13: an extended media clip keeps its out-point while freeze clamps to 10 s", () => {
+  const asset: StudioAsset = {
+    id: "a-r13-extend",
+    name: "replay-cam.mp4",
+    kind: "video",
+    path: "/replay-cam.mp4",
+    durationSec: 2,
+    width: 1920,
+    height: 1080,
+    fps: 30,
+    hasAudio: false,
+    sizeBytes: 12,
+  };
+  let project = model.createBlankProject("r13-extend");
+  project = model.addClip(
+    project,
+    project.tracks[0].id,
+    model.mediaClipFromAsset(asset, "video", 0, "r13-clip"),
+  );
+  // Inspector duration edit: syncClipSpanToDuration would write freeze = 13,
+  // but normalizeProject clamps the stored freeze to the 10 s limit. The
+  // timeline out-point stays at 15 s and the preview holds the last frame.
+  project = model.updateClip(project, "r13-clip", { duration: 15 });
+  const clip = model.locateClip(project, "r13-clip")!.clip;
+  assert.equal(clip.duration, 15);
+  assert.equal(clip.sourceSpan, 2);
+  assert.equal(clip.freeze, 10);
+  assert.equal(model.projectDuration(project), 15);
+  assert.ok(
+    model.visiblePreviewClipsAt(project, 12.5, { [asset.id]: asset }).some(
+      (item) => item.clip.id === "r13-clip",
+    ),
+    "preview keeps the extended clip mounted past source + clamped freeze",
+  );
+  assert.equal(model.transformAt(clip, 12.5, []).opacity, 1);
+});
