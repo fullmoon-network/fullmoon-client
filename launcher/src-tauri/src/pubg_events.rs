@@ -237,6 +237,10 @@ pub struct Vision {
     /// Peak foreground luma in the previous frame's topmost kill-feed band,
     /// used to recognise an in-place fade rather than a new row.
     feed_prev_peak: Option<u8>,
+    /// Rows that arrived below the top row in the same sample interval as a
+    /// simultaneous multi-kill popup, classified per band and ordered oldest
+    /// first (the bottom row before the newer rows above it).
+    feed_extra_new: Vec<(EventKind, f32)>,
     center_state: Option<EventKind>,
     center_quiet: u8,
     /// Kill attribution is held after the death overlay (killcam / spectator
@@ -739,6 +743,7 @@ impl Vision {
             feed_prev_mask: vec![0; FEED_ROI.w * FEED_ROI.h],
             feed_prev_band: None,
             feed_prev_peak: None,
+            feed_extra_new: Vec::new(),
             center_state: None,
             center_quiet: 0,
             dead_until: None,
@@ -784,6 +789,54 @@ impl Vision {
         self.feed_prev_mask.fill(0);
         self.feed_prev_band = None;
         self.feed_prev_peak = None;
+        self.feed_extra_new.clear();
+    }
+
+    /// Spans of kill-feed rows that arrived below the top row in the same
+    /// sample interval. A multi-kill popup inserts two to four rows between
+    /// two 3 Hz samples; only the topmost band changes shape relative to the
+    /// previous frame, so the rows below it are recovered by anchoring last
+    /// frame's top row: every band above the anchored row is new. Returns
+    /// oldest-first (bottom row first) so the caller can queue them before
+    /// the newest top row. A feed that merely appeared with several rows at
+    /// once is left alone: those may be rows that predate the capture, and
+    /// the existing top-row path already reports the newest one.
+    fn extra_new_feed_bands(
+        &self,
+        mask: &[u8],
+        band_spans: &[(usize, usize)],
+        width: usize,
+    ) -> Vec<(usize, usize)> {
+        if band_spans.len() <= 1 {
+            return Vec::new();
+        }
+        let Some(previous_band) = self.feed_prev_band else {
+            return Vec::new();
+        };
+        let anchor = band_spans.iter().position(|&(start, end)| {
+            if start + 2 < previous_band.0 {
+                return false;
+            }
+            let change = band_relative_shape_change(
+                mask,
+                (start, end),
+                &self.feed_prev_mask,
+                previous_band,
+                width,
+            );
+            let same_position = start.abs_diff(previous_band.0) <= 2;
+            change.shape <= FEED_SHAPE_CHANGE_MIN
+                || change.current_subset_previous
+                || (change.previous_subset_current && same_position)
+                || (change.only_previous > 0
+                    && change.previous_cells > 0
+                    && (change.only_current as f32)
+                        <= (change.previous_cells as f32) * FEED_FADE_NEW_CELL_RATIO)
+        });
+        match anchor {
+            Some(index) if index > 1 => band_spans[1..index].iter().rev().copied().collect(),
+            _ => Vec::new(),
+        }
     }
 
     /// Drop in-flight HUD state when a different screen takes over (menu,
@@ -1221,6 +1274,7 @@ impl Vision {
         let mut tallest_band = 0u8;
         let mut band_start = 0usize;
         let mut top_band = None;
+        let mut band_spans: Vec<(usize, usize)> = Vec::new();
         for yy in 0..roi.h {
             let on = rows[yy] >= row_min;
             if on {
@@ -1234,6 +1288,9 @@ impl Vision {
                 if top_band.is_none() {
                     top_band = Some((band_start, yy));
                 }
+                if roi == FEED_ROI {
+                    band_spans.push((band_start, yy));
+                }
                 band_len = 0;
             }
             in_band = on;
@@ -1242,6 +1299,9 @@ impl Vision {
             tallest_band = tallest_band.max(band_len);
             if top_band.is_none() {
                 top_band = Some((band_start, roi.h));
+            }
+            if roi == FEED_ROI {
+                band_spans.push((band_start, roi.h));
             }
         }
         // PUBG's kill feed inserts each new row at the top and shifts older
@@ -1262,8 +1322,17 @@ impl Vision {
                     .sum(),
             )
         });
+        let mut extra_feed_bands: Vec<(usize, usize)> = Vec::new();
         let (top_shape_changed, top_band_replaced, top_fading) = if roi == FEED_ROI {
+            self.feed_extra_new.clear();
             if let Some((start, end)) = top_band {
+                if previous_same {
+                    extra_feed_bands = self.extra_new_feed_bands(
+                        &mask[..roi.w * roi.h],
+                        &band_spans,
+                        roi.w,
+                    );
+                }
                 let peak = row_peak[start..end].iter().copied().max().unwrap_or(0);
                 let mut shape = 0.0f32;
                 let mut same_band = false;
@@ -1387,6 +1456,36 @@ impl Vision {
         } else {
             (gold, cyan)
         };
+        if roi == FEED_ROI && !extra_feed_bands.is_empty() {
+            let band_energy = normalise_area(fg as f32 / count) * 2.0
+                + normalise_area(edges as f32 / count) * 1.2;
+            let background_energy =
+                self.baseline.feed_fg * 2.0 + self.baseline.feed_edge * 1.2;
+            self.feed_extra_new = extra_feed_bands
+                .iter()
+                .map(|&(start, end)| {
+                    let band_gold: usize =
+                        gold_rows[start..end].iter().map(|&value| value as usize).sum();
+                    let band_cyan: usize =
+                        cyan_rows[start..end].iter().map(|&value| value as usize).sum();
+                    let band_gold = normalise_area(band_gold as f32 / count);
+                    let band_cyan = normalise_area(band_cyan as f32 / count);
+                    if band_gold > 0.0016 {
+                        (
+                            EventKind::Headshot,
+                            (0.55 + band_gold * 80.0).min(0.98),
+                        )
+                    } else if band_cyan > 0.0016 {
+                        (EventKind::Knock, (0.55 + band_cyan * 70.0).min(0.95))
+                    } else {
+                        (
+                            EventKind::Kill,
+                            (0.48 + (band_energy - background_energy) * 2.0).min(0.94),
+                        )
+                    }
+                })
+                .collect();
+        }
         Features {
             fg: normalise_area(fg as f32 / count),
             white: normalise_area(white as f32 / count),
@@ -1721,6 +1820,16 @@ impl Vision {
                 self.feed_pending.clear();
             }
             if eligible && new_row {
+                // A simultaneous multi-kill popup inserts several rows in
+                // one sample interval. They are older than the top row and
+                // already ordered oldest-first, so queue them ahead of it.
+                let extras = self.feed_extra_new.clone();
+                for (kind, confidence) in extras {
+                    if self.feed_pending.len() >= FEED_PENDING_MAX {
+                        self.feed_pending.pop_front();
+                    }
+                    self.feed_pending.push_back((kind, confidence));
+                }
                 // Classify the row when it first lands at the top of the
                 // feed, then queue it behind the 650 ms spacing guard. Keep
                 // the queue in arrival order: a squad wipe can scroll the
@@ -9578,5 +9687,281 @@ mod tests {
             1,
             "headshot marker was lost or duplicated: {markers:?}"
         );
+    }
+
+    /// Run a whole synthetic 3 Hz capture through Vision and Tracker and
+    /// return every accepted event together with its sample index.
+    fn run_feed_sequence(
+        w: usize,
+        h: usize,
+        frames: &[Vec<u8>],
+    ) -> (Vec<(usize, EventKind)>, Tracker, Vision, Instant, u64) {
+        let start = Instant::now();
+        let mut clock = 0u64;
+        let mut vision = Vision::new();
+        let mut tracker = Tracker::default();
+        let mut emitted = Vec::new();
+        for (index, bytes) in frames.iter().enumerate() {
+            clock += 333;
+            let now = start + Duration::from_millis(clock);
+            for detection in vision.analyze(
+                &Frame {
+                    width: w,
+                    height: h,
+                    rgb: bytes,
+                },
+                now,
+            ) {
+                if tracker.push_from(now, detection.kind, detection.roi) == Push::Added {
+                    emitted.push((index, detection.kind));
+                }
+            }
+        }
+        (emitted, tracker, vision, start, clock)
+    }
+
+    #[test]
+    fn simultaneous_multi_kill_popup_reports_every_row() {
+        // Regression: PUBG inserts every kill of a multi-kill popup at the top
+        // of the feed. When two or more new kills land between two 3 Hz
+        // samples above an already-visible row, only the topmost text band
+        // changed shape relative to the previous frame, so only one Kill was
+        // reported and the rest of the popup vanished from the timeline and
+        // auto-save triggers. The previous top row shifts down and anchors
+        // the scroll: every band above it is a new row that must be reported.
+        let (w, h) = (1920, 1080);
+        let quiet: Vec<Vec<u8>> = (100..106).map(|phase| world(w, h, phase)).collect();
+        let cyan = [75, 195, 255];
+        let gold = [255, 190, 55];
+        let kinds_of = |emitted: &[(usize, EventKind)]| -> Vec<EventKind> {
+            emitted.iter().map(|&(_, kind)| kind).collect()
+        };
+
+        // 1. One row is held, then two more kills land in the same sample
+        //    (three kills total). The shifted older row must be anchored and
+        //    both new rows reported, oldest first.
+        let one: &[(&str, &str)] = &[("ALPHA", "BETA")];
+        let rows3: &[(&str, &str)] = &[
+            ("ECHO", "FOXTROT"),
+            ("GAMMA", "DELTA"),
+            ("ALPHA", "BETA"),
+        ];
+        let mut frames = quiet.clone();
+        for _ in 0..3 {
+            frames.push(world_feed_rows(w, h, 140, one, None));
+        }
+        for _ in 0..7 {
+            frames.push(world_feed_rows(w, h, 140, rows3, None));
+        }
+        let (emitted, tracker, vision, start, clock) = run_feed_sequence(w, h, &frames);
+        let kinds = kinds_of(&emitted);
+        println!(
+            "PUBG_SIMULTANEOUS_MULTIKILL_MEASURE {}",
+            serde_json::json!({
+                "case": "one_then_two_kills_one_sample",
+                "kills": 3,
+                "emitted": kinds.iter().map(|k| k.as_str()).collect::<Vec<_>>(),
+            })
+        );
+        assert_eq!(
+            kinds,
+            vec![EventKind::Kill, EventKind::Kill, EventKind::Kill],
+            "two kills inserted in one sample above a held row must all report"
+        );
+        let end = start + Duration::from_millis(clock);
+        let markers = tracker.markers(end, 30.0);
+        assert_eq!(
+            markers.iter().filter(|m| m.kind == "kill").count(),
+            3,
+            "the popup lost or duplicated a kill marker: {markers:?}"
+        );
+        let last_emit = emitted.iter().map(|&(i, _)| i as u64).max().unwrap();
+        assert_eq!(
+            tracker.pending_due(),
+            Some(start + Duration::from_millis((last_emit + 1) * 333) + POST_ROLL),
+            "the post-roll did not follow the last row of the popup"
+        );
+        assert!(
+            vision.feed_pending.is_empty(),
+            "popup rows stayed queued after the feed was held"
+        );
+        assert!(
+            !vision.non_gameplay,
+            "a multi-kill popup was latched as a menu"
+        );
+
+        // 2. One held row, then three kills in one sample (four kills total),
+        //    with a cyan knock marker on the middle new row. The non-top new
+        //    bands must be classified per band, not from the top band's
+        //    accents.
+        let three = world_feed_stack(
+            w,
+            h,
+            140,
+            ("ECHO", "FOXTROT"),
+            ("GAMMA", "DELTA"),
+            ("ALPHA", "BETA"),
+            None,
+            Some(cyan),
+        );
+        let one_frame = world_feed_rows(w, h, 140, one, None);
+        let mut frames = quiet.clone();
+        for _ in 0..3 {
+            frames.push(one_frame.clone());
+        }
+        // The three-row stack's bottom row is ALPHA (the held row); the two
+        // new rows above it arrived in the same sample.
+        for _ in 0..7 {
+            frames.push(three.clone());
+        }
+        let (emitted, tracker, vision, start, clock) = run_feed_sequence(w, h, &frames);
+        let kinds = kinds_of(&emitted);
+        println!(
+            "PUBG_SIMULTANEOUS_MULTIKILL_MEASURE {}",
+            serde_json::json!({
+                "case": "three_rows_one_sample_knock_middle",
+                "kills": 3,
+                "emitted": kinds.iter().map(|k| k.as_str()).collect::<Vec<_>>(),
+            })
+        );
+        assert_eq!(
+            kinds,
+            vec![EventKind::Kill, EventKind::Knock, EventKind::Kill],
+            "a three-kill popup above a held row must report every row, oldest first"
+        );
+        let end = start + Duration::from_millis(clock);
+        let markers = tracker.markers(end, 30.0);
+        assert_eq!(
+            markers.iter().filter(|m| m.kind == "kill").count(),
+            2,
+            "three-kill popup lost or duplicated a kill marker: {markers:?}"
+        );
+        assert_eq!(
+            markers.iter().filter(|m| m.kind == "knock").count(),
+            1,
+            "the knock marker inside the popup was lost: {markers:?}"
+        );
+        let last_emit = emitted.iter().map(|&(i, _)| i as u64).max().unwrap();
+        assert_eq!(
+            tracker.pending_due(),
+            Some(start + Duration::from_millis((last_emit + 1) * 333) + POST_ROLL),
+            "the post-roll did not follow the last row of the three-kill popup"
+        );
+        assert!(vision.feed_pending.is_empty());
+
+        // 3. One held row, then three kills in one sample with a gold
+        //    headshot marker on the middle new row; the headshot must carry
+        //    its companion Kill.
+        let three_headshot = world_feed_stack(
+            w,
+            h,
+            140,
+            ("ECHO", "FOXTROT"),
+            ("GAMMA", "DELTA"),
+            ("ALPHA", "BETA"),
+            None,
+            Some(gold),
+        );
+        let mut frames = quiet.clone();
+        for _ in 0..3 {
+            frames.push(one_frame.clone());
+        }
+        for _ in 0..7 {
+            frames.push(three_headshot.clone());
+        }
+        let (emitted, tracker, vision, start, clock) = run_feed_sequence(w, h, &frames);
+        let kinds = kinds_of(&emitted);
+        println!(
+            "PUBG_SIMULTANEOUS_MULTIKILL_MEASURE {}",
+            serde_json::json!({
+                "case": "three_rows_one_sample_headshot_middle",
+                "kills": 3,
+                "emitted": kinds.iter().map(|k| k.as_str()).collect::<Vec<_>>(),
+            })
+        );
+        assert_eq!(
+            kinds,
+            vec![
+                EventKind::Kill,
+                EventKind::Headshot,
+                EventKind::Kill,
+                EventKind::Kill
+            ],
+            "a headshot inside a three-kill popup must report its headshot and companion kill"
+        );
+        let end = start + Duration::from_millis(clock);
+        let markers = tracker.markers(end, 30.0);
+        assert_eq!(
+            markers.iter().filter(|m| m.kind == "kill").count(),
+            3,
+            "headshot popup lost or duplicated a kill marker: {markers:?}"
+        );
+        assert_eq!(
+            markers.iter().filter(|m| m.kind == "headshot").count(),
+            1,
+            "headshot marker inside the popup was lost: {markers:?}"
+        );
+        let last_emit = emitted.iter().map(|&(i, _)| i as u64).max().unwrap();
+        assert_eq!(
+            tracker.pending_due(),
+            Some(start + Duration::from_millis((last_emit + 1) * 333) + POST_ROLL),
+            "the post-roll did not follow the last row of the headshot popup"
+        );
+        assert!(vision.feed_pending.is_empty());
+
+        // 4. Feed already at its four-row scroll boundary: two new kills land
+        //    in one sample, pushing two older rows out, so the band count
+        //    stays at four. Only the anchored previous top row reveals that
+        //    two rows arrived instead of one.
+        let rows4_a: &[(&str, &str)] = &[
+            ("GOLF", "HOTEL"),
+            ("ECHO", "FOXTROT"),
+            ("GAMMA", "DELTA"),
+            ("ALPHA", "BETA"),
+        ];
+        let rows4_b: &[(&str, &str)] = &[
+            ("KILO", "LIMA"),
+            ("JULIET", "INDIA"),
+            ("GOLF", "HOTEL"),
+            ("ECHO", "FOXTROT"),
+        ];
+        let mut frames = quiet.clone();
+        for _ in 0..4 {
+            frames.push(world_feed_rows(w, h, 140, rows4_a, None));
+        }
+        for _ in 0..7 {
+            frames.push(world_feed_rows(w, h, 140, rows4_b, None));
+        }
+        let (emitted, tracker, vision, start, clock) = run_feed_sequence(w, h, &frames);
+        let kinds = kinds_of(&emitted);
+        println!(
+            "PUBG_SIMULTANEOUS_MULTIKILL_MEASURE {}",
+            serde_json::json!({
+                "case": "capped_feed_two_new_rows_one_sample",
+                "kills": 4,
+                "emitted": kinds.iter().map(|k| k.as_str()).collect::<Vec<_>>(),
+            })
+        );
+        // The four-row stack first appears from an empty feed and reports its
+        // top row; the two kills that scroll in later must both report.
+        assert_eq!(
+            kinds.iter().filter(|k| **k == EventKind::Kill).count(),
+            3,
+            "capped feed lost a kill when two rows arrived in one sample: {kinds:?}"
+        );
+        let end = start + Duration::from_millis(clock);
+        let markers = tracker.markers(end, 30.0);
+        assert_eq!(
+            markers.iter().filter(|m| m.kind == "kill").count(),
+            3,
+            "capped feed lost or duplicated a kill marker: {markers:?}"
+        );
+        let last_emit = emitted.iter().map(|&(i, _)| i as u64).max().unwrap();
+        assert_eq!(
+            tracker.pending_due(),
+            Some(start + Duration::from_millis((last_emit + 1) * 333) + POST_ROLL),
+            "the post-roll did not follow the last row of the capped feed popup"
+        );
+        assert!(vision.feed_pending.is_empty());
     }
 }
