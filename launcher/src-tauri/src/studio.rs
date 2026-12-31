@@ -3165,6 +3165,27 @@ fn render_clip_timing(clip: &StudioClip, asset: &ResolvedMedia) -> ClipSourceTim
     clip_source_timing(clip, asset, align_to_video)
 }
 
+/// Output-domain clone hold needed when a container (and therefore its media
+/// clips) outlives the video stream, for example an audio recorder tail that
+/// runs past the final picture frame. The preview `<video>` element holds its
+/// last frame while the audio tail plays; export must do the same instead of
+/// ending the video layer early and letting the dark canvas show through.
+fn video_tail_hold_seconds(
+    asset: &ResolvedMedia,
+    timing: ClipSourceTiming,
+    speed: f64,
+) -> f64 {
+    if asset.kind != StudioAssetKind::Video || asset.video_duration_sec <= 0.0 {
+        return 0.0;
+    }
+    let video_available = (asset.video_duration_sec - timing.input_start()).max(0.0);
+    let shortfall = (timing.source_span - video_available).max(0.0);
+    if shortfall <= 0.0005 {
+        return 0.0;
+    }
+    shortfall / clamp(speed, 0.25, 4.0)
+}
+
 /// Timestamp of the last frame a constant-frame-rate video of `duration` and
 /// `fps` can expose. Used by freeze-only clips whose `source_start` points at
 /// the exclusive source end: seeking there can land past EOF, most visibly
@@ -3791,10 +3812,11 @@ impl<'a> RenderGraph<'a> {
                     "[{input_index}:v]trim=start=0:duration={source_span:.4},setpts=(PTS-STARTPTS)/{speed:.4},fps={}",
                     self.fps
                 );
-                if clip.freeze > 0.002 {
+                let tail_hold = video_tail_hold_seconds(asset, timing, speed);
+                let hold = (clip.freeze.min(30.0) + tail_hold).min(clip_duration);
+                if hold > 0.002 {
                     chain.push_str(&format!(
-                        ",tpad=stop_mode=clone:stop_duration={:.4}",
-                        clip.freeze.min(30.0)
+                        ",tpad=stop_mode=clone:stop_duration={hold:.4}"
                     ));
                 }
                 chain
@@ -7417,6 +7439,55 @@ mod tests {
     }
 
     #[test]
+    fn video_tail_hold_tracks_audio_overhang_and_speed() {
+        let mut asset = ResolvedMedia {
+            path: PathBuf::from("/tmp/audio-overhang.mp4"),
+            kind: StudioAssetKind::Video,
+            duration_sec: 2.1,
+            video_duration_sec: 2.0,
+            fps: 30.0,
+            has_audio: true,
+            peak: 0.0,
+        };
+        let timing = ClipSourceTiming {
+            source_start: 0.0,
+            source_span: 2.1,
+            atempo_prime: 0.0,
+        };
+        assert!(
+            (video_tail_hold_seconds(&asset, timing, 1.0) - 0.1).abs() < 1e-9,
+            "container overhang must hold 0.1s of video"
+        );
+        assert!(
+            (video_tail_hold_seconds(&asset, timing, 2.0) - 0.05).abs() < 1e-9,
+            "tail hold must follow post-speed output time"
+        );
+
+        // An in-point inside the file still leaves exactly the same 0.1s
+        // container tail after the video stream ends.
+        let offset = ClipSourceTiming {
+            source_start: 0.5,
+            source_span: 1.6,
+            atempo_prime: 0.0,
+        };
+        assert!((video_tail_hold_seconds(&asset, offset, 1.0) - 0.1).abs() < 1e-9);
+
+        // Clips that stop with the video stream, and non-video assets, do not
+        // get an extra tpad segment.
+        let exact = ClipSourceTiming {
+            source_start: 0.0,
+            source_span: 2.0,
+            atempo_prime: 0.0,
+        };
+        assert_eq!(video_tail_hold_seconds(&asset, exact, 1.0), 0.0);
+        asset.video_duration_sec = 0.0;
+        assert_eq!(video_tail_hold_seconds(&asset, timing, 1.0), 0.0);
+        asset.video_duration_sec = 2.0;
+        asset.kind = StudioAssetKind::Audio;
+        assert_eq!(video_tail_hold_seconds(&asset, timing, 1.0), 0.0);
+    }
+
+    #[test]
     fn tiny_positive_source_span_and_legacy_zero_are_distinguished() {
         let job = scratch_dir("freeze-span-contract");
         let mut resolved = HashMap::new();
@@ -8361,7 +8432,12 @@ mod tests {
         assert!(status.success(), "alpha fixture failed for {}", path.display());
     }
 
-    fn rgb_at_from_mp4(path: &Path, at: &str, x: u32, y: u32) -> [u8; 3] {
+    fn try_rgb_at_from_mp4(
+        path: &Path,
+        at: &str,
+        x: u32,
+        y: u32,
+    ) -> std::result::Result<[u8; 3], String> {
         let crop = format!("format=rgb24,crop=1:1:{x}:{y}");
         let output = std::process::Command::new("ffmpeg")
             .args(["-hide_banner", "-loglevel", "error", "-ss", at, "-i"])
@@ -8370,10 +8446,27 @@ mod tests {
                 "-frames:v", "1", "-vf", &crop, "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
             ])
             .output()
-            .expect("ffmpeg pixel sample failed to start");
-        assert!(output.status.success(), "ffmpeg pixel sample failed for {}", path.display());
-        assert_eq!(output.stdout.len(), 3, "expected one packed RGB pixel");
-        [output.stdout[0], output.stdout[1], output.stdout[2]]
+            .map_err(|e| format!("ffmpeg pixel sample failed to start: {e}"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "ffmpeg pixel sample failed for {} at {at}s: {}",
+                path.display(),
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+        if output.stdout.len() != 3 {
+            return Err(format!(
+                "expected one packed RGB pixel at {at}s for {}, got {} bytes",
+                path.display(),
+                output.stdout.len()
+            ));
+        }
+        Ok([output.stdout[0], output.stdout[1], output.stdout[2]])
+    }
+
+    fn rgb_at_from_mp4(path: &Path, at: &str, x: u32, y: u32) -> [u8; 3] {
+        try_rgb_at_from_mp4(path, at, x, y)
+            .unwrap_or_else(|error| panic!("ffmpeg pixel sample failed for {}: {error}", path.display()))
     }
 
     fn ffprobe_info(path: &Path) -> serde_json::Value {
@@ -10031,6 +10124,308 @@ mod tests {
         assert!(
             pass,
             "freeze-only clip lost its held frame:\n{}",
+            serde_json::to_string_pretty(&summary).unwrap()
+        );
+    }
+
+    /// A container can report a longer duration than its video stream when
+    /// the audio track runs past the final video frame (common with recorder
+    /// tails). Media clips use the container duration, so export must clone
+    /// the last video frame across that audio-only tail instead of ending the
+    /// layer early and exposing the dark canvas.
+    #[tokio::test]
+    async fn audio_overhang_media_clip_holds_last_video_frame() {
+        let root = scratch_dir("audio-overhang-root");
+        let fixtures = scratch_dir("audio-overhang-fixtures");
+        let outputs = scratch_dir("audio-overhang-outputs");
+        std::fs::create_dir_all(&fixtures).unwrap();
+        std::fs::create_dir_all(&outputs).unwrap();
+        let source = fixtures.join("audio-overhang.mp4");
+        let fixture = std::process::Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-nostdin",
+                "-y",
+                "-threads",
+                "1",
+                "-filter_threads",
+                "1",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=0x00FF00:s=640x360:r=30:d=2,format=yuv420p",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000:duration=2.1",
+                "-map",
+                "0:v",
+                "-map",
+                "1:a",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "128k",
+                "-ar",
+                "48000",
+                "-ac",
+                "2",
+            ])
+            .arg(&source)
+            .output()
+            .expect("audio-overhang fixture ffmpeg failed to start");
+        assert!(
+            fixture.status.success(),
+            "could not create audio-overhang fixture: {}",
+            String::from_utf8_lossy(&fixture.stderr)
+        );
+
+        let fixture_probe = ffprobe_info(&source);
+        let parse_seconds = |value: &serde_json::Value| {
+            value
+                .as_str()
+                .and_then(|raw| raw.parse::<f64>().ok())
+        };
+        let fixture_streams = fixture_probe["streams"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let fixture_video = fixture_streams
+            .iter()
+            .find(|stream| stream["codec_type"] == "video")
+            .expect("fixture has no video stream");
+        let fixture_audio = fixture_streams
+            .iter()
+            .find(|stream| stream["codec_type"] == "audio")
+            .expect("fixture has no audio stream");
+        let fixture_video_duration = parse_seconds(&fixture_video["duration"])
+            .expect("fixture video stream has no duration");
+        let fixture_audio_duration = parse_seconds(&fixture_audio["duration"])
+            .expect("fixture audio stream has no duration");
+        assert!(
+            (fixture_video_duration - 2.0).abs() <= 0.02,
+            "fixture video must end at 2.0s, got {fixture_video_duration}"
+        );
+        assert!(
+            (fixture_audio_duration - 2.1).abs() <= 0.02,
+            "fixture audio must outlive video by 0.1s, got {fixture_audio_duration}"
+        );
+
+        let assets = imported_assets(&root, &fixtures, &["audio-overhang.mp4"]).await;
+        let asset = asset_by_name(&assets, "audio-overhang.mp4").clone();
+        assert!(
+            (asset.fps - 30.0).abs() < 0.5,
+            "fixture must be 30 fps, got {}",
+            asset.fps
+        );
+        let mut clip = video_clip("overhang", Some(&asset.id), 0.0, asset.duration_sec);
+        clip.source_start = 0.0;
+        clip.source_span = asset.duration_sec;
+        clip.volume = 1.0;
+        let mut project = base_project("audio-overhang", 640, 360, 30);
+        project.assets = assets;
+        project.tracks.push(StudioTrack {
+            id: "video".into(),
+            kind: StudioTrackKind::Video,
+            name: "Video".into(),
+            clips: vec![clip],
+            ..StudioTrack::default()
+        });
+        normalize_project(&mut project);
+
+        // Use the production resolver (ffprobe -> MediaProbe -> ResolvedMedia)
+        // so container and video-stream durations match the export graph.
+        let settings = clips::load_settings().await;
+        let resolved_map = resolve_project_media(&root, &project, &settings)
+            .await
+            .expect("audio-overhang fixture must resolve");
+        let resolved = resolved_map.get(&asset.id).unwrap();
+        let resolved_clip = &project.tracks[0].clips[0];
+        let planned_input_start = render_clip_timing(resolved_clip, resolved).input_start();
+        let clip_summary = serde_json::json!({
+            "sourceStart": resolved_clip.source_start,
+            "sourceSpan": resolved_clip.source_span,
+            "duration": resolved_clip.duration,
+            "speed": resolved_clip.speed,
+            "freeze": resolved_clip.freeze,
+        });
+        let expected_rgb = rgb_at_from_mp4(&source, "1.95", 320, 180);
+        let destination = outputs.join("audio-overhang.mp4");
+        let request = StudioRenderRequest {
+            project,
+            preset: "local".into(),
+            codec: StudioCodec::H264,
+            width: 640,
+            height: 360,
+            fps: 30,
+            cap_mb: None,
+            bitrate_kbps: 1500,
+            destination: Some(destination.to_string_lossy().into_owned()),
+        };
+        let started = Instant::now();
+        let render = render_core(&request, &root, |_| {}).await;
+        let render_wall_ms = started.elapsed().as_secs_f64() * 1000.0;
+
+        let mut summary = serde_json::json!({
+            "at": now_iso(),
+            "purpose": "media clips whose audio track outlives the video stream must hold the last decodable video frame instead of exposing canvas",
+            "clip": clip_summary,
+            "fixture": {
+                "file": "audio-overhang.mp4",
+                "fps": asset.fps,
+                "containerDurationSec": resolved.duration_sec,
+                "videoDurationSec": resolved.video_duration_sec,
+                "videoStreamDurationSec": fixture_video_duration,
+                "audioStreamDurationSec": fixture_audio_duration,
+                "expectedRgb": expected_rgb,
+                "canvasRgb": [7, 11, 26],
+                "sha256": sha256_file(&source),
+            },
+            "plannedInputStart": planned_input_start,
+            "renderWallMs": render_wall_ms,
+            "pass": false,
+        });
+
+        let mut pass = false;
+        if let Ok(rendered) = &render {
+            let graph = std::fs::read_to_string(&rendered.filter_graph_path).unwrap_or_default();
+            let probe = ffprobe_info(&destination);
+            let streams = probe["streams"].as_array().cloned().unwrap_or_default();
+            let video = streams.iter().find(|stream| stream["codec_type"] == "video");
+            let audio = streams.iter().find(|stream| stream["codec_type"] == "audio");
+            let video_duration = video.and_then(|stream| parse_seconds(&stream["duration"]));
+            let audio_duration = audio.and_then(|stream| parse_seconds(&stream["duration"]));
+            let video_frames = video
+                .and_then(|stream| stream["nb_frames"].as_str())
+                .and_then(|raw| raw.parse::<u64>().ok());
+            let video_codec = video
+                .and_then(|stream| stream["codec_name"].as_str())
+                .unwrap_or("");
+            let audio_codec = audio
+                .and_then(|stream| stream["codec_name"].as_str())
+                .unwrap_or("");
+            let audio_channels = audio.and_then(|stream| stream["channels"].as_u64());
+            let audio_sample_rate = audio
+                .and_then(|stream| stream["sample_rate"].as_str())
+                .unwrap_or("");
+            let rgb_at_195 = try_rgb_at_from_mp4(&destination, "1.95", 320, 180).ok();
+            let rgb_at_202 = try_rgb_at_from_mp4(&destination, "2.02", 320, 180).ok();
+            let rgb_at_205 = try_rgb_at_from_mp4(&destination, "2.05", 320, 180).ok();
+            let tail_audio_peak_db = ffmpeg_segment_peak_db(&destination, 2.0, 0.1);
+            let near_expected = |rgb: [u8; 3]| {
+                rgb.iter()
+                    .zip(expected_rgb.iter())
+                    .all(|(a, b)| (*a as i32 - *b as i32).abs() <= 24)
+            };
+            let not_canvas = |rgb: [u8; 3]| {
+                (rgb[0] as i32 - 6).abs() > 12
+                    || (rgb[1] as i32 - 10).abs() > 12
+                    || (rgb[2] as i32 - 25).abs() > 12
+            };
+            let frame_ok = rgb_at_195.is_some_and(|rgb| near_expected(rgb) && not_canvas(rgb))
+                && rgb_at_202.is_some_and(|rgb| near_expected(rgb) && not_canvas(rgb))
+                && rgb_at_205.is_some_and(|rgb| near_expected(rgb) && not_canvas(rgb));
+            let graph_tail_hold = graph.contains("tpad=stop_mode=clone:stop_duration=");
+            let streams_ok = video_codec == "h264"
+                && audio_codec == "aac"
+                && audio_channels == Some(2)
+                && audio_sample_rate == "48000";
+            let durations_ok = video_duration
+                .is_some_and(|d| (d - resolved.duration_sec).abs() <= 0.08)
+                && audio_duration.is_some_and(|d| (d - resolved.duration_sec).abs() <= 0.08);
+            let audio_tail_ok = tail_audio_peak_db.is_finite() && tail_audio_peak_db > -60.0;
+            let expected_frames = (resolved.duration_sec * 30.0).round() as u64;
+            let frame_count_ok =
+                video_frames.is_some_and(|frames| frames >= expected_frames.saturating_sub(1));
+            pass = frame_ok
+                && graph_tail_hold
+                && streams_ok
+                && durations_ok
+                && audio_tail_ok
+                && frame_count_ok;
+            summary["render"] = serde_json::json!({
+                "videoCodec": video_codec,
+                "audioCodec": audio_codec,
+                "audioChannels": audio_channels,
+                "audioSampleRate": audio_sample_rate,
+                "videoDuration": video_duration,
+                "audioDuration": audio_duration,
+                "videoFrames": video_frames,
+                "expectedFrames": expected_frames,
+                "rgbAt195": rgb_at_195,
+                "rgbAt202": rgb_at_202,
+                "rgbAt205": rgb_at_205,
+                "tailAudioPeakDb": tail_audio_peak_db.is_finite().then_some(tail_audio_peak_db),
+                "renderWallMs": render_wall_ms,
+                "outputSha256": sha256_file(&destination),
+                "graphTailHold": graph_tail_hold,
+                "checks": {
+                    "streams": streams_ok,
+                    "durations": durations_ok,
+                    "frames": frame_ok,
+                    "frameCount": frame_count_ok,
+                    "audioTail": audio_tail_ok,
+                    "graphTailHold": graph_tail_hold,
+                },
+            });
+            summary["filterGraphSha256"] =
+                serde_json::json!(sha256_file(Path::new(&rendered.filter_graph_path)));
+        } else {
+            summary["error"] = serde_json::json!(render.as_ref().err().map(|e| e.to_string()));
+        }
+        summary["pass"] = serde_json::json!(pass);
+
+        if let Ok(tag) = std::env::var("FULLMOON_STUDIO_EVIDENCE_TAG") {
+            let evidence = evidence_dir().join("audio-overhang-tail-hold").join(tag);
+            std::fs::create_dir_all(&evidence).unwrap();
+            std::fs::write(
+                evidence.join("summary.json"),
+                serde_json::to_vec_pretty(&summary).unwrap(),
+            )
+            .unwrap();
+            if let Ok(rendered) = &render {
+                let _ = std::fs::copy(&rendered.filter_graph_path, evidence.join("filter.txt"));
+                let _ = std::fs::write(
+                    evidence.join("source.ffprobe.json"),
+                    serde_json::to_vec_pretty(&fixture_probe).unwrap(),
+                );
+                let _ = std::fs::copy(&source, evidence.join("fixture.mp4"));
+                if destination.is_file() {
+                    let _ = std::fs::copy(&destination, evidence.join("output.mp4"));
+                    let _ = std::fs::write(
+                        evidence.join("output.ffprobe.json"),
+                        serde_json::to_vec_pretty(&ffprobe_info(&destination)).unwrap(),
+                    );
+                }
+                let _ = std::fs::write(
+                    evidence.join("render-result.json"),
+                    serde_json::to_vec_pretty(rendered).unwrap(),
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&fixtures);
+        let _ = std::fs::remove_dir_all(&outputs);
+        eprintln!(
+            "audio-overhang tail hold: container={:.4}s video={:.4}s rgb202={} rgb205={} graphTailHold={} pass={}",
+            resolved.duration_sec,
+            resolved.video_duration_sec,
+            summary["render"]["rgbAt202"],
+            summary["render"]["rgbAt205"],
+            summary["render"]["graphTailHold"],
+            pass
+        );
+        assert!(
+            pass,
+            "audio overhang stripped the held video frame:\n{}",
             serde_json::to_string_pretty(&summary).unwrap()
         );
     }

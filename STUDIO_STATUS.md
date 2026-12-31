@@ -1410,3 +1410,28 @@ E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 �
   - 실측은 640×360@15fps 2초 합성 H.264/AAC 픽스처의 production `render_core()` 내보내기이며, UI 드래그 트림 E2E나 실사 가변 프레임률(VFR) 소재 검증은 아니다.
   - 프리뷰 클램프는 브라우저 메타데이터의 `asset.durationSec`(컨테이너 길이)를 쓰고, Rust는 ffprobe 비디오 스트림 길이를 쓴다. 오디오가 비디오보다 긴 컨테이너에서 freeze-only 클립의 프리뷰 `<video>` seek가 export보다 뒤로 갈 수 있으나, 이번 실측 범위의 15fps 2s 픽스처에서는 동일하다.
   - ≥20fps 소재는 수정 전과 같은 프레임(`(frames-1)/fps - 0.0001`)으로 시킹한다. 이번 수정은 20fps 미만에서 50ms end guard가 마지막 프레임을 넘어서던 경우를 없앤다.
+
+### 실결함 수정: 오디오가 비디오보다 긴 컨테이너의 미디어 클립 꼬리가 캔버스로 내보내지던 문제 (2026-12-31)
+
+- **원인**:
+  - `probe_media()`는 컨테이너 길이(`duration_sec`, 오디오 끝)와 비디오 스트림 길이(`video_duration_sec`, 비디오 끝)를 모두 읽지만, 일반 미디어 클립의 `sourceSpan`은 컨테이너 길이를 쓴다. 예를 들어 30fps 2.0초 비디오 + 2.1초 오디오 MP4는 `duration_sec=2.1`, `video_duration_sec=2.0`이다.
+  - `build_media_layer()`의 일반 경로는 명시적 `clip.freeze`가 있을 때만 `tpad=stop_mode=clone`을 붙였다. 따라서 2.0초에서 비디오 입력이 EOF로 끝나면 `overlay_layer(..., eof_action=pass)`가 레이어를 끝내고 2.0~2.1초 구간에 다크 캔버스 `[7,11,26]`(실제 H.264 디코드 RGB `[6,10,25]`)가 노출됐다. 오디오 꼬리는 계속 재생되지만 프리뷰 `<video>`가 마지막 프레임을 유지하는 것과 달리 내보내기만 캔버스로 바뀌었다.
+- **수정(`launcher/src-tauri/src/studio.rs`만 변경, Rust 프로덕션 그래프 + 테스트)**:
+  - `video_tail_hold_seconds(asset, timing, speed)`를 추가해 비디오 자산의 `source_span - (video_duration_sec - input_start)` 부족분을 계산하고, `speed`를 반영한 출력 시간 도메인의 클론 홀드(0.5ms 미만은 무시)를 반환한다.
+  - `build_media_layer()`의 일반 미디어 경로에서 기존 `clip.freeze.min(30.0)`와 비디오 스트림 꼬리 홀드를 하나의 `tpad=stop_mode=clone:stop_duration=...`으로 합쳐 `trim=duration=clip_duration` 전에 적용한다(홀드는 `clip_duration`으로 상한). 비디오 스트림이 소스 구간을 덮는 일반 파일은 기존 경로와 동일하게 `tpad`가 붙지 않는다. 오디오 체인은 컨테이너 `source_span`을 그대로 사용해 꼬리 오디오가 유지된다.
+  - 빠른 단위 테스트 `video_tail_hold_tracks_audio_overhang_and_speed`와 실제 FFmpeg 회귀 테스트 `audio_overhang_media_clip_holds_last_video_frame` 추가. 후자는 640×360@30 2.0초 초록 H.264(60프레임)와 2.1초 440Hz 48kHz stereo AAC를 실제로 생성하고, production `import_media_in()`→`resolve_project_media()`→`render_core()`로 내보내 1.95s/2.02s/2.05s RGB, 길이, 프레임 수, 꼬리 오디오 피크, 그래프, SHA256을 기록한다.
+- **수정 전/후 실측** (`/mnt/ssd120/evidence/fullmoon-studio/audio-overhang-tail-hold/`, `SHA256SUMS` 포함):
+  - 픽스처: `audio-overhang.mp4` 컨테이너 **2.1s**, 비디오 스트림 **2.0s**(60프레임), 오디오 스트림 **2.1s**(48kHz, 2ch). 픽스처 sha256 `b51f1e18…598501f7`.
+  - 수정 전(`pre-fix/summary.json`, `pre-fix-test.log`; HEAD `1d4a64b` 프로덕션 코드에 동일 회귀 테스트 적용): `plannedInputStart=0.0`, 그래프에 `tpad` 없음(`graphTailHold=false`). 출력은 H.264+AAC 2ch/48kHz, 비디오/오디오 **2.1s/2.1s**, 63프레임이었지만 1.95s RGB `[0,252,0]` → 2.02s `[6,10,25]` → 2.05s `[6,10,25]`로 꼬리가 캔버스였다. 꼬리 오디오(2.0~2.1s) 피크는 `-20.8 dB`로 유지됐지만 `frames=false` → **회귀 테스트 FAILED, `pass=false`**. 출력 sha256 `a1ad23df…048fe7e7`, 필터 sha256 `50e132dc…d279b417`, 렌더 실측 `2178.2 ms`.
+  - 수정 후(`post-fix/summary.json`, `post-fix-test.log`): 동일 픽스처·요청에서 그래프가 `[0:v]trim=start=0:duration=2.1000,setpts=(PTS-STARTPTS)/1.0000,fps=30,tpad=stop_mode=clone:stop_duration=0.1000,trim=duration=2.1000,...`로 바뀌었다(`graphTailHold=true`). 1.95s/2.02s/2.05s RGB가 모두 `[0,252,0]`(기대 `[0,254,0]`, 오차 2 ≤ 24)로 마지막 비디오 프레임을 유지했고, H.264+AAC 2ch/48kHz, 비디오/오디오 **2.1s/2.1s**, 63프레임, 꼬리 오디오 피크 `-20.8 dB` → **회귀 테스트 PASS, `pass=true`**. 출력 sha256 `b7dda8db…7a3f8e4d`, 필터 sha256 `5622b5bc…721a918b`, 렌더 실측 `2179.6 ms`.
+  - 증거 파일: `pre-fix/`·`post-fix/`의 `summary.json`, `filter.txt`, `fixture.mp4`, `source.ffprobe.json`, `output.mp4`, `output.ffprobe.json`, `render-result.json`, 그리고 `pre-fix-test.log`, `post-fix-test.log`, `cargo-test-studio.log`, `npm-test.log`, `tsc.log`, `npm-build.log`, `environment.txt`, `SHA256SUMS`.
+- **검증** (Haswell 4 logical cores Intel i5-4460, FFmpeg 7.1.5, Node v22.23.5):
+  - `cargo test --offline -j 2 studio` → **44 passed / 0 failed / 21 ignored**(`cargo-test-studio.log`; 신규 실렌더·단위 회귀 포함).
+  - `npm test` → **172 passed / 0 failed**(`npm-test.log`).
+  - `npx tsc --noEmit` → 통과, 출력 0바이트(`tsc.log`).
+  - `npm run build` → 통과(`index-gBBZhCoo.js` 497.41 kB / gzip 157.64 kB, `npm-build.log`).
+  - `git diff --check` 통과. 테스트용 FFmpeg/ffprobe/Vite/Chromium 잔여 프로세스 0개. `release/client-1231-rc`·메인 저장소·타 레인·Opus·push·프로덕션 무접촉. 로컬 커밋 1건 후 clean 유지.
+- **한계(정직)**:
+  - 실측은 640×360@30 2.0초 합성 H.264 + 2.1초 AAC 픽스처의 production `render_core()` 내보내기이며, 실제 레코더 파일·VFR 소재·UI E2E 검증은 아니다. 픽스처 수치는 합성 테스트 조건이다.
+  - 이번 홀드는 클립 입력 시작점이 비디오 EOF 이전인 경우를 고친다. `source_start`가 이미 비디오 EOF 이후인 오디오-only 오버행 구간에서 시작하는 클립은 FFmpeg `-ss`가 비디오 프레임을 하나도 만들지 않아 `tpad=clone`이 복제할 프레임이 없으므로 별도 설계가 필요하다(이번 회귀 범위 밖).
+  - 스트림 `duration`은 ffprobe가 보고한 값을 사용한다. 오디오/비디오 스트림 길이가 컨테이너와 다른 실사 VFR·비정상 타임스탬프 파일에서는 추가 검증이 필요하다.
