@@ -633,6 +633,48 @@ fn classify(r: u8, g: u8, b: u8, fg_floor: u8) -> (bool, bool, bool, bool, bool)
     (fg, white, gold, red, cyan)
 }
 
+/// Hue (degrees 0..360), HSV saturation and value of an RGB sample.
+fn hue_sat_val(r: u8, g: u8, b: u8) -> (f32, f32, f32) {
+    let (rf, gf, bf) = (r as f32, g as f32, b as f32);
+    let max = rf.max(gf).max(bf);
+    let min = rf.min(gf).min(bf);
+    let delta = max - min;
+    let sat = if max > 0.0 { delta / max } else { 0.0 };
+    if delta <= 0.0 {
+        return (0.0, 0.0, max);
+    }
+    let hue = if max == rf {
+        60.0 * (((gf - bf) / delta) % 6.0)
+    } else if max == gf {
+        60.0 * ((bf - rf) / delta + 2.0)
+    } else {
+        60.0 * ((rf - gf) / delta + 4.0)
+    };
+    (if hue < 0.0 { hue + 360.0 } else { hue }, sat, max)
+}
+
+/// Kill-feed highlight accents across the default and colour-blind palettes.
+/// PUBG's Protanopia / Deuteranopia modes shift the gold headshot highlight
+/// toward amber/orange and the cyan knock highlight toward deeper blue or
+/// violet; Tritanopia replaces the blue/yellow pair with pink/magenta
+/// (headshot) and teal/green (knock). Classifying by hue family instead of
+/// fixed RGB thresholds keeps a recoloured marker attached to the right
+/// event kind. Returns `(headshot_accent, knock_accent)`.
+fn feed_accent(r: u8, g: u8, b: u8) -> (bool, bool) {
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    if max < 120 || max.saturating_sub(min) < 45 {
+        return (false, false);
+    }
+    let (hue, sat, _) = hue_sat_val(r, g, b);
+    if sat < 0.30 {
+        return (false, false);
+    }
+    let headshot = (15.0..=75.0).contains(&hue) || (300.0..=345.0).contains(&hue);
+    let knock = (115.0..=285.0).contains(&hue);
+    (headshot, knock)
+}
+
 /// Compare two kill-feed text bands by their content, ignoring where each
 /// band sits inside FEED_ROI. PUBG shifts older rows down when it inserts a
 /// new row; an unchanged older row must therefore compare equal after the
@@ -1197,8 +1239,15 @@ impl Vision {
                         let (_, w, go, re, cya) = classify(r, g, b, fg_floor);
                         white += w as usize;
                         red += re as usize;
-                        cell_gold = cell_gold.saturating_add(go as u16);
-                        cell_cyan = cell_cyan.saturating_add(cya as u16);
+                        // The kill feed uses colour-blind-tolerant accent
+                        // detection; centre banners keep the fixed gates.
+                        let (feed_headshot, feed_knock) = if roi == FEED_ROI {
+                            feed_accent(r, g, b)
+                        } else {
+                            (false, false)
+                        };
+                        cell_gold = cell_gold.saturating_add((go || feed_headshot) as u16);
+                        cell_cyan = cell_cyan.saturating_add((cya || feed_knock) as u16);
                         if roi == FEED_ROI {
                             cell_peak = cell_peak.max(luma(r, g, b));
                         }
@@ -9963,5 +10012,88 @@ mod tests {
             "the post-roll did not follow the last row of the capped feed popup"
         );
         assert!(vision.feed_pending.is_empty());
+    }
+
+    #[test]
+    fn colorblind_mode_killfeed_highlights_keep_their_event_kind() {
+        // Regression: PUBG's colour-blind modes recolour the kill-feed
+        // highlights away from the default gold headshot / cyan knock pair.
+        // The fixed RGB gates (green >= 105 for gold, green - red >= 15 for
+        // cyan) miss the recoloured accents, so a headshot or knock row was
+        // reported as a plain Kill. Representative Protanopia / Deuteranopia
+        // / Tritanopia palettes must keep their event kind, and the default
+        // palette must keep working unchanged.
+        let (w, h) = (1920, 1080);
+        let quiet: Vec<Vec<u8>> = (100..106).map(|phase| world(w, h, phase)).collect();
+        // (palette, headshot marker, knock marker)
+        let palettes: [(&str, [u8; 3], [u8; 3]); 5] = [
+            ("default", [255, 190, 55], [75, 195, 255]),
+            ("protanopia", [255, 96, 12], [96, 104, 255]),
+            ("deuteranopia", [255, 100, 40], [128, 106, 240]),
+            ("tritanopia", [232, 92, 176], [0, 170, 120]),
+            // Standard ColorBrewer Dark2 colour-blind-safe magenta / teal.
+            ("dark2", [231, 41, 138], [27, 158, 119]),
+        ];
+        for (name, headshot, knock) in palettes {
+            let mut frames = quiet.clone();
+            let hs = world_feed_rows(w, h, 140, &[("ALPHA", "BETA")], Some(headshot));
+            for _ in 0..5 {
+                frames.push(hs.clone());
+            }
+            // Three quiet samples clear the in-flight feed so the knock row
+            // is evaluated as a fresh row.
+            for phase in 110..114 {
+                frames.push(world(w, h, phase));
+            }
+            let kn = world_feed_rows(w, h, 140, &[("ALPHA", "BETA")], Some(knock));
+            for _ in 0..5 {
+                frames.push(kn.clone());
+            }
+            let (emitted, tracker, vision, start, clock) = run_feed_sequence(w, h, &frames);
+            let kinds: Vec<EventKind> = emitted.iter().map(|&(_, kind)| kind).collect();
+            println!(
+                "PUBG_COLORBLIND_FEED_MEASURE {}",
+                serde_json::json!({
+                    "palette": name,
+                    "headshot_color": headshot,
+                    "knock_color": knock,
+                    "emitted": kinds.iter().map(|k| k.as_str()).collect::<Vec<_>>(),
+                })
+            );
+            assert_eq!(
+                kinds,
+                vec![
+                    EventKind::Headshot,
+                    EventKind::Kill,
+                    EventKind::Knock
+                ],
+                "{name}: recoloured kill-feed highlights lost their event kind"
+            );
+            let end = start + Duration::from_millis(clock);
+            let markers = tracker.markers(end, 30.0);
+            assert_eq!(
+                markers.iter().filter(|m| m.kind == "headshot").count(),
+                1,
+                "{name}: headshot marker lost: {markers:?}"
+            );
+            assert_eq!(
+                markers.iter().filter(|m| m.kind == "kill").count(),
+                1,
+                "{name}: kill marker lost: {markers:?}"
+            );
+            assert_eq!(
+                markers.iter().filter(|m| m.kind == "knock").count(),
+                1,
+                "{name}: knock marker lost: {markers:?}"
+            );
+            assert!(
+                vision.feed_pending.is_empty(),
+                "{name}: feed queue was not drained"
+            );
+            assert!(
+                !vision.non_gameplay,
+                "{name}: colour-blind killfeed was latched as a menu"
+            );
+        }
     }
 }
