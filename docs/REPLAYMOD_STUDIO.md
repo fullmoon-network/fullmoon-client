@@ -189,6 +189,7 @@ Fabric/모드 구조:
 - 복구·동시성·플랫폼 경로
   - 손상/잘림/비ZIP/기록 누락/메타 누락/JSON 문법 오류·최상위 구조 오류: 목록에서 `readable=false`로 표시되고 편집은 거부되며 원본·폴더가 변하지 않는다.
   - 선택적 `markers.json` 배열 안의 개별 항목이 객체가 아니거나 `realTimestamp`가 없거나 숫자가 아니면 그 항목만 건너뛰고 나머지 리플레이·마커·카메라·썸네일을 복구한다. 재작성 시 손상된 원본 항목은 raw JSON 그대로 보존한다.
+  - Studio 이미지 자산은 확장자에 맞는 literal demuxer(`png_pipe`/`jpeg_pipe`/`webp_pipe`/`bmp_pipe`/`gif`)를 사용한다. FFmpeg 기본 `image2`가 한글·공백·`[1]`·`%`가 들어간 정상 파일명을 시퀀스 패턴으로 해석해 가져오기·프레임·렌더를 막지 않도록 `probe_media_inner`·`frame_for`·`input_args`가 같은 경로 계약을 공유한다.
   - 읽기 전용 디렉터리(권한 강제 시): 편집이 `PermissionDenied`로 실패하고 `.bak`·`.part`가 남지 않는다. 읽기 전용 파일 속성은 Unix에서 원자적 교체로 처리되고 Windows에서는 접근 거부 후 재시도 정책으로 보고된다.
   - 디스크 부족 시뮬레이션(`write_rewritten_zip_into`의 실패 sink): 쓰기가 실패하고 임시 파일이 제거되며 원본·백업이 유지된다.
   - 동시 편집 4건: `EDIT_LOCK`으로 직렬화되어 마커·카메라가 모두 반영되고 최초 `.bak`이 원본과 바이트 일치하며 복구 후 원본으로 돌아간다.
@@ -297,4 +298,4 @@ npx tsc --noEmit
 npm run build
 ```
 
-증거는 `/mnt/ssd240/evidence/fullmoon-replay/`에 명령·환경·출력과 함께 저장한다. R2는 `r2-ui/` 아래 다크/라이트·1600×1000/1280×800 스크린샷, 구간/영어/Studio 인계 캡처, 명령 로그와 실측 JSON을 포함한다. R3은 `r3/` 아래 Java(`./gradlew test`·`build`)·Rust(`cargo test replaymod`)·TS(`npm test`·`tsc`) 로그, 모드 jar 엔트리, ReplayMod 미설치/의존성 스캔 결과를 포함한다. R4는 `r4/` 아래 브리지 UI 캡처, `.mcpr` SHA-256 왕복 로그, 멀티캠 FFmpeg 출력·ffprobe JSON, 전체 테스트 로그, `R4_GATE.md`·`SHA256SUMS`를 포함한다. 실제 빌드 산출물과 증거는 저장소에 커밋하지 않는다.
+증거는 `/mnt/ssd240/evidence/fullmoon-replay/`에 명령·환경·출력과 함께 저장한다. R2는 `r2-ui/` 아래 다크/라이트·1600×1000/1280×800 스크린샷, 구간/영어/Studio 인계 캡처, 명령 로그와 실측 JSON을 포함한다. R3은 `r3/` 아래 Java(`./gradlew test`·`build`)·Rust(`cargo test replaymod`)·TS(`npm test`·`tsc`) 로그, 모드 jar 엔트리, ReplayMod 미설치/의존성 스캔 결과를 포함한다. R4는 `r4/` 아래 브리지 UI 캡처, `.mcpr` SHA-256 왕복 로그, 멀티캠 FFmpeg 출력·ffprobe JSON, 전체 테스트 로그, `R4_GATE.md`·`SHA256SUMS`를 포함한다. R11은 `/mnt/ssd120/evidence/fullmoon-replay/` 아래 fix-first 실패·통과 로그, 극단 경로 프레임·프록시·출력 MP4·ffprobe JSON·필터그래프·전체 디코드 로그, `R11_GATE.md`·`R11_SHA256SUMS`를 포함한다. 실제 빌드 산출물과 증거는 저장소에 커밋하지 않는다.

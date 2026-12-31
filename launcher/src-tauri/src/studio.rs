@@ -1467,6 +1467,25 @@ const VIDEO_EXTENSIONS: &[&str] = &["mp4", "mov", "mkv", "webm", "m4v", "avi", "
 const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp", "bmp", "gif"];
 const AUDIO_EXTENSIONS: &[&str] = &["mp3", "wav", "ogg", "oga", "m4a", "aac", "flac"];
 
+/// Pick the literal, non-sequence demuxer for a Studio image asset.
+///
+/// FFmpeg's generic `image2` demuxer interprets `[1]`/`[...]` and `%d` tokens
+/// in image paths as sequence patterns. A legitimate filename such as
+/// `클립 [1].png` then fails to open even though the file exists. Image-pipe
+/// demuxers read one literal path and keep their loop/framerate options, while
+/// the GIF demuxer keeps animated GIFs readable.
+fn image_demuxer(path: &Path) -> Option<&'static str> {
+    let extension = path.extension()?.to_str()?.to_ascii_lowercase();
+    match extension.as_str() {
+        "png" => Some("png_pipe"),
+        "jpg" | "jpeg" => Some("jpeg_pipe"),
+        "webp" => Some("webp_pipe"),
+        "bmp" => Some("bmp_pipe"),
+        "gif" => Some("gif"),
+        _ => None,
+    }
+}
+
 fn extension_kind(path: &Path) -> Option<(String, StudioAssetKind)> {
     let ext = path
         .extension()
@@ -1572,6 +1591,11 @@ async fn probe_media_inner(
     ]);
     if verify_packets {
         command.arg("-count_packets");
+    }
+    if kind == StudioAssetKind::Image {
+        if let Some(demuxer) = image_demuxer(path) {
+            command.args(["-f", demuxer]);
+        }
     }
     command.arg(path);
     let timeout = if verify_packets {
@@ -2406,7 +2430,12 @@ async fn frame_for(root: &Path, asset: &StudioAsset, at_sec: f64, width: u32) ->
         "-threads".into(),
         "1".into(),
     ];
-    if asset.kind != StudioAssetKind::Image {
+    if asset.kind == StudioAssetKind::Image {
+        if let Some(demuxer) = image_demuxer(&source) {
+            args.push("-f".into());
+            args.push(demuxer.into());
+        }
+    } else {
         args.push("-ss".into());
         args.push(format!("{at:.3}").into());
     }
@@ -4608,14 +4637,35 @@ fn input_args(inputs: &[RenderInput], fps: u32) -> Vec<OsString> {
     let mut args = Vec::new();
     for input in inputs {
         if input.image {
-            args.extend([
-                "-loop".into(),
-                "1".into(),
-                "-framerate".into(),
-                OsString::from(fps.to_string()),
-                "-t".into(),
-                OsString::from(format!("{:.3}", input.image_duration + 1.0)),
-            ]);
+            if let Some(demuxer) = image_demuxer(&input.path) {
+                args.push("-f".into());
+                args.push(demuxer.into());
+                if demuxer == "gif" {
+                    // `gif` has no image2 `loop`/`framerate` options. The
+                    // generic input loop keeps a GIF alive for the full clip.
+                    args.extend(["-stream_loop".into(), "-1".into()]);
+                } else {
+                    args.extend([
+                        "-loop".into(),
+                        "1".into(),
+                        "-framerate".into(),
+                        OsString::from(fps.to_string()),
+                    ]);
+                }
+                args.extend([
+                    "-t".into(),
+                    OsString::from(format!("{:.3}", input.image_duration + 1.0)),
+                ]);
+            } else {
+                args.extend([
+                    "-loop".into(),
+                    "1".into(),
+                    "-framerate".into(),
+                    OsString::from(fps.to_string()),
+                    "-t".into(),
+                    OsString::from(format!("{:.3}", input.image_duration + 1.0)),
+                ]);
+            }
         } else if let Some(start) = input.start_sec {
             if start > 0.0005 {
                 args.extend([OsString::from("-ss"), OsString::from(format!("{start:.4}"))]);
@@ -6458,6 +6508,41 @@ mod tests {
         assert_eq!(args[1], "1.5000");
         assert!(args.contains(&"-loop".to_string()));
         assert_eq!(args[args.len() - 1], "/tmp/a.png");
+        let demuxer_index = args
+            .iter()
+            .position(|arg| arg == "-f")
+            .expect("image input must pin a literal demuxer");
+        assert_eq!(args[demuxer_index + 1], "png_pipe");
+        assert!(!args.iter().any(|arg| arg == "-pattern_type"));
+
+        for (name, expected) in [
+            ("a.png", "png_pipe"),
+            ("a.JPG", "jpeg_pipe"),
+            ("a.jpeg", "jpeg_pipe"),
+            ("a.webp", "webp_pipe"),
+            ("a.bmp", "bmp_pipe"),
+            ("a.gif", "gif"),
+        ] {
+            assert_eq!(image_demuxer(Path::new(name)), Some(expected), "{name}");
+        }
+        assert_eq!(image_demuxer(Path::new("a.mp4")), None);
+        let gif = input_args(
+            &[RenderInput {
+                path: PathBuf::from("/tmp/한글 '자막' [1].gif"),
+                image: true,
+                start_sec: None,
+                image_duration: 2.0,
+            }],
+            30,
+        )
+        .into_iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
+        assert!(gif.windows(2).any(|pair| pair[0] == "-f" && pair[1] == "gif"));
+        assert!(gif
+            .windows(2)
+            .any(|pair| pair[0] == "-stream_loop" && pair[1] == "-1"));
+        assert!(!gif.iter().any(|arg| arg == "-pattern_type"));
     }
 
     #[test]
@@ -10962,4 +11047,364 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&work);
     }
+
+    #[tokio::test]
+    async fn r11_studio_image_probe_frame_proxy_and_render_handle_unicode_metacharacter_paths() {
+        let root = scratch_dir("r11-studio-paths");
+        let tricky = root.join("한글 공백 '어포' [1],:;%&=$#!\\\" (){} @+~ 폴더");
+        let fixtures = tricky.join("재료 '폴더' [1],:;%&=$#!\\\"");
+        std::fs::create_dir_all(&fixtures).unwrap();
+        let image = fixtures.join("이미지 '로고' [1],:;%&=$#!\\\" (1).png");
+        let video = fixtures.join("클립 '영상' [1],:;%&=$#!\\\" (1).mp4");
+        let destination = tricky.join("출력 '최종' [1],:;%&=$#!\\\" (1).mp4");
+
+        let png_status = std::process::Command::new("ffmpeg")
+            .args([
+                "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i",
+                "color=c=0x336699:s=640x360,format=rgb24", "-frames:v", "1",
+            ])
+            .arg(&image)
+            .status()
+            .expect("ffmpeg tricky image fixture failed to start");
+        assert!(png_status.success(), "tricky PNG fixture failed");
+
+        let video_status = std::process::Command::new("ffmpeg")
+            .args([
+                "-hide_banner", "-loglevel", "error", "-y",
+                "-f", "lavfi", "-i", "testsrc2=s=640x360:r=30:d=1.2",
+                "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=1.2",
+                "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-b:a", "64k", "-shortest", "-movflags", "+faststart",
+            ])
+            .arg(&video)
+            .status()
+            .expect("ffmpeg tricky video fixture failed to start");
+        assert!(video_status.success(), "tricky MP4 fixture failed");
+
+        let evidence = evidence_dir();
+        std::fs::create_dir_all(&evidence).unwrap();
+        let phase = std::env::var("FULLMOON_R11_PHASE").unwrap_or_else(|_| "unspecified".into());
+
+        // Snapshot the unmodified ffprobe invocation as well: before the fix,
+        // image2 mistakes the literal "[1]" path component for a sequence token.
+        let raw_probe = std::process::Command::new("ffprobe")
+            .args([
+                "-v", "error", "-print_format", "json", "-show_format", "-show_streams",
+            ])
+            .arg(&image)
+            .output()
+            .expect("raw image ffprobe failed to start");
+        let raw_probe_stderr = String::from_utf8_lossy(&raw_probe.stderr).into_owned();
+        std::fs::write(
+            evidence.join("image-ffprobe-raw.log"),
+            format!(
+                "path={}\nexit={:?}\nstdout={}\nstderr={}\n",
+                image.display(),
+                raw_probe.status.code(),
+                String::from_utf8_lossy(&raw_probe.stdout),
+                raw_probe_stderr,
+            ),
+        )
+        .unwrap();
+
+        let raw_paths = vec![
+            image.to_string_lossy().into_owned(),
+            video.to_string_lossy().into_owned(),
+        ];
+        let import = match import_media_in(&tricky, &raw_paths).await {
+            Ok(result) => result,
+            Err(error) => {
+                let observed = serde_json::json!({
+                    "phase": phase,
+                    "root": tricky.to_string_lossy(),
+                    "image": image.to_string_lossy(),
+                    "video": video.to_string_lossy(),
+                    "destination": destination.to_string_lossy(),
+                    "rawImageFfprobeExit": raw_probe.status.code(),
+                    "rawImageFfprobeStderr": raw_probe_stderr,
+                    "importError": error.to_string(),
+                });
+                std::fs::write(
+                    evidence.join("r11-studio-path-observed.json"),
+                    serde_json::to_vec_pretty(&observed).unwrap(),
+                )
+                .unwrap();
+                let _ = std::fs::remove_dir_all(&root);
+                panic!("Studio import failed for tricky paths: {error}");
+            }
+        };
+        let image_asset = import
+            .assets
+            .iter()
+            .find(|asset| asset.kind == StudioAssetKind::Image)
+            .cloned();
+        let video_asset = import
+            .assets
+            .iter()
+            .find(|asset| asset.kind == StudioAssetKind::Video)
+            .cloned();
+        let rejected: Vec<String> = import
+            .rejected
+            .iter()
+            .map(|item| format!("{}:{:?}", item.name, item.reason))
+            .collect();
+        let imported: Vec<String> = import
+            .assets
+            .iter()
+            .map(|asset| format!("{}:{:?}", asset.name, asset.kind))
+            .collect();
+
+        let mut observed = serde_json::json!({
+            "phase": phase,
+            "root": tricky.to_string_lossy(),
+            "image": image.to_string_lossy(),
+            "video": video.to_string_lossy(),
+            "destination": destination.to_string_lossy(),
+            "rawImageFfprobeExit": raw_probe.status.code(),
+            "rawImageFfprobeStderr": raw_probe_stderr,
+            "import": {
+                "assets": imported,
+                "rejected": rejected,
+            },
+        });
+        let (Some(image_asset), Some(video_asset)) = (image_asset, video_asset) else {
+            std::fs::write(
+                evidence.join("r11-studio-path-observed.json"),
+                serde_json::to_vec_pretty(&observed).unwrap(),
+            )
+            .unwrap();
+            let _ = std::fs::remove_dir_all(&root);
+            panic!(
+                "tricky Studio image import was rejected: assets={imported:?} rejected={rejected:?} raw_ffprobe={raw_probe_stderr}"
+            );
+        };
+
+        let frame = match frame_for(&tricky, &image_asset, 0.0, 160).await {
+            Ok(Some(url)) => {
+                observed["imageFrame"] = serde_json::json!({
+                    "ok": true,
+                    "dataUrlBytes": url.len(),
+                    "prefix": url.chars().take(32).collect::<String>(),
+                });
+                true
+            }
+            other => {
+                observed["imageFrame"] = serde_json::json!({
+                    "ok": false,
+                    "result": format!("{other:?}"),
+                });
+                false
+            }
+        };
+
+        let (proxy_path, proxy_cached, proxy_probe) = match proxy_for(&tricky, &video_asset, 480).await {
+            Ok((path, cached)) => {
+                let probe = ffprobe_json(&path);
+                observed["proxy"] = serde_json::json!({
+                    "path": path.to_string_lossy(),
+                    "cached": cached,
+                    "probe": probe,
+                });
+                std::fs::write(
+                    evidence.join("r11-proxy.ffprobe.json"),
+                    serde_json::to_vec_pretty(&probe).unwrap(),
+                )
+                .unwrap();
+                (Some(path), Some(cached), Some(probe))
+            }
+            Err(error) => {
+                observed["proxy"] = serde_json::json!({
+                    "ok": false,
+                    "error": error.to_string(),
+                });
+                (None, None, None)
+            }
+        };
+
+        let mut image_layers = image_clip("image-base", &image_asset.id, 0.0, 2.0);
+        image_layers.fit = StudioFit::Cover;
+
+        let mut video_layer = video_clip("video-pip", Some(&video_asset.id), 0.2, 1.2);
+        video_layer.source_span = 1.2;
+        video_layer.fit = StudioFit::Cover;
+        video_layer.scale = 0.36;
+        video_layer.pos_x = 0.60;
+        video_layer.pos_y = -0.55;
+        video_layer.opacity = 0.95;
+        video_layer.keyframes = vec![
+            keyframe("video-k1", 0.0, 0.60, -0.55, 0.36, 0.0, 0.95, StudioEasing::EaseInOut),
+            keyframe("video-k2", 1.2, 0.55, -0.50, 0.42, 0.0, 0.90, StudioEasing::Linear),
+        ];
+
+        let mut caption = text_clip("caption", 0.1, 1.8);
+        caption.text.as_mut().unwrap().content =
+            "한글 자막 '따옴표' [1],:;%&=$#!\\\nSecond line".into();
+        caption.keyframes = vec![
+            keyframe("caption-k1", 0.0, 0.0, 0.72, 1.0, 0.0, 0.2, StudioEasing::EaseInOut),
+            keyframe("caption-k2", 1.8, 0.0, 0.72, 1.0, 0.0, 1.0, StudioEasing::Linear),
+        ];
+
+        let mut project = base_project("r11-studio-paths", 640, 360, 30);
+        project.assets = import.assets.clone();
+        project.tracks = vec![
+            StudioTrack {
+                id: "t-overlay".into(),
+                kind: StudioTrackKind::Overlay,
+                name: "영상 PIP".into(),
+                clips: vec![video_layer],
+                ..StudioTrack::default()
+            },
+            StudioTrack {
+                id: "t-text".into(),
+                kind: StudioTrackKind::Text,
+                name: "자막".into(),
+                clips: vec![caption],
+                ..StudioTrack::default()
+            },
+            StudioTrack {
+                id: "t-image".into(),
+                kind: StudioTrackKind::Video,
+                name: "이미지".into(),
+                clips: vec![image_layers],
+                ..StudioTrack::default()
+            },
+        ];
+        normalize_project(&mut project);
+
+        let req = StudioRenderRequest {
+            project,
+            preset: "local".into(),
+            codec: StudioCodec::H264,
+            width: 640,
+            height: 360,
+            fps: 30,
+            cap_mb: None,
+            bitrate_kbps: 2500,
+            destination: Some(destination.to_string_lossy().into_owned()),
+        };
+        let rendered = match render_core(&req, &tricky, |_| {}).await {
+            Ok(result) => result,
+            Err(error) => {
+                observed["render"] = serde_json::json!({
+                    "ok": false,
+                    "error": error.to_string(),
+                });
+                std::fs::write(
+                    evidence.join("r11-studio-path-observed.json"),
+                    serde_json::to_vec_pretty(&observed).unwrap(),
+                )
+                .unwrap();
+                let _ = std::fs::remove_dir_all(&root);
+                panic!("tricky-path Studio render failed: {error}");
+            }
+        };
+
+        let graph = std::fs::read_to_string(&rendered.filter_graph_path)
+            .unwrap_or_else(|error| format!("<filter graph unavailable: {error}>"));
+        let _ = std::fs::copy(&rendered.filter_graph_path, evidence.join("r11-studio-path.filter.txt"));
+        let _ = std::fs::copy(&destination, evidence.join("r11-studio-path.mp4"));
+
+        let output_probe = std::process::Command::new("ffprobe")
+            .args([
+                "-v", "error", "-print_format", "json", "-show_format", "-show_streams",
+            ])
+            .arg(&destination)
+            .output()
+            .expect("output ffprobe failed to start");
+        let output_probe_json: serde_json::Value =
+            serde_json::from_slice(&output_probe.stdout).unwrap_or(serde_json::Value::Null);
+        std::fs::write(evidence.join("r11-studio-path.ffprobe.json"), &output_probe.stdout).unwrap();
+        std::fs::write(
+            evidence.join("r11-studio-path.ffprobe.exit"),
+            format!("{:?}\n", output_probe.status.code()),
+        )
+        .unwrap();
+
+        let decode = std::process::Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-i"])
+            .arg(&destination)
+            .args(["-f", "null", "-"])
+            .output()
+            .expect("output full decode failed to start");
+        std::fs::write(
+            evidence.join("r11-studio-path.decode.log"),
+            format!(
+                "exit={:?}\nstdout={}\nstderr={}\n",
+                decode.status.code(),
+                String::from_utf8_lossy(&decode.stdout),
+                String::from_utf8_lossy(&decode.stderr),
+            ),
+        )
+        .unwrap();
+
+        let output_sha256 = destination
+            .is_file()
+            .then(|| sha256_file(&destination))
+            .unwrap_or_default();
+        observed["render"] = serde_json::json!({
+            "ok": true,
+            "output": destination.to_string_lossy(),
+            "sizeBytes": rendered.size_bytes,
+            "durationSec": rendered.duration_sec,
+            "encoder": rendered.encoder,
+            "passes": rendered.passes,
+            "filterGraph": {
+                "hasImageScale": graph.contains("scale="),
+                "hasOverlay": graph.contains("overlay="),
+                "hasDrawtext": graph.contains("drawtext="),
+            },
+            "ffprobe": output_probe_json,
+            "decodeExit": decode.status.code(),
+            "sha256": output_sha256,
+        });
+        let proxy_ready = proxy_path.as_ref().is_some_and(|path| path.is_file());
+        let output_ready = destination.is_file();
+        observed["imageImport"] = serde_json::json!({
+            "id": image_asset.id,
+            "path": image_asset.path,
+            "kind": image_asset.kind,
+        });
+        observed["frameGenerated"] = serde_json::Value::Bool(frame);
+        observed["proxyReady"] = serde_json::Value::Bool(proxy_ready);
+        observed["proxyCachedFirstCall"] = proxy_cached.into();
+        observed["proxyProbeOk"] = serde_json::Value::Bool(proxy_probe.is_some());
+        observed["outputReady"] = serde_json::Value::Bool(output_ready);
+
+        std::fs::write(
+            evidence.join("r11-studio-path-observed.json"),
+            serde_json::to_vec_pretty(&observed).unwrap(),
+        )
+        .unwrap();
+
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert!(frame, "tricky image frame preview did not render");
+        let proxy_path = proxy_path.expect("tricky video proxy did not render");
+        assert!(proxy_ready, "proxy missing: {}", proxy_path.display());
+        let proxy_probe = proxy_probe.expect("proxy ffprobe unavailable");
+        let proxy_video = proxy_probe["streams"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|stream| stream["codec_type"] == "video")
+            .expect("proxy video stream missing");
+        assert_eq!(proxy_video["codec_name"], "h264");
+        assert!(graph.contains("drawtext="), "filter graph lost drawtext");
+        assert!(graph.contains("overlay="), "filter graph lost overlay");
+        assert!(graph.contains("scale="), "filter graph lost scale");
+        assert!(output_ready, "tricky destination was not written");
+        assert!(output_probe.status.success(), "output ffprobe failed");
+        let video_stream = output_probe_json["streams"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|stream| stream["codec_type"] == "video")
+            .expect("output video stream missing");
+        assert_eq!(video_stream["codec_name"], "h264");
+        assert_eq!(video_stream["width"].as_u64(), Some(640));
+        assert_eq!(video_stream["height"].as_u64(), Some(360));
+        assert!(decode.status.success(), "full output decode failed");
+        assert!(rendered.size_bytes > 0);
+    }
+
 }
