@@ -21,6 +21,7 @@
 | **R9** | Studio drawtext 폰트 경로 FFmpeg 2단계 이스케이핑(한글·공백·특수문자·백슬래시) 안정화 | **구현·검증 완료** |
 | **R10** | `.mcpr` `markers.json` 개별 손상/필드 누락 항목 복구와 무손실 보존, Studio 인계·실제 FFmpeg 멀티캠 검증 | **구현·검증 완료** |
 | **R11** | Studio 이미지 입력의 FFmpeg `image2` 패턴 오인식(한글·공백·대괄호·특수문자 경로) 수정, 가져오기·프레임·프록시·자막·출력 실측 | **구현·검증 완료** |
+| **R12** | ReplayMod 멀티캠/키프레임 타임라인 편집의 0초 미만·클립 길이 초과 타임스탬프와 역순 구간(start ≥ end)이 렌더 크래시·빈 출력으로 이어지던 zoompan pre-fit/pad 결함 수정, 실제 FFmpeg/ffprobe 검증 | **구현·검증 완료** |
 
 ## R1 완료 범위
 
@@ -216,6 +217,17 @@
 - [x] 검증: replaymod 25개, R11 극단 경로, FFmpeg 인자 단위, R4 멀티캠·R7 프록시·렌더 취소·Studio 배치 가져오기·R9 폰트 회귀, `npm test` 297개, `npx tsc --noEmit`, `npm run build`
 - [x] R11 증거: `/mnt/ssd120/evidence/fullmoon-replay/` (`R11_GATE.md`, `R11_SUMMARY.md`, `R11_pre-fix-fail.log`, `R11_post-fix-pass.log`, `r11-artifacts/`, `R11_SHA256SUMS`)
 
+## R12 안정화 완료 범위
+
+- [x] ReplayMod 멀티캠·키프레임 타임라인 편집의 잘못된 시간 범위 입력이 Studio FFmpeg 렌더 크래시(`exit 234`)·빈 출력으로 이어지던 결함 수정
+  - 멀티캠 3인칭 캠·키프레임 타임라인에서 키프레임 스케일이 모두 100%를 초과(예: 1.2x→2.0x)하면, 렌더 그래프가 소스를 `round_even(canvas × 최소 키프레임 스케일)`로 pre-fit한 뒤 `pad=canvas`를 붙였다. `scale` 출력(예: 768×432)이 캔버스(640×360)보다 커져 FFmpeg `pad`가 `Padded dimensions cannot be smaller than input dimensions`로 실패(`-22`→exit 234)하고 `Nothing was written into output file`로 0바이트 파일만 남겼다.
+  - 0초 미만·클립 길이 초과 키프레임 타임스탬프는 `normalize_project`에서 `[0, clip.duration]`으로 클램프·중복 제거되고, 역순 구간(`start >= end`, 즉 `duration ≤ 0`)은 최소 길이 0.05초로 정규화되는데, 이 값이 위 all-zoom-in 키프레임 형태(예: 0초·0.05초에 1.2x→2.0x)를 그대로 만들어 실제 렌더가 실패했다.
+  - `RenderGraph::build_media_layer`의 키프레임 스케일 pre-fit을 `prefit_scale = min(최소 키프레임 스케일, 1.0)`으로 고정해 pre-fit 박스가 캔버스를 넘지 않게 하고, `zoompan` z를 `scale / prefit_scale`(항상 ≥ 1)로 계산하도록 수정했다. 100% 이하 스케일 클립의 기존 pre-fit/zoom 동작은 그대로 유지된다.
+  - 회귀: 멀티캠(1인칭 캠 + 3인칭 캠 overlay) 프로젝트에 키프레임 타임스탬프 `-1.5s`/`99s`, 역순 구간(`start 2.0s`, `duration -3.0s`→0.05s)과 `-10s`/`100s` 키프레임, 역순 구간 자막을 넣어 실제 `render_core`로 렌더 → `ffprobe` H.264 640×360·30fps·75프레임·2.5초·AAC 48kHz stereo, 전체 디코드 exit 0, 필터그래프 `scale=w=640:h=360`+`zoompan=z='...'/1.000000` 확인
+  - fix-first: 패치 전 같은 테스트 exit 101(FFmpeg exit 234, `Padded dimensions cannot be smaller than input dimensions`, 0바이트 출력·빈 파일), 패치 후 exit 0
+- [x] 검증: replaymod 26개, R12 키프레임/멀티캠 2개, R11 극단 경로, FFmpeg 인자 단위, 그래프·키프레임·중복 키프레임·색 프리셋 단위, R4 멀티캠·R7 프록시·렌더 취소·Studio 배치 가져오기·R9 폰트 회귀, `npm test` 297개, `npx tsc --noEmit`, `npm run build`
+- [x] R12 증거: `/mnt/ssd120/evidence/fullmoon-replay/` (`R12_GATE.md`, `R12_SUMMARY.md`, `R12_pre-fix-fail.log`, `R12_post-fix-pass.log`, `r12-artifacts/`, `R12_SHA256SUMS`)
+
 ## R2 공개 계약
 
 R2에서 기존 6개 ReplayMod IPC에 아래 2개를 추가했다.
@@ -272,6 +284,7 @@ npm run build
 - R9 안정화 증거: `/mnt/ssd120/evidence/fullmoon-replay/` (drawtext 폰트 경로 이스케이핑 fix-first 실패·통과 로그, 실제 FFmpeg drawtext 렌더·ffprobe·픽셀 대조 실측, 전체 게이트 로그, R9_SHA256SUMS)
 - R10 안정화 증거: `/mnt/ssd120/evidence/fullmoon-replay/` (개별 마커 항목 복구 fix-first 실패·통과 로그, 한글·공백 `.mcpr` 무손실 편집·복원, Studio 멀티캠 실제 FFmpeg 렌더·ffprobe 실측, 전체 게이트 로그, R10_SHA256SUMS)
 - R11 안정화 증거: `/mnt/ssd120/evidence/fullmoon-replay/` (Studio 이미지 `image2` 패턴 오인식 fix-first 실패·통과 로그, 극단 경로 프레임·프록시·자막·출력 실제 FFmpeg/ffprobe·전체 디코드 실측, 전체 게이트 로그, R11_SHA256SUMS)
+- R12 안정화 증거: `/mnt/ssd120/evidence/fullmoon-replay/` (멀티캠/키프레임 범위·zoompan pre-fit fix-first 실패·통과 로그, 실제 멀티캠 FFmpeg 렌더·ffprobe·전체 디코드 실측, 전체 게이트 로그, R12_SHA256SUMS)
 - R4 통합 검증 증거: `/mnt/ssd240/evidence/fullmoon-replay/r4/` (R4_GATE, 브리지 UI 캡처, `.mcpr` SHA-256 왕복 실측, 멀티캠 FFmpeg 렌더·ffprobe, 전체 명령 로그)
 - R3 브리지 검증 증거: `/mnt/ssd240/evidence/fullmoon-replay/r3/` (Java 테스트·모드 빌드, Rust replaymod 테스트, TS 계약, 의존성 스캔)
 - R2 스크린샷·브라우저 검증 증거: `/mnt/ssd240/evidence/fullmoon-replay/r2-ui/`

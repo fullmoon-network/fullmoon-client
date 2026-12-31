@@ -3838,8 +3838,16 @@ impl<'a> RenderGraph<'a> {
 
         if scale_animated {
             let min_scale = clip_min_scale(clip);
-            let min_w = round_even(self.width as f64 * min_scale).max(2);
-            let min_h = round_even(self.height as f64 * min_scale).max(2);
+            // zoompan can only zoom in (z >= 1) and `pad` rejects an input
+            // larger than the canvas. Pre-fit down to the smallest keyframe
+            // scale only when it shrinks the layer; an all-zoom-in curve
+            // (min > 1, e.g. 1.2x..2.0x, also what out-of-range keyframe
+            // timestamps clamped into the clip produce) must pre-fit at 100%
+            // of the canvas, otherwise scale=768x432 + pad=640:360 makes
+            // FFmpeg fail with EINVAL and write an empty file.
+            let prefit_scale = min_scale.min(1.0);
+            let min_w = round_even(self.width as f64 * prefit_scale).max(2);
+            let min_h = round_even(self.height as f64 * prefit_scale).max(2);
             match clip.fit {
                 StudioFit::Contain => push(format!(
                     "scale=w={min_w}:h={min_h}:force_original_aspect_ratio=decrease:force_divisible_by=2"
@@ -3856,8 +3864,8 @@ impl<'a> RenderGraph<'a> {
                 self.width, self.height
             ));
             // zoompan is the only FFmpeg filter that scales continuously with
-            // stable output dimensions. We pre-fit to the smallest keyframe
-            // scale and zoom by scale/min_scale, which is always >= 1.
+            // stable output dimensions. Pre-fit at prefit_scale and zoom by
+            // scale/prefit_scale, which is always >= 1.
             let scale_expr = keyframe_value_expr_with_var(
                 &clip.keyframes,
                 |keyframe| keyframe.scale,
@@ -3866,7 +3874,7 @@ impl<'a> RenderGraph<'a> {
                 "in_time",
             );
             push(format!(
-                "zoompan=z='({scale_expr})/{min_scale:.6}':x='(iw-iw/zoom)/2':y='(ih-ih/zoom)/2':d=1:s={}x{}:fps={}",
+                "zoompan=z='({scale_expr})/{prefit_scale:.6}':x='(iw-iw/zoom)/2':y='(ih-ih/zoom)/2':d=1:s={}x{}:fps={}",
                 self.width, self.height, self.fps
             ));
             layer_w = self.width;
@@ -11407,4 +11415,351 @@ mod tests {
         assert!(rendered.size_bytes > 0);
     }
 
+    /// R12: a keyframed clip whose smallest scale is above 100% (zoom-in
+    /// keyframes) must never ask FFmpeg's `pad` to shrink a pre-fit frame that
+    /// is larger than the canvas. Out-of-range keyframe timestamps are clamped
+    /// into the clip before the graph is built, so they can produce exactly
+    /// this shape (e.g. -1.5 s / 99 s on a 2.5 s clip).
+    #[test]
+    fn r12_zoom_in_keyframe_prefit_stays_within_canvas() {
+        let job = scratch_dir("r12-graph");
+        let mut cam = video_clip("cam-3p", Some("cam"), 0.0, 2.5);
+        cam.source_span = 2.5;
+        cam.fit = StudioFit::Cover;
+        cam.keyframes = vec![
+            keyframe("kf-before-zero", -1.5, 0.0, 0.0, 1.2, 0.0, 1.0, StudioEasing::Linear),
+            keyframe("kf-past-end", 99.0, 0.0, 0.0, 2.0, 0.0, 1.0, StudioEasing::Linear),
+        ];
+        let mut project = base_project("r12-graph", 640, 360, 30);
+        project.tracks = vec![StudioTrack {
+            id: "t-video".into(),
+            kind: StudioTrackKind::Video,
+            name: "3인칭 캠".into(),
+            clips: vec![cam],
+            ..StudioTrack::default()
+        }];
+        normalize_project(&mut project);
+        let clip = &project.tracks[0].clips[0];
+        assert_eq!(clip.keyframes[0].at, 0.0, "negative keyframe time is clamped to 0");
+        assert_eq!(clip.keyframes[1].at, 2.5, "over-length keyframe time is clamped to clip length");
+        assert_eq!(clip.keyframes[0].scale, 1.2);
+        assert_eq!(clip.keyframes[1].scale, 2.0);
+
+        let mut resolved = HashMap::new();
+        resolved.insert(
+            "cam".into(),
+            ResolvedMedia {
+                path: PathBuf::from("/tmp/cam.mp4"),
+                kind: StudioAssetKind::Video,
+                duration_sec: 2.5,
+                has_audio: false,
+                peak: 0.0,
+            },
+        );
+        let plan = build_render_plan(&project, &resolved, &job, 640, 360, 30, 2.5).unwrap();
+        let script = &plan.script;
+
+        // Every pre-fit box must stay inside the canvas; `pad=640:360` cannot
+        // accept a larger input. Before R12 the zoom-in keyframes produced
+        // scale=w=768:h=432, which FFmpeg rejects with EINVAL.
+        let mut saw_prefit = false;
+        let mut rest = script.as_str();
+        while let Some(index) = rest.find("scale=w=") {
+            let tail = &rest[index + "scale=w=".len()..];
+            let w: u32 = tail
+                .split(':')
+                .next()
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(0);
+            let h: u32 = tail
+                .split(":h=")
+                .nth(1)
+                .and_then(|value| value.split(':').next())
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(0);
+            assert!(
+                w <= 640 && h <= 360,
+                "pre-fit scale {w}x{h} exceeds the 640x360 canvas: {script}"
+            );
+            saw_prefit = true;
+            rest = &tail[1..];
+        }
+        assert!(saw_prefit, "expected a pre-fit scale filter: {script}");
+        assert!(script.contains("pad=640:360"), "zoompan layer must pad to the canvas: {script}");
+        // The smallest keyframe scale is 1.2 (> 100%), so the pre-fit stays at
+        // the canvas and zoompan zooms from 1.0x up to 2.0/1.0x.
+        assert!(
+            script.contains("zoompan=z='(") && script.contains(")/1.000000"),
+            "zoompan divisor must clamp to 1.0 for all-zoom-in keyframes: {script}"
+        );
+        let _ = std::fs::remove_dir_all(&job);
+    }
+
+    #[tokio::test]
+    async fn r12_replay_multicam_keyframe_zoom_render_survives_out_of_range_inputs() {
+        let root = scratch_dir("r12-replay-multicam-range-zoom");
+        let fixtures = root.join("fixtures");
+        std::fs::create_dir_all(&fixtures).unwrap();
+        let first = fixtures.join("first-person.mp4");
+        let third = fixtures.join("third-person.mp4");
+        for (path, source) in [
+            (&first, "testsrc2=s=640x360:r=30:d=2.5"),
+            (&third, "smptebars=s=640x360:r=30:d=2.5"),
+        ] {
+            let status = std::process::Command::new("ffmpeg")
+                .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i"])
+                .arg(source)
+                .args([
+                    "-an", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "30",
+                    "-pix_fmt", "yuv420p",
+                ])
+                .arg(path)
+                .status()
+                .expect("ffmpeg multicam fixture generation failed to start");
+            assert!(status.success(), "multicam fixture generation failed");
+        }
+        let imported = import_media_in(
+            &root,
+            &[
+                first.to_string_lossy().into_owned(),
+                third.to_string_lossy().into_owned(),
+            ],
+        )
+        .await
+        .unwrap()
+        .assets;
+        assert_eq!(imported.len(), 2);
+        let first_asset = asset_by_name(&imported, "first-person.mp4");
+        let third_asset = asset_by_name(&imported, "third-person.mp4");
+
+        let mut first_person = video_clip("cam-1p", Some(&first_asset.id), 0.0, 2.5);
+        first_person.name = "1인칭 캠".into();
+        first_person.source_span = 2.5;
+        first_person.fit = StudioFit::Cover;
+
+        // 3p cam: zoom-in keyframes stamped before 0 s and past the clip end.
+        // normalize_project clamps them to 0 and 2.5 s; the smallest scale is
+        // 1.2, which used to pre-fit the source at 768x432 and fail pad=640:360.
+        let mut third_person = video_clip("cam-3p", Some(&third_asset.id), 0.0, 2.5);
+        third_person.name = "3인칭 캠".into();
+        third_person.source_span = 2.5;
+        third_person.fit = StudioFit::Cover;
+        third_person.pos_x = 0.64;
+        third_person.pos_y = -0.64;
+        third_person.keyframes = vec![
+            keyframe("kf-before-zero", -1.5, 0.64, -0.64, 1.2, -360.0, 1.0, StudioEasing::Linear),
+            keyframe("kf-past-end", 99.0, 0.64, -0.64, 2.0, 360.0, 1.0, StudioEasing::Linear),
+        ];
+
+        // Reversed range: a clip whose start >= end (duration -3 s) collapses
+        // to the 0.05 s minimum; its keyframes at -10 s / 100 s clamp into it.
+        let mut reversed = video_clip("cam-reversed", Some(&third_asset.id), 2.0, -3.0);
+        reversed.name = "역순 구간 캠".into();
+        reversed.source_span = -4.0;
+        reversed.fit = StudioFit::Cover;
+        reversed.keyframes = vec![
+            keyframe("kf-rev-before-zero", -10.0, 0.0, 0.0, 1.2, 0.0, 1.0, StudioEasing::Linear),
+            keyframe("kf-rev-past-end", 100.0, 0.0, 0.0, 2.0, 0.0, 1.0, StudioEasing::Linear),
+        ];
+
+        let mut caption = text_clip("caption", 2.0, -3.0);
+        caption.keyframes = vec![
+            keyframe("cap-before-zero", -10.0, 0.0, 0.72, 1.0, 0.0, 0.2, StudioEasing::EaseInOut),
+            keyframe("cap-past-end", 100.0, 0.0, 0.72, 1.0, 0.0, 1.0, StudioEasing::Linear),
+        ];
+
+        let mut project = base_project("r12-replay-multicam", 640, 360, 30);
+        project.name = "R12 멀티캠 키프레임 범위".into();
+        project.assets = imported.clone();
+        project.tracks = vec![
+            StudioTrack {
+                id: "t-text".into(),
+                kind: StudioTrackKind::Text,
+                name: "자막".into(),
+                clips: vec![caption],
+                ..StudioTrack::default()
+            },
+            StudioTrack {
+                id: "t-reversed".into(),
+                kind: StudioTrackKind::Overlay,
+                name: "역순 구간".into(),
+                clips: vec![reversed],
+                ..StudioTrack::default()
+            },
+            StudioTrack {
+                id: "t-third".into(),
+                kind: StudioTrackKind::Overlay,
+                name: "3인칭 캠".into(),
+                clips: vec![third_person],
+                ..StudioTrack::default()
+            },
+            StudioTrack {
+                id: "t-first".into(),
+                kind: StudioTrackKind::Video,
+                name: "1인칭 캠".into(),
+                clips: vec![first_person],
+                ..StudioTrack::default()
+            },
+        ];
+        project.markers = vec![
+            StudioMarker { id: "r12-m1".into(), time: 0.8, label: "보스 처치".into(), kind: "kill".into() },
+            StudioMarker { id: "r12-m2".into(), time: 1.9, label: "마지막 클러치".into(), kind: "clutch".into() },
+        ];
+        normalize_project(&mut project);
+        // The bad inputs must be normalized before rendering, not crash it.
+        let third_clip = project.tracks.iter().flat_map(|t| t.clips.iter()).find(|c| c.id == "cam-3p").unwrap();
+        assert_eq!(third_clip.keyframes[0].at, 0.0);
+        assert_eq!(third_clip.keyframes[1].at, 2.5);
+        let reversed_clip = project.tracks.iter().flat_map(|t| t.clips.iter()).find(|c| c.id == "cam-reversed").unwrap();
+        assert_eq!(reversed_clip.start, 2.0);
+        assert_eq!(reversed_clip.duration, 0.05);
+        assert_eq!(reversed_clip.keyframes[0].at, 0.0);
+        assert_eq!(reversed_clip.keyframes[1].at, 0.05);
+
+        let evidence = std::env::var_os("FULLMOON_R12_EVIDENCE").map(PathBuf::from);
+        // Keep the render destination out of the evidence directory so the
+        // evidence copy below never copies a file onto itself.
+        let output_dir = root.join("output");
+        std::fs::create_dir_all(&output_dir).unwrap();
+        let destination = output_dir.join("r12-multicam-keyframe-zoom.mp4");
+        let _ = std::fs::remove_file(&destination);
+
+        let req = StudioRenderRequest {
+            project: project.clone(),
+            preset: "local".into(),
+            codec: StudioCodec::H264,
+            width: 640,
+            height: 360,
+            fps: 30,
+            cap_mb: None,
+            bitrate_kbps: 2000,
+            destination: Some(destination.to_string_lossy().into_owned()),
+        };
+        let result = match render_core(&req, &root, |_| {}).await {
+            Ok(result) => result,
+            Err(error) => {
+                if let Some(dir) = &evidence {
+                    std::fs::write(
+                        dir.join("r12-multicam-observed.json"),
+                        serde_json::to_vec_pretty(&serde_json::json!({
+                            "projectId": project.id,
+                            "renderOk": false,
+                            "error": error.to_string(),
+                            "outputExists": destination.is_file(),
+                            "outputSize": std::fs::metadata(&destination).map(|m| m.len()).unwrap_or(0),
+                            "keyframes": project.tracks.iter().flat_map(|t| t.clips.iter()).map(|c| serde_json::json!({
+                                "id": c.id,
+                                "start": c.start,
+                                "duration": c.duration,
+                                "keyframes": c.keyframes.iter().map(|k| serde_json::json!({
+                                    "id": k.id, "at": k.at, "scale": k.scale, "rotation": k.rotation
+                                })).collect::<Vec<_>>(),
+                            })).collect::<Vec<_>>(),
+                        }))
+                        .unwrap(),
+                    )
+                    .unwrap();
+                }
+                let _ = std::fs::remove_dir_all(&root);
+                panic!("R12 multicam keyframe render failed: {error}");
+            }
+        };
+        assert!(destination.is_file(), "R12 output was not written");
+        assert!(result.size_bytes > 10_000, "R12 output is empty: {}", result.size_bytes);
+
+        let graph = std::fs::read_to_string(&result.filter_graph_path).unwrap();
+        assert!(graph.contains("zoompan=z='("), "zoompan missing: {graph}");
+        assert!(
+            graph.contains("scale=w=640:h=360"),
+            "zoom-in pre-fit must stay at the canvas: {graph}"
+        );
+        assert!(
+            !graph.contains("scale=w=768"),
+            "pre-fit grew past the canvas (pad would fail): {graph}"
+        );
+
+        let probe = ffprobe_info(&destination);
+        let video = probe["streams"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|stream| stream["codec_type"] == "video")
+            .expect("rendered mp4 has no video stream");
+        assert_eq!(video["codec_name"], "h264");
+        assert_eq!(video["width"], 640);
+        assert_eq!(video["height"], 360);
+        let duration: f64 = video["duration"].as_str().unwrap().parse().unwrap();
+        assert!((duration - 2.5).abs() < 0.25, "unexpected render duration {duration}");
+        let frames: u64 = video["nb_frames"].as_str().unwrap().parse().unwrap();
+        assert!(frames >= 70, "expected at least 70 rendered frames, got {frames}");
+
+        let decode = std::process::Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-i"])
+            .arg(&destination)
+            .args(["-f", "null", "-"])
+            .output()
+            .expect("output full decode failed to start");
+        assert!(
+            decode.status.success(),
+            "full decode failed: {}",
+            String::from_utf8_lossy(&decode.stderr)
+        );
+
+        if let Some(dir) = &evidence {
+            std::fs::write(
+                dir.join("r12-multicam-project.json"),
+                serde_json::to_vec_pretty(&project).unwrap(),
+            )
+            .unwrap();
+            std::fs::write(
+                dir.join("r12-multicam-ffprobe.json"),
+                serde_json::to_vec_pretty(&probe).unwrap(),
+            )
+            .unwrap();
+            std::fs::write(
+                dir.join("r12-multicam-observed.json"),
+                serde_json::to_vec_pretty(&serde_json::json!({
+                    "projectId": result.project_id,
+                    "renderOk": true,
+                    "outputPath": result.output_path,
+                    "width": result.width,
+                    "height": result.height,
+                    "fps": result.fps,
+                    "sizeBytes": result.size_bytes,
+                    "durationSec": result.duration_sec,
+                    "encoder": result.encoder,
+                    "gpu": result.gpu,
+                    "passes": result.passes,
+                    "tracks": project.tracks.iter().map(|track| serde_json::json!({
+                        "name": track.name,
+                        "kind": format!("{:?}", track.kind).to_lowercase(),
+                        "clips": track.clips.len(),
+                    })).collect::<Vec<_>>(),
+                    "markers": project.markers.len(),
+                    "ffprobe": probe,
+                    "decodeExit": decode.status.code(),
+                    "outputSha256": sha256_file(&destination),
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            std::fs::copy(
+                &result.filter_graph_path,
+                dir.join("r12-multicam-filter.txt"),
+            )
+            .unwrap();
+            std::fs::copy(&destination, dir.join("r12-multicam-keyframe-zoom.mp4")).unwrap();
+            std::fs::write(
+                dir.join("r12-multicam-decode.log"),
+                format!(
+                    "exit={:?}\nstdout={}\nstderr={}\n",
+                    decode.status.code(),
+                    String::from_utf8_lossy(&decode.stdout),
+                    String::from_utf8_lossy(&decode.stderr),
+                ),
+            )
+            .unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
