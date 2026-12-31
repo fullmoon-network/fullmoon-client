@@ -15,6 +15,7 @@
 | **R3** | 선택적 Fabric ReplayMod 브리지(하이라이트 마커·카메라 프리셋 로컬 이벤트 기록)와 ReplayMod 미설치 완전 무영향 검증 | **구현·검증 완료** |
 | **R4** | 인게임 브리지 UI 원클릭 연결, `.mcpr` SHA-256 무손실 왕복 실측, 1인칭·3인칭 멀티캠 Studio 실제 FFmpeg 렌더 검증 | **구현·검증 완료** |
 | **R5** | 대용량 성능·캐시, 버전 호환 매트릭스, 복구 시나리오, 접근성, 별도 승인·릴리즈 노트 초안 | **구현·검증 완료** |
+| **R6** | ReplayMod→Studio 절단 MP4 인계 검증, 유니코드 경로·기존 복구·취소 경로 안정성 재검증 | **구현·검증 완료** |
 
 ## R1 완료 범위
 
@@ -142,6 +143,19 @@
 - [x] R5 게이트·증거: `/mnt/ssd240/evidence/fullmoon-replay/r5/` (`R5_GATE.md`, `SHA256SUMS`, `performance.json`, `compatibility-matrix.json`, `recovery-scenarios.json`, `r5-ui-audit.json`, 스크린샷, 명령 로그)
 - [ ] Windows·macOS 실기 스모크 — 별도 승인 후 해당 머신에서 수행 (코드 경로·공용 단위 테스트는 완료)
 
+## R6 안정화 완료 범위
+
+- [x] faststart MP4 절단 시 `moov` 메타데이터만으로 통과하던 실결함 수정
+  - ReplayMod 영상 → Studio 미디어 빈 인계에서 `ffprobe -count_packets`로 선언 프레임 수 대비 실제 읽힌 패킷 수 검증
+  - 패킷 수만으로 확인할 수 없는 절단은 FFmpeg `partial file` 오류도 거부 신호로 사용
+  - 한글/유니코드 경로에서 정상 MP4는 유지하고 절단 MP4는 `Unreadable`로 거부하는 회귀 테스트
+  - fix-first: 패치 전 회귀 테스트 실패, 패치 후 통과
+- [x] R5 복구·취소 경로 회귀 확인
+  - 손상/절단 `.mcpr` 복구를 포함한 replaymod 테스트 23개 전체 통과
+  - MP4 가져오기 배치 테스트와 내보내기 취소 시 임시 파일 잔여 정리 테스트 통과
+- [x] 검증: `cargo test`(replaymod 23개, import/cancel 2개), `npm test` 297개, `npx tsc --noEmit`, `npm run build`
+- [x] R6 증거: `/mnt/ssd120/evidence/fullmoon-replay/` (`R6_GATE.md`, `pre-fix-fail.log`, `post-fix-pass.log`, `r6-artifacts/truncation-sweep.json`, `SHA256SUMS`)
+
 ## R2 공개 계약
 
 R2에서 기존 6개 ReplayMod IPC에 아래 2개를 추가했다.
@@ -192,6 +206,7 @@ npm run build
 ```
 
 - R5 검증 증거: `/mnt/ssd240/evidence/fullmoon-replay/r5/` (R5_GATE, 대용량 성능 실측, 1.16–1.21 호환 매트릭스, 복구 시나리오, UI 접근성·대형 라이브러리 실측, 전체 명령 로그)
+- R6 안정화 증거: `/mnt/ssd120/evidence/fullmoon-replay/` (fix-first 실패·통과 로그, 한글 경로 MP4 ffprobe/ffmpeg 실측, 전체 게이트 로그, SHA256SUMS)
 - R4 통합 검증 증거: `/mnt/ssd240/evidence/fullmoon-replay/r4/` (R4_GATE, 브리지 UI 캡처, `.mcpr` SHA-256 왕복 실측, 멀티캠 FFmpeg 렌더·ffprobe, 전체 명령 로그)
 - R3 브리지 검증 증거: `/mnt/ssd240/evidence/fullmoon-replay/r3/` (Java 테스트·모드 빌드, Rust replaymod 테스트, TS 계약, 의존성 스캔)
 - R2 스크린샷·브라우저 검증 증거: `/mnt/ssd240/evidence/fullmoon-replay/r2-ui/`

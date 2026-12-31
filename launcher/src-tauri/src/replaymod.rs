@@ -2953,6 +2953,140 @@ mod tests {
         assert_eq!(handoff.item.path, recording.to_string_lossy());
     }
 
+    /// Regression: a faststart MP4 whose trailing `mdat` was cut off still
+    /// passes an ordinary ffprobe metadata read (`nb_frames` comes from the
+    /// surviving `moov` atom), so the replay-video handoff must compare the
+    /// declared frame count with the packets FFmpeg can actually read. The
+    /// fixture also exercises Korean paths end to end.
+    #[tokio::test]
+    async fn r6_replay_handoff_rejects_truncated_unicode_mp4_and_keeps_valid() {
+        let workspace = TempWorkspace::new("r6-truncated-mp4");
+        let videos = workspace.root.join(REPLAY_VIDEOS_DIR);
+        let valid = videos.join("한글 리플레이 (정상).mp4");
+        let status = std::process::Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=s=160x90:r=30:d=1.2",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000:duration=1.2",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "64k",
+                "-shortest",
+                "-movflags",
+                "+faststart",
+            ])
+            .arg(&valid)
+            .status()
+            .expect("ffmpeg fixture generation failed to start");
+        assert!(status.success(), "ffmpeg fixture generation failed");
+        let original = std::fs::read(&valid).unwrap();
+        let truncated = videos.join("한글 리플레이 (절단).mp4");
+        std::fs::write(&truncated, &original[..original.len() * 55 / 100]).unwrap();
+
+        // Show the exact pre-fix blind spot with the real ffprobe: ordinary
+        // metadata succeeds, and even packet counting exits 0 while reporting
+        // fewer readable packets than the surviving moov declares.
+        let metadata = std::process::Command::new("ffprobe")
+            .args(["-v", "error", "-print_format", "json", "-show_format", "-show_streams"])
+            .arg(&truncated)
+            .output()
+            .expect("ffprobe metadata probe failed to start");
+        assert!(
+            metadata.status.success(),
+            "truncated faststart metadata should still parse"
+        );
+        let probe = std::process::Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-count_packets",
+                "-print_format",
+                "json",
+                "-show_entries",
+                "stream=codec_type,nb_frames,nb_read_packets",
+            ])
+            .arg(&truncated)
+            .output()
+            .expect("ffprobe failed to start");
+        assert!(probe.status.success(), "packet counting should complete");
+        let probe_json: Value = serde_json::from_slice(&probe.stdout).unwrap();
+        let video = probe_json["streams"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|stream| stream["codec_type"] == "video")
+            .expect("probe should expose the video stream");
+        let declared: u64 = video["nb_frames"].as_str().unwrap().parse().unwrap();
+        let readable: u64 = video["nb_read_packets"]
+            .as_str()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0);
+        assert!(declared > readable, "fixture must be truncated: {readable}/{declared}");
+
+        let items = discover_in(&workspace.root).await;
+        let valid_item = items
+            .iter()
+            .find(|item| item.name == "한글 리플레이 (정상)")
+            .expect("valid Korean replay video must be discovered");
+        let truncated_item = items
+            .iter()
+            .find(|item| item.name == "한글 리플레이 (절단)")
+            .expect("truncated Korean replay video must be discovered");
+
+        let valid_handoff = send_to_studio_in(
+            &workspace.root,
+            ReplayStudioRequest {
+                id: valid_item.id.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(valid_handoff.media_bin.assets.len(), 1);
+        assert!(valid_handoff.media_bin.rejected.is_empty());
+        assert_eq!(
+            valid_handoff.media_bin.assets[0].name,
+            "한글 리플레이 (정상).mp4"
+        );
+
+        let truncated_handoff = send_to_studio_in(
+            &workspace.root,
+            ReplayStudioRequest {
+                id: truncated_item.id.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            truncated_handoff.media_bin.assets.is_empty(),
+            "truncated faststart MP4 must not enter the Studio media bin"
+        );
+        assert_eq!(truncated_handoff.media_bin.rejected.len(), 1);
+        assert_eq!(
+            truncated_handoff.media_bin.rejected[0].name,
+            "한글 리플레이 (절단).mp4"
+        );
+        assert_eq!(
+            truncated_handoff.media_bin.rejected[0].reason,
+            studio::StudioMediaRejectReason::Unreadable
+        );
+    }
+
     #[tokio::test]
     async fn restore_camera_returns_to_the_first_original_without_losing_data() {
         let workspace = TempWorkspace::new("restore");

@@ -1522,7 +1522,45 @@ fn parse_rate(raw: &str) -> f64 {
     raw.parse::<f64>().unwrap_or(0.0)
 }
 
-async fn probe_media(settings: &crate::model::ClipSettings, path: &Path, kind: StudioAssetKind) -> Result<MediaProbe> {
+fn is_iso_bmff_format(format_name: &str) -> bool {
+    format_name
+        .split(',')
+        .any(|name| matches!(name.trim(), "mov" | "mp4" | "m4a" | "3gp" | "3g2" | "mj2"))
+}
+
+fn parse_ffprobe_count(value: &serde_json::Value) -> Option<u64> {
+    value
+        .as_u64()
+        .or_else(|| value.as_str().and_then(|raw| raw.trim().parse().ok()))
+}
+
+async fn probe_media(
+    settings: &crate::model::ClipSettings,
+    path: &Path,
+    kind: StudioAssetKind,
+) -> Result<MediaProbe> {
+    probe_media_inner(settings, path, kind, false).await
+}
+
+/// Import-time verification for MP4/MOV-family files. A faststart MP4 keeps
+/// its `moov` index at the front, so truncating the trailing `mdat` still lets
+/// ordinary ffprobe metadata probing succeed and report the original frame
+/// count. Counting packets catches the missing tail without decoding frames;
+/// it runs only at import so render-time re-probes stay metadata-only.
+async fn probe_media_verified(
+    settings: &crate::model::ClipSettings,
+    path: &Path,
+    kind: StudioAssetKind,
+) -> Result<MediaProbe> {
+    probe_media_inner(settings, path, kind, true).await
+}
+
+async fn probe_media_inner(
+    settings: &crate::model::ClipSettings,
+    path: &Path,
+    kind: StudioAssetKind,
+    verify_packets: bool,
+) -> Result<MediaProbe> {
     let mut command = crate::performance::background(&clips::tool_for(settings, "ffprobe"));
     command.args([
         "-v",
@@ -1532,8 +1570,16 @@ async fn probe_media(settings: &crate::model::ClipSettings, path: &Path, kind: S
         "-show_format",
         "-show_streams",
     ]);
+    if verify_packets {
+        command.arg("-count_packets");
+    }
     command.arg(path);
-    let output = tokio::time::timeout(Duration::from_secs(30), command.output())
+    let timeout = if verify_packets {
+        Duration::from_secs(120)
+    } else {
+        Duration::from_secs(30)
+    };
+    let output = tokio::time::timeout(timeout, command.output())
         .await
         .map_err(|_| Error::Invalid(format!("timed out inspecting {}", path.display())))?
         .map_err(|e| Error::Invalid(format!("ffprobe could not start: {e}")))?;
@@ -1543,9 +1589,38 @@ async fn probe_media(settings: &crate::model::ClipSettings, path: &Path, kind: S
             path.display()
         )));
     }
+    if verify_packets && String::from_utf8_lossy(&output.stderr).contains("partial file") {
+        return Err(Error::Invalid(format!(
+            "truncated media file: {}",
+            path.display()
+        )));
+    }
     let json: serde_json::Value = serde_json::from_slice(&output.stdout)?;
     let format = &json["format"];
     let streams = json["streams"].as_array().cloned().unwrap_or_default();
+    if verify_packets && is_iso_bmff_format(format["format_name"].as_str().unwrap_or("")) {
+        for stream in &streams {
+            // Audio `nb_frames` is sample-based for PCM and packet-based for
+            // compressed codecs, and subtitle clocks are not one-per-packet.
+            // Only video has a consistent one-frame-per-packet contract here.
+            if stream["codec_type"].as_str() != Some("video") {
+                continue;
+            }
+            let Some(declared) = parse_ffprobe_count(&stream["nb_frames"]) else {
+                continue;
+            };
+            if declared == 0 {
+                continue;
+            }
+            let readable = parse_ffprobe_count(&stream["nb_read_packets"]).unwrap_or(0);
+            if readable < declared {
+                return Err(Error::Invalid(format!(
+                    "truncated media file: {} declares {declared} frames but only {readable} packets are readable",
+                    path.display()
+                )));
+            }
+        }
+    }
     let mut width = 0u32;
     let mut height = 0u32;
     let mut fps = 0.0f64;
@@ -1695,7 +1770,7 @@ pub(crate) async fn import_media_in(root: &Path, raw_paths: &[String]) -> Result
         if !seen.insert(canonical.clone()) {
             continue;
         }
-        let (_, kind) = match extension_kind(&canonical) {
+        let (extension, kind) = match extension_kind(&canonical) {
             Some(found) => found,
             None => {
                 reject_media(&mut result, raw, StudioMediaRejectReason::Unsupported);
@@ -1706,7 +1781,12 @@ pub(crate) async fn import_media_in(root: &Path, raw_paths: &[String]) -> Result
             reject_media(&mut result, raw, StudioMediaRejectReason::Empty);
             continue;
         }
-        let probe = match probe_media(&settings, &canonical, kind).await {
+        let probe_result = if matches!(extension.as_str(), "mp4" | "m4v" | "mov") {
+            probe_media_verified(&settings, &canonical, kind).await
+        } else {
+            probe_media(&settings, &canonical, kind).await
+        };
+        let probe = match probe_result {
             Ok(probe) => probe,
             Err(_) => {
                 reject_media(&mut result, raw, StudioMediaRejectReason::Unreadable);
