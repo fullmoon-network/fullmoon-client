@@ -118,6 +118,10 @@ where
     Deserialize::deserialize(de).map(Some)
 }
 
+fn serde_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Mod {
@@ -129,6 +133,10 @@ pub struct Mod {
     pub ours: bool,
     pub compatible: bool,
     pub note: Option<String>,
+    /// Catalogue mods default on, so a first install is the product. Iris is
+    /// the exception: it stays off until the one-click shader path turns it on.
+    #[serde(default = "serde_true")]
+    pub default_enabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -147,6 +155,26 @@ pub struct InstalledMod {
     /// the jar is in the instance's mods dir right now
     pub installed: bool,
     pub file: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShaderPack {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub project: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShaderStatus {
+    pub ready: bool,
+    pub enabled: bool,
+    pub pack_file: Option<String>,
+    pub pack_name: Option<String>,
+    pub iris: bool,
+    pub sodium: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -262,6 +290,104 @@ pub struct SettingsPatch {
     pub telemetry: Option<bool>,
 }
 
+/// One saved replay-buffer clip. `path` is absolute; `thumbnail_path` is null
+/// when ffmpeg is absent or the frame grab failed, and the UI draws a cover.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Marker {pub kind:String,pub offset_s:f64}
+
+fn clip_game_default() -> String {
+    "minecraft".into()
+}
+
+#[derive(Debug,Clone,Serialize,Deserialize)]
+#[serde(rename_all="camelCase")]
+pub struct Clip {
+    #[serde(default)]
+    pub events:Vec<Marker>,
+    /// `"minecraft"` or `"pubg"`. Rows written before PUBG support were Minecraft.
+    #[serde(default = "clip_game_default")]
+    pub game: String,
+    /// UTC instant of the clip's first captured frame, when the core knows it.
+    #[serde(default)]
+    pub clip_start_utc: Option<String>,
+    /// Local PUBG replay metadata (map / mode / kills / rank) when one matched.
+    #[serde(default)]
+    pub replay: Option<crate::pubg_replay::ReplayMeta>,
+    pub id: String,
+    pub path: String,
+    pub thumbnail_path: Option<String>,
+    pub created_at: String,
+    pub duration_sec: Option<f64>,
+    pub size_bytes: u64,
+}
+
+/// Launcher-owned clip settings, stored in `<data root>/clips/settings.json` so
+/// clip work never rewrites the main `Settings` file.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClipSettings {
+    #[serde(default="automatic_default")]
+    pub automatic:bool,
+    pub enabled: bool,
+    pub obs_url: String,
+    pub obs_password: String,
+    pub hotkey: String,
+    pub ffmpeg_path: Option<String>,
+}
+
+fn automatic_default()->bool{true}
+impl Default for ClipSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            automatic:true,
+            obs_url: "ws://127.0.0.1:4455".into(),
+            obs_password: String::new(),
+            hotkey: "F8".into(),
+            ffmpeg_path: None,
+        }
+    }
+}
+
+/// The clip settings the webview is allowed to see. Capture wiring
+/// (`obs_url`, `obs_password`, `ffmpeg_path`) stays in the core process and
+/// never crosses the IPC boundary.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClipSettingsView {
+    pub automatic: bool,
+    pub enabled: bool,
+    pub hotkey: String,
+}
+
+impl From<ClipSettings> for ClipSettingsView {
+    fn from(settings: ClipSettings) -> Self {
+        Self {
+            automatic: settings.automatic,
+            enabled: settings.enabled,
+            hotkey: settings.hotkey,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ClipObsState {
+    Connected,
+    Disconnected,
+    Error,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClipStatus {
+    pub obs: ClipObsState,
+    pub replay_buffer_active: bool,
+    pub hotkey_registered: bool,
+    pub message: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct JavaRuntime {
@@ -282,6 +408,10 @@ pub struct NewsItem {
     pub date: String,
     pub hue: u16,
     pub featured: bool,
+    /// the source post (Discord message) when this item came off the feed —
+    /// a bundled item has none and the UI treats the row as plain text
+    #[serde(default)]
+    pub url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -295,4 +425,22 @@ pub struct ServerEntry {
     pub max_players: u32,
     pub ping_ms: u32,
     pub hue: u16,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WalletInfo {
+    pub currency: String,
+    pub balance: f64,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WalletTx {
+    pub delta: f64,
+    pub reason: String,
+    pub label: String,
+    pub balance_after: Option<f64>,
+    pub at: String,
 }

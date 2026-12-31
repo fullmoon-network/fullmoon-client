@@ -33,6 +33,12 @@ public final class PinionKeys {
     private PinionKeys() {
     }
 
+    /** Shared key category so optional modules (the ReplayMod bridge) can add
+     *  their own binds without registering the category twice. */
+    public static KeyMapping.Category category() {
+        return CATEGORY;
+    }
+
     public static void register() {
         settings = bind("key.pinion.settings", GLFW.GLFW_KEY_RIGHT_SHIFT);
         zoom = bind("key.pinion.zoom", GLFW.GLFW_KEY_C);

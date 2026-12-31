@@ -39,7 +39,43 @@ import { useT } from "../i18n";
 import { setUiSoundsEnabled } from "../core/uiSounds";
 import { LogsProvider } from "./logs";
 
-export type Screen = "play" | "dashboard" | "home" | "mods" | "cosmetics" | "accounts" | "settings";
+/** A short two-tone chime for a detected PUBG moment. WebAudio only, made on
+ *  demand and silently skipped where audio is unavailable. */
+function momentChime(kind: string) {
+  try {
+    const Ctor =
+      window.AudioContext ??
+      (window as unknown as { webkitAudioContext?: typeof AudioContext })
+        .webkitAudioContext;
+    if (!Ctor) return;
+    const ctx = new Ctor();
+    if (ctx.state === "suspended") void ctx.resume().catch(() => {});
+    const notes =
+      kind === "chicken_dinner"
+        ? [523.25, 659.25, 783.99]
+        : kind === "kill" || kind === "headshot"
+          ? [659.25, 880]
+          : [392, 523.25];
+    notes.forEach((hz, i) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = "sine";
+      osc.frequency.value = hz;
+      const at = ctx.currentTime + i * 0.09;
+      gain.gain.setValueAtTime(0.0001, at);
+      gain.gain.exponentialRampToValueAtTime(0.045, at + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.0001, at + 0.22);
+      osc.connect(gain).connect(ctx.destination);
+      osc.start(at);
+      osc.stop(at + 0.24);
+    });
+    window.setTimeout(() => void ctx.close().catch(() => {}), 1200);
+  } catch {
+    /* the toast still shows */
+  }
+}
+
+export type Screen = "play" | "dashboard" | "home" | "mods" | "clips" | "replay" | "cosmetics" | "accounts" | "settings";
 export type SettingsTab = "java" | "perf" | "look" | "hud" | "privacy" | "about";
 
 export interface Toast {
@@ -108,7 +144,7 @@ interface Store {
   cosmetics: Cosmetic[];
 
   settings: Settings | null;
-  patchSettings: (patch: Partial<Settings>) => Promise<void>;
+  patchSettings: (patch: Partial<Settings>) => Promise<boolean>;
 
   /** detected once at boot, shared by the settings picker and the summary strip */
   javaRuntimes: JavaRuntime[];
@@ -125,7 +161,7 @@ interface Store {
   serverStatus: Record<string, ServerStatus>;
   pingingServers: boolean;
   refreshServers: () => Promise<void>;
-  addServer: (name: string, address: string) => Promise<void>;
+  addServer: (name: string, address: string) => Promise<boolean>;
   removeServer: (id: string) => Promise<void>;
 
   game: GameState;
@@ -235,6 +271,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const [downloads, setDownloads] = useState<DownloadInfo[]>([]);
   const [toasts, setToasts] = useState<Toast[]>([]);
   const settingsRef = useRef<Settings | null>(null);
+  const screenRef = useRef(screen);
+  screenRef.current = screen;
 
   const dismissToast = useCallback((id: number) => {
     setToasts((ts) => ts.filter((x) => x.id !== id));
@@ -342,11 +380,36 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       if (state === "closed") toast("info", t("console.closedToast"));
     });
 
+    /* a hotkey save can land while the player is on any screen. The clips
+       screen toasts its own save, so suppress the duplicate only there. */
+    const offClipSaved = core.on("clips://saved", () => {
+      if (screenRef.current !== "clips") toast("success", t("clips.savedToast"));
+    });
+
+    const offClipError = core.on("clips://error", () => {
+      toast("error", t("clips.failed"));
+    });
+
+    /* PUBG's screen detector reports what it saw; the toast and chime are the
+       only UI it gets, so it never interrupts play. */
+    const offPubgEvent = core.on("clips://pubg-event", ({ kind }) => {
+      const key = `clips.detected.${kind}`;
+      const text = t(key);
+      toast(
+        "info",
+        text.startsWith("clips.detected.") ? t("clips.detected.generic") : text,
+      );
+      momentChime(kind);
+    });
+
     return () => {
       alive = false;
       offInstall();
       offDl();
       offState();
+      offClipSaved();
+      offClipError();
+      offPubgEvent();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -357,8 +420,21 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       setLoadout(null);
       return;
     }
-    core.cosmetics_equipped(activeUuid).then(setLoadout);
-  }, [activeUuid]);
+    let live = true;
+    setLoadout(null);
+    core.cosmetics_equipped(activeUuid)
+      .then((next) => {
+        if (live) setLoadout(next);
+      })
+      .catch(() => {
+        if (!live) return;
+        setLoadout(null);
+        toast("error", t("cosmetics.loadError"));
+      });
+    return () => {
+      live = false;
+    };
+  }, [activeUuid, t, toast]);
 
   /* persist selection */
   useEffect(() => {
@@ -377,17 +453,25 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   /* ── actions ── */
 
   const selectAccount = useCallback(async (uuid: string) => {
-    await core.auth_select(uuid);
-    setActiveUuid(uuid);
-  }, []);
+    try {
+      await core.auth_select(uuid);
+      setActiveUuid(uuid);
+    } catch {
+      toast("error", t("accounts.switchError"));
+    }
+  }, [toast, t]);
 
   const removeAccount = useCallback(
     async (uuid: string) => {
-      await core.auth_remove(uuid);
-      const list = await core.auth_list();
-      setAccounts(list);
-      setActiveUuid(getActiveAccountUuid());
-      toast("info", t("accounts.removed"));
+      try {
+        await core.auth_remove(uuid);
+        const list = await core.auth_list();
+        setAccounts(list);
+        setActiveUuid(getActiveAccountUuid());
+        toast("info", t("accounts.removed"));
+      } catch {
+        toast("error", t("accounts.removeError"));
+      }
     },
     [toast, t],
   );
@@ -482,10 +566,16 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   }, [toast]);
 
   const patchSettings = useCallback(async (patch: Partial<Settings>) => {
-    const next = await core.settings_set(patch);
-    settingsRef.current = next;
-    setSettings(next);
-  }, []);
+    try {
+      const next = await core.settings_set(patch);
+      settingsRef.current = next;
+      setSettings(next);
+      return true;
+    } catch {
+      toast("error", t("settings.saveError"));
+      return false;
+    }
+  }, [toast, t]);
 
   /* The card shows what the server said, so the list is only as true as its
      last probe. Kept out of the boot bundle: a dead host must not hold up the
@@ -522,20 +612,30 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         hue: (Math.abs(hashCode(address)) % 36) * 10,
       };
       const next = [...serversRef.current, entry];
-      setServers(next);
-      await core.servers_save(next);
-      void refreshServers();
+      try {
+        await core.servers_save(next);
+        serversRef.current = next;
+        setServers(next);
+        void refreshServers();
+        return true;
+      } catch {
+        toast("error", t("home.serverSaveError"));
+        return false;
+      }
     },
-    [refreshServers],
+    [refreshServers, toast, t],
   );
 
   const removeServer = useCallback(async (id: string) => {
-    setServers((s) => {
-      const next = s.filter((x) => x.id !== id);
-      void core.servers_save(next);
-      return next;
-    });
-  }, []);
+    const next = serversRef.current.filter((x) => x.id !== id);
+    try {
+      await core.servers_save(next);
+      serversRef.current = next;
+      setServers(next);
+    } catch {
+      toast("error", t("home.serverSaveError"));
+    }
+  }, [toast, t]);
 
   const launch = useCallback(
     async (instanceId: string, server?: string) => {
@@ -560,21 +660,33 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   );
 
   const killGame = useCallback(async () => {
-    if (game.sessionId) {
+    if (!game.sessionId) return;
+    try {
       await core.game_kill(game.sessionId);
       toast("info", t("console.killed"));
+    } catch (e) {
+      toast("error", t("launchov.killError", { reason: errText(e) }));
     }
   }, [game.sessionId, toast, t]);
 
   const equip = useCallback(
     async (slot: keyof Loadout, itemId: string | null) => {
       if (!activeUuid) return;
-      await core.cosmetics_equip(activeUuid, slot, itemId);
-      setLoadout(await core.cosmetics_equipped(activeUuid));
-      const item = cosmetics.find((c) => c.id === itemId);
-      if (item) toast("success", t("cosmetics.equippedToast", { name: item.name }));
+      const current = cosmetics.find((c) => c.id === loadout?.[slot]);
+      try {
+        await core.cosmetics_equip(activeUuid, slot, itemId);
+        setLoadout(await core.cosmetics_equipped(activeUuid));
+        const item = cosmetics.find((c) => c.id === itemId);
+        if (itemId === null) {
+          if (current) toast("info", t("cosmetics.unequippedToast", { name: current.name }));
+        } else if (item) {
+          toast("success", t("cosmetics.equippedToast", { name: item.name }));
+        }
+      } catch {
+        toast("error", t("cosmetics.saveError"));
+      }
     },
-    [activeUuid, cosmetics, toast, t],
+    [activeUuid, cosmetics, loadout, toast, t],
   );
 
   const activeAccount = useMemo(

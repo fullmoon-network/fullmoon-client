@@ -1,0 +1,4 @@
+{"protocol":1,"seq":1,"type":"bridge_ready","atMs":1798598400000,"replaymodVersion":"2.6.11"}
+{"protocol":1,"seq":2,"type":"highlight","atMs":1798598404000,"offsetMs":4000,"kind":"kill","label":"보스 처치"}
+{"protocol":1,"seq":3,"type":"preset_request","atMs":1798598405000,"offsetMs":5000,"preset":"follow","startMs":1000,"endMs":11000}
+{"protocol":1,"seq":4,"type":"highlight","atMs":1798598409000,"offsetMs":9000,"kind":"manual","label":"마지막 클러치"}

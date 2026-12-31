@@ -4,14 +4,15 @@ sentence, rather than answering with a convincing fake. */
 use std::collections::HashMap;
 
 use serde::Deserialize;
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Manager, State};
 
 use crate::{
-    catalog, cosmetics,
-    error::{Error, Result},
+    catalog, clips, cosmetics,
+    economy,
+    error::{clip_ui_error, Error, Result},
     hud, install, java, meta,
     model::*,
-    mods, offline, packs, paths, ping, spec,
+    mods, news, offline, packs, paths, ping, shaders, spec,
     state::AppState,
     store,
 };
@@ -41,8 +42,13 @@ pub async fn settings_get(state: State<'_, AppState>) -> Result<Settings> {
 }
 
 #[tauri::command]
-pub async fn settings_set(state: State<'_, AppState>, patch: SettingsPatch) -> Result<Settings> {
+pub async fn settings_set(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    patch: SettingsPatch,
+) -> Result<Settings> {
     let mut guard = state.settings.lock().await;
+    let theme_changed = patch.theme.is_some();
     if let Some(v) = patch.java_path {
         guard.java_path = v;
     }
@@ -68,7 +74,16 @@ pub async fn settings_set(state: State<'_, AppState>, patch: SettingsPatch) -> R
         guard.telemetry = v;
     }
     store::write(&paths::settings_file(), &*guard).await?;
-    Ok(guard.clone())
+    let snapshot = guard.clone();
+    drop(guard);
+    if theme_changed {
+        if let Some(window) = app.get_webview_window("main") {
+            window
+                .set_theme(Some(crate::native_theme::theme_for(&snapshot.theme)))
+                .map_err(|err| Error::Invalid(err.to_string()))?;
+        }
+    }
+    Ok(snapshot)
 }
 
 #[tauri::command]
@@ -339,6 +354,42 @@ pub async fn mod_favorite(instance_id: String, mod_id: String, favorite: bool) -
     mods::favorite(&instance_id, &mod_id, favorite).await
 }
 
+#[tauri::command]
+pub async fn shaders_status(instance_id: String) -> Result<ShaderStatus> {
+    Ok(shaders::status(&instance_id).await)
+}
+
+#[tauri::command]
+pub async fn shaders_install(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    instance_id: String,
+) -> Result<ShaderStatus> {
+    let (game, loader) = {
+        let instances = state.instances.lock().await;
+        let inst = instances
+            .iter()
+            .find(|i| i.id == instance_id)
+            .ok_or_else(|| Error::NotFound(format!("instance {instance_id}")))?;
+        (inst.version_id.clone(), inst.loader.clone())
+    };
+    let concurrency = state.settings.lock().await.concurrency as usize;
+    shaders::install_easy(
+        &state.http,
+        &paths::resources(&app),
+        &instance_id,
+        &game,
+        &loader,
+        concurrency,
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn shaders_set_enabled(instance_id: String, enabled: bool) -> Result<ShaderStatus> {
+    shaders::set_enabled(&instance_id, enabled).await
+}
+
 // ── cosmetics / hud ───────────────────────────────────────────
 
 use crate::cosmetics::{Loadout, LoadoutMap};
@@ -409,8 +460,20 @@ pub async fn hud_reset(instance_id: String) -> Result<HudConfig> {
 // ── home ──────────────────────────────────────────────────────
 
 #[tauri::command]
-pub async fn news_feed() -> Result<Vec<NewsItem>> {
-    Ok(catalog::get().news.clone())
+pub async fn news_feed(state: State<'_, AppState>) -> Result<Vec<NewsItem>> {
+    Ok(news::feed(&state.http).await)
+}
+
+/// The wallet read fails soft on the frontend by design — no economy.json or
+/// no linked account is a normal state, not a boot error.
+#[tauri::command]
+pub async fn economy_wallet(state: State<'_, AppState>) -> Result<WalletInfo> {
+    economy::wallet(&state).await
+}
+
+#[tauri::command]
+pub async fn economy_transactions(state: State<'_, AppState>) -> Result<Vec<WalletTx>> {
+    economy::transactions(&state).await
 }
 
 #[tauri::command]
@@ -428,12 +491,19 @@ pub async fn servers_save(list: Vec<ServerEntry>) -> Result<()> {
     store::write(&paths::servers_file(), &list).await
 }
 
+const MAX_PING_TARGETS: usize = 64;
+
 /// Ask the servers themselves. The card's motd, player count and latency are
 /// only worth showing if they came from the server, and a server that is down
 /// has to be able to say so. Queried together — one slow host must not hold up
 /// the rest of the list.
 #[tauri::command]
 pub async fn servers_ping(addresses: Vec<String>) -> Result<HashMap<String, ping::ServerStatus>> {
+    if addresses.len() > MAX_PING_TARGETS {
+        return Err(Error::Invalid(format!(
+            "too many servers to ping at once (max {MAX_PING_TARGETS})"
+        )));
+    }
     let probes = addresses
         .into_iter()
         .map(|a| async move { (a.clone(), ping::status(&a).await) });
@@ -777,6 +847,86 @@ pub async fn game_log(state: State<'_, AppState>) -> Result<Vec<LogEvent>> {
     Ok(state.log.lock().await.iter().cloned().collect())
 }
 
+// ── clips ─────────────────────────────────────────────────────
+
+#[tauri::command]
+pub async fn clips_list() -> Result<Vec<Clip>> {
+    Ok(clips::load_index().await)
+}
+
+#[tauri::command]
+pub async fn clips_status(app: AppHandle) -> Result<ClipStatus> {
+    Ok(clips::status(&app).await)
+}
+
+#[tauri::command]
+pub async fn clips_save() -> Result<Clip> {
+    clips::save_clip().await.map_err(clip_ui_error)
+}
+
+#[tauri::command]
+pub async fn clips_replay_start(app: AppHandle) -> Result<ClipStatus> {
+    // One click is enough: if PUBG is already running, pick it up now rather
+    // than waiting for the background watcher's next tick.
+    crate::recorder::ensure_game().await;
+    crate::recorder::start().await.map_err(clip_ui_error)?;
+    Ok(clips::status(&app).await)
+}
+
+#[tauri::command]
+pub async fn clips_replay_stop(app: AppHandle) -> Result<ClipStatus> {
+    crate::recorder::stop().await;
+    Ok(clips::status(&app).await)
+}
+
+#[tauri::command]
+pub async fn clips_delete(id: String) -> Result<()> {
+    clips::delete(&id).await.map_err(clip_ui_error)
+}
+
+#[tauri::command]
+pub async fn clips_reveal(id: String) -> Result<()> {
+    clips::reveal(&id).await.map_err(clip_ui_error)
+}
+
+#[tauri::command]
+pub async fn clips_open(id: String) -> Result<()> {
+    clips::open(&id).await.map_err(clip_ui_error)
+}
+
+#[tauri::command]
+pub async fn clips_settings_get() -> Result<ClipSettingsView> {
+    Ok(clips::load_settings().await.into())
+}
+
+#[tauri::command]
+pub async fn clips_thumbnail(id: String) -> Result<Option<String>> {
+    clips::thumbnail(&id).await.map_err(clip_ui_error)
+}
+
+/// Re-registers the hotkey after a change, so the new combination is live
+/// without a restart — and a registration failure is reported, not fatal.
+#[tauri::command]
+pub async fn clips_settings_set(
+    app: AppHandle,
+    patch: clips::ClipSettingsPatch,
+) -> Result<ClipSettingsView> {
+    let settings = clips::update_settings(patch).await.map_err(clip_ui_error)?;
+    if !settings.enabled {
+        crate::recorder::unwatch().await;
+        // Finish the whole session, not just pause it: the PUBG detector
+        // task, game kind and PID all belong to a disabled feature now.
+        crate::recorder::finished().await;
+    } else {
+        crate::recorder::watch(app.clone()).await;
+        if crate::recorder::playing() {
+            crate::recorder::start().await.map_err(clip_ui_error)?;
+        }
+    }
+    clips::install_hotkey(&app).await;
+    Ok(settings.into())
+}
+
 fn now_millis() -> i64 {
     (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64
 }
@@ -785,4 +935,15 @@ fn now_iso() -> String {
     time::OffsetDateTime::now_utc()
         .format(&time::format_description::well_known::Rfc3339)
         .unwrap_or_else(|_| "1970-01-01T00:00:00Z".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn servers_ping_rejects_an_oversized_batch() {
+        let addresses = vec!["127.0.0.1:0".to_string(); MAX_PING_TARGETS + 1];
+        assert!(servers_ping(addresses).await.is_err());
+    }
 }

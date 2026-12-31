@@ -15,6 +15,7 @@
 <meta property="og:description" content="풀문 클라이언트의 배포 신뢰 모델 — 단일 배포 경로, SHA256SUMS, 태그 빌드, 서명된 OTA.">
 <meta property="og:url" content="https://client.fullmoon.ink/trust.html">
 <link rel="stylesheet" href="assets/style.css">
+<script src="assets/site.js" defer></script>
 </head>
 <body>
 <a class="skip-link" href="#main">본문으로 건너뛰기</a>
@@ -39,7 +40,7 @@
   </div>
 </header>
 
-<main class="wrap article">
+<main id="main" class="wrap article">
   <div class="page-head">
     <p class="eyebrow">04&nbsp;&nbsp;║&nbsp;&nbsp;TRUST &amp; DISTRIBUTION</p>
     <h1>신뢰와 배포</h1>
@@ -67,18 +68,18 @@
   </section>
 
   <section>
-    <h2>번들 원칙: 예외는 Mojang뿐</h2>
+    <h2>설치 파일에 포함된 것과 나중에 받는 것</h2>
     <p>
       우리가 만들었거나 골라 넣은 것 — mod jar, 리소스, 폰트, 뉴스 카피 — 는
-      전부 설치 파일 하나에 번들된다. 런처가 설치 후 추가로 받는 것은 세
-      종류뿐이다.
+      설치 파일 하나에 번들된다. 런처가 설치 후 추가로 받는 항목은 다음과 같다.
     </p>
     <ol>
       <li><b>Minecraft 본체와 에셋</b> — Mojang CDN에서 받고, Mojang이 공표한
         SHA1으로 검증한다. 재배포가 금지된 원본이라 우리가 실을 수 없고, 그래서
         검증해서 받는다. 이 예외는 문서로 못박혀 있다.</li>
-      <li><b>Fabric Loader / API, Sodium, Lithium</b> — 각자의 공식 배포처에서
+      <li><b>Fabric Loader / API, Sodium, Lithium, Iris</b> — 각자의 공식 배포처에서
         받는다. 우리가 만지지 않는다.</li>
+      <li><b>셰이더 팩</b> — 재배포하지 않고, 셰이더를 켤 때 공식 배포처에서 받는다.</li>
       <li><b>뉴스 JSON</b> — 정적 파일. 내용은 텍스트다.</li>
     </ol>
     <p>

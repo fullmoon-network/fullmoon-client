@@ -21,6 +21,17 @@
       "note": null
     },
     {
+      "id": "iris",
+      "name": "Iris",
+      "version": "1.11.3",
+      "description": "Fabric용 쉐이더 로더. Sodium 위에서 동작해요.",
+      "kind": "perf",
+      "ours": false,
+      "compatible": true,
+      "note": null,
+      "defaultEnabled": false
+    },
+    {
       "id": "lithium",
       "name": "Lithium",
       "version": "0.15.1",
@@ -55,6 +66,10 @@
       "kind": "modrinth",
       "project": "sodium"
     },
+    "iris": {
+      "kind": "modrinth",
+      "project": "iris"
+    },
     "lithium": {
       "kind": "modrinth",
       "project": "lithium"
@@ -68,6 +83,14 @@
       "sha1Url": "https://fullmoon.ink/packs/fullmoon-gui.sha1",
       "bundled": true,
       "game": "26.1.2"
+    }
+  ],
+  "shaderPacks": [
+    {
+      "id": "complementary-reimagined",
+      "name": "Complementary Reimagined",
+      "description": "낮과 밤이 또렷하게 갈리는 기본 쉐이더예요. 한 번에 설치할 수 있어요.",
+      "project": "complementary-reimagined"
     }
   ],
   "cosmetics": [

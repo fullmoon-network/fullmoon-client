@@ -1,0 +1,277 @@
+# Replay Studio Status
+
+- 기준일: 2026-12-31
+- 레인: `/mnt/ssd240/lane-fullmoon-replay`
+- 브랜치: `feat/clips-replaymod-studio`
+- 릴리즈 격리: **12/31 릴리즈(`release/client-1231-rc`)와 완전 별개.** 메인 저장소, Oracle, 타 레인 수정 없음.
+- 설계 문서: [`docs/REPLAYMOD_STUDIO.md`](docs/REPLAYMOD_STUDIO.md)
+
+## 마일스톤
+
+| 단계 | 내용 | 상태 |
+| --- | --- | --- |
+| **R1** | 안전한 ReplayMod 자동 탐색·ZIP 파싱·무손실 마커/카메라 프리셋 편집·IPC·Studio 연동 계약·검증 | **구현·검증 완료** |
+| **R2** | 배그 리플레이식 원클릭 리플레이 라이브러리 UI, 하이라이트 점프, 프리셋 카드, Studio 보내기 | **구현·검증 완료** |
+| **R3** | 선택적 Fabric ReplayMod 브리지(하이라이트 마커·카메라 프리셋 로컬 이벤트 기록)와 ReplayMod 미설치 완전 무영향 검증 | **구현·검증 완료** |
+| **R4** | 인게임 브리지 UI 원클릭 연결, `.mcpr` SHA-256 무손실 왕복 실측, 1인칭·3인칭 멀티캠 Studio 실제 FFmpeg 렌더 검증 | **구현·검증 완료** |
+| **R5** | 대용량 성능·캐시, 버전 호환 매트릭스, 복구 시나리오, 접근성, 별도 승인·릴리즈 노트 초안 | **구현·검증 완료** |
+| **R6** | ReplayMod→Studio 절단 MP4 인계 검증, 유니코드 경로·기존 복구·취소 경로 안정성 재검증 | **구현·검증 완료** |
+| **R7** | ReplayMod→Studio 프록시 트랜스코드 취소·시간 초과 시 부분 임시 MP4 잔여물 정리 안정화 | **구현·검증 완료** |
+| **R8** | ReplayMod 다중 동시 인계 시 Studio 미디어 레지스트리 유실 경합 보호 | **구현·검증 완료** |
+| **R9** | Studio drawtext 폰트 경로 FFmpeg 2단계 이스케이핑(한글·공백·특수문자·백슬래시) 안정화 | **구현·검증 완료** |
+| **R10** | `.mcpr` `markers.json` 개별 손상/필드 누락 항목 복구와 무손실 보존, Studio 인계·실제 FFmpeg 멀티캠 검증 | **구현·검증 완료** |
+
+## R1 완료 범위
+
+- [x] `docs/REPLAYMOD_STUDIO.md`에 R1–R5 설계·UX 원칙·호환 메모 정리
+- [x] `replay_recordings/*.mcpr` 및 `replay_videos/*.mp4` 자동 탐색
+- [x] ZIP 경로 탈출·중복 엔트리·심볼릭 링크·ZIP bomb 방어
+- [x] `metaData.json`, `markers.json`, `timelines.json`, 썸네일 안전 파싱
+- [x] Fullmoon 하이라이트 이벤트 → `.mcpr` 마커 주입(기존 마커 보존, 중복 방지)
+- [x] 원클릭 카메라 프리셋 4종 → ReplayMod 메인 타임라인 키프레임 생성
+  - 3인칭 궤도(`orbit`)
+  - 팔로우(`follow`)
+  - 시네마틱 팬(`cinematic-pan`)
+  - 슬로우 줌(`dramatic-zoom`)
+- [x] 최초 원본 `<recording>.mcpr.bak` 백업 + 임시 ZIP 검증 + 원자적 교체
+- [x] `recording.tmcpr` 및 미변경 ZIP 엔트리 raw copy 무손실 보존
+- [x] Tauri IPC 명령 6개 등록
+- [x] `launcher/src/core/bindings.ts`, `tauriCore.ts`, `mockCore.ts` 동기화
+- [x] Studio 미디어 빈 + `StudioMarker` 연동 계약(`ReplayStudioHandoff`)
+- [x] 실제 유효 `.mcpr` ZIP 픽스처: `launcher/src-tauri/tests/fixtures/replaymod-valid.mcpr`
+- [x] Rust 단위·왕복 테스트, Node 계약 테스트, TypeScript 검사
+
+## R2 완료 범위
+
+- [x] 왼쪽 레일·클립 화면·Fullmoon Clip Studio 상단에서 **리플레이** 화면으로 바로 이동
+  - 커맨드 팔레트에도 `리플레이` 화면 등록
+  - Studio는 `document.body` 포털로 열어 레일·상단바·독 위에 전체 화면으로 표시
+- [x] 자동 탐색 카드 라이브러리: 실제/생성 썸네일, 제목, 길이, 서버/출처, 하이라이트 개수
+- [x] 선택 리플레이 덱: 큰 미리보기, 현재 장면 표시, 하이라이트 타임바, 점프 칩
+  - 포인터 드래그/클릭과 Arrow/Home/End 키보드 이동
+  - 마커와 점프 칩의 선택 상태 동기화
+- [x] 원클릭 카메라 프리셋 4종: 3인칭 궤도, 팔로우, 시네마틱 팬, 슬로우 줌
+  - 확인 모달 없이 즉시 적용, 활성 카드·완료 문구 표시
+  - 원본 백업이 있으면 `원래 카메라로 되돌리기` 제공
+- [x] 구간 지정: 타임바의 `전체 구간` 팝오버에서 시작/끝 슬라이더로 구간 선택
+  - 선택 구간을 타임바 위에 표시하고, 적용한 프리셋을 해당 구간에만 반영
+  - `전체 구간으로` 되돌리기, 적용 완료 문구에 구간(00:08–00:19) 표시
+- [x] `Fullmoon Clip Studio로 보내기` 원클릭 연동
+  - 완성 영상: 미디어 빈 자산 1개 + 첫 비디오 트랙 클립 1개로 프로젝트 생성
+  - 녹화 리플레이: `1인칭 캠`·`3인칭 캠` 멀티캠 트랙과 하이라이트 마커가 같은 시간축에 정렬된 5트랙 Studio 프로젝트 생성(가짜 미디어 생성 없음)
+  - 마커가 클립보다 긴 녹화 프로젝트에서도 프리뷰 총 길이가 프로젝트 길이와 일치
+  - Studio 진입 시 성공 안내와 `리플레이` 복귀 버튼 제공
+- [x] 빈 상태·불러오기 실패·열 수 없는 리플레이·읽기 전용/권한 오류·재시도·폴더 열기 문구
+- [x] 한국어/영어 레이아웃 문구에서 파일 확장자·JSON·키프레임·쿼터니언·타임라인 같은 구현 용어 0건
+- [x] 1600×1000·1280×800, 다크/라이트 4개 조합 headless Chromium 캡처에서 가로 넘침 0건
+- [x] 키보드 전용 흐름과 녹화/영상 양쪽 Studio 인계 자동화 검증
+- [x] headless Chromium 캡처 증거를 사용자 측 Gemini 멀티모달 시각 비평용으로 저장(외부 디자인 모델 호출·비평 문서 작성은 사용자 지침으로 생략)
+
+## R3 완료 범위
+
+- [x] 인게임 Fabric 모드 구조 파악: `PinionClient.onInitializeClient()` → `ReplayBridgeBootstrap.register()`
+- [x] **ReplayMod 미설치 완전 무영향** 게이트
+  - `FabricLoader.getInstance().isModLoaded("replaymod")`를 가장 먼저 확인하고 즉시 반환
+  - 키 바인딩 등록·틱 리스너·디렉터리 생성·클래스 탐색이 모두 일어나지 않음
+  - ReplayMod는 하드 의존성이 아니라 `fabric.mod.json`의 `suggests`에만 존재
+  - 소스 어디에도 `import com.replaymod` 없음. ReplayMod 클래스 이름은 `ReplayBridgeProbe`의 문자열 상수에만 존재하고 `Class.forName(name, false, loader)`로 탐색
+  - `ClassNotFoundException`·`LinkageError`·`SecurityException`·probe 예외는 모두 "없음"으로 저하(크래시 0)
+  - 브리지는 스레드·타이머·열린 핸들을 소유하지 않음
+- [x] 선택적 로컬 브리지 파일 계약(protocol 1)
+  - `<instance>/minecraft/pinion/replaymod-bridge/state.json`
+  - `<instance>/minecraft/pinion/replaymod-bridge/events.jsonl` (append-only NDJSON, 줄당 4 KiB, 최대 2000줄)
+  - 이벤트 타입: `bridge_ready`, `highlight`, `preset_request`
+  - `seq` 세션 간 이어쓰기, 손상된 줄 건너뛰기, `kind`/`label` 런처와 동일한 정규화
+- [x] 인게임 이벤트 기록
+  - ReplayMod가 있을 때만 `F9` 하이라이트 표시, `F10` 카메라 프리셋 순환 키를 등록
+  - 다른 모듈이 호출할 수 있는 `ReplayBridgeBootstrap.recordHighlight(...)` / `requestPreset(...)` 공개 API
+- [x] 런처 Rust(`replaymod.rs`) 연동
+  - `bridge_snapshot_in`: 크기 상한·심볼릭 링크 거부·꼬리 읽기·외부 protocol/손상 줄 무시, 브리지 미존재 시 `active: false`
+  - `apply_bridge_in`: `atMs − metaData.date`로 리플레이 구간 정렬(구간 밖 무시, `date` 없으면 `offsetMs` 사용), 하이라이트는 기존 무손실 마커 주입, 최신 프리셋 요청은 기존 무손실 프리셋 타임라인 경로로 적용
+  - `recording.tmcpr` raw copy·`.bak`·원자적 교체 불변식 재사용. 브리지가 없으면 아무것도 쓰지 않음
+  - Tauri IPC 2개 추가: `replaymod_bridge_status`, `replaymod_bridge_apply`
+- [x] TS 계약: `ReplayBridgeEvent`, `ReplayBridgeSnapshot`, `ReplayBridgeApplyResult` + `PinionCore`/`TauriCore`/`MockCore`
+- [x] 공유 픽스처(`tests/fixtures/replaymod-bridge-events.jsonl`, `replaymod-bridge-state.json`)를 Java와 Rust 테스트가 함께 파싱하는 교차 언어 계약
+- [x] Java 단위 테스트: 미설치 게이트(probe 0회·파일 0개·20만 회 no-op), probe 예외 저하, 실제 클래스패스에서 ReplayMod 없음 확인, 세션 재개, 손상 스풀, 읽기 전용 디렉터리
+- [x] 증거: `/mnt/ssd240/evidence/fullmoon-replay/r3/`
+
+## R4 완료 범위
+
+- [x] R3 인게임 브리지 IPC를 Replay UI에 자연스럽게 연결
+  - 선택한 녹화에 `게임 중 표시`가 있을 때만 화면 상단에 원클릭 `게임 중 표시 불러오기` 버튼과 개수 배지 표시
+  - 표시가 없거나 ReplayMod가 없는 환경에서는 버튼·문구·추가 레이아웃이 전혀 생기지 않음
+  - `replaymod_bridge_status`로 상태를 읽고, `replaymod_bridge_apply`로 하이라이트·카메라·구간을 한 번에 반영
+  - 적용 후 마커·점프 칩·타임바·카메라 프리셋·원래 카메라 복원 버튼·완료 문구를 즉시 갱신
+  - 한국어/영어 해요체 카피, 구현 용어(`브리지`, `이벤트`, `IPC`, `JSON`, 키프레임 등) 0건
+- [x] 실제 `.mcpr` 픽스처 무손실 왕복 실측
+  - 원본 SHA-256 `796479c749c95feb3d731dc2d4d059b69a2a99d5295ce83f3ac5a1a71290a899`
+  - 공유 브리지 픽스처의 하이라이트 2개와 `follow` 카메라·구간을 주입한 뒤 수정본 SHA-256이 달라짐을 확인
+  - `.bak`이 원본 바이트와 SHA-256 100% 일치하고, `restore_camera_in` 복구 후 레코딩 파일도 원본 바이트·SHA-256 100% 일치
+  - Rust 테스트: `r4_bridge_roundtrip_restores_original_mcpr_bytes_and_sha256`
+- [x] 실제 FFmpeg 1인칭·3인칭 멀티캠 Studio 프로젝트 렌더 실측
+  - 1280×720·30fps, 1인칭 캠 영상 트랙 + 3인칭 캠 오버레이 트랙 + 브리지 하이라이트 마커 2개
+  - 실제 FFmpeg H.264 출력을 생성하고 ffprobe로 코덱·해상도·프레임 수·길이를 확인
+  - Rust 테스트: `r4_replaymod_first_third_person_multicam_real_ffmpeg`
+- [x] headless Chromium 캡처: `/mnt/ssd240/evidence/fullmoon-replay/r4/`
+  - 브리지 표시·적용 후·표시 없음 상태, 1600×1000·1280×800, 다크·라이트, 한국어·영어
+  - 가로 넘침 0건 및 표시 없음 상태의 추가 UI 0건 확인
+- [x] R4 게이트 문서·해시: `/mnt/ssd240/evidence/fullmoon-replay/r4/R4_GATE.md`, `SHA256SUMS`
+
+## R5 완료 범위
+
+- [x] 대용량 `.mcpr` 탐색/편집 성능과 캐시 전략
+  - 정규화 경로 키 요약 캐시(크기·수정 시각·백업 유무 검증, 상한 1024개)로 반복 `replaymod_list`를 `stat` 수준으로 단축
+  - 편집·복구 성공 시 `invalidate_summary_cache` 즉시 무효화
+  - 리라이트는 raw copy 스트리밍으로 메모리 상한 유지, `FULLMOON_R5_LARGE_MB` 크기 지정 실측 테스트
+  - 512MB 실측: cold 탐색 1.13ms·warm 0.15ms·inspect 0.69ms·백업 편집 2,549.7ms·복구 1,324.4ms, RSS 증가 0.3MB, 복구 SHA-256 원본 일치
+- [x] ReplayMod 1.16–1.21.x 호환 매트릭스
+  - 1.16.5·1.17.1·1.18.2·1.19.4·1.20.1·1.20.4·1.21.1 합성 픽스처 + 커밋된 1.21.4 실제 픽스처
+  - 구형 `thumb` 매직 헤더 처리, 원본 엔트리 raw copy 보존, 알 수 없는 메타·마커·보조 타임라인 키 보존
+  - 실측 매트릭스 8개 버전 `allPassed: true`, 복구 시나리오 12개 `allContained: true`
+- [x] 복구·동시성·플랫폼 경로
+  - 손상/잘림/비ZIP/기록·메타 누락/잘못된 JSON: 편집 거부·원본 불변·`.bak`/`.part` 미생성
+  - 읽기 전용 디렉터리(`PermissionDenied`)와 읽기 전용 파일 속성(Unix 원자적 교체 / Windows 거부·재시도 정책)
+  - 디스크 부족 실패 sink: 쓰기 실패·임시 파일 제거·원본·백업 유지
+  - 동시 편집 4건: `EDIT_LOCK` 직렬화, 최초 `.bak` 원본 일치, 복구 100% 일치
+  - Unix 열린 읽기 핸들: 이전 inode 원본 유지 + 새 ZIP 검증, Windows `MoveFileExW` 재시도 단위 테스트
+  - 손상된 `.bak` 거부·현재 파일 불변, `.bak` 없음 오류
+- [x] 접근성·카피 감수
+  - 키보드: 목록 카드, 타임바(Arrow/Home/End), 점프(Enter), 구간 창(Tab 트랩·Escape·포커스 복귀), 프리셋
+  - 스크린리더: 구간 창 `aria-labelledby`/`aria-describedby`, 타임바 설명, 시간 읽기 `aria-live`, 점프 `.sr-only` `role="status"`
+  - headless Chromium 실측 대비(WCAG AA)·키보드·AX 트리·리듀스드 모션, 400개 대형 라이브러리 응답성
+  - UI 28/28 checks PASS, 대비 5개 컨텍스트 위반 0건(최소 5.05:1), 400카드 스크롤 60.4fps(평균 16.54ms, 33ms 초과 0프레임)
+  - ko/en 리플레이 키 1:1 및 플레이스홀더 일치 계약, 렌더 구현 용어 0건
+- [x] 별도 통합 승인 절차·릴리즈 노트 초안
+  - [`docs/REPLAY_R5_APPROVAL.md`](docs/REPLAY_R5_APPROVAL.md): 12/31 릴리즈와 분리된 승인 체크리스트·플랫폼 실측 상태·롤백
+  - [`docs/REPLAY_RELEASE_NOTES.md`](docs/REPLAY_RELEASE_NOTES.md): 미배포 초안
+- [x] R5 게이트·증거: `/mnt/ssd240/evidence/fullmoon-replay/r5/` (`R5_GATE.md`, `SHA256SUMS`, `performance.json`, `compatibility-matrix.json`, `recovery-scenarios.json`, `r5-ui-audit.json`, 스크린샷, 명령 로그)
+- [ ] Windows·macOS 실기 스모크 — 별도 승인 후 해당 머신에서 수행 (코드 경로·공용 단위 테스트는 완료)
+
+## R6 안정화 완료 범위
+
+- [x] faststart MP4 절단 시 `moov` 메타데이터만으로 통과하던 실결함 수정
+  - ReplayMod 영상 → Studio 미디어 빈 인계에서 `ffprobe -count_packets`로 선언 프레임 수 대비 실제 읽힌 패킷 수 검증
+  - 패킷 수만으로 확인할 수 없는 절단은 FFmpeg `partial file` 오류도 거부 신호로 사용
+  - 한글/유니코드 경로에서 정상 MP4는 유지하고 절단 MP4는 `Unreadable`로 거부하는 회귀 테스트
+  - fix-first: 패치 전 회귀 테스트 실패, 패치 후 통과
+- [x] R5 복구·취소 경로 회귀 확인
+  - 손상/절단 `.mcpr` 복구를 포함한 replaymod 테스트 23개 전체 통과
+  - MP4 가져오기 배치 테스트와 내보내기 취소 시 임시 파일 잔여 정리 테스트 통과
+- [x] 검증: `cargo test`(replaymod 23개, import/cancel 2개), `npm test` 297개, `npx tsc --noEmit`, `npm run build`
+- [x] R6 증거: `/mnt/ssd120/evidence/fullmoon-replay/` (`R6_GATE.md`, `pre-fix-fail.log`, `post-fix-pass.log`, `r6-artifacts/truncation-sweep.json`, `SHA256SUMS`)
+
+## R7 안정화 완료 범위
+
+- [x] ReplayMod 영상 인계 후 Studio가 생성하는 480p/720p 프록시 트랜스코드의 임시 파일 잔여 실결함 수정
+  - `proxy_for`가 생성한 숨김 임시 MP4를 `TempOutputGuard`로 추적하고, 취소(future drop)·타임아웃·FFmpeg 실패·원자적 교체 실패 시 동기 `Drop`으로 정리
+  - 정상 완료 시 원자적 교체 후 guard를 해제해 캐시 파일만 게시
+  - 실제 FFmpeg로 만든 4K 60fps 한글 경로 MP4의 진행 중 트랜스코드를 취소해 부분 임시 MP4가 남지 않고 캐시가 게시되지 않음을 확인
+  - 같은 테스트에서 정상 1280×720 한글 경로 MP4의 480p 프록시를 생성하고 실제 `ffprobe`로 H.264 854×480·AAC·1.216초를 검증한 뒤 재요청 캐시 적중 확인
+  - fix-first: 패치 전 누수 실패(exit 101), 패치 후 동일 테스트 통과
+- [x] 기존 회귀 확인: replaymod 23개, 프록시 취소·정상 1개, 내보내기 취소 1개, 미디어 가져오기 배치 1개
+- [x] 검증: `npm test` 297개, `npx tsc --noEmit`, `npm run build`
+- [x] R7 증거: `/mnt/ssd120/evidence/fullmoon-replay/` (`R7_GATE.md`, `R7_pre-fix-fail.log`, `R7_post-fix-pass.log`, `r7-artifacts/`, `R7_SHA256SUMS`)
+
+## R8 안정화 완료 범위
+
+- [x] 다중 리플레이 동시 Studio 인계 시 미디어 레지스트리 유실(lost update) 실결함 수정
+  - `import_media_in`의 `media.json` 읽기-병합-쓰기 구간을 `media_registry_lock` 비동기 뮤텍스로 직렬화
+  - FFmpeg/ffprobe 검증은 락 밖에서 병렬 수행해 대기 시간을 늘리지 않고 경합만 제거
+  - 한글 경로 ReplayMod 영상 2개를 `send_to_studio_in`으로 동시 인계: 패치 전 레지스트리 1개(1건 유실, exit 101), 패치 후 2개 모두 유지(exit 0)
+  - 실제 FFmpeg 생성·ffprobe 검증 및 R4 멀티캠·R7 프록시·렌더 취소·배치 가져오기 회귀 통과
+- [x] 검증: replaymod 24개, Studio 회귀 4개, `npm test` 297개, `npx tsc --noEmit`, `npm run build`
+- [x] R8 증거: `/mnt/ssd120/evidence/fullmoon-replay/` (`R8_GATE.md`, `R8_pre-fix-fail.log`, `R8_post-fix-pass.log`, `r8-artifacts/`, `R8_SHA256SUMS`)
+
+## R9 안정화 완료 범위
+
+- [x] Studio drawtext `fontfile` 경로의 FFmpeg 필터그래프·옵션 2단계 이스케이핑 실결함 수정
+  - 한글·공백·어포스트로피·콜론·쉼표·대괄호·세미콜론·퍼센트·백슬래시가 포함된 유효 폰트 경로가 필터그래프 파싱 실패(exit 234)로 렌더되지 않던 문제
+  - 옵션 레벨(`\`, `:`, `'`)과 그래프 레벨(작은따옴표 경계)을 함께 이스케이프하고, POSIX 백슬래시를 경로 구분자로 치환하던 동작 제거(Windows에서만 `/` 정규화)
+  - 실제 FFmpeg 7.1.5 drawtext 렌더 + 실제 `ffprobe`(H.264 320×180) + 동일 폰트 안전 경로 대비 픽셀 일치 + DejaVu Sans 대비 픽셀 차이로 실제 폰트 로딩 확인
+  - fix-first: 패치 전 FFmpeg exit 234(필터그래프 파싱 실패), 패치 후 exit 0
+- [x] 검증: replaymod 24개, Studio drawtext/캡션·R4 멀티캠·R7 프록시·렌더 취소 회귀, `npm test` 297개, `npx tsc --noEmit`, `npm run build`
+- [x] R9 증거: `/mnt/ssd120/evidence/fullmoon-replay/` (`R9_GATE.md`, `R9_pre-fix-fail.log`, `R9_post-fix-pass.log`, `r9-artifacts/`, `R9_SHA256SUMS`)
+
+## R10 안정화 완료 범위
+
+- [x] `.mcpr` `markers.json`의 개별 마커 항목 필드 누락·손상 복구
+  - `realTimestamp`가 없거나 숫자가 아닌 항목, 객체가 아닌 항목이 하나만 있어도 전체 리플레이가 `readable=false`가 되어 탐색·검사·하이라이트·카메라 프리셋·Studio 인계가 모두 막히던 문제
+  - 유효한 마커와 카메라 타임라인·썸네일·`recording.tmcpr`은 그대로 복구하고, 손상된 원본 항목은 raw JSON으로 보존해 다음 무손실 편집 때도 사라지지 않음
+  - ZIP/JSON 문법 오류·최상위 구조 오류·기록/메타 누락은 기존 R5 계약대로 `readable=false`와 편집 거부 유지
+  - 한글·공백 파일명 `.mcpr`에서 복구 → 하이라이트 주입(손상 항목 원문 보존, `.bak` 바이트 일치) → 카메라 프리셋(알 수 없는 타임라인 보존) → 원본 바이트 복원 → Studio 1인칭·3인칭 멀티캠 실제 FFmpeg 렌더 + 실제 `ffprobe`(H.264 640×360, 2.5초, 75프레임)까지 검증
+  - fix-first: 패치 전 `readable=false`·`markers.json contains an invalid timestamp`·Studio 인계 마커 0개(exit 101), 패치 후 동일 테스트 통과(exit 0)
+- [x] 검증: replaymod 25개, R4 멀티캠·R7 프록시·렌더 취소·Studio 배치 가져오기·R9 폰트 회귀, `npm test` 297개, `npx tsc --noEmit`, `npm run build`
+- [x] R10 증거: `/mnt/ssd120/evidence/fullmoon-replay/` (`R10_GATE.md`, `R10_pre-fix-fail.log`, `R10_post-fix-pass.log`, `r10-artifacts/`, `R10_SHA256SUMS`)
+
+## R2 공개 계약
+
+R2에서 기존 6개 ReplayMod IPC에 아래 2개를 추가했다.
+
+```text
+replaymod_restore_camera
+replaymod_reveal
+```
+
+- `ReplayMediaItem.hasBackup`으로 복원 버튼 노출 여부를 판단한다.
+- `restore_camera_in`은 원본 `.bak`을 검증한 뒤 임시 파일 검증·원자적 교체로 복구한다.
+- `reveal_in`은 선택한 리플레이 파일이 있으면 그 파일을, 없으면 자동 탐색 폴더를 연다.
+
+## R1 공개 계약
+
+Tauri IPC(전체 10개):
+
+```text
+replaymod_list
+replaymod_inspect
+replaymod_thumbnail
+replaymod_apply_preset
+replaymod_inject_highlights
+replaymod_send_to_studio
+replaymod_restore_camera
+replaymod_reveal
+replaymod_bridge_status
+replaymod_bridge_apply
+```
+
+TypeScript `PinionCore`와 `MockCore`도 같은 10개 메서드를 노출한다. `ReplayStudioHandoff`는 렌더 영상용 `mediaBin`과 Studio 타임라인 마커용 `markers`를 함께 반환한다.
+
+## 검증
+
+```bash
+cd launcher/src-tauri
+CARGO_TARGET_DIR=/mnt/ssd240/build/fullmoon-replay/cargo-target \
+  cargo test --offline -j 2 replaymod
+
+cd pinion-mod
+./gradlew --offline test
+./gradlew --offline build
+
+cd launcher
+npm test
+npx tsc --noEmit
+npm run build
+```
+
+- R5 검증 증거: `/mnt/ssd240/evidence/fullmoon-replay/r5/` (R5_GATE, 대용량 성능 실측, 1.16–1.21 호환 매트릭스, 복구 시나리오, UI 접근성·대형 라이브러리 실측, 전체 명령 로그)
+- R6 안정화 증거: `/mnt/ssd120/evidence/fullmoon-replay/` (fix-first 실패·통과 로그, 한글 경로 MP4 ffprobe/ffmpeg 실측, 전체 게이트 로그, SHA256SUMS)
+- R7 안정화 증거: `/mnt/ssd120/evidence/fullmoon-replay/` (프록시 취소 fix-first 실패·통과 로그, 한글 경로 MP4 FFmpeg/ffprobe 실측, 전체 게이트 로그, R7_SHA256SUMS)
+- R8 안정화 증거: `/mnt/ssd120/evidence/fullmoon-replay/` (동시 리플레이 인계 레지스트리 경합 fix-first 실패·통과 로그, 한글 경로 MP4 FFmpeg/ffprobe 실측, 전체 게이트 로그, R8_SHA256SUMS)
+- R9 안정화 증거: `/mnt/ssd120/evidence/fullmoon-replay/` (drawtext 폰트 경로 이스케이핑 fix-first 실패·통과 로그, 실제 FFmpeg drawtext 렌더·ffprobe·픽셀 대조 실측, 전체 게이트 로그, R9_SHA256SUMS)
+- R10 안정화 증거: `/mnt/ssd120/evidence/fullmoon-replay/` (개별 마커 항목 복구 fix-first 실패·통과 로그, 한글·공백 `.mcpr` 무손실 편집·복원, Studio 멀티캠 실제 FFmpeg 렌더·ffprobe 실측, 전체 게이트 로그, R10_SHA256SUMS)
+- R4 통합 검증 증거: `/mnt/ssd240/evidence/fullmoon-replay/r4/` (R4_GATE, 브리지 UI 캡처, `.mcpr` SHA-256 왕복 실측, 멀티캠 FFmpeg 렌더·ffprobe, 전체 명령 로그)
+- R3 브리지 검증 증거: `/mnt/ssd240/evidence/fullmoon-replay/r3/` (Java 테스트·모드 빌드, Rust replaymod 테스트, TS 계약, 의존성 스캔)
+- R2 스크린샷·브라우저 검증 증거: `/mnt/ssd240/evidence/fullmoon-replay/r2-ui/`
+  - 포함: 1600×1000·1280×800 다크/라이트, 프리셋 적용, 구간 팝오버/적용, 영어, 클립 진입, 영상/녹화 Studio 인계, 명령 로그, 실측 JSON
+- 테스트 증거: `/mnt/ssd240/evidence/fullmoon-replay/`
+- 빌드 타깃: `/mnt/ssd240/build/fullmoon-replay/cargo-target`
+- 픽스처 검증: `unzip -t launcher/src-tauri/tests/fixtures/replaymod-valid.mcpr`
+
+## R1 이후 제약
+
+- R1은 `.mcpr` 패킷 스트림을 해석하지 않으므로 플레이어 추적 카메라는 후속 과제다.
+- `.mcpr` 자체는 Studio가 직접 재생할 수 있는 미디어가 아니다. `.mp4`는 즉시 미디어 빈으로 가져오고, 녹화 리플레이는 마커·카메라·멀티캠 트랙 계약을 Studio에 전달한다.
+- R2는 리플레이 탐색·하이라이트 이동·카메라 프리셋·Studio 인계까지 완료했다.
+- R3은 인게임 Fabric 모드의 선택적 ReplayMod 브리지까지 완료했다. ReplayMod 미설치 환경에서는 `isModLoaded` 게이트에서 즉시 반환하는 단일 검사 외에 아무 부작용이 없다.
+- R4는 브리지 UI 연결, 무손실 왕복 실측, 1인칭·3인칭 멀티캠 Studio 실제 FFmpeg 렌더 검증까지 완료했다.
+- R5는 대용량 캐시·버전 호환·복구 시나리오·접근성·별도 승인 절차까지 완료했다. `.mcpr` 패킷을 직접 디코딩해 영상으로 만드는 기능은 별도 범위다. Windows·macOS 실기 스모크는 별도 승인 후 수행한다.
+- 12/31 릴리즈 브랜치로의 이식/병합은 별도 승인 없이 수행하지 않는다.

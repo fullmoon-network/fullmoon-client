@@ -12,11 +12,20 @@ base {
     archivesName = project.archives_base_name
 }
 
+repositories {
+    /* JUnit lives in the local Gradle cache for offline runs; Loom adds the
+       Minecraft/Fabric repositories itself. */
+    mavenCentral()
+}
+
 dependencies {
     minecraft "com.mojang:minecraft:${project.minecraft_version}"
     // no-remap Loom compiles straight against the shipped jars — plain configurations
     implementation "net.fabricmc:fabric-loader:${project.loader_version}"
     implementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_version}"
+
+    testImplementation "org.junit.jupiter:junit-jupiter:5.11.4"
+    testRuntimeOnly "org.junit.platform:junit-platform-launcher:1.11.4"
 }
 
 // 26.1.2 asks for java-runtime-epsilon (major 25); the mod matches the game
@@ -24,6 +33,10 @@ java {
     toolchain {
         languageVersion = JavaLanguageVersion.of(25)
     }
+}
+
+test {
+    useJUnitPlatform()
 }
 
 tasks.withType(JavaCompile).configureEach {

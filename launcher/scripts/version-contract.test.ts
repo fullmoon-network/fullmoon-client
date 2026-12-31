@@ -4,7 +4,7 @@ import test from "node:test";
 
 const read = (path: string) => readFileSync(new URL(`../../${path}`, import.meta.url), "utf8");
 
-const LAUNCHER_VERSION = "1.3.1";
+const LAUNCHER_VERSION = "1.3.2";
 const MOD_VERSION = "3.4.0";
 
 test("every launcher manifest agrees on the release version", () => {

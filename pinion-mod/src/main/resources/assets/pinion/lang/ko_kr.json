@@ -3,5 +3,7 @@
   "key.pinion.settings": "HUD 설정",
   "key.pinion.zoom": "줌",
   "key.pinion.fullbright": "풀브라이트",
-  "key.pinion.warp": "워프 메뉴"
+  "key.pinion.warp": "워프 메뉴",
+  "key.pinion.replaymark": "하이라이트 표시",
+  "key.pinion.replaypreset": "카메라 프리셋 넘기기"
 }

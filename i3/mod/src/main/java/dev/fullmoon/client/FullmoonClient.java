@@ -82,6 +82,8 @@ public final class FullmoonClient implements ClientModInitializer {
         // jar: the site's /api/brand answers it, the cache makes the first frame right, and
         // a fetch that fails leaves the shipped name alone.
         dev.fullmoon.client.brand.Brand.load();
+        ClipEvents.register();
+        FpsProbe.register();
         dev.fullmoon.client.hud.HudOverlay.init();
 
         ClientTickEvents.END_CLIENT_TICK.register(client -> {

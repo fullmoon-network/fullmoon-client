@@ -3,5 +3,7 @@
   "key.pinion.settings": "HUD settings",
   "key.pinion.zoom": "Zoom",
   "key.pinion.fullbright": "Fullbright",
-  "key.pinion.warp": "Warp menu"
+  "key.pinion.warp": "Warp menu",
+  "key.pinion.replaymark": "Highlight mark",
+  "key.pinion.replaypreset": "Cycle camera preset"
 }

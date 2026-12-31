@@ -9,6 +9,9 @@ import { LaunchOverlay } from "./widgets/LaunchOverlay";
 import { PlayScreen } from "./screens/Play";
 import { lazyComponent } from "./components/lazyComponent";
 import Skin3D from "./widgets/Skin3D";
+import { ClipStudio } from "./screens/ClipStudio";
+import { isRealCore } from "./core/client";
+import type { Clip } from "./core/bindings";
 import { useStore } from "./state/store";
 import { play as cue } from "./core/uiSounds";
 import { useT } from "./i18n";
@@ -17,6 +20,8 @@ import { useT } from "./i18n";
    background once the first view is up so a click never waits for a chunk */
 const DashboardScreen = lazyComponent(() => import("./screens/Dashboard").then((m) => ({ default: m.DashboardScreen })));
 const ModsScreen = lazyComponent(() => import("./screens/Mods").then((m) => ({ default: m.ModsScreen })));
+const ClipsScreen = lazyComponent(() => import("./screens/Clips").then((m) => ({ default: m.ClipsScreen })));
+const ReplayScreen = lazyComponent(() => import("./screens/Replay").then((m) => ({ default: m.ReplayScreen })));
 const CosmeticsScreen = lazyComponent(() => import("./screens/Cosmetics").then((m) => ({ default: m.CosmeticsScreen })));
 const AccountsScreen = lazyComponent(() => import("./screens/Accounts").then((m) => ({ default: m.AccountsScreen })));
 const SettingsScreen = lazyComponent(() => import("./screens/Settings").then((m) => ({ default: m.SettingsScreen })));
@@ -26,13 +31,15 @@ const SCREENS = {
   dashboard: DashboardScreen,
   home: PlayScreen,
   mods: ModsScreen,
+  clips: ClipsScreen,
+  replay: ReplayScreen,
   cosmetics: CosmeticsScreen,
   accounts: AccountsScreen,
   settings: SettingsScreen,
 } as const;
 
 function preloadChunks() {
-  const chunks = [DashboardScreen, ModsScreen, CosmeticsScreen, AccountsScreen, SettingsScreen, Skin3D];
+  const chunks = [DashboardScreen, ModsScreen, ClipsScreen, ReplayScreen, CosmeticsScreen, AccountsScreen, SettingsScreen, Skin3D];
   let i = 0;
   const next = () => {
     if (i < chunks.length) chunks[i++].preload().then(() => idle(next), () => idle(next));
@@ -80,6 +87,37 @@ export default function App() {
     return (
       <div className="app-splash">
         <Seal />
+      </div>
+    );
+  }
+
+  /* Deterministic visual/performance harness for the mock build only. The
+     production Tauri launcher always enters Studio through the existing clip
+     editor's 고급 편집(Studio) button. */
+  if (
+    !isRealCore &&
+    typeof window !== "undefined" &&
+    new URLSearchParams(window.location.search).get("studio") === "stress"
+  ) {
+    const demoClip: Clip = {
+      id: "studio-stress-demo",
+      path: "/mock/studio-stress-demo.mp4",
+      game: "minecraft",
+      thumbnailPath: null,
+      createdAt: new Date().toISOString(),
+      durationSec: 12,
+      sizeBytes: 24_000_000,
+    };
+    return (
+      <div className="app">
+        <ClipStudio
+          clip={demoClip}
+          close={() => {
+            window.history.replaceState(null, "", window.location.pathname);
+            window.location.reload();
+          }}
+          refresh={() => {}}
+        />
       </div>
     );
   }

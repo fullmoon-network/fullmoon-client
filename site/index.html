@@ -15,6 +15,7 @@
 <meta property="og:description" content="풀문 네트워크 전용 마인크래프트 클라이언트의 소스 해설. 런처와 인게임 mod, 두 조각이 어떻게 서버와 대화하는지 코드를 따라 걷는다. GPL-3.0, 전체 소스 공개.">
 <meta property="og:url" content="https://client.fullmoon.ink/">
 <link rel="stylesheet" href="assets/style.css">
+<script src="assets/site.js" defer></script>
 </head>
 <body>
 <a class="skip-link" href="#main">본문으로 건너뛰기</a>
@@ -48,7 +49,7 @@
     <p class="lead">
       풀문 클라이언트는 두 조각이다 — 게임을 깔고 실행하는 런처, 그리고 게임 안에서
       서버가 보낸 데이터를 그리는 mod. 이 사이트는 실제 소스 파일을 따라 걷는다.
-      파일 이름과 줄 수는 커밋 기준이고, 언제든 직접 열어 대조할 수 있다.
+      파일을 직접 열어 설명과 코드를 대조할 수 있다.
     </p>
     <div class="cta-row">
       <a class="btn btn-primary" href="https://fullmoon.ink/client">클라이언트 다운로드</a>
@@ -73,7 +74,7 @@
         <div class="tree-line dir">launcher/</div>
         <div class="tree-line">├ <span class="f">src/</span> — React UI (screens, state, widgets)</div>
         <div class="tree-line">├ <span class="f">src/core/bindings.ts</span> — UI↔core 유일한 접점</div>
-        <div class="tree-line">└ <span class="f">src-tauri/</span> — Rust core (4,500줄, 19 모듈)</div>
+        <div class="tree-line">└ <span class="f">src-tauri/</span> — Rust core (설치, 녹화, Studio, ReplayMod)</div>
         <div class="tree-line dir">pinion-mod/</div>
         <div class="tree-line">├ <span class="f">hud/</span> — HUD·설정 GUI·코스메틱</div>
         <div class="tree-line">└ <span class="f">bridge/</span> — 서버 채널 클라이언트</div>
@@ -93,9 +94,9 @@
         </p>
         <h3>숫자로 보는 규모</h3>
         <ul class="facts">
-          <li><b>37</b>개 Tauri 명령 — 계약의 전부, <code>commands.rs</code> 한 파일에</li>
+          <li><b>87</b>개 Tauri 명령 — <code>main.rs</code>에 등록된 UI와 core의 접점</li>
           <li><b>1</b>개 채널 페이로드 — varint 프레임 + JSON 한 객체</li>
-          <li><b>0</b>개 외부 에셋 다운로드 — Mojang 원본만, SHA1 검증해서</li>
+          <li><b>5</b>개 카탈로그 모드 — 런처가 설치하는 모드는 이 목록뿐이다</li>
         </ul>
       </div>
     </div>

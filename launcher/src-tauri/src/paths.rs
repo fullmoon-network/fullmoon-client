@@ -57,6 +57,30 @@ pub fn cosmetics_file() -> PathBuf {
     root().join("cosmetics.json")
 }
 
+/// Saved replay-buffer clips, kept apart from the game tree — a clip is not an
+/// instance's data and survives every instance being deleted.
+pub fn clips_dir() -> PathBuf {
+    root().join("clips")
+}
+
+#[allow(dead_code)]
+pub fn obs_dir() -> PathBuf {
+    root().join("obs")
+}
+
+#[allow(dead_code)]
+pub fn obs_runtime_file() -> PathBuf {
+    obs_dir().join("runtime.json")
+}
+
+pub fn clips_settings_file() -> PathBuf {
+    clips_dir().join("settings.json")
+}
+
+pub fn clips_thumbs_dir() -> PathBuf {
+    clips_dir().join("thumbs")
+}
+
 /// Shared across instances: version metadata, libraries, assets, JREs.
 pub fn shared() -> PathBuf {
     root().join("shared")
@@ -89,6 +113,14 @@ pub fn instance_minecraft_dir(id: &str) -> PathBuf {
 
 pub fn instance_mods_dir(id: &str) -> PathBuf {
     instance_minecraft_dir(id).join("mods")
+}
+
+pub fn instance_shaderpacks_dir(id: &str) -> PathBuf {
+    instance_minecraft_dir(id).join("shaderpacks")
+}
+
+pub fn instance_iris_properties(id: &str) -> PathBuf {
+    instance_minecraft_dir(id).join("config").join("iris.properties")
 }
 
 /// The mod's own namespace (`fabric.mod.json` id), which is what FabricLoader puts under
@@ -143,14 +175,41 @@ pub fn resources(app: &tauri::AppHandle) -> PathBuf {
 
 /// Ids come from the UI, so they never get to walk out of the tree.
 fn sanitize(id: &str) -> String {
-    id.chars()
+    let cleaned: String = id
+        .chars()
         .map(|c| match c {
             'a'..='z' | 'A'..='Z' | '0'..='9' | '-' | '_' => c,
             _ => '_',
         })
-        .collect()
+        .collect();
+    // An empty id would join to the instances directory itself, so a delete
+    // could wipe every instance folder. Always land on a child name.
+    if cleaned.is_empty() {
+        "instance".into()
+    } else {
+        cleaned
+    }
 }
 
 pub async fn ensure_dir(p: &Path) -> std::io::Result<()> {
     tokio::fs::create_dir_all(p).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_instance_id_never_resolves_to_the_instances_root() {
+        // `sanitize("")` used to return an empty segment, so `instance_dir("")`
+        // resolved to `<root>/instances` itself and a delete would wipe every
+        // instance directory. An empty id must become a real child folder.
+        assert!(!sanitize("").is_empty(), "empty id must not sanitize to nothing");
+        assert_ne!(instance_dir(""), instances_dir());
+        assert!(instance_dir("").starts_with(instances_dir()));
+        assert_eq!(sanitize(".."), "__");
+        assert_eq!(sanitize("a/b"), "a_b");
+        assert_ne!(instance_dir(".."), instances_dir());
+        assert!(instance_dir("..").starts_with(instances_dir()));
+    }
 }

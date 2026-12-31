@@ -259,6 +259,7 @@ async fn a_failed_transaction_keeps_every_existing_field() {
         favorites: vec!["iris".to_string()],
         managed: BTreeMap::from([("fullmoon-client".to_string(), "fullmoon.jar".to_string())]),
         packs: vec!["fullmoon-gui".to_string()],
+        ..InstanceModState::default()
     };
     store::write(&file, &full).await.unwrap();
     // corrupt the file in place, past the JSON header the store wrote
@@ -440,4 +441,147 @@ async fn release_subprocess(child: &mut tokio::process::Child, output: Subproces
         "the subprocess must exit cleanly: {status}"
     );
     drop(output);
+}
+
+
+#[test]
+fn fabric_and_iris_loader_queries_match_modrinth() {
+    assert_eq!(modrinth_loaders_query(&["fabric"]), "%5B%22fabric%22%5D");
+    assert_eq!(modrinth_loaders_query(&["iris"]), "%5B%22iris%22%5D");
+}
+
+#[test]
+fn iris_stays_off_until_it_is_managed() {
+    let mut st = InstanceModState::default();
+    seed_default_off(&mut st);
+    st.defaults_seeded = true;
+    assert!(st.disabled.iter().any(|id| id == "iris"));
+    assert!(!st.disabled.iter().any(|id| id == "sodium"));
+    st.disabled.retain(|id| id != "iris");
+    // a later read must not put Iris back after the user turned it on
+    if !st.defaults_seeded {
+        seed_default_off(&mut st);
+    }
+    assert!(!st.disabled.iter().any(|id| id == "iris"));
+}
+
+fn scratch(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "fullmoon-mods-{name}-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&dir).expect("scratch dir");
+    dir
+}
+
+#[tokio::test]
+async fn a_bundled_mod_name_cannot_escape_the_mods_folder() {
+    let root = scratch("escape");
+    let mods = root.join("mods");
+    std::fs::create_dir_all(&mods).expect("mods dir");
+    // `resources/mods/../escape.jar` exists, so only name validation can stop it
+    std::fs::write(root.join("escape.jar"), b"jar").expect("outside jar");
+    std::fs::write(mods.join("ok.jar"), b"jar").expect("inside jar");
+
+    let client = reqwest::Client::new();
+    let bad = resolve(
+        &client,
+        &ModSource::Bundled {
+            file: "../escape.jar".into(),
+        },
+        "26.1.2",
+        &root,
+    )
+    .await;
+    assert!(bad.is_err(), "traversal name must be rejected");
+
+    let good = resolve(
+        &client,
+        &ModSource::Bundled {
+            file: "ok.jar".into(),
+        },
+        "26.1.2",
+        &root,
+    )
+    .await
+    .expect("resolve")
+    .expect("present");
+    assert_eq!(good.file, "ok.jar");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn a_failed_resolve_cannot_reuse_a_managed_path_outside_mods() {
+    let root = scratch("managed-fallback");
+    let previous = std::env::var_os("FULLMOON_DATA_ROOT");
+    std::env::set_var("FULLMOON_DATA_ROOT", &root);
+    let instance_id = "fallback";
+    let mods = paths::instance_mods_dir(instance_id);
+    std::fs::create_dir_all(&mods).expect("mods dir");
+    let outside = mods.parent().unwrap().join("escape.jar");
+    std::fs::write(&outside, b"jar").expect("outside jar");
+    let managed = BTreeMap::from([(
+        "fullmoon-client".to_string(),
+        "../escape.jar".to_string(),
+    )]);
+    let result = sync(
+        &reqwest::Client::new(),
+        SyncInput {
+            resources: &root.join("missing-resources"),
+            instance_id,
+            loader: "fabric",
+            enabled: &["fullmoon-client".to_string()],
+            managed: &managed,
+            concurrency: 1,
+            policy: Policy::Reuse,
+        },
+        modlock::ModLock {
+            game: "26.1.2".into(),
+            ..modlock::ModLock::default()
+        },
+    )
+    .await;
+    match previous {
+        Some(v) => std::env::set_var("FULLMOON_DATA_ROOT", v),
+        None => std::env::remove_var("FULLMOON_DATA_ROOT"),
+    }
+    assert!(
+        result.is_err(),
+        "fallback must not accept an out-of-folder managed jar"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn jar_file_names_stay_inside_the_mods_folder() {
+    assert!(safe_jar_file("sodium-fabric-0.9.1+mc26.1.2.jar"));
+    assert!(safe_jar_file("mod.jar"));
+    assert!(!safe_jar_file("../escape.jar"));
+    assert!(!safe_jar_file("..\\escape.jar"));
+    assert!(!safe_jar_file("/etc/cron.d/evil.jar"));
+    assert!(!safe_jar_file("sub/dir.jar"));
+    assert!(!safe_jar_file("mod.zip"));
+    assert!(!safe_jar_file(""));
+    assert!(!safe_jar_file(".jar"));
+    assert!(!safe_jar_file(".."));
+}
+
+#[test]
+fn modrinth_picks_only_safe_file_names() {
+    let mk = |filename: &str, primary: bool| MrFile {
+        url: format!("https://cdn.example/{filename}"),
+        filename: filename.to_string(),
+        primary,
+        hashes: MrHashes { sha1: None },
+        size: 1,
+    };
+    let files = vec![mk("../evil.jar", true), mk("good.jar", false)];
+    assert_eq!(
+        choose_jar(&files).map(|f| f.filename.as_str()),
+        Some("good.jar")
+    );
+    let files = vec![mk("../evil.jar", true)];
+    assert!(choose_jar(&files).is_none());
 }

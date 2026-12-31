@@ -384,4 +384,29 @@ mod tests {
             "/usr/lib/jvm/x/bin/java"
         );
     }
+
+    #[test]
+    fn display_path_uses_the_platform_separator() {
+        let raw = display_path(Path::new("/usr/bin/java"));
+        if cfg!(windows) {
+            assert!(!raw.contains('/'), "{raw}");
+        } else {
+            assert_eq!(raw, "/usr/bin/java");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_detected_java_path_keeps_the_hosts_separators() {
+        let exe = Path::new("/usr/bin/java");
+        if !exe.is_file() {
+            return;
+        }
+        let runtime = probe(exe).await.expect("probe /usr/bin/java");
+        assert!(
+            !runtime.path.contains('\\'),
+            "detected java path lost its separators: {}",
+            runtime.path
+        );
+        assert_eq!(Path::new(&runtime.path), exe);
+    }
 }

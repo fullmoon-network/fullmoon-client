@@ -2,7 +2,7 @@ import { useMemo, useState } from "react";
 import { Icon } from "../components/Icon";
 import { Badge, Button, Empty, IconButton } from "../components/ui";
 import { useStore } from "../state/store";
-import { isRealCore } from "../core/client";
+import { isRealCore, openExternal } from "../core/client";
 import { useT } from "../i18n";
 import Skin3D from "../widgets/Skin3D";
 
@@ -32,6 +32,7 @@ export function HomeScreen() {
   } = useStore();
   const { t, lang } = useT();
   const [draft, setDraft] = useState({ name: "", address: "" });
+  const [adding, setAdding] = useState(false);
   const [tab, setTab] = useState<Tab>("servers");
 
   const target = useMemo(() => versions.find((v) => v.isTarget), [versions]);
@@ -59,7 +60,7 @@ export function HomeScreen() {
     const inst =
       (selectedInstance?.installed ? selectedInstance : null) ?? instances.find((i) => i.installed);
     if (!inst) {
-      toast("error", t("toast.launchFail", { reason: "no installed instance" }));
+      toast("error", t("toast.noInstalled"));
       return;
     }
     void launch(inst.id, address);
@@ -158,9 +159,13 @@ export function HomeScreen() {
                 className="srv-add"
                 onSubmit={(e) => {
                   e.preventDefault();
-                  if (!draft.address.trim()) return;
-                  void addServer(draft.name || draft.address, draft.address);
-                  setDraft({ name: "", address: "" });
+                  if (!draft.address.trim() || adding) return;
+                  setAdding(true);
+                  void addServer(draft.name || draft.address, draft.address)
+                    .then((saved) => {
+                      if (saved) setDraft({ name: "", address: "" });
+                    })
+                    .finally(() => setAdding(false));
                 }}
               >
                 <input
@@ -179,7 +184,13 @@ export function HomeScreen() {
                   aria-label={t("home.serverAddrPlaceholder")}
                   spellCheck={false}
                 />
-                <Button variant="outline" icon="plus" type="submit" disabled={!draft.address.trim()}>
+                <Button
+                  variant="outline"
+                  icon="plus"
+                  type="submit"
+                  loading={adding}
+                  disabled={!draft.address.trim() || adding}
+                >
                   {t("home.addServer")}
                 </Button>
               </form>
@@ -240,9 +251,9 @@ export function HomeScreen() {
             ))}
 
           {tab === "news" && (
-            <ul className="news-list tile">
-              {news.map((n) => (
-                <li key={n.id} className={`news-row ${n.featured ? "is-featured" : ""}`}>
+            <div className="news-list tile">
+              {news.map((n) => {
+                const body = (
                   <div className="news-meta">
                     <div className="news-top">
                       <Badge tone={TAG_TONE[n.tag] ?? "dim"}>{t(`news.tag.${n.tag}`)}</Badge>
@@ -252,9 +263,28 @@ export function HomeScreen() {
                     <h4>{n.title}</h4>
                     <p>{n.summary}</p>
                   </div>
-                </li>
-              ))}
-            </ul>
+                );
+                const className = `news-row ${n.featured ? "is-featured" : ""}`;
+                return n.url ? (
+                  <button
+                    key={n.id}
+                    type="button"
+                    className={className}
+                    title={n.url}
+                    onClick={() =>
+                      void openExternal(n.url!).catch(() =>
+                        toast("error", t("common.linkError")),
+                      )
+                    }
+                  >
+                    {body}
+                    <Icon name="external" size={15} />
+                  </button>
+                ) : (
+                  <div key={n.id} className={className}>{body}</div>
+                );
+              })}
+            </div>
           )}
         </div>
 

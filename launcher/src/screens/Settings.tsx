@@ -117,7 +117,7 @@ function JavaSection() {
 }
 
 export function SettingsScreen() {
-  const { settings, patchSettings, selectedInstance, toast, settingsTab, versions, systemMemoryMb, uiPrefs, setUiPref } =
+  const { settings, patchSettings, selectedInstance, settingsTab, versions, systemMemoryMb, uiPrefs, setUiPref } =
     useStore();
   const target = versions.find((v) => v.isTarget);
   const { t, setLang } = useT();
@@ -209,6 +209,7 @@ export function SettingsScreen() {
               <div className="field">
                 <span className="field-label">{t("settings.theme")}</span>
                 <Segmented
+                  label={t("settings.theme")}
                   options={[
                     { value: "dark", label: t("settings.dark") },
                     { value: "light", label: t("settings.light") },
@@ -238,14 +239,16 @@ export function SettingsScreen() {
               <div className="field" style={{ marginBottom: 0 }}>
                 <span className="field-label">{t("settings.language")}</span>
                 <Segmented
+                  label={t("settings.language")}
                   options={[
                     { value: "ko", label: "한국어" },
                     { value: "en", label: "English" },
                   ]}
                   value={settings.language}
                   onChange={(v) => {
-                    void patchSettings({ language: v });
-                    setLang(v);
+                    void patchSettings({ language: v }).then((saved) => {
+                      if (saved) setLang(v);
+                    });
                   }}
                 />
               </div>
@@ -306,10 +309,7 @@ export function SettingsScreen() {
                 <Toggle
                   checked={settings.telemetry}
                   label={t("settings.telemetry")}
-                  onChange={(v) => {
-                    void patchSettings({ telemetry: v });
-                    toast("info", t("settings.saved"));
-                  }}
+                  onChange={(v) => void patchSettings({ telemetry: v })}
                 />
               </div>
 

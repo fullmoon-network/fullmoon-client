@@ -36,7 +36,6 @@ export function CosmeticsScreen() {
     }
     const isEquipped = loadout?.[item.slot] === item.id;
     void equip(item.slot, isEquipped ? null : item.id);
-    if (isEquipped) toast("info", t("cosmetics.unequippedToast", { name: item.name }));
   };
 
   if (!activeAccount) {
@@ -58,6 +57,7 @@ export function CosmeticsScreen() {
             <div className="cos-stage-band">
               <span>{activeAccount.username}</span>
               <Segmented
+                label={t("cosmetics.stageLabel")}
                 options={[
                   { value: "idle", label: t("cosmetics.idle") },
                   { value: "walk", label: t("cosmetics.walk") },

@@ -108,6 +108,9 @@ button.tile:hover, a.tile:hover, .tile.is-interactive:hover { background: var(--
 }
 .iconbtn:hover { background: var(--color-surface-raised); color: var(--color-ink-primary); }
 .iconbtn-danger:hover { color: var(--color-status-danger); }
+/* an aria-disabled icon stays focusable so a click can explain why it is held */
+.iconbtn[aria-disabled="true"] { opacity: 0.4; cursor: not-allowed; }
+.iconbtn[aria-disabled="true"]:hover { background: transparent; color: var(--color-ink-tertiary); }
 
 /* ── Toggle — round, because a switch is a mechanism, as it is in game ── */
 .toggle {
@@ -363,3 +366,23 @@ button.tile:hover, a.tile:hover, .tile.is-interactive:hover { background: var(--
 .glide-x { background: none; right: auto; top: auto; bottom: -1px; height: var(--stroke-bar); }
 .glide-x::before { display: none; }
 .glide-x::after { content: ""; position: absolute; inset: 0; background: var(--color-accent); }
+/* WebKitGTK paints native <select> controls with the platform light theme,
+   ignoring .input's surface and text colours. Draw the control ourselves so
+   the clip editor stays legible in the packaged Tauri webview. */
+select.input {
+  -webkit-appearance: none;
+  appearance: none;
+  padding-right: 32px;
+  background-color: var(--color-surface-base);
+  background-image:
+    linear-gradient(45deg, transparent 50%, var(--color-ink-secondary) 50%),
+    linear-gradient(135deg, var(--color-ink-secondary) 50%, transparent 50%);
+  background-position:
+    calc(100% - 15px) calc(50% + 1px),
+    calc(100% - 10px) calc(50% + 1px);
+  background-size: 5px 5px;
+  background-repeat: no-repeat;
+  color: var(--color-ink-primary);
+  cursor: pointer;
+}
+select.input option { background-color: var(--color-surface-base); color: var(--color-ink-primary); }

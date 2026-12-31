@@ -4,6 +4,7 @@
 import {
   forwardRef,
   useEffect,
+  useId,
   useRef,
   type ButtonHTMLAttributes,
   type CSSProperties,
@@ -11,6 +12,7 @@ import {
 } from "react";
 import { Icon, type IconName } from "./Icon";
 import { useT } from "../i18n";
+import { composing } from "../core/keys";
 
 /* ── Key: a keycap ── */
 
@@ -30,13 +32,18 @@ export const Button = forwardRef<
     icon?: IconName;
     loading?: boolean;
   } & ButtonHTMLAttributes<HTMLButtonElement>
->(function Button({ variant = "soft", size = "md", icon, loading = false, children, className = "", ...rest }, ref) {
+>(function Button(
+  { variant = "soft", size = "md", icon, loading = false, children, className = "", disabled, ...rest },
+  ref,
+) {
+  /* disabled is computed once and kept out of the spread so a loading button
+     cannot be re-enabled mid-request */
   return (
     <button
       ref={ref}
       {...rest}
       className={`btn btn-${variant} btn-${size} ${className}`}
-      disabled={rest.disabled || loading}
+      disabled={disabled || loading}
       aria-busy={loading || undefined}
     >
       {loading ? <span className="spinner" /> : icon ? <Icon name={icon} size={size === "sm" ? 14 : 16} /> : null}
@@ -54,7 +61,7 @@ export function IconButton({
   ...rest
 }: { icon: IconName; label: string; danger?: boolean } & ButtonHTMLAttributes<HTMLButtonElement>) {
   return (
-    <button className={`iconbtn ${danger ? "iconbtn-danger" : ""}`} title={label} aria-label={label} {...rest}>
+    <button type="button" className={`iconbtn ${danger ? "iconbtn-danger" : ""}`} title={label} aria-label={label} {...rest}>
       <Icon name={icon} size={16} />
     </button>
   );
@@ -71,10 +78,11 @@ export function Toggle({
   checked: boolean;
   onChange: (v: boolean) => void;
   disabled?: boolean;
-  label?: string;
+  label: string;
 }) {
   return (
     <button
+      type="button"
       role="switch"
       aria-checked={checked}
       aria-label={label}
@@ -92,17 +100,20 @@ export function Toggle({
 export function Segmented<T extends string>({
   options,
   value,
+  label,
   onChange,
 }: {
   options: Array<{ value: T; label: ReactNode }>;
   value: T;
+  label?: string;
   onChange: (v: T) => void;
 }) {
   return (
-    <div className="segmented">
+    <div className="segmented" role="group" aria-label={label}>
       {options.map((o) => (
         <button
           key={o.value}
+          type="button"
           className={`segmented-item ${o.value === value ? "active" : ""}`}
           aria-pressed={o.value === value}
           onClick={() => onChange(o.value)}
@@ -200,6 +211,9 @@ export function ProgressBar({ pct, indeterminate = false }: { pct: number; indet
 
 /* ── Modal ── */
 
+const FOCUSABLE =
+  'a[href],button:not([disabled]),input:not([disabled]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex="-1"])';
+
 export function Modal({
   open,
   onClose,
@@ -213,14 +227,76 @@ export function Modal({
   children: ReactNode;
   width?: number;
 }) {
-  const { t } = useT();
   const ref = useRef<HTMLDivElement>(null);
+  const restore = useRef<HTMLElement | null>(null);
+  const close = useRef(onClose);
+  close.current = onClose;
+  const titleId = useId();
+  const { t } = useT();
   useEffect(() => {
     if (!open) return;
-    const onKey = (e: KeyboardEvent) => e.key === "Escape" && onClose();
+    restore.current =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const dialog = ref.current;
+    const focusable = () =>
+      dialog
+        ? Array.from(dialog.querySelectorAll<HTMLElement>(FOCUSABLE)).filter(
+            (el) => el.getClientRects().length > 0,
+          )
+        : [];
+    dialog?.focus();
+    const onKey = (e: KeyboardEvent) => {
+      // Hangul IME composition owns Escape/Tab until the syllable is committed.
+      if (composing(e)) return;
+      if (e.key === "Escape") {
+        close.current();
+        return;
+      }
+      if (e.key !== "Tab") return;
+      const items = focusable();
+      if (!items.length) {
+        e.preventDefault();
+        dialog?.focus();
+        return;
+      }
+      const first = items[0];
+      const last = items[items.length - 1];
+      const active = document.activeElement;
+      /* On open (and after a content swap) the dialog itself holds focus.
+         It is not in DOM tab order, so an untrapped Shift+Tab from here
+         would walk back out to the page behind the scrim. */
+      if (active === dialog) {
+        e.preventDefault();
+        (e.shiftKey ? last : first).focus();
+        return;
+      }
+      if (!dialog?.contains(active)) {
+        e.preventDefault();
+        first.focus();
+        return;
+      }
+      if (e.shiftKey && active === first) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && active === last) {
+        e.preventDefault();
+        first.focus();
+      }
+    };
     window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [open, onClose]);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      if (restore.current?.isConnected) restore.current.focus();
+    };
+  }, [open]);
+  // A dialog can swap its own content without remounting (the clip editor's
+  // edit -> share step). If the focused control inside was removed, pull focus
+  // back into the dialog instead of leaving it on <body>.
+  useEffect(() => {
+    if (!open) return;
+    const dialog = ref.current;
+    if (dialog && !dialog.contains(document.activeElement)) dialog.focus();
+  });
 
   if (!open) return null;
   return (
@@ -230,9 +306,17 @@ export function Modal({
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="modal glass" style={{ width }} ref={ref} role="dialog" aria-modal aria-label={typeof title === "string" ? title : undefined}>
+      <div
+        className="modal glass"
+        style={{ width }}
+        ref={ref}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={titleId}
+        tabIndex={-1}
+      >
         <div className="modal-head">
-          <h3>{title}</h3>
+          <h2 id={titleId}>{title}</h2>
           <IconButton icon="x" label={t("common.close")} onClick={onClose} />
         </div>
         <div className="modal-body">{children}</div>

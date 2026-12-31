@@ -3,6 +3,8 @@ import { Icon, type IconName } from "./Icon";
 import { Key } from "./ui";
 import { useStore, type Screen } from "../state/store";
 import { useT } from "../i18n";
+import { paletteKey } from "../core/paletteKeys";
+import { composing } from "../core/keys";
 
 type Action = {
   id: string;
@@ -17,6 +19,8 @@ const NAV: Array<{ id: Screen; icon: IconName }> = [
   { id: "play", icon: "play" },
   { id: "dashboard", icon: "home" },
   { id: "mods", icon: "puzzle" },
+  { id: "clips", icon: "clips" },
+  { id: "replay", icon: "replay" },
   { id: "cosmetics", icon: "feather" },
   { id: "accounts", icon: "users" },
   { id: "settings", icon: "gear" },
@@ -65,7 +69,7 @@ export function CommandPalette({ open, onClose }: { open: boolean; onClose: () =
         group: "servers",
         run: () => {
           if (!inst) {
-            toast("error", t("toast.launchFail", { reason: "no installed instance" }));
+            toast("error", t("toast.noInstalled"));
             return;
           }
           void launch(inst.id, s.address);
@@ -90,6 +94,18 @@ export function CommandPalette({ open, onClose }: { open: boolean; onClose: () =
       requestAnimationFrame(() => inputRef.current?.focus());
     }
   }, [open]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (composing(e) || e.key !== "Escape") return;
+      // While the search box owns focus, its paletteKey handler closes it.
+      if (inputRef.current?.contains(e.target as Node)) return;
+      onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [open, onClose]);
 
   useEffect(() => setCursor(0), [q]);
 
@@ -129,16 +145,15 @@ export function CommandPalette({ open, onClose }: { open: boolean; onClose: () =
             aria-label={t("palette.placeholder")}
             onChange={(e) => setQ(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === "Escape") onClose();
-              if (e.key === "ArrowDown") {
+              // Hangul IME composition owns Enter/Escape until the syllable is
+              // committed; see core/paletteKeys.ts for the rules.
+              const act = paletteKey(e, shown.length, cursor);
+              if (!act) return;
+              if (act.type === "close") onClose();
+              else if (act.type === "move") {
                 e.preventDefault();
-                setCursor((c) => Math.min(c + 1, shown.length - 1));
-              }
-              if (e.key === "ArrowUp") {
-                e.preventDefault();
-                setCursor((c) => Math.max(c - 1, 0));
-              }
-              if (e.key === "Enter" && shown[cursor]) pick(shown[cursor]);
+                setCursor(act.cursor);
+              } else pick(shown[act.index]);
             }}
           />
           <Key>Esc</Key>

@@ -1,0 +1,10965 @@
+//! Fullmoon Clip Studio core.
+//!
+//! Universal multi-track editor backend: non-destructive project storage,
+//! an explicit local-media registry (the webview never gets arbitrary path
+//! access), proxy/peaks/frame caches, and a real FFmpeg filter_complex_script
+//! renderer with low-priority execution, GPU-first probing, size-capped
+//! two-pass H.264 and atomic destination writes.
+
+use std::{
+    collections::{HashMap, HashSet},
+    ffi::OsString,
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::{
+        atomic::{AtomicU8, Ordering},
+        Arc, Mutex as StdMutex, OnceLock,
+    },
+    time::Duration,
+};
+
+use base64::{engine::general_purpose::STANDARD, Engine as _};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tauri::Manager;
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, BufReader},
+    sync::watch,
+};
+
+use crate::{
+    clips,
+    error::{Error, Result},
+    model::Marker,
+    paths,
+};
+
+// ── wire types (mirror launcher/src/studio/types.ts) ─────────
+
+/// Matches `KEYFRAME_TIME_EPSILON` in `launcher/src/studio/model.ts`:
+/// keyframes closer than 1 ms are one edit point, never two graph segments.
+const KEYFRAME_TIME_EPSILON: f64 = 0.001;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StudioAssetKind {
+    Video,
+    Image,
+    Audio,
+}
+impl Default for StudioAssetKind {
+    fn default() -> Self {
+        Self::Video
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StudioClipKind {
+    Media,
+    Image,
+    Audio,
+    Text,
+    Sticker,
+}
+impl Default for StudioClipKind {
+    fn default() -> Self {
+        Self::Media
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StudioTrackKind {
+    Video,
+    Overlay,
+    Text,
+    Sticker,
+    Audio,
+}
+impl Default for StudioTrackKind {
+    fn default() -> Self {
+        Self::Video
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StudioBlend {
+    Normal,
+    Screen,
+    Multiply,
+    Overlay,
+    Lighten,
+}
+impl Default for StudioBlend {
+    fn default() -> Self {
+        Self::Normal
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StudioFit {
+    Contain,
+    Cover,
+}
+impl Default for StudioFit {
+    fn default() -> Self {
+        Self::Contain
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StudioColorPreset {
+    None,
+    Warm,
+    Cool,
+    Vivid,
+    Mono,
+    Cinematic,
+}
+impl Default for StudioColorPreset {
+    fn default() -> Self {
+        Self::None
+    }
+}
+impl StudioColorPreset {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Warm => "warm",
+            Self::Cool => "cool",
+            Self::Vivid => "vivid",
+            Self::Mono => "mono",
+            Self::Cinematic => "cinematic",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StudioTransition {
+    None,
+    Fade,
+    Dissolve,
+    Slide,
+    Zoom,
+    Wipe,
+}
+impl Default for StudioTransition {
+    fn default() -> Self {
+        Self::None
+    }
+}
+impl StudioTransition {
+    fn is_active(self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum StudioEasing {
+    Linear,
+    EaseInOut,
+}
+impl Default for StudioEasing {
+    fn default() -> Self {
+        Self::EaseInOut
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StudioCodec {
+    H264,
+    Hevc,
+    Av1,
+}
+impl Default for StudioCodec {
+    fn default() -> Self {
+        Self::H264
+    }
+}
+impl StudioCodec {
+    fn software_encoder(self) -> &'static str {
+        match self {
+            Self::H264 => "libx264",
+            Self::Hevc => "libx265",
+            Self::Av1 => "libaom-av1",
+        }
+    }
+}
+
+fn default_five() -> f64 {
+    5.0
+}
+fn default_one() -> f64 {
+    1.0
+}
+fn default_true() -> bool {
+    true
+}
+fn default_fps() -> u32 {
+    60
+}
+fn default_width() -> u32 {
+    1920
+}
+fn default_height() -> u32 {
+    1080
+}
+fn default_version() -> u32 {
+    1
+}
+fn default_transition_duration() -> f64 {
+    0.35
+}
+fn default_scale_duration() -> f64 {
+    1.0
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StudioAsset {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub kind: StudioAssetKind,
+    pub path: String,
+    #[serde(default)]
+    pub source_clip_id: Option<String>,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default = "default_five")]
+    pub duration_sec: f64,
+    #[serde(default)]
+    pub width: u32,
+    #[serde(default)]
+    pub height: u32,
+    #[serde(default)]
+    pub fps: f64,
+    #[serde(default = "default_true")]
+    pub has_audio: bool,
+    /// Channels of the first audio stream (ffprobe `channels`). The preview
+    /// mirrors FFmpeg's stereo downmix for 4/6/8-channel media, so track the
+    /// real layout instead of guessing from the container.
+    #[serde(default)]
+    pub channels: u32,
+    #[serde(default)]
+    pub size_bytes: u64,
+    #[serde(default)]
+    pub missing: bool,
+}
+impl Default for StudioAsset {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            kind: StudioAssetKind::Video,
+            path: String::new(),
+            source_clip_id: None,
+            url: None,
+            duration_sec: 5.0,
+            width: 0,
+            height: 0,
+            fps: 0.0,
+            has_audio: false,
+            channels: 0,
+            size_bytes: 0,
+            missing: false,
+        }
+    }
+}
+
+/// Why a single path in a media-bin import was skipped. One unusable file
+/// must never fail the valid files that were dropped or picked with it.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum StudioMediaRejectReason {
+    Missing,
+    NotAFile,
+    Unsupported,
+    Empty,
+    Unreadable,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct StudioMediaRejection {
+    pub name: String,
+    pub path: String,
+    pub reason: StudioMediaRejectReason,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct StudioMediaImportResult {
+    pub assets: Vec<StudioAsset>,
+    pub rejected: Vec<StudioMediaRejection>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct StudioChromaKey {
+    pub enabled: bool,
+    pub color: String,
+    pub similarity: f64,
+    pub blend: f64,
+}
+impl Default for StudioChromaKey {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            color: "#00FF00".into(),
+            similarity: 0.25,
+            blend: 0.12,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct StudioText {
+    pub content: String,
+    pub font_size: f64,
+    pub color: String,
+    pub background: String,
+    pub bold: bool,
+    pub align: String,
+}
+impl Default for StudioText {
+    fn default() -> Self {
+        Self {
+            content: "Text".into(),
+            font_size: 42.0,
+            color: "#FFFFFF".into(),
+            background: "#0B101FE0".into(),
+            bold: true,
+            align: "center".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct StudioSticker {
+    pub glyph: String,
+    pub size: f64,
+    pub color: String,
+    pub background: String,
+}
+impl Default for StudioSticker {
+    fn default() -> Self {
+        Self {
+            glyph: "★".into(),
+            size: 148.0,
+            color: "#F5D06E".into(),
+            background: "#0B101F99".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct StudioKeyframe {
+    pub id: String,
+    pub at: f64,
+    pub pos_x: f64,
+    pub pos_y: f64,
+    pub scale: f64,
+    pub rotation: f64,
+    pub opacity: f64,
+    pub easing: StudioEasing,
+}
+impl Default for StudioKeyframe {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            at: 0.0,
+            pos_x: 0.0,
+            pos_y: 0.0,
+            scale: 1.0,
+            rotation: 0.0,
+            opacity: 1.0,
+            easing: StudioEasing::EaseInOut,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StudioClip {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub kind: StudioClipKind,
+    #[serde(default)]
+    pub asset_id: Option<String>,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub start: f64,
+    #[serde(default = "default_scale_duration")]
+    pub duration: f64,
+    #[serde(default)]
+    pub source_start: f64,
+    #[serde(default = "default_scale_duration")]
+    pub source_span: f64,
+    #[serde(default = "default_one")]
+    pub speed: f64,
+    #[serde(default)]
+    pub freeze: f64,
+    #[serde(default = "default_one")]
+    pub volume: f64,
+    #[serde(default)]
+    pub fade_in: f64,
+    #[serde(default)]
+    pub fade_out: f64,
+    #[serde(default)]
+    pub normalize: bool,
+    #[serde(default)]
+    pub ducking: bool,
+    #[serde(default = "default_one")]
+    pub scale: f64,
+    #[serde(default)]
+    pub rotation: f64,
+    #[serde(default)]
+    pub pos_x: f64,
+    #[serde(default)]
+    pub pos_y: f64,
+    #[serde(default = "default_one")]
+    pub opacity: f64,
+    #[serde(default)]
+    pub keyframes: Vec<StudioKeyframe>,
+    #[serde(default)]
+    pub chroma_key: StudioChromaKey,
+    #[serde(default)]
+    pub blend: StudioBlend,
+    #[serde(default)]
+    pub fit: StudioFit,
+    #[serde(default)]
+    pub color_preset: StudioColorPreset,
+    #[serde(default)]
+    pub transition: StudioTransition,
+    #[serde(default = "default_transition_duration")]
+    pub transition_duration: f64,
+    #[serde(default)]
+    pub crossfade: f64,
+    #[serde(default)]
+    pub background_blur: bool,
+    #[serde(default)]
+    pub text: Option<StudioText>,
+    #[serde(default)]
+    pub sticker: Option<StudioSticker>,
+}
+impl Default for StudioClip {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            kind: StudioClipKind::Media,
+            asset_id: None,
+            name: String::new(),
+            start: 0.0,
+            duration: 1.0,
+            source_start: 0.0,
+            source_span: 1.0,
+            speed: 1.0,
+            freeze: 0.0,
+            volume: 1.0,
+            fade_in: 0.0,
+            fade_out: 0.0,
+            normalize: false,
+            ducking: false,
+            scale: 1.0,
+            rotation: 0.0,
+            pos_x: 0.0,
+            pos_y: 0.0,
+            opacity: 1.0,
+            keyframes: Vec::new(),
+            chroma_key: StudioChromaKey::default(),
+            blend: StudioBlend::Normal,
+            fit: StudioFit::Contain,
+            color_preset: StudioColorPreset::None,
+            transition: StudioTransition::None,
+            transition_duration: 0.35,
+            crossfade: 0.0,
+            background_blur: false,
+            text: None,
+            sticker: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct StudioTrack {
+    pub id: String,
+    pub kind: StudioTrackKind,
+    pub name: String,
+    pub locked: bool,
+    pub muted: bool,
+    pub solo: bool,
+    pub clips: Vec<StudioClip>,
+}
+impl Default for StudioTrack {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            kind: StudioTrackKind::Video,
+            name: String::new(),
+            locked: false,
+            muted: false,
+            solo: false,
+            clips: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct StudioMarker {
+    pub id: String,
+    pub time: f64,
+    pub label: String,
+    pub kind: String,
+}
+impl Default for StudioMarker {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            time: 0.0,
+            label: "Marker".into(),
+            kind: "marker".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct StudioProject {
+    pub version: u32,
+    pub id: String,
+    pub name: String,
+    pub source_clip_id: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub aspect: String,
+    pub low_spec: bool,
+    pub snap: bool,
+    pub auto_crossfade: bool,
+    pub assets: Vec<StudioAsset>,
+    pub tracks: Vec<StudioTrack>,
+    pub markers: Vec<StudioMarker>,
+}
+impl Default for StudioProject {
+    fn default() -> Self {
+        Self {
+            version: default_version(),
+            id: String::new(),
+            name: "Untitled project".into(),
+            source_clip_id: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+            width: default_width(),
+            height: default_height(),
+            fps: default_fps(),
+            aspect: "16:9".into(),
+            low_spec: false,
+            snap: true,
+            auto_crossfade: true,
+            assets: Vec::new(),
+            tracks: Vec::new(),
+            markers: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StudioProjectSummary {
+    pub id: String,
+    pub name: String,
+    pub updated_at: String,
+    pub source_clip_id: Option<String>,
+    pub track_count: usize,
+    pub clip_count: usize,
+    pub size_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StudioProxy {
+    pub path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    pub height: u32,
+    pub cached: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StudioPeaks {
+    pub asset_id: String,
+    pub duration_sec: f64,
+    pub sample_rate: u32,
+    pub buckets: Vec<f64>,
+    /// Full-bandwidth mono peak (linear 0..N) measured before the 8 kHz
+    /// waveform downsample. Preview and FFmpeg export both consume this value
+    /// for the deterministic normalize gain. Older cache files omit it.
+    #[serde(default)]
+    pub peak: Option<f64>,
+    /// Channels reported by the probe/cache that produced `peak`. Old project
+    /// JSON may lack `StudioAsset.channels`; the preview backfills it here so
+    /// the explicit FFmpeg stereo downmix is still built.
+    #[serde(default)]
+    pub channels: u32,
+    pub cached: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StudioRenderRequest {
+    #[serde(default)]
+    pub project: StudioProject,
+    #[serde(default)]
+    pub preset: String,
+    #[serde(default)]
+    pub codec: StudioCodec,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    #[serde(default)]
+    pub cap_mb: Option<u32>,
+    #[serde(default)]
+    pub bitrate_kbps: u32,
+    #[serde(default)]
+    pub destination: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StudioRenderResult {
+    pub project_id: String,
+    pub clip: Option<crate::model::Clip>,
+    pub output_path: Option<String>,
+    pub size_bytes: u64,
+    pub duration_sec: f64,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub codec: StudioCodec,
+    pub encoder: String,
+    pub gpu: bool,
+    pub passes: u8,
+    pub filter_graph_path: String,
+    pub audio_trim: f64,
+}
+
+/// Preview-side AAC trim probe request. `capped` mirrors whether the selected
+/// delivery preset reserves the 128k capped audio track instead of 160k.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StudioPreviewTrimRequest {
+    #[serde(default)]
+    pub project: StudioProject,
+    #[serde(default)]
+    pub capped: bool,
+}
+
+/// Post-limiter delivery trim the preview should apply so its level matches
+/// the AAC master. `probed=false` means the preview deliberately kept unity
+/// (no audio, unmeasured timeline, or the bounded probe timed out).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StudioPreviewTrimResult {
+    pub audio_trim: f64,
+    pub capped: bool,
+    pub has_audio: bool,
+    pub probed: bool,
+}
+
+// ── paths / small helpers ────────────────────────────────────
+
+fn studio_root(root: &Path) -> PathBuf {
+    root.join("studio")
+}
+fn projects_dir(root: &Path) -> PathBuf {
+    studio_root(root).join("projects")
+}
+fn recovery_file(root: &Path) -> PathBuf {
+    studio_root(root).join(format!("recovery.{PROJECT_FILE_EXTENSION}"))
+}
+fn legacy_recovery_file(root: &Path) -> PathBuf {
+    studio_root(root).join(format!("recovery.{LEGACY_PROJECT_EXTENSION}"))
+}
+fn media_registry_file(root: &Path) -> PathBuf {
+    studio_root(root).join("media.json")
+}
+fn proxies_dir(root: &Path) -> PathBuf {
+    studio_root(root).join("proxies")
+}
+fn peaks_dir(root: &Path) -> PathBuf {
+    studio_root(root).join("peaks")
+}
+fn frames_dir(root: &Path) -> PathBuf {
+    studio_root(root).join("frames")
+}
+fn renders_dir(root: &Path) -> PathBuf {
+    studio_root(root).join("renders")
+}
+
+fn now_iso() -> String {
+    time::OffsetDateTime::now_utc()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_else(|_| "1970-01-01T00:00:00Z".into())
+}
+
+/// `Rfc3339` formatting drops trailing fractional zeroes, so comparing
+/// timestamps as raw strings misorders e.g. `...00.5Z` ahead of `...00.55Z`.
+/// Project lists must order by the parsed instant instead.
+fn timestamp_millis(value: &str) -> i64 {
+    time::OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339)
+        .map(|parsed| (parsed.unix_timestamp_nanos() / 1_000_000) as i64)
+        .unwrap_or(0)
+}
+
+fn sanitize_key(value: &str, fallback: &str) -> String {
+    let cleaned: String = value
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .take(96)
+        .collect();
+    if cleaned.is_empty() {
+        fallback.to_owned()
+    } else {
+        cleaned
+    }
+}
+
+fn sanitize_token(value: &str) -> String {
+    let cleaned: String = value
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(96)
+        .collect();
+    if cleaned.is_empty() {
+        "item".into()
+    } else {
+        cleaned
+    }
+}
+
+fn clamp(value: f64, lo: f64, hi: f64) -> f64 {
+    if !value.is_finite() {
+        lo
+    } else {
+        value.clamp(lo, hi)
+    }
+}
+
+fn round_even(value: f64) -> u32 {
+    let rounded = (value.max(2.0) / 2.0).round() * 2.0;
+    rounded.clamp(2.0, 7680.0) as u32
+}
+
+async fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        paths::ensure_dir(parent).await?;
+    }
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".into());
+    let tmp = path.with_file_name(format!(
+        ".{name}.{}.tmp",
+        uuid::Uuid::new_v4().simple()
+    ));
+    tokio::fs::write(&tmp, bytes).await?;
+    if tokio::fs::rename(&tmp, path).await.is_err() {
+        if tokio::fs::try_exists(path).await.unwrap_or(false) {
+            let _ = tokio::fs::remove_file(path).await;
+        }
+        tokio::fs::rename(&tmp, path).await?;
+    }
+    Ok(())
+}
+
+async fn replace_file(temp: &Path, destination: &Path) -> Result<()> {
+    if tokio::fs::rename(temp, destination).await.is_ok() {
+        return Ok(());
+    }
+    if tokio::fs::try_exists(destination).await.unwrap_or(false) {
+        tokio::fs::remove_file(destination).await?;
+    }
+    tokio::fs::rename(temp, destination).await?;
+    Ok(())
+}
+
+fn normalize_project(project: &mut StudioProject) {
+    if project.version == 0 {
+        project.version = 1;
+    }
+    project.id = sanitize_key(&project.id, &format!("project-{}", uuid::Uuid::new_v4().simple()));
+    project.name = project.name.trim().chars().take(120).collect();
+    if project.name.is_empty() {
+        project.name = "Untitled project".into();
+    }
+    project.width = round_even(project.width as f64);
+    project.height = round_even(project.height as f64);
+    project.fps = project.fps.clamp(15, 60);
+    if !matches!(project.aspect.as_str(), "16:9" | "9:16") {
+        project.aspect = if project.height > project.width {
+            "9:16".into()
+        } else {
+            "16:9".into()
+        };
+    }
+    let stamp = now_iso();
+    if project.created_at.trim().is_empty() {
+        project.created_at = stamp.clone();
+    }
+    if project.updated_at.trim().is_empty() {
+        project.updated_at = stamp;
+    }
+    project.assets.truncate(5000);
+    project.tracks.truncate(2048);
+    let mut clip_total = 0usize;
+    for asset in &mut project.assets {
+        asset.id = sanitize_key(&asset.id, &format!("asset-{}", uuid::Uuid::new_v4().simple()));
+        asset.name = asset.name.trim().chars().take(200).collect();
+        asset.url = None;
+        asset.duration_sec = clamp(asset.duration_sec, 0.0, 86_400.0);
+    }
+    for track in &mut project.tracks {
+        track.id = sanitize_key(&track.id, &format!("track-{}", uuid::Uuid::new_v4().simple()));
+        track.name = track.name.trim().chars().take(80).collect();
+        if track.name.is_empty() {
+            track.name = format!("{:?}", track.kind);
+        }
+        track.clips.truncate(10_000);
+        track.clips.sort_by(|a, b| {
+            a.start
+                .partial_cmp(&b.start)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        for clip in &mut track.clips {
+            clip_total += 1;
+            clip.id = sanitize_key(&clip.id, &format!("clip-{}", uuid::Uuid::new_v4().simple()));
+            clip.start = clamp(clip.start, 0.0, 86_400.0);
+            clip.duration = clamp(clip.duration, 0.05, 86_400.0);
+            clip.source_start = clamp(clip.source_start, 0.0, 86_400.0);
+            clip.source_span = clamp(clip.source_span, 0.0, 86_400.0);
+            clip.speed = clamp(clip.speed, 0.25, 4.0);
+            clip.freeze = clamp(clip.freeze, 0.0, 30.0);
+            clip.volume = clamp(clip.volume, 0.0, 2.0);
+            clip.fade_in = clamp(clip.fade_in, 0.0, 30.0);
+            clip.fade_out = clamp(clip.fade_out, 0.0, 30.0);
+            clip.scale = clamp(clip.scale, 0.02, 8.0);
+            clip.rotation = clamp(clip.rotation, -360.0, 360.0);
+            clip.pos_x = clamp(clip.pos_x, -4.0, 4.0);
+            clip.pos_y = clamp(clip.pos_y, -4.0, 4.0);
+            clip.opacity = clamp(clip.opacity, 0.0, 1.0);
+            clip.transition_duration = clamp(clip.transition_duration, 0.0, 5.0);
+            clip.crossfade = clamp(clip.crossfade, 0.0, 5.0);
+            clip.keyframes.truncate(256);
+            for kf in &mut clip.keyframes {
+                kf.at = clamp(kf.at, 0.0, clip.duration);
+                kf.pos_x = clamp(kf.pos_x, -4.0, 4.0);
+                kf.pos_y = clamp(kf.pos_y, -4.0, 4.0);
+                kf.scale = clamp(kf.scale, 0.02, 8.0);
+                kf.rotation = clamp(kf.rotation, -360.0, 360.0);
+                kf.opacity = clamp(kf.opacity, 0.0, 1.0);
+            }
+            clip.keyframes.sort_by(|a, b| {
+                a.at.partial_cmp(&b.at)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            // A shared timestamp cannot define a span. Canonicalize by keeping
+            // the later keyframe, matching the UI's transformAt() selection.
+            let mut deduped_keyframes: Vec<StudioKeyframe> =
+                Vec::with_capacity(clip.keyframes.len());
+            for keyframe in clip.keyframes.drain(..) {
+                if let Some(previous) = deduped_keyframes.last_mut() {
+                    if (keyframe.at - previous.at).abs() <= KEYFRAME_TIME_EPSILON {
+                        *previous = keyframe;
+                        continue;
+                    }
+                }
+                deduped_keyframes.push(keyframe);
+            }
+            clip.keyframes = deduped_keyframes;
+            if clip.text.is_none() && clip.kind == StudioClipKind::Text {
+                clip.text = Some(StudioText::default());
+            }
+            if clip.sticker.is_none() && clip.kind == StudioClipKind::Sticker {
+                clip.sticker = Some(StudioSticker::default());
+            }
+        }
+        if clip_total > 50_000 {
+            break;
+        }
+        // Compute overlap-derived crossfades defensively; the UI does the same.
+        for index in 0..track.clips.len().saturating_sub(1) {
+            let overlap = (track.clips[index].start + track.clips[index].duration
+                - track.clips[index + 1].start)
+                .max(0.0);
+            track.clips[index].crossfade = if project.auto_crossfade {
+                overlap
+                    .min(track.clips[index].duration)
+                    .min(track.clips[index + 1].duration)
+                    .min(5.0)
+            } else {
+                0.0
+            };
+        }
+    }
+    project.markers.truncate(2000);
+    for marker in &mut project.markers {
+        marker.time = clamp(marker.time, 0.0, 86_400.0);
+        marker.label = marker.label.trim().chars().take(80).collect();
+        if marker.label.is_empty() {
+            marker.label = "Marker".into();
+        }
+    }
+}
+
+fn project_summary(project: &StudioProject, size_bytes: u64) -> StudioProjectSummary {
+    StudioProjectSummary {
+        id: project.id.clone(),
+        name: project.name.clone(),
+        updated_at: project.updated_at.clone(),
+        source_clip_id: project.source_clip_id.clone(),
+        track_count: project.tracks.len(),
+        clip_count: project.tracks.iter().map(|t| t.clips.len()).sum(),
+        size_bytes,
+    }
+}
+
+fn project_duration(project: &StudioProject) -> f64 {
+    project
+        .tracks
+        .iter()
+        .flat_map(|t| t.clips.iter())
+        .map(|c| c.start + c.duration)
+        .fold(0.0_f64, f64::max)
+}
+
+// ── `.fmproj` project file codec ─────────────────────────────
+
+const PROJECT_FILE_EXTENSION: &str = "fmproj";
+const LEGACY_PROJECT_EXTENSION: &str = "json";
+const PROJECT_FILE_FORMAT: &str = "fullmoon-studio-project";
+const PROJECT_FILE_VERSION: u32 = 1;
+
+#[derive(Debug)]
+enum ProjectFileError {
+    Empty,
+    MalformedJson,
+    UnsupportedFormat(String),
+    FutureVersion(u64),
+    ChecksumMismatch,
+    Partial(String),
+    InvalidProject(String),
+}
+
+impl ProjectFileError {
+    fn code(&self) -> &'static str {
+        match self {
+            Self::Empty => "empty",
+            Self::MalformedJson => "malformed-json",
+            Self::UnsupportedFormat(_) => "unsupported-format",
+            Self::FutureVersion(_) => "future-version",
+            Self::ChecksumMismatch => "checksum-mismatch",
+            Self::Partial(_) => "partial",
+            Self::InvalidProject(_) => "invalid-project",
+        }
+    }
+}
+
+impl std::fmt::Display for ProjectFileError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Empty => write!(f, "project file is empty"),
+            Self::MalformedJson => {
+                write!(f, "project file is not valid JSON (truncated or corrupted)")
+            }
+            Self::UnsupportedFormat(format) => {
+                write!(f, "unsupported project file format: {format}")
+            }
+            Self::FutureVersion(version) => write!(
+                f,
+                "project version {version} is newer than supported version {PROJECT_FILE_VERSION}"
+            ),
+            Self::ChecksumMismatch => write!(f, "project file checksum does not match its payload"),
+            Self::Partial(reason) => write!(f, "project file is partial: {reason}"),
+            Self::InvalidProject(reason) => write!(f, "project file is invalid: {reason}"),
+        }
+    }
+}
+
+fn is_valid_project_checksum(value: &str) -> bool {
+    let Some((prefix, hex)) = value.split_once(':') else {
+        return false;
+    };
+    prefix.eq_ignore_ascii_case("fnv1a32")
+        && hex.len() == 8
+        && hex.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// JS `JSON.stringify` prints whole floats without a trailing `.0`, so the
+/// canonical form mirrors that to keep checksums compatible with the
+/// TypeScript encoder in `launcher/src/studio/projectFile.ts`.
+fn canonical_number(number: &serde_json::Number) -> String {
+    if let Some(value) = number.as_i64() {
+        return value.to_string();
+    }
+    if let Some(value) = number.as_u64() {
+        return value.to_string();
+    }
+    let value = number.as_f64().unwrap_or(0.0);
+    if value.is_finite() && value.fract() == 0.0 && value.abs() < 1e15 {
+        return format!("{}", value as i64);
+    }
+    number.to_string()
+}
+
+fn canonical_json_into(value: &serde_json::Value, out: &mut String) {
+    match value {
+        serde_json::Value::Null => out.push_str("null"),
+        serde_json::Value::Bool(flag) => out.push_str(if *flag { "true" } else { "false" }),
+        serde_json::Value::Number(number) => out.push_str(&canonical_number(number)),
+        serde_json::Value::String(text) => {
+            out.push_str(&serde_json::to_string(text).unwrap_or_else(|_| "\"\"".into()));
+        }
+        serde_json::Value::Array(items) => {
+            out.push('[');
+            for (index, item) in items.iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                canonical_json_into(item, out);
+            }
+            out.push(']');
+        }
+        serde_json::Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            out.push('{');
+            for (index, key) in keys.iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                out.push_str(&serde_json::to_string(key).unwrap_or_else(|_| "\"\"".into()));
+                out.push(':');
+                if let Some(entry) = map.get(key.as_str()) {
+                    canonical_json_into(entry, out);
+                }
+            }
+            out.push('}');
+        }
+    }
+}
+
+/// FNV-1a 32-bit over canonical JSON, hashing UTF-16 code units exactly like
+/// the TypeScript `.fmproj` encoder.
+fn project_file_checksum(project: &serde_json::Value) -> String {
+    let mut canonical = String::new();
+    canonical_json_into(project, &mut canonical);
+    let mut hash: u32 = 0x811c_9dc5;
+    for unit in canonical.encode_utf16() {
+        hash ^= unit as u32;
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    format!("fnv1a32:{hash:08x}")
+}
+
+fn validate_project_shape(
+    raw: &serde_json::Map<String, serde_json::Value>,
+) -> std::result::Result<(), ProjectFileError> {
+    match raw.get("id") {
+        None | Some(serde_json::Value::Null) => {
+            return Err(ProjectFileError::Partial("project id is missing".into()));
+        }
+        Some(serde_json::Value::String(id)) if !id.trim().is_empty() => {}
+        Some(_) => {
+            return Err(ProjectFileError::InvalidProject(
+                "project id must be a non-empty string".into(),
+            ));
+        }
+    }
+    let tracks = match raw.get("tracks") {
+        None | Some(serde_json::Value::Null) => {
+            return Err(ProjectFileError::Partial("project tracks are missing".into()));
+        }
+        Some(serde_json::Value::Array(tracks)) => tracks,
+        Some(_) => {
+            return Err(ProjectFileError::InvalidProject(
+                "project tracks must be an array".into(),
+            ));
+        }
+    };
+    for (track_index, track) in tracks.iter().enumerate() {
+        let Some(track) = track.as_object() else {
+            return Err(ProjectFileError::InvalidProject(format!(
+                "track {track_index} must be an object"
+            )));
+        };
+        match track.get("id") {
+            None | Some(serde_json::Value::Null) => {
+                return Err(ProjectFileError::Partial(format!(
+                    "track {track_index} id is missing"
+                )));
+            }
+            Some(serde_json::Value::String(id)) if !id.trim().is_empty() => {}
+            Some(_) => {
+                return Err(ProjectFileError::InvalidProject(format!(
+                    "track {track_index} id must be a non-empty string"
+                )));
+            }
+        }
+        let clips = match track.get("clips") {
+            None | Some(serde_json::Value::Null) => {
+                return Err(ProjectFileError::Partial(format!(
+                    "track {track_index} clips are missing"
+                )));
+            }
+            Some(serde_json::Value::Array(clips)) => clips,
+            Some(_) => {
+                return Err(ProjectFileError::InvalidProject(format!(
+                    "track {track_index} clips must be an array"
+                )));
+            }
+        };
+        for (clip_index, clip) in clips.iter().enumerate() {
+            let Some(clip) = clip.as_object() else {
+                return Err(ProjectFileError::InvalidProject(format!(
+                    "track {track_index} clip {clip_index} must be an object"
+                )));
+            };
+            match clip.get("id") {
+                None | Some(serde_json::Value::Null) => {
+                    return Err(ProjectFileError::Partial(format!(
+                        "track {track_index} clip {clip_index} id is missing"
+                    )));
+                }
+                Some(serde_json::Value::String(id)) if !id.trim().is_empty() => {}
+                Some(_) => {
+                    return Err(ProjectFileError::InvalidProject(format!(
+                        "track {track_index} clip {clip_index} id must be a non-empty string"
+                    )));
+                }
+            }
+        }
+    }
+    if let Some(assets) = raw.get("assets") {
+        let Some(assets) = assets.as_array() else {
+            return Err(ProjectFileError::InvalidProject(
+                "project assets must be an array".into(),
+            ));
+        };
+        for (asset_index, asset) in assets.iter().enumerate() {
+            let valid = asset
+                .as_object()
+                .and_then(|asset| asset.get("id"))
+                .and_then(|id| id.as_str())
+                .map(|id| !id.trim().is_empty())
+                .unwrap_or(false);
+            if !valid {
+                return Err(ProjectFileError::InvalidProject(format!(
+                    "asset {asset_index} must be an object with an id"
+                )));
+            }
+        }
+    }
+    if let Some(markers) = raw.get("markers") {
+        if !markers.is_array() {
+            return Err(ProjectFileError::InvalidProject(
+                "project markers must be an array".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn decode_project_value(
+    value: serde_json::Value,
+) -> std::result::Result<StudioProject, ProjectFileError> {
+    if !value.is_object() {
+        return Err(ProjectFileError::InvalidProject(
+            "project file must be a JSON object".into(),
+        ));
+    }
+
+    let payload = if value.get("format").is_some() {
+        let format = value
+            .get("format")
+            .and_then(|format| format.as_str())
+            .unwrap_or_default()
+            .to_owned();
+        if format != PROJECT_FILE_FORMAT {
+            return Err(ProjectFileError::UnsupportedFormat(format));
+        }
+        let file_version = value
+            .get("version")
+            .and_then(|version| version.as_u64())
+            .filter(|version| *version >= 1)
+            .ok_or_else(|| {
+                ProjectFileError::InvalidProject(
+                    "project file version must be a positive integer".into(),
+                )
+            })?;
+        if file_version > PROJECT_FILE_VERSION as u64 {
+            return Err(ProjectFileError::FutureVersion(file_version));
+        }
+        let project = match value.get("project") {
+            Some(project) if project.is_object() => project.clone(),
+            _ => {
+                return Err(ProjectFileError::Partial(
+                    "project file envelope is missing its project payload".into(),
+                ));
+            }
+        };
+        if let Some(checksum) = value.get("checksum") {
+            let checksum = checksum.as_str().ok_or_else(|| {
+                ProjectFileError::InvalidProject("project file checksum is malformed".into())
+            })?;
+            if !is_valid_project_checksum(checksum) {
+                return Err(ProjectFileError::InvalidProject(
+                    "project file checksum is malformed".into(),
+                ));
+            }
+            if project_file_checksum(&project) != checksum.to_ascii_lowercase() {
+                return Err(ProjectFileError::ChecksumMismatch);
+            }
+        }
+        project
+    } else if value.get("project").is_some()
+        && value.get("tracks").is_none()
+        && value.get("id").is_none()
+    {
+        return Err(ProjectFileError::Partial(
+            "project file envelope is missing its format marker".into(),
+        ));
+    } else {
+        value
+    };
+
+    let Some(raw_project) = payload.as_object() else {
+        return Err(ProjectFileError::InvalidProject(
+            "project payload must be a JSON object".into(),
+        ));
+    };
+
+    let raw_version = match raw_project.get("version") {
+        None | Some(serde_json::Value::Null) => 0u64,
+        Some(serde_json::Value::Number(number)) => number.as_u64().ok_or_else(|| {
+            ProjectFileError::InvalidProject(
+                "project version must be a non-negative integer".into(),
+            )
+        })?,
+        Some(_) => {
+            return Err(ProjectFileError::InvalidProject(
+                "project version must be a non-negative integer".into(),
+            ));
+        }
+    };
+    if raw_version > PROJECT_FILE_VERSION as u64 {
+        return Err(ProjectFileError::FutureVersion(raw_version));
+    }
+
+    validate_project_shape(raw_project)?;
+
+    let mut project: StudioProject = serde_json::from_value(payload).map_err(|err| {
+        let message = err.to_string();
+        if message.starts_with("missing field") {
+            ProjectFileError::Partial(message)
+        } else {
+            ProjectFileError::InvalidProject(message)
+        }
+    })?;
+    project.version = PROJECT_FILE_VERSION;
+    normalize_project(&mut project);
+    Ok(project)
+}
+
+fn decode_project_file(bytes: &[u8]) -> std::result::Result<StudioProject, ProjectFileError> {
+    if bytes.iter().all(|byte| byte.is_ascii_whitespace()) {
+        return Err(ProjectFileError::Empty);
+    }
+    let value: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|_| ProjectFileError::MalformedJson)?;
+    decode_project_value(value)
+}
+
+fn encode_project_file(project: &StudioProject) -> Result<Vec<u8>> {
+    let payload = serde_json::to_value(project)?;
+    let envelope = serde_json::json!({
+        "format": PROJECT_FILE_FORMAT,
+        "version": PROJECT_FILE_VERSION,
+        "checksum": project_file_checksum(&payload),
+        "project": payload,
+    });
+    Ok(serde_json::to_vec_pretty(&envelope)?)
+}
+
+// ── project / recovery persistence ───────────────────────────
+
+/// A project from a newer build must never be written into a v1 envelope:
+/// the decoder would reject the file we just produced. Reject the write
+/// before it happens instead (the TypeScript codec does the same).
+fn ensure_supported_project_version(project: &StudioProject) -> Result<()> {
+    if project.version > PROJECT_FILE_VERSION {
+        return Err(Error::Invalid(format!(
+            "project version {} is newer than supported version {PROJECT_FILE_VERSION}",
+            project.version
+        )));
+    }
+    Ok(())
+}
+
+fn project_file_path(root: &Path, id: &str) -> PathBuf {
+    projects_dir(root).join(format!("{id}.{PROJECT_FILE_EXTENSION}"))
+}
+
+fn legacy_project_file_path(root: &Path, id: &str) -> PathBuf {
+    projects_dir(root).join(format!("{id}.{LEGACY_PROJECT_EXTENSION}"))
+}
+
+async fn save_project_in(root: &Path, mut project: StudioProject) -> Result<StudioProjectSummary> {
+    ensure_supported_project_version(&project)?;
+    normalize_project(&mut project);
+    project.updated_at = now_iso();
+    let bytes = encode_project_file(&project)?;
+    if bytes.len() > 64 * 1024 * 1024 {
+        return Err(Error::Invalid("project is too large".into()));
+    }
+    let file = project_file_path(root, &project.id);
+    atomic_write(&file, &bytes).await?;
+    // A successful `.fmproj` save supersedes the legacy bare `<id>.json`;
+    // best-effort cleanup keeps list/load from resurrecting an older revision.
+    let _ = tokio::fs::remove_file(legacy_project_file_path(root, &project.id)).await;
+    Ok(project_summary(&project, bytes.len() as u64))
+}
+
+async fn list_projects_in(root: &Path) -> Vec<StudioProjectSummary> {
+    let dir = projects_dir(root);
+    let Ok(mut entries) = tokio::fs::read_dir(&dir).await else {
+        return Vec::new();
+    };
+    let mut paths = Vec::new();
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        paths.push(entry.path());
+    }
+    let mut items = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    // `.fmproj` wins over a legacy `.json` twin for the same project id; a
+    // corrupt `.fmproj` never lets an older legacy revision resurface.
+    let fmproj_stems: HashSet<String> = paths
+        .iter()
+        .filter(|path| path.extension().and_then(|e| e.to_str()) == Some(PROJECT_FILE_EXTENSION))
+        .filter_map(|path| path.file_stem().and_then(|stem| stem.to_str()))
+        .map(|stem| stem.to_owned())
+        .collect();
+    for extension in [PROJECT_FILE_EXTENSION, LEGACY_PROJECT_EXTENSION] {
+        for path in &paths {
+            if path.extension().and_then(|e| e.to_str()) != Some(extension) {
+                continue;
+            }
+            if extension == LEGACY_PROJECT_EXTENSION
+                && path
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .map(|stem| fmproj_stems.contains(stem))
+                    .unwrap_or(false)
+            {
+                continue;
+            }
+            let Ok(bytes) = tokio::fs::read(path).await else {
+                continue;
+            };
+            let Ok(project) = decode_project_file(&bytes) else {
+                continue;
+            };
+            if !seen.insert(project.id.clone()) {
+                continue;
+            }
+            items.push(project_summary(&project, bytes.len() as u64));
+        }
+    }
+    items.sort_by(|a, b| timestamp_millis(&b.updated_at).cmp(&timestamp_millis(&a.updated_at)));
+    items
+}
+
+async fn load_project_in(root: &Path, id: &str) -> Result<StudioProject> {
+    let key = sanitize_key(id, "");
+    if key.is_empty() {
+        return Err(Error::Invalid("project id is empty".into()));
+    }
+    let bytes = match tokio::fs::read(project_file_path(root, &key)).await {
+        Ok(bytes) => bytes,
+        Err(_) => tokio::fs::read(legacy_project_file_path(root, &key))
+            .await
+            .map_err(|_| Error::NotFound(format!("project {key}")))?,
+    };
+    let project = decode_project_file(&bytes)
+        .map_err(|err| Error::Invalid(format!("project {key} is corrupt ({}): {err}", err.code())))?;
+    Ok(project)
+}
+
+async fn delete_project_in(root: &Path, id: &str) -> Result<()> {
+    let key = sanitize_key(id, "");
+    if key.is_empty() {
+        return Err(Error::Invalid("project id is empty".into()));
+    }
+    let mut removed = false;
+    for path in [
+        project_file_path(root, &key),
+        legacy_project_file_path(root, &key),
+    ] {
+        match tokio::fs::remove_file(&path).await {
+            Ok(()) => removed = true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    if removed {
+        Ok(())
+    } else {
+        Err(Error::NotFound(format!("project {key}")))
+    }
+}
+
+async fn save_recovery_in(root: &Path, mut project: StudioProject) -> Result<()> {
+    ensure_supported_project_version(&project)?;
+    normalize_project(&mut project);
+    project.updated_at = now_iso();
+    let bytes = encode_project_file(&project)?;
+    atomic_write(&recovery_file(root), &bytes).await?;
+    let _ = tokio::fs::remove_file(legacy_recovery_file(root)).await;
+    Ok(())
+}
+
+async fn load_recovery_in(root: &Path) -> Option<StudioProject> {
+    let bytes = match tokio::fs::read(recovery_file(root)).await {
+        Ok(bytes) => bytes,
+        Err(_) => tokio::fs::read(legacy_recovery_file(root)).await.ok()?,
+    };
+    let mut project = decode_project_file(&bytes).ok()?;
+    normalize_project(&mut project);
+    Some(project)
+}
+
+// ── media registry ───────────────────────────────────────────
+
+const VIDEO_EXTENSIONS: &[&str] = &["mp4", "mov", "mkv", "webm", "m4v", "avi", "ts", "flv"];
+const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp", "bmp", "gif"];
+const AUDIO_EXTENSIONS: &[&str] = &["mp3", "wav", "ogg", "oga", "m4a", "aac", "flac"];
+
+fn extension_kind(path: &Path) -> Option<(String, StudioAssetKind)> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())?
+        .to_ascii_lowercase();
+    if VIDEO_EXTENSIONS.contains(&ext.as_str()) {
+        Some((ext, StudioAssetKind::Video))
+    } else if IMAGE_EXTENSIONS.contains(&ext.as_str()) {
+        Some((ext, StudioAssetKind::Image))
+    } else if AUDIO_EXTENSIONS.contains(&ext.as_str()) {
+        Some((ext, StudioAssetKind::Audio))
+    } else {
+        None
+    }
+}
+
+#[derive(Debug, Clone)]
+struct MediaProbe {
+    kind: StudioAssetKind,
+    duration_sec: f64,
+    width: u32,
+    height: u32,
+    fps: f64,
+    has_audio: bool,
+    channels: u32,
+}
+
+/// Video extensions include container formats that can legally hold audio-only
+/// files (for example an HE-AAC `.mp4`). Once ffprobe has seen the real
+/// streams, route a video-container file with audio and no video stream to the
+/// audio inspector/track instead of trying to build a missing video layer.
+fn effective_asset_kind(
+    kind: StudioAssetKind,
+    has_video: bool,
+    has_audio: bool,
+) -> StudioAssetKind {
+    if kind == StudioAssetKind::Video && !has_video && has_audio {
+        StudioAssetKind::Audio
+    } else {
+        kind
+    }
+}
+
+fn parse_rate(raw: &str) -> f64 {
+    let raw = raw.trim();
+    if let Some((num, den)) = raw.split_once('/') {
+        let n = num.parse::<f64>().unwrap_or(0.0);
+        let d = den.parse::<f64>().unwrap_or(0.0);
+        if d > 0.0 && n.is_finite() {
+            return n / d;
+        }
+    }
+    raw.parse::<f64>().unwrap_or(0.0)
+}
+
+fn is_iso_bmff_format(format_name: &str) -> bool {
+    format_name
+        .split(',')
+        .any(|name| matches!(name.trim(), "mov" | "mp4" | "m4a" | "3gp" | "3g2" | "mj2"))
+}
+
+fn parse_ffprobe_count(value: &serde_json::Value) -> Option<u64> {
+    value
+        .as_u64()
+        .or_else(|| value.as_str().and_then(|raw| raw.trim().parse().ok()))
+}
+
+async fn probe_media(
+    settings: &crate::model::ClipSettings,
+    path: &Path,
+    kind: StudioAssetKind,
+) -> Result<MediaProbe> {
+    probe_media_inner(settings, path, kind, false).await
+}
+
+/// Import-time verification for MP4/MOV-family files. A faststart MP4 keeps
+/// its `moov` index at the front, so truncating the trailing `mdat` still lets
+/// ordinary ffprobe metadata probing succeed and report the original frame
+/// count. Counting packets catches the missing tail without decoding frames;
+/// it runs only at import so render-time re-probes stay metadata-only.
+async fn probe_media_verified(
+    settings: &crate::model::ClipSettings,
+    path: &Path,
+    kind: StudioAssetKind,
+) -> Result<MediaProbe> {
+    probe_media_inner(settings, path, kind, true).await
+}
+
+async fn probe_media_inner(
+    settings: &crate::model::ClipSettings,
+    path: &Path,
+    kind: StudioAssetKind,
+    verify_packets: bool,
+) -> Result<MediaProbe> {
+    let mut command = crate::performance::background(&clips::tool_for(settings, "ffprobe"));
+    command.args([
+        "-v",
+        "error",
+        "-print_format",
+        "json",
+        "-show_format",
+        "-show_streams",
+    ]);
+    if verify_packets {
+        command.arg("-count_packets");
+    }
+    command.arg(path);
+    let timeout = if verify_packets {
+        Duration::from_secs(120)
+    } else {
+        Duration::from_secs(30)
+    };
+    let output = tokio::time::timeout(timeout, command.output())
+        .await
+        .map_err(|_| Error::Invalid(format!("timed out inspecting {}", path.display())))?
+        .map_err(|e| Error::Invalid(format!("ffprobe could not start: {e}")))?;
+    if !output.status.success() {
+        return Err(Error::Invalid(format!(
+            "ffprobe could not read {}",
+            path.display()
+        )));
+    }
+    if verify_packets && String::from_utf8_lossy(&output.stderr).contains("partial file") {
+        return Err(Error::Invalid(format!(
+            "truncated media file: {}",
+            path.display()
+        )));
+    }
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    let format = &json["format"];
+    let streams = json["streams"].as_array().cloned().unwrap_or_default();
+    if verify_packets && is_iso_bmff_format(format["format_name"].as_str().unwrap_or("")) {
+        for stream in &streams {
+            // Audio `nb_frames` is sample-based for PCM and packet-based for
+            // compressed codecs, and subtitle clocks are not one-per-packet.
+            // Only video has a consistent one-frame-per-packet contract here.
+            if stream["codec_type"].as_str() != Some("video") {
+                continue;
+            }
+            let Some(declared) = parse_ffprobe_count(&stream["nb_frames"]) else {
+                continue;
+            };
+            if declared == 0 {
+                continue;
+            }
+            let readable = parse_ffprobe_count(&stream["nb_read_packets"]).unwrap_or(0);
+            if readable < declared {
+                return Err(Error::Invalid(format!(
+                    "truncated media file: {} declares {declared} frames but only {readable} packets are readable",
+                    path.display()
+                )));
+            }
+        }
+    }
+    let mut width = 0u32;
+    let mut height = 0u32;
+    let mut fps = 0.0f64;
+    let mut has_audio = false;
+    let mut has_video = false;
+    let mut channels = 0u32;
+    let mut stream_duration = 0.0f64;
+    for stream in &streams {
+        let codec_type = stream["codec_type"].as_str().unwrap_or("");
+        if codec_type == "video" {
+            has_video = true;
+            if width == 0 {
+                width = stream["width"].as_u64().unwrap_or(0) as u32;
+                height = stream["height"].as_u64().unwrap_or(0) as u32;
+                let avg = stream["avg_frame_rate"].as_str().unwrap_or("");
+                let r = stream["r_frame_rate"].as_str().unwrap_or("");
+                let parsed = parse_rate(avg);
+                fps = if parsed > 0.0 { parsed } else { parse_rate(r) };
+            }
+        }
+        if codec_type == "audio" {
+            has_audio = true;
+            if channels == 0 {
+                channels = stream["channels"].as_u64().unwrap_or(0) as u32;
+            }
+        }
+        if let Some(d) = stream["duration"]
+            .as_str()
+            .and_then(|v| v.parse::<f64>().ok())
+        {
+            if d.is_finite() && d > stream_duration {
+                stream_duration = d;
+            }
+        }
+    }
+    let mut duration = format["duration"]
+        .as_str()
+        .and_then(|v| v.parse::<f64>().ok())
+        .unwrap_or(0.0);
+    if !duration.is_finite() || duration <= 0.0 {
+        duration = stream_duration;
+    }
+    let kind = effective_asset_kind(kind, has_video, has_audio);
+    match kind {
+        StudioAssetKind::Image => {
+            duration = 5.0;
+            fps = 0.0;
+            has_audio = false;
+            channels = 0;
+        }
+        StudioAssetKind::Audio => {
+            width = 0;
+            height = 0;
+            fps = 0.0;
+            has_audio = true;
+        }
+        StudioAssetKind::Video => {}
+    }
+    if duration <= 0.0 {
+        return Err(Error::Invalid(format!(
+            "no playable duration found in {}",
+            path.display()
+        )));
+    }
+    Ok(MediaProbe {
+        kind,
+        duration_sec: duration,
+        width,
+        height,
+        fps: if fps.is_finite() { fps } else { 0.0 },
+        has_audio,
+        channels,
+    })
+}
+
+pub(crate) async fn load_registry(root: &Path) -> Vec<StudioAsset> {
+    match tokio::fs::read(media_registry_file(root)).await {
+        Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
+        Err(_) => Vec::new(),
+    }
+}
+
+async fn save_registry(root: &Path, assets: &[StudioAsset]) -> Result<()> {
+    let bytes = serde_json::to_vec_pretty(assets)?;
+    atomic_write(&media_registry_file(root), &bytes).await
+}
+
+/// Serializes only the short media.json read-merge-write step. Replay video
+/// probes stay concurrent, while simultaneous handoffs can no longer overwrite
+/// one another's registry entries.
+fn media_registry_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+fn asset_id_for_path(path: &Path) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(path.to_string_lossy().as_bytes());
+    let digest = hasher.finalize();
+    format!("asset-{}", hex::encode(&digest[..8]))
+}
+
+fn media_display_name(raw: &str) -> String {
+    Path::new(raw)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.trim().is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| raw.to_owned())
+}
+
+fn reject_media(result: &mut StudioMediaImportResult, raw: &str, reason: StudioMediaRejectReason) {
+    result.rejected.push(StudioMediaRejection {
+        name: media_display_name(raw),
+        path: raw.to_owned(),
+        reason,
+    });
+}
+
+/// Import a batch of local paths. Every entry is validated on its own: an
+/// unsupported, 0-byte, missing or corrupt file lands in `rejected` with a
+/// reason while the valid media in the same drop/pick is still imported.
+pub(crate) async fn import_media_in(root: &Path, raw_paths: &[String]) -> Result<StudioMediaImportResult> {
+    if raw_paths.len() > 1000 {
+        return Err(Error::Invalid("import at most 1000 files at once".into()));
+    }
+    let settings = clips::load_settings().await;
+    let mut result = StudioMediaImportResult::default();
+    let mut seen = HashSet::new();
+    for raw in raw_paths {
+        let raw = raw.trim();
+        if raw.is_empty() || raw.len() > 4096 {
+            continue;
+        }
+        let candidate = PathBuf::from(raw);
+        let canonical = match tokio::fs::canonicalize(&candidate).await {
+            Ok(path) => path,
+            Err(_) => {
+                reject_media(&mut result, raw, StudioMediaRejectReason::Missing);
+                continue;
+            }
+        };
+        let metadata = match tokio::fs::metadata(&canonical).await {
+            Ok(metadata) if metadata.is_file() => metadata,
+            Ok(_) => {
+                reject_media(&mut result, raw, StudioMediaRejectReason::NotAFile);
+                continue;
+            }
+            Err(_) => {
+                reject_media(&mut result, raw, StudioMediaRejectReason::Missing);
+                continue;
+            }
+        };
+        if !seen.insert(canonical.clone()) {
+            continue;
+        }
+        let (extension, kind) = match extension_kind(&canonical) {
+            Some(found) => found,
+            None => {
+                reject_media(&mut result, raw, StudioMediaRejectReason::Unsupported);
+                continue;
+            }
+        };
+        if metadata.len() == 0 {
+            reject_media(&mut result, raw, StudioMediaRejectReason::Empty);
+            continue;
+        }
+        let probe_result = if matches!(extension.as_str(), "mp4" | "m4v" | "mov") {
+            probe_media_verified(&settings, &canonical, kind).await
+        } else {
+            probe_media(&settings, &canonical, kind).await
+        };
+        let probe = match probe_result {
+            Ok(probe) => probe,
+            Err(_) => {
+                reject_media(&mut result, raw, StudioMediaRejectReason::Unreadable);
+                continue;
+            }
+        };
+        let kind = probe.kind;
+        let id = asset_id_for_path(&canonical);
+        let name = canonical
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "media".into());
+        let asset = StudioAsset {
+            id: id.clone(),
+            name,
+            kind,
+            path: canonical.to_string_lossy().into_owned(),
+            source_clip_id: None,
+            url: None,
+            duration_sec: probe.duration_sec,
+            width: probe.width,
+            height: probe.height,
+            fps: probe.fps,
+            has_audio: probe.has_audio,
+            channels: probe.channels,
+            size_bytes: metadata.len(),
+            missing: false,
+        };
+        result.assets.push(asset);
+    }
+    if !result.assets.is_empty() {
+        let _registry_guard = media_registry_lock().lock().await;
+        let mut registry = load_registry(root).await;
+        for asset in &result.assets {
+            if let Some(existing) = registry.iter_mut().find(|known| known.id == asset.id) {
+                *existing = asset.clone();
+            } else {
+                registry.push(asset.clone());
+            }
+        }
+        save_registry(root, &registry).await?;
+    }
+    Ok(result)
+}
+
+async fn resolve_asset_in(root: &Path, asset: &StudioAsset) -> Result<PathBuf> {
+    // Clip-library assets stay anchored to their clip id, never to a raw path
+    // that could have been edited in the project JSON.
+    if let Some(clip_id) = asset.source_clip_id.as_deref().filter(|s| !s.trim().is_empty()) {
+        if let Ok(clip) = clips::find_clip(clip_id).await {
+            let canonical = clips::checked_path(&clip.path).await?;
+            if extension_kind(&canonical).is_some() {
+                return Ok(canonical);
+            }
+        }
+    }
+    let registry = load_registry(root).await;
+    if let Some(known) = registry.iter().find(|a| a.id == asset.id) {
+        let canonical = tokio::fs::canonicalize(&known.path).await?;
+        if extension_kind(&canonical).is_some() {
+            return Ok(canonical);
+        }
+    }
+    // Also accept a copied project whose asset id was regenerated, but only
+    // when its path is byte-for-byte one of the explicitly imported files.
+    if !asset.path.trim().is_empty() {
+        if let Ok(canonical) = tokio::fs::canonicalize(&asset.path).await {
+            for known in &registry {
+                if let Ok(known_canonical) = tokio::fs::canonicalize(&known.path).await {
+                    if known_canonical == canonical && extension_kind(&canonical).is_some() {
+                        return Ok(canonical);
+                    }
+                }
+            }
+        }
+    }
+    Err(Error::Invalid(
+        "asset is not in the local Studio media registry".into(),
+    ))
+}
+
+// ── Tauri commands: projects and recovery ────────────────────
+
+#[tauri::command]
+pub async fn studio_project_save(project: StudioProject) -> Result<StudioProjectSummary> {
+    save_project_in(&paths::root(), project).await
+}
+
+#[tauri::command]
+pub async fn studio_project_list() -> Result<Vec<StudioProjectSummary>> {
+    Ok(list_projects_in(&paths::root()).await)
+}
+
+#[tauri::command]
+pub async fn studio_project_load(id: String) -> Result<StudioProject> {
+    load_project_in(&paths::root(), &id).await
+}
+
+#[tauri::command]
+pub async fn studio_project_delete(id: String) -> Result<()> {
+    delete_project_in(&paths::root(), &id).await
+}
+
+#[tauri::command]
+pub async fn studio_recovery_save(project: StudioProject) -> Result<()> {
+    save_recovery_in(&paths::root(), project).await
+}
+
+#[tauri::command]
+pub async fn studio_recovery_load() -> Result<Option<StudioProject>> {
+    Ok(load_recovery_in(&paths::root()).await)
+}
+
+#[tauri::command]
+pub async fn studio_recovery_clear() -> Result<()> {
+    let root = paths::root();
+    for file in [recovery_file(&root), legacy_recovery_file(&root)] {
+        match tokio::fs::remove_file(file).await {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
+// ── Tauri commands: media import / preview ───────────────────
+
+#[tauri::command]
+pub async fn studio_media_import(paths: Vec<String>) -> Result<StudioMediaImportResult> {
+    import_media_in(&paths::root(), &paths).await
+}
+
+#[tauri::command]
+pub async fn studio_media_preview(app: tauri::AppHandle, asset: StudioAsset) -> Result<String> {
+    let path = resolve_asset_in(&paths::root(), &asset).await?;
+    app.asset_protocol_scope()
+        .allow_file(&path)
+        .map_err(|e| Error::Invalid(e.to_string()))?;
+    Ok(path.to_string_lossy().into_owned())
+}
+
+// ── low-priority helper execution ────────────────────────────
+
+async fn run_capped(
+    ffmpeg: &Path,
+    args: Vec<OsString>,
+    cwd: Option<&Path>,
+    timeout: Duration,
+) -> Result<std::process::Output> {
+    run_capped_with_cancel(ffmpeg, args, cwd, timeout, None).await
+}
+
+async fn run_capped_with_cancel(
+    ffmpeg: &Path,
+    args: Vec<OsString>,
+    cwd: Option<&Path>,
+    timeout: Duration,
+    cancel: Option<RenderCancel>,
+) -> Result<std::process::Output> {
+    check_cancelled(&cancel)?;
+    let mut command = crate::performance::background(ffmpeg);
+    command
+        .args(args)
+        .kill_on_drop(true)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(cwd) = cwd {
+        command.current_dir(cwd);
+    }
+    let pending = tokio::time::timeout(timeout, command.output());
+    tokio::pin!(pending);
+    let output = tokio::select! {
+        result = &mut pending => result,
+        _ = wait_for_cancel(cancel) => return Err(Error::Cancelled),
+    };
+    let output = output
+        .map_err(|_| Error::Invalid("background media job timed out".into()))??;
+    Ok(output)
+}
+
+fn stderr_tail(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    let trimmed = text.trim();
+    if trimmed.chars().count() <= 400 {
+        trimmed.to_owned()
+    } else {
+        trimmed.chars().rev().take(400).collect::<String>().chars().rev().collect()
+    }
+}
+
+fn parse_ebur128_true_peak_db(stderr: &[u8]) -> f64 {
+    let text = String::from_utf8_lossy(stderr);
+    let tail = text.rsplit("True peak:").next().unwrap_or("");
+    tail.lines()
+        .find_map(|line| {
+            let idx = line.find("Peak:")?;
+            line[idx + "Peak:".len()..]
+                .trim()
+                .trim_end_matches("dBFS")
+                .trim()
+                .parse::<f64>()
+                .ok()
+        })
+        .unwrap_or(f64::NAN)
+}
+
+async fn ffmpeg_true_peak_db_async(
+    ffmpeg: &Path,
+    path: &Path,
+    timeout: Duration,
+    cancel: Option<RenderCancel>,
+) -> Result<f64> {
+    let args: Vec<OsString> = vec![
+        "-hide_banner".into(),
+        "-nostats".into(),
+        "-i".into(),
+        path.as_os_str().to_os_string(),
+        "-vn".into(),
+        "-af".into(),
+        "ebur128=peak=true".into(),
+        "-f".into(),
+        "null".into(),
+        "-".into(),
+    ];
+    let output = run_capped_with_cancel(ffmpeg, args, None, timeout, cancel).await?;
+    if !output.status.success() {
+        return Err(Error::Invalid(format!(
+            "decoded AAC true-peak probe failed: {}",
+            stderr_tail(&output.stderr)
+        )));
+    }
+    let peak = parse_ebur128_true_peak_db(&output.stderr);
+    if peak.is_nan() {
+        return Err(Error::Invalid(
+            "could not read decoded AAC true peak".into(),
+        ));
+    }
+    Ok(peak)
+}
+
+// ── proxy cache (480p / 720p) ────────────────────────────────
+
+/// Removes an unpublished temporary output when a transcode future is
+/// cancelled, times out, or returns an error before the atomic rename.
+/// `Drop` is synchronous because async cleanup cannot run when a future is
+/// cancelled.
+struct TempOutputGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempOutputGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for TempOutputGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+async fn proxy_for(root: &Path, asset: &StudioAsset, height: u32) -> Result<(PathBuf, bool)> {
+    if !matches!(height, 480 | 720) {
+        return Err(Error::Invalid("proxy height must be 480 or 720".into()));
+    }
+    if asset.kind != StudioAssetKind::Video {
+        return Err(Error::Invalid("only video assets get proxies".into()));
+    }
+    let source = resolve_asset_in(root, asset).await?;
+    let key = sanitize_key(&asset.id, "asset");
+    let cache = proxies_dir(root).join(format!("{key}-{height}.mp4"));
+    if tokio::fs::metadata(&cache)
+        .await
+        .map(|m| m.len() > 0)
+        .unwrap_or(false)
+    {
+        return Ok((cache, true));
+    }
+    paths::ensure_dir(&proxies_dir(root)).await?;
+    let settings = clips::load_settings().await;
+    let ffmpeg = clips::tool_for(&settings, "ffmpeg");
+    let temp = proxies_dir(root).join(format!(
+        ".{key}-{height}-{}.mp4",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let mut temp_guard = TempOutputGuard::new(temp.clone());
+    let scale = if asset.width >= asset.height && asset.width > 0 {
+        format!("scale=-2:min(ih\\,{height})")
+    } else {
+        format!("scale=min(iw\\,{height}):-2")
+    };
+    let args = vec![
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-nostdin".into(),
+        "-y".into(),
+        "-threads".into(),
+        "1".into(),
+        "-filter_threads".into(),
+        "1".into(),
+        "-i".into(),
+        source.as_os_str().into(),
+        "-map".into(),
+        "0:v:0".into(),
+        "-map".into(),
+        "0:a:0?".into(),
+        "-vf".into(),
+        scale.into(),
+        "-r".into(),
+        "30".into(),
+        "-c:v".into(),
+        "libx264".into(),
+        "-preset".into(),
+        "veryfast".into(),
+        "-crf".into(),
+        "28".into(),
+        "-pix_fmt".into(),
+        "yuv420p".into(),
+        "-c:a".into(),
+        "aac".into(),
+        "-b:a".into(),
+        "96k".into(),
+        "-movflags".into(),
+        "+faststart".into(),
+        "-f".into(),
+        "mp4".into(),
+        temp.as_os_str().into(),
+    ];
+    let output = run_capped(&ffmpeg, args, None, Duration::from_secs(180)).await?;
+    if !output.status.success() {
+        return Err(Error::Invalid(format!(
+            "proxy encode failed: {}",
+            stderr_tail(&output.stderr)
+        )));
+    }
+    replace_file(&temp, &cache).await?;
+    temp_guard.disarm();
+    Ok((cache, false))
+}
+
+#[tauri::command]
+pub async fn studio_proxy(asset: StudioAsset, height: u32) -> Result<StudioProxy> {
+    let (path, cached) = proxy_for(&paths::root(), &asset, height).await?;
+    Ok(StudioProxy {
+        path: path.to_string_lossy().into_owned(),
+        url: None,
+        height,
+        cached,
+    })
+}
+
+// ── audio peaks cache (JSON stored with .v2.peaks suffix) ───────
+
+/// v2 invalidates caches written before quad/5.1/7.1 normalize peaks were
+/// measured after the stereo downmix. v1 files stored the raw channel peak
+/// (e.g. 0.5 instead of 1.207) and would reintroduce the loudness mismatch.
+fn peaks_cache_path(root: &Path, asset_id: &str) -> PathBuf {
+    peaks_dir(root).join(format!("{}.v2.peaks", sanitize_key(asset_id, "asset")))
+}
+
+fn compute_peaks(samples: &[u8], buckets: usize) -> Vec<f64> {
+    let count = samples.len() / 2;
+    if count == 0 {
+        return vec![0.0; buckets];
+    }
+    let mut out = Vec::with_capacity(buckets);
+    for bucket in 0..buckets {
+        let start = bucket * count / buckets;
+        let end = ((bucket + 1) * count / buckets).max(start + 1).min(count);
+        let mut peak = 0i32;
+        for index in start..end {
+            let lo = samples[index * 2] as i8 as i32;
+            let hi = samples[index * 2 + 1] as i32;
+            let sample = (hi << 8) | (lo & 0xff);
+            let value = (sample as i16 as i32).abs();
+            if value > peak {
+                peak = value;
+            }
+        }
+        out.push(((peak as f64 / 32768.0) * 1000.0).round() / 1000.0);
+    }
+    out
+}
+
+fn peak_from_buckets(buckets: &[f64]) -> f64 {
+    buckets
+        .iter()
+        .copied()
+        .filter(|value| value.is_finite())
+        .fold(0.0_f64, f64::max)
+        .clamp(0.0, 1.0)
+}
+
+/// Channel layouts where the exporter downmixes to stereo (`aformat=
+/// channel_layouts=stereo`) before the shared limiter and the preview mirrors
+/// the same matrix (`stereoDownmixTaps()` in model.ts): quad, 5.1 and 7.1.
+fn has_ffmpeg_stereo_downmix(channels: u32) -> bool {
+    matches!(channels, 4 | 6 | 8)
+}
+
+fn audio_peak_filter(channels: u32) -> &'static str {
+    if has_ffmpeg_stereo_downmix(channels) {
+        "aformat=sample_fmts=fltp:channel_layouts=stereo,astats=metadata=0:reset=0"
+    } else {
+        "astats=metadata=0:reset=0"
+    }
+}
+
+async fn analyze_audio_peak(ffmpeg: &Path, source: &Path, channels: u32) -> Result<f64> {
+    /* Keep stereo channels separate: the preview and FFmpeg mixer process
+     * anti-phase L/R independently, so they must not cancel in normalize.
+     * astats reports Overall Peak level dB as the maximum across all channels.
+     * Quad/5.1/7.1 are downmixed first because the exporter and the preview
+     * both limit the stereo mix, not the raw surround channels. */
+    let args: Vec<OsString> = vec![
+        "-hide_banner".into(),
+        "-nostats".into(),
+        "-nostdin".into(),
+        "-i".into(),
+        source.as_os_str().into(),
+        "-vn".into(),
+        "-af".into(),
+        audio_peak_filter(channels).into(),
+        "-f".into(),
+        "null".into(),
+        "-".into(),
+    ];
+    let output = run_capped(ffmpeg, args, None, Duration::from_secs(45)).await?;
+    if !output.status.success() {
+        return Err(Error::Invalid(format!(
+            "audio peak analysis failed: {}",
+            stderr_tail(&output.stderr)
+        )));
+    }
+    let text = String::from_utf8_lossy(&output.stderr);
+    let raw = text
+        .lines()
+        .filter_map(|line| {
+            let idx = line.find("Peak level dB:")?;
+            Some(line[idx + "Peak level dB:".len()..].trim())
+        })
+        .last()
+        .ok_or_else(|| Error::Invalid("audio peak analysis produced no peak".into()))?;
+    if raw.starts_with("-inf") {
+        return Ok(0.0);
+    }
+    let db = raw
+        .parse::<f64>()
+        .map_err(|_| Error::Invalid(format!("invalid audio peak: {raw}")))?;
+    let peak = 10f64.powf(db / 20.0);
+    if !peak.is_finite() {
+        return Err(Error::Invalid(format!("invalid audio peak: {raw}")));
+    }
+    Ok(peak.max(0.0))
+}
+
+async fn peaks_for(root: &Path, asset: &StudioAsset) -> Result<StudioPeaks> {
+    let cache = peaks_cache_path(root, &asset.id);
+    if let Ok(bytes) = tokio::fs::read(&cache).await {
+        if let Ok(mut cached) = serde_json::from_slice::<StudioPeaks>(&bytes) {
+            if cached.peak.is_some_and(f64::is_finite) {
+                cached.cached = true;
+                cached.asset_id = asset.id.clone();
+                return Ok(cached);
+            }
+        }
+    }
+    if !asset.has_audio && asset.kind == StudioAssetKind::Image {
+        return Ok(StudioPeaks {
+            asset_id: asset.id.clone(),
+            duration_sec: asset.duration_sec,
+            sample_rate: 8000,
+            buckets: vec![],
+            peak: Some(0.0),
+            channels: 0,
+            cached: false,
+        });
+    }
+    let source = resolve_asset_in(root, asset).await?;
+    let settings = clips::load_settings().await;
+    let probe = probe_media(&settings, &source, asset.kind).await?;
+    if !probe.has_audio {
+        return Ok(StudioPeaks {
+            asset_id: asset.id.clone(),
+            duration_sec: probe.duration_sec,
+            sample_rate: 8000,
+            buckets: vec![],
+            peak: Some(0.0),
+            channels: probe.channels,
+            cached: false,
+        });
+    }
+    paths::ensure_dir(&peaks_dir(root)).await?;
+    let key = sanitize_key(&asset.id, "asset");
+    let temp = peaks_dir(root).join(format!(
+        ".{key}-{}.pcm",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let ffmpeg = clips::tool_for(&settings, "ffmpeg");
+    let full_band_peak = analyze_audio_peak(&ffmpeg, &source, probe.channels).await?;
+    let args = vec![
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-nostdin".into(),
+        "-y".into(),
+        "-threads".into(),
+        "1".into(),
+        "-i".into(),
+        source.as_os_str().into(),
+        "-vn".into(),
+        "-ac".into(),
+        "1".into(),
+        "-ar".into(),
+        "8000".into(),
+        "-t".into(),
+        "900".into(),
+        "-f".into(),
+        "s16le".into(),
+        temp.as_os_str().into(),
+    ];
+    let output = run_capped(&ffmpeg, args, None, Duration::from_secs(45)).await?;
+    if !output.status.success() {
+        let _ = tokio::fs::remove_file(&temp).await;
+        return Err(Error::Invalid(format!(
+            "waveform extraction failed: {}",
+            stderr_tail(&output.stderr)
+        )));
+    }
+    let samples = tokio::fs::read(&temp).await?;
+    let _ = tokio::fs::remove_file(&temp).await;
+    let buckets = compute_peaks(&samples, 160);
+    let result = StudioPeaks {
+        asset_id: asset.id.clone(),
+        duration_sec: probe.duration_sec,
+        sample_rate: 8000,
+        buckets,
+        peak: Some(full_band_peak),
+        channels: probe.channels,
+        cached: false,
+    };
+    let bytes = serde_json::to_vec(&result)?;
+    atomic_write(&cache, &bytes).await?;
+    Ok(result)
+}
+
+#[tauri::command]
+pub async fn studio_peaks(asset: StudioAsset) -> Result<StudioPeaks> {
+    peaks_for(&paths::root(), &asset).await
+}
+
+// ── frame cache (thumbnail / hover / timeline strip) ─────────
+
+fn frame_cache_path(root: &Path, asset_id: &str, width: u32, at_sec: f64) -> PathBuf {
+    let ms = (clamp(at_sec, 0.0, 86_400.0) * 1000.0).round() as u64;
+    frames_dir(root).join(format!(
+        "{}-{}-{}.jpg",
+        sanitize_key(asset_id, "asset"),
+        width,
+        ms
+    ))
+}
+
+fn data_url_jpeg(bytes: &[u8]) -> String {
+    format!("data:image/jpeg;base64,{}", STANDARD.encode(bytes))
+}
+
+async fn frame_for(root: &Path, asset: &StudioAsset, at_sec: f64, width: u32) -> Result<Option<String>> {
+    if asset.kind == StudioAssetKind::Audio {
+        return Ok(None);
+    }
+    let width = width.clamp(64, 640);
+    let source = resolve_asset_in(root, asset).await?;
+    let at = if asset.kind == StudioAssetKind::Image {
+        0.0
+    } else {
+        clamp(at_sec, 0.0, (asset.duration_sec - 0.05).max(0.0))
+    };
+    let cache = frame_cache_path(root, &asset.id, width, at);
+    if let Ok(bytes) = tokio::fs::read(&cache).await {
+        if !bytes.is_empty() {
+            return Ok(Some(data_url_jpeg(&bytes)));
+        }
+    }
+    paths::ensure_dir(&frames_dir(root)).await?;
+    let key = sanitize_key(&asset.id, "asset");
+    let temp = frames_dir(root).join(format!(
+        ".{key}-{}-{}.jpg",
+        width,
+        uuid::Uuid::new_v4().simple()
+    ));
+    let settings = clips::load_settings().await;
+    let ffmpeg = clips::tool_for(&settings, "ffmpeg");
+    let mut args: Vec<OsString> = vec![
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-nostdin".into(),
+        "-y".into(),
+        "-threads".into(),
+        "1".into(),
+    ];
+    if asset.kind != StudioAssetKind::Image {
+        args.push("-ss".into());
+        args.push(format!("{at:.3}").into());
+    }
+    args.extend([
+        OsString::from("-i"),
+        source.as_os_str().to_owned(),
+        OsString::from("-frames:v"),
+        OsString::from("1"),
+        OsString::from("-vf"),
+        OsString::from(format!("scale={width}:-2")),
+        OsString::from("-q:v"),
+        OsString::from("4"),
+        OsString::from("-f"),
+        OsString::from("image2"),
+        temp.as_os_str().to_owned(),
+    ]);
+    match run_capped(&ffmpeg, args, None, Duration::from_secs(20)).await {
+        Ok(output) if output.status.success() => {
+            let bytes = tokio::fs::read(&temp).await.unwrap_or_default();
+            let _ = tokio::fs::remove_file(&temp).await;
+            if bytes.is_empty() {
+                return Ok(None);
+            }
+            let _ = atomic_write(&cache, &bytes).await;
+            Ok(Some(data_url_jpeg(&bytes)))
+        }
+        _ => {
+            let _ = tokio::fs::remove_file(&temp).await;
+            Ok(None)
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn studio_frame(asset: StudioAsset, at_sec: f64, width: u32) -> Result<Option<String>> {
+    frame_for(&paths::root(), &asset, at_sec, width).await
+}
+
+// ── render graph helpers ─────────────────────────────────────
+
+#[derive(Clone)]
+struct ResolvedMedia {
+    path: PathBuf,
+    kind: StudioAssetKind,
+    duration_sec: f64,
+    has_audio: bool,
+    /// Full-bandwidth mono peak used by the shared normalize gain contract.
+    peak: f64,
+}
+
+#[derive(Clone)]
+struct RenderInput {
+    path: PathBuf,
+    image: bool,
+    start_sec: Option<f64>,
+    image_duration: f64,
+}
+
+fn parse_hex_color(raw: &str, fallback: &str) -> (String, u8) {
+    fn clean(value: &str, fallback: &str) -> String {
+        let v = value.trim().trim_start_matches('#');
+        let valid = if v.len() == 3 {
+            v.chars()
+                .all(|c| c.is_ascii_hexdigit())
+                .then(|| v.chars().flat_map(|c| [c, c]).collect::<String>())
+        } else if v.len() == 6 || v.len() == 8 {
+            v.chars()
+                .all(|c| c.is_ascii_hexdigit())
+                .then(|| v.to_string())
+        } else {
+            None
+        };
+        valid.unwrap_or_else(|| fallback.trim_start_matches('#').to_string())
+    }
+    let value = clean(raw, fallback);
+    let rgb = value.chars().take(6).collect::<String>().to_ascii_uppercase();
+    let alpha = if value.len() >= 8 {
+        u8::from_str_radix(&value[6..8], 16).unwrap_or(255)
+    } else {
+        255
+    };
+    (format!("0x{rgb}"), alpha)
+}
+
+/// Escape a font path for use inside the single-quoted `fontfile='...'`
+/// option of an FFmpeg filtergraph.
+///
+/// FFmpeg parses the value twice: first the filtergraph tokenizer (where the
+/// outer `'...'` protects whitespace and graph metacharacters such as `,;[]`),
+/// then the option parser (where `\`, `:`, and `'` are special). A literal
+/// apostrophe therefore has to carry `\'` into the option parser while also
+/// closing and reopening the graph quote. On Windows, path separators are
+/// normalized to `/`; on POSIX a backslash is a legal filename character and
+/// must be escaped rather than rewritten.
+fn filter_escape_path(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    #[cfg(windows)]
+    let text = text.replace('\\', "/");
+    let mut escaped = String::with_capacity(text.len() * 2);
+    for ch in text.chars() {
+        match ch {
+            '\\' | ':' => {
+                escaped.push('\\');
+                escaped.push(ch);
+            }
+            '\'' => {
+                // Option-level `\'`, encoded across a graph quote boundary:
+                // literal backslash inside quotes, close quote, escaped
+                // literal quote, reopen quote.
+                escaped.push('\\');
+                escaped.push_str("'\\''");
+            }
+            _ => escaped.push(ch),
+        }
+    }
+    escaped
+}
+
+fn drawtext_font_option(font: Option<&str>) -> String {
+    match font {
+        Some(path) => format!("fontfile='{}'", filter_escape_path(Path::new(path))),
+        None => "font='Sans'".to_string(),
+    }
+}
+
+fn find_font(bold: bool) -> Option<String> {
+    let mut candidates: Vec<String> = Vec::new();
+    if let Ok(font) = std::env::var("FULLMOON_STUDIO_FONT") {
+        if !font.trim().is_empty() {
+            candidates.push(font);
+        }
+    }
+    let home_font = dirs::home_dir()
+        .map(|h| h.join(".local/share/fonts/NotoSansCJK-VF.ttc"))
+        .filter(|p| p.is_file());
+    if let Some(home) = home_font {
+        candidates.push(home.to_string_lossy().into_owned());
+    }
+    if bold {
+        candidates.extend([
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-KR-Bold.otf",
+            "/usr/share/fonts/truetype/noto/NotoSansCJK-Bold.ttc",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+            "C:/Windows/Fonts/malgunbd.ttf",
+        ].map(String::from));
+    }
+    candidates.extend([
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-KR-Regular.otf",
+        "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "C:/Windows/Fonts/malgun.ttf",
+        "C:/Windows/Fonts/arial.ttf",
+    ].map(String::from));
+    if let Some(found) = candidates.into_iter().find(|p| Path::new(p).is_file()) {
+        return Some(found);
+    }
+    let pattern = if bold {
+        "Noto Sans CJK KR:style=Bold"
+    } else {
+        "Noto Sans CJK KR"
+    };
+    if let Ok(output) = std::process::Command::new("fc-match")
+        .args(["-f", "%{file}", pattern])
+        .output()
+    {
+        if output.status.success() {
+            let found = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+            if !found.is_empty() && Path::new(&found).is_file() {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+/* Return the selected font's line-height ratio from hhea/head.
+ * FFmpeg drawtext gets the same line advance as the preview's CSS line-height
+ * so automatically wrapped multi-line captions keep their vertical rhythm. */
+fn font_line_metrics(path: &Path) -> Option<f64> {
+    let data = std::fs::read(path).ok()?;
+    let u16_at = |at: usize| -> Option<u16> {
+        let bytes = data.get(at..at + 2)?;
+        Some(u16::from_be_bytes([bytes[0], bytes[1]]))
+    };
+    let u32_at = |at: usize| -> Option<u32> {
+        let bytes = data.get(at..at + 4)?;
+        Some(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    };
+    let i16_at = |at: usize| -> Option<i16> {
+        let bytes = data.get(at..at + 2)?;
+        Some(i16::from_be_bytes([bytes[0], bytes[1]]))
+    };
+    let mut font_offset = 0usize;
+    if data.starts_with(b"ttcf") {
+        let count = u32_at(8)? as usize;
+        if count == 0 {
+            return None;
+        }
+        font_offset = u32_at(12)? as usize;
+    }
+    let table_count = u16_at(font_offset + 4)? as usize;
+    let mut head = None;
+    let mut hhea = None;
+    for index in 0..table_count {
+        let record = font_offset + 12 + index * 16;
+        let tag = data.get(record..record + 4)?;
+        let table_offset = u32_at(record + 8)? as usize;
+        if tag == b"head" {
+            head = Some(table_offset);
+        } else if tag == b"hhea" {
+            hhea = Some(table_offset);
+        }
+    }
+    let upem = u16_at(head? + 18)? as f64;
+    let ascender = i16_at(hhea? + 4)? as f64;
+    let descender = i16_at(hhea? + 6)? as f64;
+    let line_gap = i16_at(hhea? + 8)? as f64;
+    if upem <= 0.0 {
+        return None;
+    }
+    Some((ascender - descender + line_gap) / upem)
+}
+
+fn keyframe_value_expr_with_var(
+    keyframes: &[StudioKeyframe],
+    field: fn(&StudioKeyframe) -> f64,
+    fallback: f64,
+    clip_start: f64,
+    time_var: &str,
+) -> String {
+    if keyframes.is_empty() {
+        return format!("{fallback:.6}");
+    }
+    let mut sorted: Vec<&StudioKeyframe> = keyframes.iter().collect();
+    sorted.sort_by(|a, b| {
+        a.at.partial_cmp(&b.at)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    // Normalized projects have no duplicate timestamps, but plans can be built
+    // from legacy in-memory data. Collapse them before emitting nested if()
+    // segments so a zero-length span cannot overwrite the next segment.
+    let mut unique: Vec<&StudioKeyframe> = Vec::with_capacity(sorted.len());
+    for keyframe in sorted {
+        if let Some(previous) = unique.last_mut() {
+            if (keyframe.at - previous.at).abs() <= KEYFRAME_TIME_EPSILON {
+                *previous = keyframe;
+                continue;
+            }
+        }
+        unique.push(keyframe);
+    }
+    let mut sorted = unique;
+    if sorted.len() > 48 {
+        let step = (sorted.len() / 48).max(1);
+        let mut reduced: Vec<&StudioKeyframe> = sorted.iter().step_by(step).copied().collect();
+        if reduced.last().map(|k| k.id.as_str()) != sorted.last().map(|k| k.id.as_str()) {
+            reduced.push(sorted[sorted.len() - 1]);
+        }
+        sorted = reduced;
+    }
+    if sorted.len() == 1 {
+        return format!("{:.6}", field(sorted[0]));
+    }
+    let mut expr = format!("{:.6}", field(sorted[sorted.len() - 1]));
+    for index in (0..sorted.len() - 1).rev() {
+        let a = sorted[index];
+        let b = sorted[index + 1];
+        let ga = clip_start + a.at.max(0.0);
+        let gb = clip_start + b.at.max(0.0);
+        let va = field(a);
+        let vb = field(b);
+        if gb - ga < 0.0001 {
+            // Keep the already-built later segment: replacing `expr` with `vb`
+            // silently erased every keyframe after a duplicate timestamp.
+            continue;
+        }
+        let p = format!("(({time_var}-{ga:.4})/{:.4})", gb - ga);
+        let eased = if a.easing == StudioEasing::EaseInOut {
+            format!("(({p})*({p})*(3-2*({p})))")
+        } else {
+            p
+        };
+        let segment = format!("({va:.6}+({:.6})*{eased})", vb - va);
+        expr = format!("if(lt({time_var},{gb:.4}),{segment},{expr})");
+    }
+    let first = field(sorted[0]);
+    format!(
+        "if(lt({time_var},{:.4}),{first:.6},{expr})",
+        clip_start + sorted[0].at.max(0.0)
+    )
+}
+
+fn keyframe_value_expr(
+    keyframes: &[StudioKeyframe],
+    field: fn(&StudioKeyframe) -> f64,
+    fallback: f64,
+    clip_start: f64,
+) -> String {
+    keyframe_value_expr_with_var(keyframes, field, fallback, clip_start, "t")
+}
+
+fn keyframe_varies(
+    keyframes: &[StudioKeyframe],
+    field: fn(&StudioKeyframe) -> f64,
+    fallback: f64,
+) -> bool {
+    if keyframes.len() < 2 {
+        return false;
+    }
+    let first = field(&keyframes[0]);
+    keyframes
+        .iter()
+        .skip(1)
+        .any(|keyframe| (field(keyframe) - first).abs() > 0.0001)
+        && !keyframes.iter().all(|keyframe| (field(keyframe) - fallback).abs() < 0.000001)
+}
+
+fn keyframe_value_at(
+    keyframes: &[StudioKeyframe],
+    field: fn(&StudioKeyframe) -> f64,
+    fallback: f64,
+    local_time: f64,
+) -> f64 {
+    if keyframes.is_empty() {
+        return fallback;
+    }
+    let mut sorted: Vec<&StudioKeyframe> = keyframes.iter().collect();
+    sorted.sort_by(|a, b| {
+        a.at.partial_cmp(&b.at)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    if sorted.len() == 1 {
+        return field(sorted[0]);
+    }
+    let time = local_time.max(0.0);
+    if time <= sorted[0].at {
+        return field(sorted[0]);
+    }
+    if time >= sorted[sorted.len() - 1].at {
+        return field(sorted[sorted.len() - 1]);
+    }
+    for index in 0..sorted.len() - 1 {
+        let a = sorted[index];
+        let b = sorted[index + 1];
+        if time <= b.at {
+            let span = (b.at - a.at).max(1e-6);
+            let raw = ((time - a.at) / span).clamp(0.0, 1.0);
+            let eased = if a.easing == StudioEasing::EaseInOut {
+                raw * raw * (3.0 - 2.0 * raw)
+            } else {
+                raw
+            };
+            return field(a) + (field(b) - field(a)) * eased;
+        }
+    }
+    field(sorted[sorted.len() - 1])
+}
+
+fn clip_static_scale(clip: &StudioClip) -> f64 {
+    clamp(
+        clip.keyframes
+            .first()
+            .map(|keyframe| keyframe.scale)
+            .unwrap_or(clip.scale),
+        0.02,
+        8.0,
+    )
+}
+
+fn clip_min_scale(clip: &StudioClip) -> f64 {
+    if clip.keyframes.is_empty() {
+        return clip_static_scale(clip);
+    }
+    clip.keyframes
+        .iter()
+        .map(|keyframe| keyframe.scale)
+        .fold(f64::INFINITY, f64::min)
+        .clamp(0.02, 8.0)
+}
+
+fn clip_scale_varies(clip: &StudioClip) -> bool {
+    keyframe_varies(&clip.keyframes, |keyframe| keyframe.scale, clip.scale)
+}
+
+fn keyframe_rotation_radians(
+    keyframes: &[StudioKeyframe],
+    fallback_deg: f64,
+    clip_start: f64,
+) -> (String, bool) {
+    let rotating = keyframes
+        .iter()
+        .any(|k| k.rotation.abs() > 0.01 || (k.rotation - fallback_deg).abs() > 0.01)
+        || fallback_deg.abs() > 0.01;
+    let field = |k: &StudioKeyframe| k.rotation.to_radians();
+    let expr = keyframe_value_expr(keyframes, field, fallback_deg.to_radians(), clip_start);
+    (expr, rotating)
+}
+
+fn color_grade_chain(preset: StudioColorPreset) -> String {
+    match preset {
+        StudioColorPreset::None => String::new(),
+        StudioColorPreset::Warm => {
+            ",eq=contrast=1.04:saturation=1.16:brightness=0.025,colorbalance=rs=0.04:bs=-0.03".into()
+        }
+        StudioColorPreset::Cool => {
+            ",eq=contrast=1.06:saturation=0.92:brightness=-0.01,colorbalance=rs=-0.03:bs=0.05".into()
+        }
+        StudioColorPreset::Vivid => ",eq=contrast=1.12:saturation=1.45:brightness=0.01".into(),
+        StudioColorPreset::Mono => ",hue=s=0,eq=contrast=1.12".into(),
+        StudioColorPreset::Cinematic => {
+            ",eq=contrast=1.16:saturation=0.84:brightness=-0.018,colorbalance=rm=0.04:bm=-0.03".into()
+        }
+    }
+}
+
+type RgbMatrix = [[f64; 3]; 3];
+
+fn rgb_matrix_mul(left: &RgbMatrix, right: &RgbMatrix) -> RgbMatrix {
+    let mut out = [[0.0; 3]; 3];
+    for (row, out_row) in out.iter_mut().enumerate() {
+        for (col, out_cell) in out_row.iter_mut().enumerate() {
+            *out_cell = (0..3).map(|k| left[row][k] * right[k][col]).sum();
+        }
+    }
+    out
+}
+
+/* CSS Filter Effects matrices, matching COLOR_PRESETS in the preview. The
+ * preview applies these as CSS `filter` functions to the flattened graphic
+ * element (text + background) before compositing, which filters straight RGB
+ * and preserves alpha. */
+fn css_saturate(amount: f64) -> RgbMatrix {
+    let s = amount;
+    [
+        [0.213 + 0.787 * s, 0.715 - 0.715 * s, 0.072 - 0.072 * s],
+        [0.213 - 0.213 * s, 0.715 + 0.285 * s, 0.072 - 0.072 * s],
+        [0.213 - 0.213 * s, 0.715 - 0.715 * s, 0.072 + 0.928 * s],
+    ]
+}
+
+fn css_sepia(amount: f64) -> RgbMatrix {
+    let s = amount;
+    [
+        [0.393 + 0.607 * (1.0 - s), 0.769 - 0.769 * (1.0 - s), 0.189 - 0.189 * (1.0 - s)],
+        [0.349 - 0.349 * (1.0 - s), 0.686 + 0.314 * (1.0 - s), 0.168 - 0.168 * (1.0 - s)],
+        [0.272 - 0.272 * (1.0 - s), 0.534 - 0.534 * (1.0 - s), 0.131 + 0.869 * (1.0 - s)],
+    ]
+}
+
+fn css_grayscale() -> RgbMatrix {
+    [[0.2126, 0.7152, 0.0722]; 3]
+}
+
+fn css_hue_rotate(degrees: f64) -> RgbMatrix {
+    let radians = degrees.to_radians();
+    let c = radians.cos();
+    let s = radians.sin();
+    [
+        [0.213 + c * 0.787 - s * 0.213, 0.715 - c * 0.715 - s * 0.715, 0.072 - c * 0.072 + s * 0.928],
+        [0.213 - c * 0.213 + s * 0.143, 0.715 + c * 0.285 + s * 0.140, 0.072 - c * 0.072 - s * 0.283],
+        [0.213 - c * 0.213 - s * 0.787, 0.715 - c * 0.715 + s * 0.715, 0.072 + c * 0.928 + s * 0.072],
+    ]
+}
+
+fn rgb_mixer_filter(matrix: &RgbMatrix) -> String {
+    let channels = [
+        ("rr", matrix[0][0]),
+        ("rg", matrix[0][1]),
+        ("rb", matrix[0][2]),
+        ("gr", matrix[1][0]),
+        ("gg", matrix[1][1]),
+        ("gb", matrix[1][2]),
+        ("br", matrix[2][0]),
+        ("bg", matrix[2][1]),
+        ("bb", matrix[2][2]),
+    ];
+    let mut filter = String::from("colorchannelmixer=");
+    for (index, (name, value)) in channels.into_iter().enumerate() {
+        if index > 0 {
+            filter.push(':');
+        }
+        filter.push_str(&format!("{name}={value:.8}"));
+    }
+    filter
+}
+
+/* swscale expands 8-bit full-range RGB to 16-bit as v*256 and folds it back
+ * with (v+128)>>8. Doing the CSS contrast in that 16-bit domain keeps the
+ * matrix/contrast rounding within one 8-bit step of the browser while leaving
+ * alpha untouched (lutrgb only writes RGB). */
+const GRAPHIC_RGB16_MAX: f64 = 65280.0;
+const GRAPHIC_RGB16_HALF: f64 = 32640.0;
+
+fn rgb16_contrast_filter(amount: f64) -> String {
+    let offset = GRAPHIC_RGB16_HALF * (1.0 - amount);
+    let offset_term = if offset >= 0.0 {
+        format!("+{offset:.4}")
+    } else {
+        format!("{offset:.4}")
+    };
+    let expr = format!(
+        "clip(val*{amount:.8}{offset_term}+0.5,0,{GRAPHIC_RGB16_MAX:.0})"
+    );
+    format!("lutrgb=r='{expr}':g='{expr}':b='{expr}'")
+}
+
+/* Text/sticker score the same presets as media in the Inspector, but their
+ * RGBA layers must not go through the media chain: FFmpeg's YUV filters
+ * (`hue`, `eq`, `colorbalance`) auto-scale rgba/gbrap to yuva444p and back,
+ * which corrupts straight RGB and luminance. Keep the grade in planar RGB and
+ * mirror the exact CSS function order (including intermediate clamps) so the
+ * preview and export agree on text, caption boxes and stickers. */
+fn graphic_color_grade_filters(preset: StudioColorPreset) -> Vec<String> {
+    match preset {
+        StudioColorPreset::None => Vec::new(),
+        StudioColorPreset::Warm => vec![
+            rgb_mixer_filter(&css_sepia(0.18)),
+            rgb_mixer_filter(&css_saturate(1.16)),
+            rgb16_contrast_filter(1.04),
+        ],
+        StudioColorPreset::Cool => vec![
+            rgb_mixer_filter(&rgb_matrix_mul(&css_hue_rotate(8.0), &css_saturate(0.92))),
+            rgb16_contrast_filter(1.06),
+        ],
+        StudioColorPreset::Vivid => vec![
+            rgb_mixer_filter(&css_saturate(1.45)),
+            rgb16_contrast_filter(1.12),
+        ],
+        StudioColorPreset::Mono => vec![
+            rgb_mixer_filter(&css_grayscale()),
+            rgb16_contrast_filter(1.12),
+        ],
+        StudioColorPreset::Cinematic => vec![
+            rgb16_contrast_filter(1.16),
+            rgb_mixer_filter(&rgb_matrix_mul(&css_sepia(0.10), &css_saturate(0.84))),
+        ],
+    }
+}
+
+/* Keep caption line breaks identical to `wrapCaptionText()` in the editor.
+ * Widths are thousandths of an em and deliberately conservative so a line that
+ * fits here also fits the browser (Pretendard) and the FFmpeg fallback (Noto
+ * Sans CJK) without either renderer silently wrapping it a second time. */
+const CAPTION_LINE_BUDGET_MILLI: f64 = 1_574_400.0; // 0.82 * 1920 * 1000
+const CAPTION_HORIZONTAL_PADDING_MILLI: i32 = 480;
+
+fn caption_breakable(ch: char) -> bool {
+    let cp = ch as u32;
+    (0x1100..=0x11FF).contains(&cp)
+        || (0x2E80..=0xA4CF).contains(&cp)
+        || (0xAC00..=0xD7AF).contains(&cp)
+        || (0xF900..=0xFAFF).contains(&cp)
+        || (0xFE30..=0xFE4F).contains(&cp)
+        || (0xFF00..=0xFFEF).contains(&cp)
+        || (0x20000..=0x3FFFD).contains(&cp)
+        || (0x2600..=0x27BF).contains(&cp)
+        || (0x1F000..=0x1FAFF).contains(&cp)
+}
+
+fn caption_char_width_milli(ch: char) -> i32 {
+    if ch.is_whitespace() {
+        return 350;
+    }
+    if caption_breakable(ch) {
+        let cp = ch as u32;
+        return if (0x2600..=0x27BF).contains(&cp) || (0x1F000..=0x1FAFF).contains(&cp) {
+            1200
+        } else {
+            1040
+        };
+    }
+    match ch {
+        'M' | 'W' | 'm' | 'w' | '@' | '#' | '%' | '&' => 920,
+        'i' | 'l' | 'I' | 'J' | 'j' | 't' | 'f' | 'r' | '1' | '|' | '.' | ',' | ':' | ';'
+        | '\'' | '!' => 340,
+        'A'..='Z' => 720,
+        'a'..='z' | '0'..='9' => 620,
+        c if (c as u32) < 128 => 480,
+        _ => 920,
+    }
+}
+
+fn caption_max_line_milli(font_size: f64) -> i32 {
+    let size = if font_size.is_finite() { font_size.max(1.0) } else { 42.0 };
+    (((CAPTION_LINE_BUDGET_MILLI / size).floor() as i32) - CAPTION_HORIZONTAL_PADDING_MILLI)
+        .max(2000)
+}
+
+/* Emoji grapheme clusters: ZWJ families, skin-tone modifiers, variation
+ * selectors, tag sequences, keycaps and regional-indicator flags are measured
+ * and wrapped as one unit, matching `wrapCaptionText()` in the editor. */
+fn caption_is_emoji_cp(cp: u32) -> bool {
+    (0x2600..=0x27BF).contains(&cp) || (0x1F000..=0x1FAFF).contains(&cp)
+}
+
+fn caption_is_regional_indicator(cp: u32) -> bool {
+    (0x1F1E6..=0x1F1FF).contains(&cp)
+}
+
+fn caption_is_keycap_base(cp: u32) -> bool {
+    (0x30..=0x39).contains(&cp) || cp == 0x23 || cp == 0x2A
+}
+
+fn caption_cluster_start(ch: char) -> bool {
+    let cp = ch as u32;
+    caption_is_emoji_cp(cp) || caption_is_keycap_base(cp)
+}
+
+fn caption_cluster_end(chars: &[char], start: usize) -> usize {
+    let cp = chars[start] as u32;
+    if caption_is_keycap_base(cp)
+        && start + 2 < chars.len()
+        && chars[start + 1] as u32 == 0xFE0F
+        && chars[start + 2] as u32 == 0x20E3
+    {
+        return start + 3;
+    }
+    if !caption_is_emoji_cp(cp) {
+        return start + 1;
+    }
+    let mut i = start + 1;
+    if caption_is_regional_indicator(cp)
+        && i < chars.len()
+        && caption_is_regional_indicator(chars[i] as u32)
+    {
+        return i + 1;
+    }
+    while i < chars.len() {
+        let next = chars[i] as u32;
+        if next == 0xFE0E
+            || next == 0xFE0F
+            || (0x1F3FB..=0x1F3FF).contains(&next)
+            || next == 0x20E3
+            || (0xE0020..=0xE007F).contains(&next)
+        {
+            i += 1;
+            continue;
+        }
+        if next == 0x200D && i + 1 < chars.len() && caption_is_emoji_cp(chars[i + 1] as u32) {
+            i += 2;
+            continue;
+        }
+        break;
+    }
+    i
+}
+
+fn caption_cluster_width_milli(chars: &[char], start: usize, end: usize) -> i32 {
+    if end - start == 1 {
+        caption_char_width_milli(chars[start])
+    } else {
+        1200
+    }
+}
+
+fn caption_range_width_milli(chars: &[char]) -> i32 {
+    let mut width = 0i32;
+    let mut i = 0usize;
+    while i < chars.len() {
+        let end = caption_cluster_end(chars, i);
+        width += caption_cluster_width_milli(chars, i, end);
+        i = end;
+    }
+    width
+}
+
+fn append_caption_literal(
+    atom: &str,
+    max_width: i32,
+    line: &mut String,
+    line_width: &mut i32,
+    wrapped: &mut Vec<String>,
+) {
+    let chars: Vec<char> = atom.chars().collect();
+    let mut k = 0usize;
+    while k < chars.len() {
+        let end = caption_cluster_end(&chars, k);
+        let width = caption_cluster_width_milli(&chars, k, end);
+        if !line.is_empty() && *line_width + width > max_width {
+            wrapped.push(std::mem::take(line));
+            *line_width = 0;
+        }
+        line.extend(&chars[k..end]);
+        *line_width += width;
+        k = end;
+    }
+}
+
+fn wrap_caption_text(content: &str, font_size: f64) -> String {
+    let max_width = caption_max_line_milli(font_size);
+    let normalized = content.replace("\r\n", "\n").replace('\r', "\n");
+    let mut wrapped = Vec::new();
+    for paragraph in normalized.split('\n') {
+        let chars: Vec<char> = paragraph.chars().collect();
+        let mut line = String::new();
+        let mut line_width = 0i32;
+        let mut pending = String::new();
+        let mut pending_width = 0i32;
+        let mut i = 0usize;
+        while i < chars.len() {
+            let ch = chars[i];
+            if ch.is_whitespace() {
+                pending.push(ch);
+                pending_width += caption_char_width_milli(ch);
+                i += 1;
+                continue;
+            }
+            let mut atom = String::new();
+            if caption_cluster_start(ch) {
+                let end = caption_cluster_end(&chars, i);
+                atom.extend(&chars[i..end]);
+                i = end;
+            } else if caption_breakable(ch) {
+                atom.push(ch);
+                i += 1;
+            } else {
+                while i < chars.len() {
+                    let next = chars[i];
+                    if next.is_whitespace() || caption_breakable(next) {
+                        break;
+                    }
+                    atom.push(next);
+                    i += 1;
+                }
+            }
+            let atom_width = caption_range_width_milli(&atom.chars().collect::<Vec<char>>());
+            if line.is_empty() {
+                if pending_width > 0 {
+                    if pending_width + atom_width <= max_width {
+                        line.push_str(&pending);
+                        line_width = pending_width;
+                    }
+                    pending.clear();
+                    pending_width = 0;
+                }
+                if line_width + atom_width <= max_width {
+                    line.push_str(&atom);
+                    line_width += atom_width;
+                } else {
+                    append_caption_literal(&atom, max_width, &mut line, &mut line_width, &mut wrapped);
+                }
+            } else if line_width + pending_width + atom_width <= max_width {
+                line.push_str(&pending);
+                line.push_str(&atom);
+                line_width += pending_width + atom_width;
+                pending.clear();
+                pending_width = 0;
+            } else {
+                wrapped.push(std::mem::take(&mut line));
+                line_width = 0;
+                pending.clear();
+                pending_width = 0;
+                if atom_width <= max_width {
+                    line = atom;
+                    line_width = atom_width;
+                } else {
+                    append_caption_literal(&atom, max_width, &mut line, &mut line_width, &mut wrapped);
+                }
+            }
+        }
+        if pending_width > 0 && line_width + pending_width <= max_width {
+            line.push_str(&pending);
+        }
+        wrapped.push(line);
+    }
+    wrapped.join("\n")
+}
+
+fn blend_mode_name(blend: StudioBlend) -> &'static str {
+    match blend {
+        StudioBlend::Normal => "normal",
+        StudioBlend::Screen => "screen",
+        StudioBlend::Multiply => "multiply",
+        StudioBlend::Overlay => "overlay",
+        StudioBlend::Lighten => "lighten",
+    }
+}
+
+fn atempo_chain(speed: f64) -> String {
+    let mut remaining = clamp(speed, 0.25, 4.0);
+    if (remaining - 1.0).abs() < 0.0001 {
+        return String::new();
+    }
+    let mut values = Vec::new();
+    while remaining > 2.0001 {
+        values.push(2.0);
+        remaining /= 2.0;
+    }
+    while remaining < 0.4999 {
+        values.push(0.5);
+        remaining /= 0.5;
+    }
+    values.push(remaining);
+    values
+        .into_iter()
+        .map(|value| format!(",atempo={value:.4}"))
+        .collect::<String>()
+}
+
+fn clip_fades(clip: &StudioClip, siblings: &[StudioClip]) -> (f64, f64) {
+    let overlap_prev = siblings
+        .iter()
+        .filter(|other| other.id != clip.id && other.crossfade > 0.0)
+        .filter_map(|other| {
+            let end = other.start + other.duration;
+            if other.start < clip.start && end > clip.start {
+                Some(other.crossfade.min(end - clip.start))
+            } else {
+                None
+            }
+        })
+        .fold(0.0_f64, f64::max);
+    let fade_in = clip.fade_in.max(overlap_prev).min(clip.duration);
+    let mut fade_out = clip.fade_out.max(clip.crossfade);
+    if clip.transition.is_active() && siblings.len() >= 2 {
+        fade_out = fade_out.max(clip.transition_duration);
+    }
+    (fade_in.max(0.0), fade_out.clamp(0.0, clip.duration))
+}
+
+fn effective_source_range(clip: &StudioClip, asset: &ResolvedMedia) -> (f64, f64) {
+    let max_start = (asset.duration_sec - 0.05).max(0.0);
+    let start = clamp(clip.source_start, 0.0, max_start);
+    let remaining = (asset.duration_sec - start).max(0.04);
+    let span = if clip.source_span > 0.01 {
+        clamp(clip.source_span, 0.04, remaining)
+    } else {
+        remaining.min(30.0)
+    };
+    (start, span)
+}
+
+/// One mixed audio clip after its clip-local chain has been emitted.
+/// `start`/`end` are timeline seconds (after `adelay`), used to derive the
+/// same ducking windows the preview computes in `audioMixAt()`.
+#[derive(Clone)]
+struct AudioMixEntry {
+    ducking: bool,
+    label: String,
+    start: f64,
+    end: f64,
+}
+
+struct RenderGraph<'a> {
+    parts: Vec<String>,
+    inputs: Vec<RenderInput>,
+    canvas: String,
+    audio: Vec<AudioMixEntry>,
+    next_id: usize,
+    opacity_seq: usize,
+    job_dir: &'a Path,
+    width: u32,
+    height: u32,
+    fps: u32,
+    total: f64,
+    audio_only: bool,
+    audio_trim: f64,
+    // diagnostics the unit tests assert against
+    used_chroma: bool,
+    used_overlay: bool,
+    used_drawtext: bool,
+    used_blur: bool,
+    used_blend: bool,
+    used_audio: bool,
+}
+
+/// Audio mix contract shared with `launcher/src/studio/model.ts`
+/// (`STUDIO_DUCKING_GAIN` / `STUDIO_NORMALIZE_*` / `STUDIO_MIX_CEILING`).
+/// Ducking drops to 0.28 whenever an audible non-ducking ("voice") clip is on
+/// the timeline. Normalize is a real peak leveler: `target / peak` clamped to
+/// +/-12 dB, using the same `StudioPeaks.peak` value the preview receives.
+/// The master soft-knee limiter is a pointwise `aeval` curve identical to the
+/// preview WaveShaperNode, so stacked clips land on the same ceiling. The aeval
+/// stage runs at 192 kHz (4x) and downsamples back to 48 kHz so inter-sample
+/// peaks from high-frequency or dense material are also shaped. The 0.88
+/// target / 0.89 ceiling leave ~1 dBFS codec headroom for lossy AAC delivery.
+const AUDIO_DUCKING_GAIN: f64 = 0.28;
+const AUDIO_NORMALIZE_TARGET_PEAK: f64 = 0.88;
+const AUDIO_NORMALIZE_MIN_GAIN: f64 = 0.25;
+const AUDIO_NORMALIZE_MAX_GAIN: f64 = 4.0;
+const AUDIO_MIX_CEILING: f64 = 0.89;
+const AUDIO_LIMITER_KNEE: f64 = 0.88;
+const AUDIO_LIMITER_OVERSAMPLE_RATE: u32 = 192_000;
+/// Native AAC-LC can reconstruct dense full-band noise above the shared
+/// limiter ceiling. The export checks an audio-only AAC probe and applies a
+/// post-limiter trim only when the decoded true peak would cross this target.
+const AUDIO_AAC_TRUE_PEAK_TARGET_DB: f64 = -0.25;
+const AUDIO_AAC_TRIM_SAFETY: f64 = 0.96;
+const AUDIO_AAC_TRIM_MIN: f64 = 0.25;
+const AUDIO_AAC_TRIM_ATTEMPTS: usize = 4;
+/// Hard cap on audio-only AAC probe encodes. The first `ATTEMPTS` probes step
+/// toward the target; any remaining probes halve the trim so a non-monotonic
+/// AAC reconstruction bump can never leave the delivered master above target.
+const AUDIO_AAC_TRIM_MAX_PROBES: usize = 6;
+/// Preview probes re-run the same audio-only AAC round trip as export, so the
+/// preview's post-limiter gain matches the delivered master. Bound the
+/// timeline and wall time to keep editing responsive on long timelines.
+/// 360s lets 120s+ projects reach at least one probe inside the 20s budget;
+/// the deadline-aware probe keeps the measured/targeted trim on expiry instead
+/// of discarding it and reverting to unity.
+const AUDIO_PREVIEW_TRIM_MAX_DURATION: f64 = 360.0;
+const AUDIO_PREVIEW_TRIM_TIMEOUT: Duration = Duration::from_secs(20);
+
+fn preview_deadline_hit(deadline: Option<std::time::Instant>) -> bool {
+    deadline.is_some_and(|at| std::time::Instant::now() >= at)
+}
+
+fn preview_probe_timeout(deadline: Option<std::time::Instant>) -> Duration {
+    match deadline {
+        Some(at) => at
+            .saturating_duration_since(std::time::Instant::now())
+            .min(Duration::from_secs(45 * 60)),
+        None => Duration::from_secs(45 * 60),
+    }
+}
+
+/// Cooperative cancellation shared by the Tauri render command, the AAC
+/// preflight probes, and the main FFmpeg encode. Dropping a Tauri future is
+/// not cancellation: the user gets an explicit request that kills the child
+/// process and lets the scratch guard remove every partial file.
+#[derive(Clone)]
+struct RenderCancel(watch::Receiver<bool>);
+
+impl RenderCancel {
+    fn is_cancelled(&self) -> bool {
+        *self.0.borrow()
+    }
+
+    async fn wait(mut self) {
+        if self.is_cancelled() {
+            return;
+        }
+        loop {
+            if self.0.changed().await.is_err() {
+                // The registry entry is gone, so no later cancel can reach
+                // this job. Fail closed instead of encoding without a handle.
+                return;
+            }
+            if self.is_cancelled() {
+                return;
+            }
+        }
+    }
+}
+
+async fn wait_for_cancel(cancel: Option<RenderCancel>) {
+    match cancel {
+        Some(cancel) => cancel.wait().await,
+        None => std::future::pending::<()>().await,
+    }
+}
+
+fn check_cancelled(cancel: &Option<RenderCancel>) -> Result<()> {
+    if cancel.as_ref().is_some_and(RenderCancel::is_cancelled) {
+        Err(Error::Cancelled)
+    } else {
+        Ok(())
+    }
+}
+
+type RenderCancelMap = HashMap<String, watch::Sender<bool>>;
+
+fn render_cancel_registry() -> &'static StdMutex<RenderCancelMap> {
+    static REGISTRY: OnceLock<StdMutex<RenderCancelMap>> = OnceLock::new();
+    REGISTRY.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+fn register_render_cancel(render_id: &str) -> RenderCancel {
+    let (tx, rx) = watch::channel(false);
+    let mut registry = render_cancel_registry()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(previous) = registry.insert(render_id.to_string(), tx) {
+        let _ = previous.send(true);
+    }
+    RenderCancel(rx)
+}
+
+fn finish_render_cancel(render_id: &str) {
+    let mut registry = render_cancel_registry()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    registry.remove(render_id);
+}
+
+fn request_render_cancel(render_id: &str) {
+    let mut registry = render_cancel_registry()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(tx) = registry.get(render_id) {
+        if tx.send(true).is_err() {
+            registry.remove(render_id);
+        }
+    }
+}
+
+/// Pick the preview's delivery trim after a bounded probe. If the preview
+/// budget expired while the last measured probe still overshot the true-peak
+/// target, return the targeted next step (which already carries the 0.96
+/// safety factor) instead of discarding the measurement and falling back to
+/// unity. Export (no deadline) finishes the sweep and returns its measured best.
+fn bounded_preview_trim(best_trim: f64, best_peak: f64, pending: Option<f64>) -> f64 {
+    match pending {
+        Some(next) if best_peak > AUDIO_AAC_TRUE_PEAK_TARGET_DB && next.is_finite() => {
+            best_trim.min(next.clamp(AUDIO_AAC_TRIM_MIN, 1.0))
+        }
+        _ => best_trim,
+    }
+}
+
+fn normalize_gain_for_peak(peak: f64) -> f64 {
+    if !peak.is_finite() || peak <= 0.0001 {
+        return 1.0;
+    }
+    (AUDIO_NORMALIZE_TARGET_PEAK / peak).clamp(AUDIO_NORMALIZE_MIN_GAIN, AUDIO_NORMALIZE_MAX_GAIN)
+}
+
+/// Pointwise limiter expression for one channel. Below 0.88 it is transparent;
+/// between 0.88 and 1.0 a quadratic knee rises to 0.89, then `sgn()` preserves
+/// the polarity of clipped inputs. `studioLimiterCurve()` in model.ts mirrors
+/// this exact formula for WebAudio's WaveShaperNode.
+fn audio_limiter_expr(channel: usize) -> String {
+    let v = format!("val({channel})");
+    let a = format!("min(1,abs({v}))");
+    let span = 1.0 - AUDIO_LIMITER_KNEE;
+    let t = format!("(({a}-{AUDIO_LIMITER_KNEE:.2})/{span:.2})");
+    let range = AUDIO_MIX_CEILING - AUDIO_LIMITER_KNEE;
+    format!(
+        "if(gt(abs({v}),{AUDIO_LIMITER_KNEE:.2}),sgn({v})*({AUDIO_LIMITER_KNEE:.2}+{range:.2}*(2*{t}-{t}*{t})),{v})"
+    )
+}
+
+fn audio_limiter_exprs() -> String {
+    format!("{}|{}", audio_limiter_expr(0), audio_limiter_expr(1))
+}
+
+/// Shorts/Reels background blur mirrors the editor preview: the CSS layer
+/// bleeds 8% past the stage (`inset: -8%`) for a 1.16x centered cover crop, and
+/// its blur radius is proportional to the stage short side (24px at 1080px).
+const BG_BLUR_ZOOM: f64 = 1.16;
+const BG_BLUR_RADIUS_AT_1080: f64 = 24.0;
+
+impl<'a> RenderGraph<'a> {
+    fn new(
+        job_dir: &'a Path,
+        width: u32,
+        height: u32,
+        fps: u32,
+        total: f64,
+        audio_only: bool,
+        audio_trim: f64,
+    ) -> Self {
+        let mut graph = Self {
+            parts: Vec::new(),
+            inputs: Vec::new(),
+            canvas: "canvas0".into(),
+            audio: Vec::new(),
+            next_id: 0,
+            opacity_seq: 0,
+            job_dir,
+            width,
+            height,
+            fps,
+            total,
+            audio_only,
+            audio_trim,
+            used_chroma: false,
+            used_overlay: false,
+            used_drawtext: false,
+            used_blur: false,
+            used_blend: false,
+            used_audio: false,
+        };
+        if !audio_only {
+            graph.parts.push(format!(
+                "color=c=0x070B1A:s={}x{}:r={}:d={:.3},format=gbrap[canvas0]",
+                width, height, fps, total
+            ));
+        }
+        graph
+    }
+
+    fn label(&mut self, prefix: &str) -> String {
+        self.next_id += 1;
+        format!("{prefix}{}", self.next_id)
+    }
+
+    fn add_input(&mut self, input: RenderInput) -> usize {
+        let index = self.inputs.len();
+        self.inputs.push(input);
+        index
+    }
+
+    fn overlay_geometry(&self, clip: &StudioClip) -> (String, String) {
+        let x_value = keyframe_value_expr(&clip.keyframes, |k| k.pos_x, clip.pos_x, clip.start);
+        let y_value = keyframe_value_expr(&clip.keyframes, |k| k.pos_y, clip.pos_y, clip.start);
+        (
+            format!("(W-w)/2+({x_value})*W*0.43"),
+            format!("(H-h)/2+({y_value})*H*0.43"),
+        )
+    }
+
+    fn fade_suffix(&self, clip: &StudioClip, siblings: &[StudioClip]) -> String {
+        let (fade_in, fade_out) = clip_fades(clip, siblings);
+        let mut out = String::new();
+        if fade_in > 0.002 {
+            out.push_str(&format!(
+                ",fade=t=in:st={:.4}:d={:.4}:alpha=1",
+                clip.start, fade_in
+            ));
+        }
+        if fade_out > 0.002 {
+            out.push_str(&format!(
+                ",fade=t=out:st={:.4}:d={:.4}:alpha=1",
+                clip.start + clip.duration - fade_out,
+                fade_out
+            ));
+        }
+        out
+    }
+
+    fn build_audio_node(
+        &mut self,
+        input_index: usize,
+        clip: &StudioClip,
+        asset: &ResolvedMedia,
+    ) -> bool {
+        if !asset.has_audio || clip.volume <= 0.0001 {
+            return false;
+        }
+        let (_, source_span) = effective_source_range(clip, asset);
+        let clip_duration = clip.duration.max(0.05);
+        let mut chain = format!(
+            "[{input_index}:a]atrim=start=0:duration={source_span:.4},asetpts=PTS-STARTPTS{}",
+            atempo_chain(clip.speed)
+        );
+        chain.push_str(&format!(
+            ",apad=whole_dur={clip_duration:.4},atrim=duration={clip_duration:.4},asetpts=PTS-STARTPTS"
+        ));
+        // Preview `clipAudioGain()` applies the same peak-derived normalize
+        // gain; fold it into this volume step so a clip with both normalize
+        // and ducking lands on volume*normalize*0.28 in both renderers.
+        let mut gain = clip.volume;
+        if clip.normalize {
+            gain *= normalize_gain_for_peak(asset.peak);
+        }
+        chain.push_str(&format!(",volume={gain:.4}"));
+        let fade_in = clip.fade_in.min(clip_duration);
+        let fade_out = clip.fade_out.min(clip_duration);
+        if fade_in > 0.002 {
+            chain.push_str(&format!(",afade=t=in:st=0:d={fade_in:.4}"));
+        }
+        if fade_out > 0.002 {
+            chain.push_str(&format!(
+                ",afade=t=out:st={:.4}:d={fade_out:.4}",
+                clip_duration - fade_out
+            ));
+        }
+        chain.push_str(",aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo");
+        let delay = (clip.start.max(0.0) * 1000.0).round() as u64;
+        if delay > 0 {
+            chain.push_str(&format!(",adelay={delay}:all=1"));
+        }
+        let label = self.label("a");
+        self.parts.push(format!("{chain}[{label}]"));
+        let start = clip.start.max(0.0);
+        self.audio.push(AudioMixEntry {
+            ducking: clip.ducking,
+            label,
+            start,
+            end: start + clip_duration,
+        });
+        self.used_audio = true;
+        true
+    }
+
+    fn overlay_layer(
+        &mut self,
+        layer: &str,
+        clip: &StudioClip,
+        blend: StudioBlend,
+    ) -> Result<()> {
+        let (x, y) = self.overlay_geometry(clip);
+        let enable = format!("between(t,{:.4},{:.4})", clip.start, clip.start + clip.duration);
+        self.used_overlay = true;
+        if blend == StudioBlend::Normal {
+            let next = self.label("canvas");
+            self.parts.push(format!(
+                "[{}][{}]overlay=format=gbrp:x='{}':y='{}':enable='{}':eof_action=pass:shortest=0[{}]",
+                self.canvas, layer, x, y, enable, next
+            ));
+            self.canvas = next;
+            return Ok(());
+        }
+        // Alpha-aware, spatially and temporally localised blend. FFmpeg's
+        // blend filter ignores alpha and `enable`, so a naive full-frame blend
+        // tints the whole canvas. Instead:
+        //   1. place the RGBA layer on a transparent full-frame carrier,
+        //   2. extract that layer alpha into a full-frame mask (0 outside the
+        //      clip, 0 where the clip is transparent, partial while fading),
+        //   3. blend the carrier against the canvas in planar RGB (GBRAP),
+        //      not FFmpeg's default yuv420 overlay path, so multiply/overlay
+        //      run on the same RGB channels as CSS mix-blend-mode (c3 stays opaque),
+        //   4. maskedmerge keeps the canvas wherever the mask is 0.
+        let carrier = self.label("blendcarrier");
+        self.parts.push(format!(
+            "color=c=0x000000@0.0:s={}x{}:r={}:d={:.3},format=gbrap[{}]",
+            self.width, self.height, self.fps, self.total, carrier
+        ));
+        let full_source = self.label("blendfull");
+        self.parts.push(format!(
+            "[{carrier}][{layer}]overlay=format=gbrp:x='{x}':y='{y}':enable='{enable}':eof_action=pass:shortest=0[{full_source}]"
+        ));
+        // A filtergraph output pad can only be consumed once. Split the
+        // full-frame carrier so the alpha mask and RGB blend read the same
+        // frame instead of FFmpeg silently reusing another branch's input.
+        let full = self.label("blendfull");
+        let full_mask = self.label("blendfullmask");
+        self.parts
+            .push(format!("[{full_source}]split=2[{full}][{full_mask}]"));
+        let mask = self.label("blendmask");
+        self.parts.push(format!(
+            "[{full_mask}]alphaextract,format=gray,format=gbrap[{mask}]"
+        ));
+        let base = self.label("blendbase");
+        let carry = self.label("blendmerge");
+        self.parts.push(format!("[{}]split=2[{base}][{carry}]", self.canvas));
+        let mode = blend_mode_name(blend);
+        let mixed = self.label("blendmix");
+        self.parts.push(format!(
+            "[{base}][{full}]blend=c0_mode={mode}:c1_mode={mode}:c2_mode={mode}:c3_mode=lighten:shortest=0[{mixed}]"
+        ));
+        let next = self.label("canvas");
+        self.parts.push(format!(
+            "[{carry}][{mixed}][{mask}]maskedmerge=planes=15[{next}]"
+        ));
+        self.canvas = next;
+        self.used_blend = true;
+        Ok(())
+    }
+
+    fn opacity_chain(&mut self, clip: &StudioClip) -> Result<String> {
+        if !keyframe_varies(&clip.keyframes, |keyframe| keyframe.opacity, clip.opacity) {
+            let opacity = keyframe_value_at(&clip.keyframes, |keyframe| keyframe.opacity, clip.opacity, 0.0)
+                .clamp(0.0, 1.0);
+            return Ok(format!("colorchannelmixer=aa={opacity:.4}"));
+        }
+        self.opacity_seq += 1;
+        let id = self.opacity_seq;
+        let file_name = format!("opacity-{id}.cmd");
+        let instance = format!("opacity{id}");
+        let duration = clip.duration.max(0.05);
+        let frames = ((duration * self.fps as f64).ceil() as usize + 1).max(2);
+        // sendcmd executes one command per frame. Keep the graph bounded for
+        // very long clips by lowering the opacity sample rate, never by
+        // dropping the keyframe curve altogether.
+        let stride = (frames + 1799) / 1800;
+        let stride = stride.max(1);
+        let initial = keyframe_value_at(
+            &clip.keyframes,
+            |keyframe| keyframe.opacity,
+            clip.opacity,
+            0.0,
+        )
+        .clamp(0.0, 1.0);
+        let mut commands = String::new();
+        let mut frame = stride;
+        while frame < frames {
+            let target_time = (frame as f64 / self.fps as f64).min(duration);
+            let value = keyframe_value_at(
+                &clip.keyframes,
+                |keyframe| keyframe.opacity,
+                clip.opacity,
+                target_time,
+            )
+            .clamp(0.0, 1.0);
+            // sendcmd applies a command on the first frame *after* its time,
+            // so address the preceding frame to hit the sampled frame exactly.
+            let command_time = frame.saturating_sub(1) as f64 / self.fps as f64;
+            commands.push_str(&format!(
+                "{command_time:.6} colorchannelmixer@{instance} aa {value:.6};\n"
+            ));
+            frame += stride;
+        }
+        std::fs::write(self.job_dir.join(&file_name), commands)
+            .map_err(|e| Error::Invalid(format!("could not write opacity curve: {e}")))?;
+        Ok(format!(
+            "sendcmd=f={file_name},colorchannelmixer@{instance}=aa={initial:.4}"
+        ))
+    }
+
+    fn build_media_layer(
+        &mut self,
+        input_index: usize,
+        clip: &StudioClip,
+        asset: &ResolvedMedia,
+        siblings: &[StudioClip],
+    ) -> Result<()> {
+        let clip_duration = clip.duration.max(0.05);
+        let is_image = asset.kind == StudioAssetKind::Image
+            || clip.kind == StudioClipKind::Image;
+        let base = if is_image {
+            format!(
+                "[{input_index}:v]trim=duration={clip_duration:.4},setpts=PTS-STARTPTS,fps={},format=rgba",
+                self.fps
+            )
+        } else {
+            let (_, source_span) = effective_source_range(clip, asset);
+            let speed = clamp(clip.speed, 0.25, 4.0);
+            let mut chain = format!(
+                "[{input_index}:v]trim=start=0:duration={source_span:.4},setpts=(PTS-STARTPTS)/{speed:.4},fps={}",
+                self.fps
+            );
+            if clip.freeze > 0.002 {
+                chain.push_str(&format!(
+                    ",tpad=stop_mode=clone:stop_duration={:.4}",
+                    clip.freeze.min(30.0)
+                ));
+            }
+            chain.push_str(&format!(
+                ",trim=duration={clip_duration:.4},setpts=PTS-STARTPTS,format=rgba"
+            ));
+            chain
+        };
+
+        let base_label = self.label("src");
+        self.parts.push(format!("{base}[{base_label}]"));
+
+        // Shorts/Reels: a cover-cropped blurred copy sits behind the contained
+        // foreground. It is independent of the foreground transform, matching
+        // the editor preview, and fades with the clip.
+        let raw_label = if clip.background_blur {
+            self.used_blur = true;
+            let bg_raw = self.label("bgraw");
+            let fg_raw = self.label("fgraw");
+            self.parts
+                .push(format!("[{base_label}]split=2[{bg_raw}][{fg_raw}]"));
+            // Same geometry as the preview's `inset: -8%` bleed (1.16x cover
+            // crop) and the same normalized blur: boxblur=24:2 at a 1080px
+            // short side, scaled with the canvas like the CSS cqw blur.
+            let short_side = self.width.min(self.height) as f64;
+            let blur_radius = (BG_BLUR_RADIUS_AT_1080 * short_side / 1080.0)
+                .round()
+                .max(1.0) as u32;
+            let blur_w = (self.width as f64 * BG_BLUR_ZOOM).round().max(1.0) as u32;
+            let blur_h = (self.height as f64 * BG_BLUR_ZOOM).round().max(1.0) as u32;
+            let bg_chain = format!(
+                "[{bg_raw}]scale={}:{}:force_original_aspect_ratio=increase,crop={}:{},boxblur={}:2,eq=saturation=1.15,format=rgba,colorchannelmixer=aa=0.8200,setpts=PTS+{:.4}/TB{}",
+                blur_w,
+                blur_h,
+                self.width,
+                self.height,
+                blur_radius,
+                clip.start,
+                self.fade_suffix(clip, siblings)
+            );
+            let bg_layer = self.label("bglayer");
+            self.parts.push(format!("{bg_chain}[{bg_layer}]"));
+            let next = self.label("canvas");
+            self.parts.push(format!(
+                "[{}][{}]overlay=format=gbrp:x=0:y=0:enable='between(t,{:.4},{:.4})':eof_action=pass:shortest=0[{}]",
+                self.canvas,
+                bg_layer,
+                clip.start,
+                clip.start + clip_duration,
+                next
+            ));
+            self.canvas = next;
+            self.used_overlay = true;
+            fg_raw
+        } else {
+            base_label
+        };
+
+        let scale_animated = clip_scale_varies(clip);
+        let static_scale = clip_static_scale(clip);
+        let layer_w;
+        let layer_h;
+        let mut chain = format!("[{raw_label}]");
+        let mut first = true;
+        let mut push = |part: String| {
+            if !first {
+                chain.push(',');
+            }
+            first = false;
+            chain.push_str(&part);
+        };
+
+        if clip.chroma_key.enabled {
+            let (key_color, _) = parse_hex_color(&clip.chroma_key.color, "#00FF00");
+            push(format!(
+                "chromakey={key_color}:{:.4}:{:.4}",
+                clamp(clip.chroma_key.similarity, 0.01, 0.8),
+                clamp(clip.chroma_key.blend, 0.0, 1.0)
+            ));
+            self.used_chroma = true;
+        }
+
+        if scale_animated {
+            let min_scale = clip_min_scale(clip);
+            let min_w = round_even(self.width as f64 * min_scale).max(2);
+            let min_h = round_even(self.height as f64 * min_scale).max(2);
+            match clip.fit {
+                StudioFit::Contain => push(format!(
+                    "scale=w={min_w}:h={min_h}:force_original_aspect_ratio=decrease:force_divisible_by=2"
+                )),
+                StudioFit::Cover => {
+                    push(format!(
+                        "scale=w={min_w}:h={min_h}:force_original_aspect_ratio=increase:force_divisible_by=2"
+                    ));
+                    push(format!("crop={min_w}:{min_h}"));
+                }
+            }
+            push(format!(
+                "pad={}:{}:(ow-iw)/2:(oh-ih)/2:color=0x00000000",
+                self.width, self.height
+            ));
+            // zoompan is the only FFmpeg filter that scales continuously with
+            // stable output dimensions. We pre-fit to the smallest keyframe
+            // scale and zoom by scale/min_scale, which is always >= 1.
+            let scale_expr = keyframe_value_expr_with_var(
+                &clip.keyframes,
+                |keyframe| keyframe.scale,
+                static_scale,
+                0.0,
+                "in_time",
+            );
+            push(format!(
+                "zoompan=z='({scale_expr})/{min_scale:.6}':x='(iw-iw/zoom)/2':y='(ih-ih/zoom)/2':d=1:s={}x{}:fps={}",
+                self.width, self.height, self.fps
+            ));
+            layer_w = self.width;
+            layer_h = self.height;
+        } else {
+            let box_w = round_even(self.width as f64 * static_scale).max(2);
+            let box_h = round_even(self.height as f64 * static_scale).max(2);
+            match clip.fit {
+                StudioFit::Contain => push(format!(
+                    "scale=w={box_w}:h={box_h}:force_original_aspect_ratio=decrease:force_divisible_by=2"
+                )),
+                StudioFit::Cover => {
+                    push(format!(
+                        "scale=w={box_w}:h={box_h}:force_original_aspect_ratio=increase:force_divisible_by=2"
+                    ));
+                    push(format!("crop={box_w}:{box_h}"));
+                }
+            }
+            layer_w = box_w;
+            layer_h = box_h;
+        }
+
+        // Opacity curves are sampled per frame through sendcmd while the layer
+        // still carries local timestamps. This drives colorchannelmixer at the
+        // native filter speed instead of an expensive per-pixel geq pass.
+        push(self.opacity_chain(clip)?);
+        push(format!("setpts=PTS+{:.4}/TB", clip.start));
+
+        let (angle_expr, rotating) =
+            keyframe_rotation_radians(&clip.keyframes, clip.rotation, clip.start);
+        if rotating {
+            let diag = round_even(((layer_w as f64).powi(2) + (layer_h as f64).powi(2)).sqrt());
+            push(format!(
+                "rotate=angle='{angle_expr}':ow={diag}:oh={diag}:fillcolor=none"
+            ));
+        }
+        let grade = color_grade_chain(clip.color_preset);
+        if !grade.is_empty() {
+            push(grade.trim_start_matches(',').to_string());
+        }
+        push("setsar=1".into());
+        let fades = self.fade_suffix(clip, siblings);
+        if !fades.is_empty() {
+            for item in fades.trim_start_matches(',').split(',') {
+                push(item.to_string());
+            }
+        }
+        let layer = self.label("layer");
+        self.parts.push(format!("{chain}[{layer}]"));
+        self.overlay_layer(&layer, clip, clip.blend)
+    }
+
+    fn build_text_layer(
+        &mut self,
+        clip: &StudioClip,
+        siblings: &[StudioClip],
+    ) -> Result<()> {
+        let duration = clip.duration.max(0.05);
+        let is_sticker = clip.kind == StudioClipKind::Sticker;
+        let (content, font_size, color, background, bold, align, padding_ratio) = if is_sticker {
+            let sticker = clip.sticker.clone().unwrap_or_default();
+            (
+                sticker.glyph,
+                sticker.size,
+                sticker.color,
+                sticker.background,
+                true,
+                "center".to_string(),
+                0.18,
+            )
+        } else {
+            let text = clip.text.clone().unwrap_or_default();
+            (
+                text.content,
+                text.font_size,
+                text.color,
+                text.background,
+                text.bold,
+                text.align,
+                0.24,
+            )
+        };
+        let file_name = self.label("text");
+        let text_file = self.job_dir.join(format!("{file_name}.txt"));
+        let display_text = if is_sticker {
+            content
+        } else {
+            wrap_caption_text(&content, font_size)
+        };
+        std::fs::write(&text_file, display_text.as_bytes())
+            .map_err(|e| Error::Invalid(format!("could not write caption: {e}")))?;
+
+        let scale_animated = clip_scale_varies(clip);
+        let static_scale = clip_static_scale(clip);
+        let draw_scale = if scale_animated {
+            clip_min_scale(clip)
+        } else {
+            static_scale
+        };
+        let font_px = (font_size * self.width as f64 / 1920.0 * draw_scale)
+            .clamp(1.0, 4096.0)
+            .round() as u32;
+        let font = find_font(bold);
+        let font_opt = drawtext_font_option(font.as_deref());
+        // Match `.studio-graphic { line-height: 1.16 }` on captions. The
+        // selected Noto CJK face has a taller natural line box (1.448em), so
+        // drawtext needs a negative line_spacing plus y_align=font to keep
+        // wrapped multi-line captions at the same height and vertical center.
+        // Stickers override line-height to 1 in CSS and keep their previous
+        // single-line centering unchanged.
+        let (line_opts, y_expr) = if is_sticker {
+            (String::new(), "(h-text_h)/2".to_string())
+        } else {
+            const PREVIEW_LINE_HEIGHT: f64 = 1.16;
+            let line_ratio = font
+                .as_deref()
+                .and_then(|path| font_line_metrics(Path::new(path)))
+                .unwrap_or(PREVIEW_LINE_HEIGHT);
+            let line_count = display_text.split('\n').count().max(1) as f64;
+            let line_spacing = ((PREVIEW_LINE_HEIGHT - line_ratio) * font_px as f64).round() as i32;
+            let line_advance = (line_ratio * font_px as f64 + line_spacing as f64).max(1.0);
+            let text_height = line_advance * line_count;
+            let text_y = (self.height as f64 - text_height) * 0.5
+                + (PREVIEW_LINE_HEIGHT - line_ratio) * 0.5 * font_px as f64;
+            (
+                format!(":line_spacing={line_spacing}:y_align=font"),
+                format!("{text_y:.2}"),
+            )
+        };
+        let (fg_rgb, fg_alpha) = parse_hex_color(&color, "#FFFFFF");
+        let (bg_rgb, bg_alpha) = parse_hex_color(&background, "#00000000");
+        let align = match align.as_str() {
+            "left" | "right" => align.as_str(),
+            _ => "center",
+        };
+        let drawtext_common = format!(
+            "drawtext={font_opt}:textfile={file_name}.txt:expansion=none:text_align={align}:fontsize={font_px}{line_opts}:x='(w-text_w)/2':y='{y_expr}'"
+        );
+        let mask_source = format!(
+            "color=c=0x000000@0.0:s={}x{}:r={}:d={duration:.3},format=rgba",
+            self.width, self.height, self.fps
+        );
+        let text_mask = self.label("textmask");
+        let text_color_src = self.label("textsrc");
+        let text_layer = self.label("textlayer");
+        let text_alpha = if fg_alpha < 255 {
+            format!(",colorchannelmixer=aa={:.6}", fg_alpha as f64 / 255.0)
+        } else {
+            String::new()
+        };
+        let text_drawtext = format!("{drawtext_common}:fontcolor=white:box=0");
+        let merged_label;
+        if bg_alpha > 2 {
+            let box_mask_raw = self.label("boxmaskraw");
+            let text_mask_raw = self.label("textmaskraw");
+            let box_mask = self.label("boxmask");
+            let box_src = self.label("boxsrc");
+            let box_layer = self.label("boxlayer");
+            let box_border = (font_px as f64 * padding_ratio).round() as u32;
+            let box_drawtext = format!(
+                "{drawtext_common}:fontcolor=white:box=1:boxcolor=white:boxborderw={box_border}"
+            );
+            let box_alpha = if bg_alpha < 255 {
+                format!(",colorchannelmixer=aa={:.6}", bg_alpha as f64 / 255.0)
+            } else {
+                String::new()
+            };
+            /* drawtext's own alpha compositing premultiplies semi-transparent
+             * font/box colours into the RGBA canvas (e.g. 0x0B101F@0.878 came
+             * out as (9,14,27,a195) instead of straight (11,16,31,a224)).
+             * Draw only opaque white coverage masks, then combine them with
+             * the straight CSS colours and multiply alpha explicitly. */
+            self.parts.push(format!(
+                "{mask_source},split=2[{box_mask_raw}][{text_mask_raw}]"
+            ));
+            self.parts.push(format!(
+                "[{box_mask_raw}]{box_drawtext},alphaextract,format=gray[{box_mask}]"
+            ));
+            self.parts.push(format!(
+                "[{text_mask_raw}]{text_drawtext},alphaextract,format=gray[{text_mask}]"
+            ));
+            self.parts.push(format!(
+                "color=c={bg_rgb}:s={}x{}:r={}:d={duration:.3},format=gbrap[{box_src}]",
+                self.width, self.height, self.fps
+            ));
+            self.parts.push(format!(
+                "[{box_src}][{box_mask}]alphamerge{box_alpha}[{box_layer}]"
+            ));
+            self.parts.push(format!(
+                "color=c={fg_rgb}:s={}x{}:r={}:d={duration:.3},format=gbrap[{text_color_src}]",
+                self.width, self.height, self.fps
+            ));
+            self.parts.push(format!(
+                "[{text_color_src}][{text_mask}]alphamerge{text_alpha}[{text_layer}]"
+            ));
+            merged_label = self.label("graphicmerge");
+            self.parts.push(format!(
+                "[{box_layer}][{text_layer}]overlay=format=gbrp[{merged_label}]"
+            ));
+        } else {
+            self.parts.push(format!(
+                "{mask_source},{text_drawtext},alphaextract,format=gray[{text_mask}]"
+            ));
+            self.parts.push(format!(
+                "color=c={fg_rgb}:s={}x{}:r={}:d={duration:.3},format=gbrap[{text_color_src}]",
+                self.width, self.height, self.fps
+            ));
+            self.parts.push(format!(
+                "[{text_color_src}][{text_mask}]alphamerge{text_alpha}[{text_layer}]"
+            ));
+            merged_label = text_layer;
+        }
+
+        let mut chain = format!("[{merged_label}]");
+        let mut first = true;
+        let mut push = |part: String| {
+            if !first {
+                chain.push(',');
+            }
+            first = false;
+            chain.push_str(&part);
+        };
+
+        // Match the preview CSS filter on the flattened graphic element:
+        // grade straight RGB (alpha untouched) before geometric resampling.
+        let grade_filters = graphic_color_grade_filters(clip.color_preset);
+        if !grade_filters.is_empty() {
+            push("format=gbrap16".into());
+            for filter in &grade_filters {
+                push(filter.clone());
+            }
+            push("format=gbrap".into());
+        }
+
+        // Opacity keyframes run on the local clip timeline (0..duration).
+        // Keep them on straight RGBA so premultiplying for scale/rotate can
+        // still restore the exact colour contribution at anti-aliased edges.
+        push(self.opacity_chain(clip)?);
+
+        let (angle_expr, rotating) =
+            keyframe_rotation_radians(&clip.keyframes, clip.rotation, clip.start);
+        let geometric = scale_animated || rotating;
+        if geometric {
+            push("premultiply=inplace=1".into());
+        }
+        if scale_animated {
+            let min_scale = clip_min_scale(clip);
+            let scale_expr = keyframe_value_expr_with_var(
+                &clip.keyframes,
+                |keyframe| keyframe.scale,
+                static_scale,
+                0.0,
+                "in_time",
+            );
+            push(format!(
+                "zoompan=z='({scale_expr})/{min_scale:.6}':x='(iw-iw/zoom)/2':y='(ih-ih/zoom)/2':d=1:s={}x{}:fps={}",
+                self.width, self.height, self.fps
+            ));
+        }
+        push(format!("setpts=PTS+{:.4}/TB", clip.start));
+        if rotating {
+            let diag = round_even(
+                ((self.width as f64).powi(2) + (self.height as f64).powi(2)).sqrt(),
+            );
+            push(format!(
+                "rotate=angle='{angle_expr}':ow={diag}:oh={diag}:fillcolor=none"
+            ));
+        }
+        if geometric {
+            push("unpremultiply=inplace=1".into());
+        }
+        push("setsar=1".into());
+        let fades = self.fade_suffix(clip, siblings);
+        if !fades.is_empty() {
+            for item in fades.trim_start_matches(',').split(',') {
+                push(item.to_string());
+            }
+        }
+        self.used_drawtext = true;
+        let layer = self.label("graphic");
+        self.parts.push(format!("{chain}[{layer}]"));
+        // The full-canvas graphic layer already contains the centered text, so
+        // overlay only applies position keyframes, blend and enable timing.
+        self.overlay_layer(&layer, clip, clip.blend)
+    }
+
+    fn finalize(mut self) -> Result<String> {
+        if !self.audio_only {
+            self.parts.push(format!(
+                "[{}]format=yuv420p,setsar=1[vout]",
+                self.canvas
+            ));
+        }
+        let entries = std::mem::take(&mut self.audio);
+        if entries.is_empty() {
+            self.parts.push(format!(
+                "anullsrc=r=48000:cl=stereo,atrim=duration={:.4},aformat=sample_fmts=fltp:channel_layouts=stereo[aout]",
+                self.total
+            ));
+        } else {
+            // Preview `audioMixAt()` treats every active audible clip whose
+            // `ducking` flag is off as a voice and drops every ducking clip to
+            // 0.28 for as long as it overlaps. Replicate that with explicit
+            // timeline windows instead of a level-dependent sidechain: a quiet
+            // or muted voice must duck exactly like a loud one.
+            let voice_windows = merge_audio_windows(
+                entries
+                    .iter()
+                    .filter(|entry| !entry.ducking)
+                    .map(|entry| (entry.start, entry.end))
+                    .collect(),
+            );
+            let mut labels: Vec<String> = Vec::with_capacity(entries.len());
+            for entry in &entries {
+                let windows = if entry.ducking {
+                    intersect_audio_windows(&voice_windows, entry.start, entry.end)
+                } else {
+                    Vec::new()
+                };
+                if windows.is_empty() {
+                    labels.push(entry.label.clone());
+                    continue;
+                }
+                let ducked = self.label("duck");
+                self.parts.push(format!(
+                    "[{}]volume={AUDIO_DUCKING_GAIN:.4}:enable='{}'[{}]",
+                    entry.label,
+                    audio_duck_enable(&windows),
+                    ducked
+                ));
+                labels.push(ducked);
+            }
+            let mixed = self.mix_labels(&labels, "mixraw");
+            let trim = if (self.audio_trim - 1.0).abs() > 1e-6 {
+                format!(",volume={:.6}", self.audio_trim)
+            } else {
+                String::new()
+            };
+            self.parts.push(format!(
+                "[{mixed}]aresample={AUDIO_LIMITER_OVERSAMPLE_RATE},aeval=exprs='{}':c=stereo,aresample=48000{trim},apad=whole_dur={:.4},atrim=duration={:.4},aformat=sample_fmts=fltp:channel_layouts=stereo[aout]",
+                audio_limiter_exprs(),
+                self.total,
+                self.total
+            ));
+        }
+        Ok(self.parts.join(";\n"))
+    }
+
+    fn mix_labels(&mut self, labels: &[String], prefix: &str) -> String {
+        if labels.len() == 1 {
+            return labels[0].clone();
+        }
+        let label = self.label(prefix);
+        let inputs = labels
+            .iter()
+            .map(|label| format!("[{label}]"))
+            .collect::<String>();
+        self.parts.push(format!(
+            "{inputs}amix=inputs={}:duration=longest:normalize=0:dropout_transition=0[{label}]",
+            labels.len()
+        ));
+        label
+    }
+}
+
+/// Merge overlapping `[start, end)` voice windows into disjoint spans.
+fn merge_audio_windows(mut windows: Vec<(f64, f64)>) -> Vec<(f64, f64)> {
+    windows.retain(|(start, end)| end > start);
+    windows.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    let mut merged: Vec<(f64, f64)> = Vec::new();
+    for (start, end) in windows {
+        if let Some(last) = merged.last_mut() {
+            if start <= last.1 {
+                last.1 = last.1.max(end);
+                continue;
+            }
+        }
+        merged.push((start, end));
+    }
+    merged
+}
+
+/// Clip a ducking clip's `[start, end)` against the merged voice windows.
+fn intersect_audio_windows(voice: &[(f64, f64)], start: f64, end: f64) -> Vec<(f64, f64)> {
+    voice
+        .iter()
+        .filter_map(|&(a, b)| {
+            let lo = a.max(start);
+            let hi = b.min(end);
+            (hi > lo).then_some((lo, hi))
+        })
+        .collect()
+}
+
+/// FFmpeg timeline expression for a ducking clip's `volume` `enable` option.
+fn audio_duck_enable(windows: &[(f64, f64)]) -> String {
+    windows
+        .iter()
+        .map(|(start, end)| format!("gte(t,{start:.4})*lt(t,{end:.4})"))
+        .collect::<Vec<_>>()
+        .join("+")
+}
+
+// ── plan assembly ────────────────────────────────────────────
+
+struct RenderPlan {
+    inputs: Vec<RenderInput>,
+    script: String,
+    flags: PlanFlags,
+}
+
+#[derive(Debug, Clone, Default)]
+struct PlanFlags {
+    chroma: bool,
+    overlay: bool,
+    drawtext: bool,
+    blur: bool,
+    blend: bool,
+    audio: bool,
+}
+
+fn build_render_plan(
+    project: &StudioProject,
+    resolved: &HashMap<String, ResolvedMedia>,
+    job_dir: &Path,
+    width: u32,
+    height: u32,
+    fps: u32,
+    total: f64,
+) -> Result<RenderPlan> {
+    build_render_plan_with_audio(project, resolved, job_dir, width, height, fps, total, false, 1.0)
+}
+
+fn build_render_plan_with_audio(
+    project: &StudioProject,
+    resolved: &HashMap<String, ResolvedMedia>,
+    job_dir: &Path,
+    width: u32,
+    height: u32,
+    fps: u32,
+    total: f64,
+    audio_only: bool,
+    audio_trim: f64,
+) -> Result<RenderPlan> {
+    let mut graph = RenderGraph::new(job_dir, width, height, fps, total, audio_only, audio_trim);
+    let solo_any = project.tracks.iter().any(|track| track.solo);
+    let active = |track: &StudioTrack| !track.muted && (!solo_any || track.solo);
+
+    // Visual tracks are stored top-to-bottom, so composite them bottom-to-top.
+    for track in project.tracks.iter().rev() {
+        if track.kind == StudioTrackKind::Audio || !active(track) {
+            continue;
+        }
+        for clip in &track.clips {
+            match clip.kind {
+                StudioClipKind::Text | StudioClipKind::Sticker => {
+                    if !audio_only {
+                        graph.build_text_layer(clip, &track.clips)?;
+                    }
+                }
+                StudioClipKind::Audio => {
+                    let Some(asset_id) = clip.asset_id.as_deref() else {
+                        continue;
+                    };
+                    let Some(asset) = resolved.get(asset_id) else {
+                        return Err(Error::Invalid(format!(
+                            "clip {} references an unknown asset",
+                            clip.id
+                        )));
+                    };
+                    let (start, _) = effective_source_range(clip, asset);
+                    let input_index = graph.add_input(RenderInput {
+                        path: asset.path.clone(),
+                        image: false,
+                        start_sec: Some(start),
+                        image_duration: clip.duration + 0.5,
+                    });
+                    graph.build_audio_node(input_index, clip, asset);
+                }
+                StudioClipKind::Media | StudioClipKind::Image => {
+                    let Some(asset_id) = clip.asset_id.as_deref() else {
+                        return Err(Error::Invalid(format!(
+                            "clip {} has no media asset",
+                            clip.id
+                        )));
+                    };
+                    let Some(asset) = resolved.get(asset_id) else {
+                        return Err(Error::Invalid(format!(
+                            "clip {} references an unknown asset",
+                            clip.id
+                        )));
+                    };
+                    let is_image = asset.kind == StudioAssetKind::Image
+                        || clip.kind == StudioClipKind::Image;
+                    let has_clip_audio = clip.kind == StudioClipKind::Media && asset.has_audio;
+                    if audio_only {
+                        if !has_clip_audio || clip.volume <= 0.0001 {
+                            continue;
+                        }
+                        let (source_start, _) = effective_source_range(clip, asset);
+                        let input_index = graph.add_input(RenderInput {
+                            path: asset.path.clone(),
+                            image: false,
+                            start_sec: Some(source_start),
+                            image_duration: clip.duration + 0.5,
+                        });
+                        graph.build_audio_node(input_index, clip, asset);
+                        continue;
+                    }
+                    let (source_start, _) = effective_source_range(clip, asset);
+                    let input_index = graph.add_input(RenderInput {
+                        path: asset.path.clone(),
+                        image: is_image,
+                        start_sec: if is_image { None } else { Some(source_start) },
+                        image_duration: clip.duration + 0.5,
+                    });
+                    if asset.kind != StudioAssetKind::Audio {
+                        graph.build_media_layer(input_index, clip, asset, &track.clips)?;
+                    }
+                    if has_clip_audio {
+                        graph.build_audio_node(input_index, clip, asset);
+                    }
+                }
+            }
+        }
+    }
+
+    // Audio-only tracks. They can also hold a media clip from an older project.
+    for track in &project.tracks {
+        if track.kind != StudioTrackKind::Audio || !active(track) {
+            continue;
+        }
+        for clip in &track.clips {
+            if clip.kind == StudioClipKind::Text || clip.kind == StudioClipKind::Sticker {
+                continue;
+            }
+            let Some(asset_id) = clip.asset_id.as_deref() else {
+                continue;
+            };
+            let Some(asset) = resolved.get(asset_id) else {
+                return Err(Error::Invalid(format!(
+                    "clip {} references an unknown asset",
+                    clip.id
+                )));
+            };
+            let (start, _) = effective_source_range(clip, asset);
+            let input_index = graph.add_input(RenderInput {
+                path: asset.path.clone(),
+                image: false,
+                start_sec: Some(start),
+                image_duration: clip.duration + 0.5,
+            });
+            graph.build_audio_node(input_index, clip, asset);
+        }
+    }
+
+    let flags = PlanFlags {
+        chroma: graph.used_chroma,
+        overlay: graph.used_overlay,
+        drawtext: graph.used_drawtext,
+        blur: graph.used_blur,
+        blend: graph.used_blend,
+        audio: graph.used_audio,
+    };
+    let inputs = graph.inputs.clone();
+    let script = graph.finalize()?;
+    Ok(RenderPlan {
+        inputs,
+        script,
+        flags,
+    })
+}
+
+async fn compute_aac_audio_trim(
+    ffmpeg: &Path,
+    project: &StudioProject,
+    resolved: &HashMap<String, ResolvedMedia>,
+    job_dir: &Path,
+    width: u32,
+    height: u32,
+    fps: u32,
+    total: f64,
+    capped: bool,
+    deadline: Option<std::time::Instant>,
+    cancel: Option<RenderCancel>,
+) -> Result<(f64, bool)> {
+    let script_path = job_dir.join("audio-true-peak-filter.txt");
+    let probe_path = job_dir.join("audio-true-peak.m4a");
+    let bitrate = delivery_audio_bitrate(capped);
+    let mut trim = 1.0_f64;
+    let mut best_trim = 1.0_f64;
+    let mut best_peak = f64::INFINITY;
+    let mut pending_trim: Option<f64> = None;
+    let mut has_audio = false;
+    let mut measured = false;
+    for attempt in 0..AUDIO_AAC_TRIM_MAX_PROBES {
+        check_cancelled(&cancel)?;
+        // Preview gets a bounded wall-clock window. Stop starting new probes
+        // once it is spent instead of cancelling the whole future and losing
+        // the trim already measured on a long timeline.
+        if preview_deadline_hit(deadline) {
+            break;
+        }
+        let plan = build_render_plan_with_audio(
+            project, resolved, job_dir, width, height, fps, total, true, trim,
+        )?;
+        if !plan.flags.audio {
+            break;
+        }
+        has_audio = true;
+        tokio::fs::write(&script_path, plan.script.as_bytes()).await?;
+        let mut args: Vec<OsString> = vec![
+            "-hide_banner".into(),
+            "-loglevel".into(),
+            "error".into(),
+            "-nostdin".into(),
+            "-y".into(),
+            "-threads".into(),
+            "2".into(),
+            "-filter_threads".into(),
+            "1".into(),
+        ];
+        args.extend(input_args(&plan.inputs, fps));
+        args.extend([
+            "-filter_complex_script".into(),
+            script_path.as_os_str().to_os_string(),
+            "-map".into(),
+            "[aout]".into(),
+            "-vn".into(),
+            "-c:a".into(),
+            "aac".into(),
+            "-aac_pns".into(),
+            "0".into(),
+            "-aac_tns".into(),
+            "0".into(),
+            "-b:a".into(),
+            bitrate.into(),
+            "-ar".into(),
+            "48000".into(),
+            "-ac".into(),
+            "2".into(),
+            "-t".into(),
+            format!("{total:.4}").into(),
+            "-movflags".into(),
+            "+faststart".into(),
+            "-f".into(),
+            "mp4".into(),
+            probe_path.as_os_str().to_os_string(),
+        ]);
+        let output = match run_capped_with_cancel(
+            ffmpeg,
+            args,
+            Some(job_dir),
+            preview_probe_timeout(deadline),
+            cancel.clone(),
+        )
+        .await
+        {
+            Ok(output) => output,
+            Err(err) => {
+                if preview_deadline_hit(deadline) {
+                    break;
+                }
+                let _ = tokio::fs::remove_file(&script_path).await;
+                let _ = tokio::fs::remove_file(&probe_path).await;
+                return Err(err);
+            }
+        };
+        if !output.status.success() {
+            if preview_deadline_hit(deadline) {
+                break;
+            }
+            let _ = tokio::fs::remove_file(&script_path).await;
+            let _ = tokio::fs::remove_file(&probe_path).await;
+            return Err(Error::Invalid(format!(
+                "AAC true-peak probe failed: {}",
+                stderr_tail(&output.stderr)
+            )));
+        }
+        let true_peak = match ffmpeg_true_peak_db_async(
+            ffmpeg,
+            &probe_path,
+            preview_probe_timeout(deadline),
+            cancel.clone(),
+        )
+        .await
+        {
+            Ok(peak) => peak,
+            Err(err) => {
+                if preview_deadline_hit(deadline) {
+                    break;
+                }
+                let _ = tokio::fs::remove_file(&script_path).await;
+                let _ = tokio::fs::remove_file(&probe_path).await;
+                return Err(err);
+            }
+        };
+        measured = true;
+        if !true_peak.is_finite() {
+            if true_peak.is_infinite() && true_peak.is_sign_negative() {
+                best_trim = trim;
+                best_peak = true_peak;
+                pending_trim = None;
+                break;
+            }
+            let _ = tokio::fs::remove_file(&script_path).await;
+            let _ = tokio::fs::remove_file(&probe_path).await;
+            return Err(Error::Invalid(format!(
+                "decoded AAC true peak was not finite: {true_peak}"
+            )));
+        }
+        if true_peak < best_peak {
+            best_peak = true_peak;
+            best_trim = trim;
+        }
+        // Native AAC-LC's reconstruction is slightly non-monotonic with input
+        // level on pathological high-frequency/noise material. Keep a small
+        // safety step, remember the best already-measured trim so a later
+        // probe can never regress a passing baseline, and fall back to a
+        // bounded halving sweep when the targeted steps bounce.
+        let Some(next) = next_aac_trim(attempt, trim, true_peak) else {
+            pending_trim = None;
+            break;
+        };
+        pending_trim = Some(next);
+        trim = next;
+    }
+    let _ = tokio::fs::remove_file(&script_path).await;
+    let _ = tokio::fs::remove_file(&probe_path).await;
+    if !has_audio {
+        return Ok((1.0, measured));
+    }
+    Ok((
+        bounded_preview_trim(best_trim, best_peak, pending_trim),
+        measured,
+    ))
+}
+
+/// Pick the next AAC preflight trim after `true_peak_db` was measured at
+/// `trim`. Returns `None` once the probe budget is spent or the measured peak
+/// is already at/below target. The first `AUDIO_AAC_TRIM_ATTEMPTS` probes take
+/// a targeted step toward the true-peak target; later probes halve the trim
+/// (still bounded by `AUDIO_AAC_TRIM_MAX_PROBES`) so non-monotonic AAC
+/// reconstruction cannot end with a master that still exceeds the target.
+fn next_aac_trim(attempt: usize, trim: f64, true_peak_db: f64) -> Option<f64> {
+    if true_peak_db <= AUDIO_AAC_TRUE_PEAK_TARGET_DB || !trim.is_finite() {
+        return None;
+    }
+    if attempt + 1 >= AUDIO_AAC_TRIM_MAX_PROBES {
+        return None;
+    }
+    let next = if attempt + 1 < AUDIO_AAC_TRIM_ATTEMPTS {
+        let scale = 10_f64.powf((AUDIO_AAC_TRUE_PEAK_TARGET_DB - true_peak_db) / 20.0)
+            * AUDIO_AAC_TRIM_SAFETY;
+        let max_trim = (trim - 0.005).max(AUDIO_AAC_TRIM_MIN);
+        (trim * scale).clamp(AUDIO_AAC_TRIM_MIN, max_trim)
+    } else {
+        (trim * 0.5).max(AUDIO_AAC_TRIM_MIN)
+    };
+    if next.is_finite() && next < trim - 1e-4 {
+        Some(next)
+    } else {
+        None
+    }
+}
+
+fn input_args(inputs: &[RenderInput], fps: u32) -> Vec<OsString> {
+    let mut args = Vec::new();
+    for input in inputs {
+        if input.image {
+            args.extend([
+                "-loop".into(),
+                "1".into(),
+                "-framerate".into(),
+                OsString::from(fps.to_string()),
+                "-t".into(),
+                OsString::from(format!("{:.3}", input.image_duration + 1.0)),
+            ]);
+        } else if let Some(start) = input.start_sec {
+            if start > 0.0005 {
+                args.extend([OsString::from("-ss"), OsString::from(format!("{start:.4}"))]);
+            }
+        }
+        args.extend([
+            OsString::from("-i"),
+            input.path.as_os_str().to_os_string(),
+        ]);
+    }
+    args
+}
+
+fn gpu_encoder_candidates(codec: StudioCodec) -> Vec<&'static str> {
+    match codec {
+        StudioCodec::H264 => vec![
+            "h264_nvenc",
+            "h264_qsv",
+            "h264_amf",
+            "h264_vaapi",
+            "h264_videotoolbox",
+        ],
+        StudioCodec::Hevc => vec![
+            "hevc_nvenc",
+            "hevc_qsv",
+            "hevc_amf",
+            "hevc_vaapi",
+            "hevc_videotoolbox",
+        ],
+        StudioCodec::Av1 => vec!["av1_nvenc", "av1_qsv", "av1_amf", "av1_vaapi"],
+    }
+}
+
+/// Linux VA-API render node for hardware encode. `FULLMOON_VAAPI_DEVICE`
+/// overrides discovery (an empty value disables VA-API probing).
+fn vaapi_device() -> Option<String> {
+    if let Ok(explicit) = std::env::var("FULLMOON_VAAPI_DEVICE") {
+        let trimmed = explicit.trim();
+        return if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        };
+    }
+    let mut nodes: Vec<(u32, PathBuf)> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir("/dev/dri") {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            let Some(index) = name
+                .strip_prefix("renderD")
+                .and_then(|rest| rest.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            nodes.push((index, entry.path()));
+        }
+    }
+    nodes.sort_by_key(|(index, _)| *index);
+    // Opening read+write mirrors what FFmpeg needs; an unreadable node (for
+    // example root:render without membership) silently falls back to software.
+    nodes
+        .into_iter()
+        .find(|(_, path)| {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(path)
+                .is_ok()
+        })
+        .map(|(_, path)| path.to_string_lossy().into_owned())
+}
+
+/// VA-API encoders consume hardware frames. Every timeline filter stays in
+/// software and only the final `[vout]` surface is uploaded as NV12.
+fn write_vaapi_filter_script(script: &Path, job_dir: &Path) -> std::io::Result<PathBuf> {
+    let mut body = std::fs::read_to_string(script)?;
+    if !body.ends_with('\n') {
+        body.push('\n');
+    }
+    body.push_str(";[vout]format=nv12,hwupload[vout_vaapi]\n");
+    let target = job_dir.join("filter-vaapi.txt");
+    std::fs::write(&target, body)?;
+    Ok(target)
+}
+
+async fn probe_gpu_encoder(
+    ffmpeg: &Path,
+    encoder: &str,
+    cancel: Option<RenderCancel>,
+) -> Result<bool> {
+    check_cancelled(&cancel)?;
+    let mut command = crate::performance::background(ffmpeg);
+    if encoder.ends_with("_vaapi") {
+        let Some(device) = vaapi_device() else {
+            return Ok(false);
+        };
+        command.args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-nostdin",
+            "-vaapi_device",
+            &device,
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=black:s=128x72:r=30:d=0.12",
+            "-vf",
+            "format=nv12,hwupload",
+            "-frames:v",
+            "2",
+            "-an",
+            "-c:v",
+            encoder,
+            "-b:v",
+            "600k",
+        ]);
+    } else {
+        command.args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-nostdin",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=black:s=128x72:r=30:d=0.12",
+            "-frames:v",
+            "2",
+            "-an",
+        ]);
+        match encoder {
+            "h264_nvenc" | "hevc_nvenc" | "av1_nvenc" => {
+                command.args(["-c:v", encoder, "-preset", "p4"]);
+            }
+            "h264_qsv" | "hevc_qsv" | "av1_qsv" => {
+                command.args(["-c:v", encoder, "-preset", "medium"]);
+            }
+            "h264_amf" | "hevc_amf" | "av1_amf" => {
+                command.args(["-c:v", encoder, "-quality", "speed"]);
+            }
+            "h264_videotoolbox" | "hevc_videotoolbox" => {
+                command.args(["-c:v", encoder, "-allow_sw", "0"]);
+            }
+            _ => return Ok(false),
+        }
+    }
+    command
+        .args(["-f", "null", "-"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let pending = tokio::time::timeout(Duration::from_secs(5), command.status());
+    tokio::pin!(pending);
+    let status = tokio::select! {
+        result = &mut pending => result,
+        _ = wait_for_cancel(cancel) => return Err(Error::Cancelled),
+    };
+    Ok(matches!(status, Ok(Ok(status)) if status.success()))
+}
+
+/// Audio bitrate reserved for capped exports (matches `ffmpeg_pass_args`).
+const CAPPED_AUDIO_KBPS: f64 = 128.0;
+
+fn delivery_audio_bitrate(capped: bool) -> &'static str {
+    if capped { "128k" } else { "160k" }
+}
+
+/// Video bitrate budget (kbps) for a byte cap after the 6% container margin and
+/// the audio track. `None` means the cap cannot even afford the 80 kbps floor
+/// that `codec_args` clamps to, so no encode attempt could ever fit.
+fn cap_video_budget_kbps(limit_bytes: u64, duration_sec: f64) -> Option<f64> {
+    if limit_bytes == 0 || duration_sec <= 0.0 {
+        return None;
+    }
+    let budget = (limit_bytes as f64 * 0.94 * 8.0) / (duration_sec * 1000.0) - CAPPED_AUDIO_KBPS;
+    if budget < 80.0 {
+        None
+    } else {
+        Some(budget)
+    }
+}
+
+/// Shrink a target bitrate by the measured byte overshoot (0.88 safety factor)
+/// so the next attempt lands under the cap.
+fn shrink_rate_for_cap(rate_kbps: u32, limit_bytes: u64, bytes: u64) -> u32 {
+    ((rate_kbps as f64) * 0.88 * (limit_bytes as f64 / bytes as f64))
+        .floor()
+        .clamp(64.0, 80_000.0) as u32
+}
+
+fn codec_args(
+    encoder: &str,
+    codec: StudioCodec,
+    rate_kbps: u32,
+    capped: bool,
+    pass: u8,
+    passlog: &Path,
+) -> Vec<String> {
+    let rate = rate_kbps.max(80);
+    let maxrate = format!("{rate}k");
+    let bufsize = format!("{}k", rate.saturating_mul(2));
+    let mut args: Vec<String> = Vec::new();
+    match encoder {
+        "libx264" => {
+            args.extend(["-c:v".into(), "libx264".into(), "-preset".into(), "medium".into()]);
+            if capped || pass > 0 {
+                args.extend([
+                    "-b:v".into(),
+                    maxrate.clone(),
+                    "-maxrate".into(),
+                    maxrate.clone(),
+                    "-bufsize".into(),
+                    bufsize,
+                ]);
+            } else {
+                args.extend([
+                    "-crf".into(),
+                    "20".into(),
+                    "-maxrate".into(),
+                    maxrate,
+                    "-bufsize".into(),
+                    bufsize,
+                ]);
+            }
+            args.extend(["-threads".into(), "2".into()]);
+            if pass > 0 {
+                args.extend([
+                    "-pass".into(),
+                    pass.to_string(),
+                    "-passlogfile".into(),
+                    passlog.to_string_lossy().into_owned(),
+                ]);
+            }
+        }
+        "libx265" => {
+            args.extend([
+                "-c:v".into(),
+                "libx265".into(),
+                "-preset".into(),
+                "fast".into(),
+                "-tag:v".into(),
+                "hvc1".into(),
+                "-x265-params".into(),
+                "pools=2:frame-threads=1".into(),
+                "-threads".into(),
+                "2".into(),
+            ]);
+            if capped {
+                args.extend([
+                    "-b:v".into(),
+                    maxrate.clone(),
+                    "-maxrate".into(),
+                    maxrate,
+                    "-bufsize".into(),
+                    bufsize,
+                ]);
+            } else {
+                args.extend(["-crf".into(), "24".into()]);
+            }
+        }
+        "libaom-av1" => {
+            args.extend([
+                "-c:v".into(),
+                "libaom-av1".into(),
+                "-cpu-used".into(),
+                "7".into(),
+                "-row-mt".into(),
+                "1".into(),
+                "-threads".into(),
+                "2".into(),
+            ]);
+            if capped {
+                args.extend([
+                    "-b:v".into(),
+                    maxrate.clone(),
+                    "-maxrate".into(),
+                    maxrate,
+                    "-bufsize".into(),
+                    bufsize,
+                ]);
+            } else {
+                args.extend(["-crf".into(), "30".into(), "-b:v".into(), "0".into()]);
+            }
+        }
+        other => {
+            let gpu = other.ends_with("_nvenc")
+                || other.ends_with("_qsv")
+                || other.ends_with("_amf")
+                || other.ends_with("_vaapi")
+                || other.ends_with("_videotoolbox");
+            if !gpu {
+                args.extend(["-c:v".into(), codec.software_encoder().into()]);
+            } else {
+                args.extend(["-c:v".into(), other.into()]);
+            }
+            args.extend([
+                "-b:v".into(),
+                maxrate.clone(),
+                "-maxrate".into(),
+                maxrate,
+                "-bufsize".into(),
+                bufsize,
+            ]);
+            if other.ends_with("_nvenc") {
+                args.extend(["-preset".into(), "p4".into(), "-tune".into(), "hq".into(), "-rc".into(), "vbr".into()]);
+            } else if other.ends_with("_qsv") {
+                args.extend(["-preset".into(), "medium".into()]);
+            } else if other.ends_with("_amf") {
+                args.extend(["-quality".into(), "speed".into(), "-rc".into(), "vbr_peak".into()]);
+            } else if other.ends_with("_vaapi") {
+                args.extend(["-rc_mode".into(), "VBR".into()]);
+            } else if other.ends_with("_videotoolbox") {
+                args.extend(["-allow_sw".into(), "1".into()]);
+            }
+            if codec == StudioCodec::Hevc {
+                args.extend(["-tag:v".into(), "hvc1".into()]);
+            } else if codec == StudioCodec::Av1 {
+                args.extend(["-tag:v".into(), "av01".into()]);
+            }
+            args.extend(["-threads".into(), "2".into()]);
+        }
+    }
+    args
+}
+
+struct JobContext<'a> {
+    ffmpeg: &'a Path,
+    job_dir: &'a Path,
+    inputs: &'a [RenderInput],
+    script: &'a Path,
+    width: u32,
+    height: u32,
+    fps: u32,
+    total: f64,
+}
+
+fn ffmpeg_pass_args(
+    ctx: &JobContext<'_>,
+    filter_script: &Path,
+    video_label: &str,
+    encoder: &str,
+    codec: StudioCodec,
+    rate_kbps: u32,
+    capped: bool,
+    pass: u8,
+    passlog: &Path,
+    output: Option<&Path>,
+) -> Vec<OsString> {
+    let mut args: Vec<OsString> = vec![
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-nostdin".into(),
+        "-y".into(),
+        "-threads".into(),
+        "2".into(),
+        "-filter_threads".into(),
+        "1".into(),
+    ];
+    if encoder.ends_with("_vaapi") {
+        if let Some(device) = vaapi_device() {
+            args.extend([OsString::from("-vaapi_device"), OsString::from(device)]);
+        }
+    }
+    args.extend(input_args(ctx.inputs, ctx.fps));
+    args.extend([
+        "-filter_complex_script".into(),
+        filter_script.as_os_str().to_os_string(),
+        "-map".into(),
+        video_label.into(),
+        "-map".into(),
+        "[aout]".into(),
+    ]);
+    args.extend(
+        codec_args(encoder, codec, rate_kbps, capped, pass, passlog)
+            .into_iter()
+            .map(OsString::from),
+    );
+    if pass == 1 || output.is_none() {
+        args.extend(["-an".into(), "-f".into(), "null".into(), "-".into()]);
+        return args;
+    }
+    args.extend([
+        "-c:a".into(),
+        "aac".into(),
+        // Native AAC PNS/TNS can create decoded peaks well above the pre-AAC
+        // ceiling on dense noise and high-frequency tones. Keep those coding
+        // tools off for the delivery master so the shared limiter's headroom
+        // actually carries through to the decoded stream.
+        "-aac_pns".into(),
+        "0".into(),
+        "-aac_tns".into(),
+        "0".into(),
+        "-b:a".into(),
+        delivery_audio_bitrate(capped).into(),
+        "-ar".into(),
+        "48000".into(),
+        "-ac".into(),
+        "2".into(),
+        "-t".into(),
+        format!("{:.4}", ctx.total).into(),
+        "-movflags".into(),
+        "+faststart".into(),
+    ]);
+    if !encoder.ends_with("_vaapi") {
+        args.extend(["-pix_fmt".into(), "yuv420p".into()]);
+    }
+    args.extend([
+        "-max_muxing_queue_size".into(),
+        "2048".into(),
+        "-progress".into(),
+        "pipe:1".into(),
+        "-nostats".into(),
+        "-f".into(),
+        "mp4".into(),
+    ]);
+    if let Some(output) = output {
+        args.push(output.as_os_str().to_os_string());
+    }
+    args
+}
+
+fn parse_progress_seconds(line: &str) -> Option<f64> {
+    if let Some(raw) = line.strip_prefix("out_time_us=") {
+        return raw.trim().parse::<f64>().ok().map(|us| us / 1_000_000.0);
+    }
+    if let Some(raw) = line.strip_prefix("out_time_ms=") {
+        // FFmpeg's progress key is historically microseconds despite the name.
+        return raw.trim().parse::<f64>().ok().map(|us| us / 1_000_000.0);
+    }
+    if let Some(raw) = line.strip_prefix("out_time=") {
+        let parts: Vec<&str> = raw.trim().split(':').collect();
+        if parts.len() == 3 {
+            let h = parts[0].parse::<f64>().ok()?;
+            let m = parts[1].parse::<f64>().ok()?;
+            let s = parts[2].parse::<f64>().ok()?;
+            return Some(h * 3600.0 + m * 60.0 + s);
+        }
+    }
+    None
+}
+
+fn progress_emit(
+    progress: &Arc<dyn Fn(u8) + Send + Sync>,
+    last: &Arc<AtomicU8>,
+    pct: u8,
+) {
+    let pct = pct.min(100);
+    let previous = last.fetch_max(pct, Ordering::Relaxed);
+    if pct > previous {
+        progress(pct);
+    }
+}
+
+async fn run_ffmpeg_pass(
+    ctx: &JobContext<'_>,
+    args: Vec<OsString>,
+    pass: u8,
+    total_passes: u8,
+    progress: Arc<dyn Fn(u8) + Send + Sync>,
+    last_pct: Arc<AtomicU8>,
+    cancel: Option<RenderCancel>,
+) -> Result<()> {
+    check_cancelled(&cancel)?;
+    let mut command = crate::performance::background(ctx.ffmpeg);
+    command
+        .args(args)
+        .current_dir(ctx.job_dir)
+        .kill_on_drop(true)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command
+        .spawn()
+        .map_err(|e| Error::Invalid(format!("could not start ffmpeg: {e}")))?;
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let base_pct: u8 = if total_passes == 2 && pass == 1 { 0 } else { 45 };
+    let span: f64 = if total_passes == 2 { 45.0 } else { 96.0 };
+    let end_pct: u8 = if total_passes == 2 && pass == 1 { 45 } else { 98 };
+    let total = ctx.total.max(0.1);
+    let task_progress = Arc::clone(&progress);
+    let task_last_pct = Arc::clone(&last_pct);
+    let progress_task = tokio::spawn(async move {
+        let Some(stdout) = stdout else {
+            return;
+        };
+        let mut lines = BufReader::new(stdout).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            if let Some(seconds) = parse_progress_seconds(&line) {
+                let fraction = (seconds / total).clamp(0.0, 1.0);
+                let pct = base_pct + (fraction * span).round() as u8;
+                progress_emit(&task_progress, &task_last_pct, pct.min(end_pct));
+            }
+        }
+    });
+    let stderr_task = tokio::spawn(async move {
+        let mut collected = Vec::new();
+        let Some(mut stderr) = stderr else {
+            return collected;
+        };
+        let mut buf = [0u8; 4096];
+        loop {
+            match stderr.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if collected.len() < 64 * 1024 {
+                        let take = n.min(64 * 1024 - collected.len());
+                        collected.extend_from_slice(&buf[..take]);
+                    }
+                }
+            }
+        }
+        collected
+    });
+    let timeout = tokio::time::sleep(Duration::from_secs(45 * 60));
+    tokio::pin!(timeout);
+    let mut timed_out = false;
+    let mut cancelled = false;
+    let mut wait_error = None;
+    let status = tokio::select! {
+        result = child.wait() => match result {
+            Ok(status) => Some(status),
+            Err(error) => {
+                wait_error = Some(Error::Invalid(format!("could not wait for ffmpeg: {error}")));
+                None
+            }
+        },
+        _ = &mut timeout => {
+            timed_out = true;
+            None
+        }
+        _ = wait_for_cancel(cancel.clone()) => {
+            cancelled = true;
+            None
+        }
+    };
+    if timed_out || cancelled || wait_error.is_some() {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+    }
+    let _ = progress_task.await;
+    let stderr = stderr_task.await.unwrap_or_default();
+    if let Some(error) = wait_error {
+        return Err(error);
+    }
+    if cancelled {
+        return Err(Error::Cancelled);
+    }
+    if timed_out {
+        return Err(Error::Invalid("ffmpeg render timed out after 45 minutes".into()));
+    }
+    match status {
+        Some(status) if status.success() => {
+            progress_emit(&progress, &last_pct, end_pct);
+            Ok(())
+        }
+        Some(status) => Err(Error::Invalid(format!(
+            "ffmpeg exited with {:?}: {}",
+            status.code(),
+            stderr_tail(&stderr)
+        ))),
+        None => Err(Error::Invalid("ffmpeg render failed before exiting".into())),
+    }
+}
+
+async fn validate_destination(
+    raw: &str,
+    resolved: &HashMap<String, ResolvedMedia>,
+    root: &Path,
+) -> Result<PathBuf> {
+    let raw = raw.trim();
+    if raw.is_empty() || raw.len() > 4096 {
+        return Err(Error::Invalid("export destination is empty".into()));
+    }
+    let path = PathBuf::from(raw);
+    if !path.is_absolute() {
+        return Err(Error::Invalid(
+            "export destination must be an absolute path".into(),
+        ));
+    }
+    if !path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("mp4"))
+        .unwrap_or(false)
+    {
+        return Err(Error::Invalid("Studio exports MP4 files".into()));
+    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| Error::Invalid("export destination has no parent folder".into()))?;
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| Error::Invalid("export destination has no file name".into()))?;
+    let parent = tokio::fs::canonicalize(parent)
+        .await
+        .map_err(|_| Error::Invalid("export folder does not exist".into()))?;
+    if !tokio::fs::metadata(&parent)
+        .await
+        .map(|m| m.is_dir())
+        .unwrap_or(false)
+    {
+        return Err(Error::Invalid("export destination is not a folder".into()));
+    }
+    let destination = parent.join(file_name);
+    if tokio::fs::metadata(&destination)
+        .await
+        .map(|m| m.is_dir())
+        .unwrap_or(false)
+    {
+        return Err(Error::Invalid("export destination is a folder".into()));
+    }
+    let destination_canonical = if destination.exists() {
+        tokio::fs::canonicalize(&destination).await.ok()
+    } else {
+        Some(destination.clone())
+    };
+    if let Some(dest) = destination_canonical {
+        for asset in resolved.values() {
+            if let Ok(source) = tokio::fs::canonicalize(&asset.path).await {
+                if source == dest {
+                    return Err(Error::Invalid(
+                        "an export cannot overwrite an imported source file".into(),
+                    ));
+                }
+            }
+        }
+    }
+    // Also refuse a destination inside the Studio render scratch tree.
+    if parent.starts_with(renders_dir(root)) {
+        return Err(Error::Invalid(
+            "choose a destination outside the internal render cache".into(),
+        ));
+    }
+    Ok(destination)
+}
+
+/// Resolve every asset referenced by a project into the shared render-ready
+/// media map. Export and the preview AAC trim probe both use this so they
+/// consume identical has_audio flags and normalize peaks.
+async fn resolve_project_media(
+    root: &Path,
+    project: &StudioProject,
+    settings: &crate::model::ClipSettings,
+) -> Result<HashMap<String, ResolvedMedia>> {
+    let mut needed = HashSet::new();
+    for track in &project.tracks {
+        for clip in &track.clips {
+            if let Some(asset_id) = clip.asset_id.as_deref() {
+                needed.insert(asset_id.to_string());
+            }
+        }
+    }
+    let mut resolved: HashMap<String, ResolvedMedia> = HashMap::new();
+    for asset_id in needed {
+        let Some(asset) = project.assets.iter().find(|a| a.id == asset_id) else {
+            return Err(Error::Invalid(format!(
+                "project references missing media asset {asset_id}"
+            )));
+        };
+        let path = resolve_asset_in(root, asset).await.map_err(|_| {
+            Error::Invalid(format!(
+                "media file for '{}' is missing or was not imported through Studio",
+                asset.name
+            ))
+        })?;
+        let probe = probe_media(settings, &path, asset.kind).await?;
+        let normalize_needed = project.tracks.iter().any(|track| {
+            track
+                .clips
+                .iter()
+                .any(|clip| clip.normalize && clip.asset_id.as_deref() == Some(asset_id.as_str()))
+        });
+        let peak = if probe.has_audio && normalize_needed {
+            let peaks = peaks_for(root, asset).await?;
+            peaks
+                .peak
+                .filter(|value| value.is_finite())
+                .unwrap_or_else(|| peak_from_buckets(&peaks.buckets))
+        } else {
+            0.0
+        };
+        resolved.insert(
+            asset_id,
+            ResolvedMedia {
+                path,
+                kind: probe.kind,
+                duration_sec: probe.duration_sec,
+                has_audio: probe.has_audio,
+                peak,
+            },
+        );
+    }
+    Ok(resolved)
+}
+
+/// Measure the same audio-only AAC true-peak trim the exporter will put after
+/// the limiter, so the preview can apply the matching post-limiter gain.
+async fn preview_trim_core(
+    project: &StudioProject,
+    capped: bool,
+    root: &Path,
+) -> Result<StudioPreviewTrimResult> {
+    let make = |audio_trim: f64, has_audio: bool, probed: bool| StudioPreviewTrimResult {
+        audio_trim,
+        capped,
+        has_audio,
+        probed,
+    };
+    let mut project = project.clone();
+    normalize_project(&mut project);
+    let duration = project_duration(&project);
+    if duration < 0.1 || project.tracks.iter().all(|t| t.clips.is_empty()) {
+        return Ok(make(1.0, false, false));
+    }
+    let solo_any = project.tracks.iter().any(|track| track.solo);
+    let declared_audio = project.tracks.iter().any(|track| {
+        !track.muted
+            && (!solo_any || track.solo)
+            && track.clips.iter().any(|clip| {
+                if clip.volume <= 0.0001
+                    || matches!(clip.kind, StudioClipKind::Text | StudioClipKind::Sticker)
+                {
+                    return false;
+                }
+                clip.asset_id
+                    .as_deref()
+                    .and_then(|id| project.assets.iter().find(|a| a.id == id))
+                    .map(|asset| asset.has_audio)
+                    .unwrap_or(false)
+            })
+    });
+    if !declared_audio {
+        return Ok(make(1.0, false, false));
+    }
+    if duration > AUDIO_PREVIEW_TRIM_MAX_DURATION {
+        return Ok(make(1.0, true, false));
+    }
+    let settings = clips::load_settings().await;
+    let resolved = resolve_project_media(root, &project, &settings).await?;
+    let has_audio = project.tracks.iter().any(|track| {
+        !track.muted
+            && (!solo_any || track.solo)
+            && track.clips.iter().any(|clip| {
+                if clip.volume <= 0.0001
+                    || matches!(clip.kind, StudioClipKind::Text | StudioClipKind::Sticker)
+                {
+                    return false;
+                }
+                clip.asset_id
+                    .as_deref()
+                    .and_then(|id| resolved.get(id))
+                    .map(|asset| asset.has_audio)
+                    .unwrap_or(false)
+            })
+    });
+    if !has_audio {
+        return Ok(make(1.0, false, false));
+    }
+    let ffmpeg = clips::tool_for(&settings, "ffmpeg");
+    let job_dir = renders_dir(root).join(format!(
+        "preview-trim-{}-{}",
+        sanitize_key(&project.id, "project"),
+        uuid::Uuid::new_v4()
+            .simple()
+            .to_string()
+            .chars()
+            .take(8)
+            .collect::<String>()
+    ));
+    paths::ensure_dir(&job_dir).await?;
+    let deadline = std::time::Instant::now()
+        + AUDIO_PREVIEW_TRIM_TIMEOUT;
+    let probe = tokio::time::timeout(
+        AUDIO_PREVIEW_TRIM_TIMEOUT + Duration::from_secs(2),
+        compute_aac_audio_trim(
+            &ffmpeg,
+            &project,
+            &resolved,
+            &job_dir,
+            project.width,
+            project.height,
+            project.fps,
+            duration,
+            capped,
+            Some(deadline),
+            None,
+        ),
+    )
+    .await;
+    let _ = tokio::fs::remove_dir_all(&job_dir).await;
+    match probe {
+        Ok(Ok((trim, measured))) if measured => {
+            Ok(make(trim.clamp(AUDIO_AAC_TRIM_MIN, 1.0), true, true))
+        }
+        // Preview must never fail to play because the optional delivery probe
+        // was too slow or ffmpeg hiccuped: keep unity until the next edit.
+        Ok(_) | Err(_) => Ok(make(1.0, true, false)),
+    }
+}
+
+/// Removes the private partial MP4 and the per-job filter/text scratch files
+/// unless the render fully finalizes. Successful jobs are kept because the
+/// render result exposes `filter_graph_path` for diagnostics.
+struct RenderScratchGuard {
+    job_dir: PathBuf,
+    temp_output: Option<PathBuf>,
+    keep: bool,
+}
+
+impl RenderScratchGuard {
+    fn new(job_dir: PathBuf) -> Self {
+        Self {
+            job_dir,
+            temp_output: None,
+            keep: false,
+        }
+    }
+
+    fn track_output(&mut self, path: &Path) {
+        self.temp_output = Some(path.to_path_buf());
+    }
+
+    fn disarm(&mut self) {
+        self.keep = true;
+    }
+}
+
+impl Drop for RenderScratchGuard {
+    fn drop(&mut self) {
+        if self.keep {
+            return;
+        }
+        if let Some(path) = self.temp_output.take() {
+            let _ = std::fs::remove_file(path);
+        }
+        let _ = std::fs::remove_dir_all(&self.job_dir);
+    }
+}
+
+/// Shared with the Studio and replaymod integration tests; production IPC
+/// reaches the same code through `render_core_with_cancel`.
+pub(crate) async fn render_core<P>(
+    req: &StudioRenderRequest,
+    root: &Path,
+    progress: P,
+) -> Result<StudioRenderResult>
+where
+    P: Fn(u8) + Send + Sync + 'static,
+{
+    render_core_with_cancel(req, root, progress, None).await
+}
+
+async fn render_core_with_cancel<P>(
+    req: &StudioRenderRequest,
+    root: &Path,
+    progress: P,
+    cancel: Option<RenderCancel>,
+) -> Result<StudioRenderResult>
+where
+    P: Fn(u8) + Send + Sync + 'static,
+{
+    let progress: Arc<dyn Fn(u8) + Send + Sync> = Arc::new(progress);
+    let last_pct = Arc::new(AtomicU8::new(0));
+    progress_emit(&progress, &last_pct, 0);
+    check_cancelled(&cancel)?;
+
+    if req.width < 320 || req.height < 320 || req.width > 7680 || req.height > 7680 {
+        return Err(Error::Invalid("render dimensions are out of range".into()));
+    }
+    if req.width % 2 != 0 || req.height % 2 != 0 {
+        return Err(Error::Invalid("render dimensions must be even".into()));
+    }
+    if !(15..=60).contains(&req.fps) {
+        return Err(Error::Invalid("render frame rate must be 15–60 fps".into()));
+    }
+    if let Some(cap) = req.cap_mb {
+        if !(1..=5000).contains(&cap) {
+            return Err(Error::Invalid("size cap is out of range".into()));
+        }
+    }
+    let mut project = req.project.clone();
+    normalize_project(&mut project);
+    let duration = project_duration(&project);
+    if duration < 0.1 {
+        return Err(Error::Invalid(
+            "add at least one clip before rendering".into(),
+        ));
+    }
+    if duration > 6.0 * 3600.0 {
+        return Err(Error::Invalid("render timeline is longer than six hours".into()));
+    }
+    let clip_count: usize = project.tracks.iter().map(|t| t.clips.len()).sum();
+    if clip_count > 2000 {
+        return Err(Error::Invalid(
+            "a single render can contain at most 2000 clips".into(),
+        ));
+    }
+    if let Some(cap) = req.cap_mb {
+        if cap_video_budget_kbps(u64::from(cap) * 1_000_000, duration).is_none() {
+            return Err(Error::Invalid(format!(
+                "a {} MB cap cannot fit a {:.0}s timeline (it would need less than the 80 kbps minimum video bitrate); shorten the timeline or raise the cap",
+                cap, duration
+            )));
+        }
+    }
+
+    let settings = clips::load_settings().await;
+    let ffmpeg = clips::tool_for(&settings, "ffmpeg");
+    let resolved = resolve_project_media(root, &project, &settings).await?;
+
+    let destination = match req.destination.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => Some(validate_destination(raw, &resolved, root).await?),
+        _ => None,
+    };
+    if destination.is_none() && project.tracks.iter().all(|t| t.clips.is_empty()) {
+        return Err(Error::Invalid("nothing to render".into()));
+    }
+
+    let job_id = format!(
+        "{}-{}",
+        sanitize_key(&project.id, "project"),
+        uuid::Uuid::new_v4()
+            .simple()
+            .to_string()
+            .chars()
+            .take(8)
+            .collect::<String>()
+    );
+    let job_dir = renders_dir(root).join(&job_id);
+    paths::ensure_dir(&job_dir).await?;
+    let mut scratch = RenderScratchGuard::new(job_dir.clone());
+    let script_path = job_dir.join("filter_complex_script.txt");
+    check_cancelled(&cancel)?;
+    let cap_bytes = req.cap_mb.map(|mb| u64::from(mb) * 1_000_000);
+    let capped = cap_bytes.is_some();
+    let (audio_trim, _) = compute_aac_audio_trim(
+        &ffmpeg,
+        &project,
+        &resolved,
+        &job_dir,
+        req.width,
+        req.height,
+        req.fps,
+        duration,
+        capped,
+        None,
+        cancel.clone(),
+    )
+    .await?;
+    check_cancelled(&cancel)?;
+    let plan = build_render_plan_with_audio(
+        &project,
+        &resolved,
+        &job_dir,
+        req.width,
+        req.height,
+        req.fps,
+        duration,
+        false,
+        audio_trim,
+    )?;
+    tokio::fs::write(&script_path, plan.script.as_bytes()).await?;
+
+    let mut rate = if let Some(limit) = cap_bytes {
+        let budget = cap_video_budget_kbps(limit, duration).unwrap_or(80.0);
+        budget
+            .min(req.bitrate_kbps.max(80) as f64)
+            .clamp(80.0, 80_000.0)
+            .round() as u32
+    } else {
+        req.bitrate_kbps.clamp(80, 80_000)
+    };
+
+    let (_, library_id) = (
+        destination.clone(),
+        format!("studio-{}", uuid::Uuid::new_v4().simple()),
+    );
+    let temp_output = if let Some(dest) = &destination {
+        dest.parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join(format!(
+                ".fullmoon-render-{}.mp4",
+                uuid::Uuid::new_v4().simple()
+            ))
+    } else {
+        paths::ensure_dir(&paths::clips_dir()).await?;
+        paths::clips_dir().join(format!(".fullmoon-render-{}.mp4", uuid::Uuid::new_v4().simple()))
+    };
+    scratch.track_output(&temp_output);
+    check_cancelled(&cancel)?;
+    let ctx = JobContext {
+        ffmpeg: &ffmpeg,
+        job_dir: &job_dir,
+        inputs: &plan.inputs,
+        script: &script_path,
+        width: req.width,
+        height: req.height,
+        fps: req.fps,
+        total: duration,
+    };
+
+    crate::performance::idle().await;
+    let mut chosen_encoder = String::new();
+    let mut chosen_gpu = false;
+    let mut chosen_passes = 1u8;
+    let mut success = false;
+
+    check_cancelled(&cancel)?;
+    // GPU-first for every export, including size-capped presets. Every candidate
+    // is actually probed before it is selected. A capped hardware encode is
+    // single-pass VBR: if it overshoots the byte cap we retry once with the
+    // rate shrunk by the measured overshoot, then fall back to the software
+    // loop below (capped H.264 still has its 2-pass size-cap guarantee there).
+    for encoder in gpu_encoder_candidates(req.codec) {
+        if !probe_gpu_encoder(&ffmpeg, encoder, cancel.clone()).await? {
+            continue;
+        }
+        let passlog = job_dir.join("gpu-pass");
+        let (filter_script, video_label) = if encoder.ends_with("_vaapi") {
+            match write_vaapi_filter_script(ctx.script, ctx.job_dir) {
+                Ok(script) => (script, "[vout_vaapi]"),
+                Err(_) => continue,
+            }
+        } else {
+            (ctx.script.to_path_buf(), "[vout]")
+        };
+        let mut gpu_rate = rate;
+        for gpu_attempt in 0..2 {
+            let args = ffmpeg_pass_args(
+                &ctx,
+                &filter_script,
+                video_label,
+                encoder,
+                req.codec,
+                gpu_rate,
+                capped,
+                0,
+                &passlog,
+                Some(&temp_output),
+            );
+            match run_ffmpeg_pass(
+                &ctx,
+                args,
+                0,
+                1,
+                progress.clone(),
+                last_pct.clone(),
+                cancel.clone(),
+            )
+            .await
+            {
+                Ok(()) => {
+                    let bytes = tokio::fs::metadata(&temp_output)
+                        .await
+                        .map(|m| m.len())
+                        .unwrap_or(0);
+                    if bytes > 0 && cap_bytes.map_or(true, |limit| bytes <= limit) {
+                        chosen_encoder = encoder.to_string();
+                        chosen_gpu = true;
+                        chosen_passes = 1;
+                        success = true;
+                        break;
+                    }
+                    let _ = tokio::fs::remove_file(&temp_output).await;
+                    match cap_bytes {
+                        Some(limit) if bytes > limit => {
+                            let next = shrink_rate_for_cap(gpu_rate, limit, bytes);
+                            if gpu_attempt == 0 && next.max(80) < gpu_rate.max(80) {
+                                gpu_rate = next;
+                                continue;
+                            }
+                            break;
+                        }
+                        _ => break,
+                    }
+                }
+                Err(Error::Cancelled) => return Err(Error::Cancelled),
+                Err(_) => {
+                    let _ = tokio::fs::remove_file(&temp_output).await;
+                    let _ = tokio::fs::remove_file(&passlog).await;
+                    // Try the next hardware candidate, then software.
+                    break;
+                }
+            }
+        }
+        if success {
+            break;
+        }
+    }
+
+    if !success {
+        let software = req.codec.software_encoder().to_string();
+        let two_pass = capped && req.codec == StudioCodec::H264;
+        let mut last_error: Option<Error> = None;
+        for attempt in 0..4 {
+            check_cancelled(&cancel)?;
+            let passlog = job_dir.join(format!("pass-{attempt}"));
+            let passes = if two_pass { 2u8 } else { 1u8 };
+            let mut attempt_ok = true;
+            if two_pass {
+                let first = ffmpeg_pass_args(
+                    &ctx,
+                    ctx.script,
+                    "[vout]",
+                    &software,
+                    req.codec,
+                    rate,
+                    true,
+                    1,
+                    &passlog,
+                    None,
+                );
+                if let Err(err) = run_ffmpeg_pass(
+                    &ctx,
+                    first,
+                    1,
+                    2,
+                    progress.clone(),
+                    last_pct.clone(),
+                    cancel.clone(),
+                )
+                .await
+                {
+                    if matches!(err, Error::Cancelled) {
+                        return Err(Error::Cancelled);
+                    }
+                    last_error = Some(err);
+                    attempt_ok = false;
+                }
+            }
+            if attempt_ok {
+                let second = ffmpeg_pass_args(
+                    &ctx,
+                    ctx.script,
+                    "[vout]",
+                    &software,
+                    req.codec,
+                    rate,
+                    capped,
+                    if two_pass { 2 } else { 0 },
+                    &passlog,
+                    Some(&temp_output),
+                );
+                if let Err(err) = run_ffmpeg_pass(
+                    &ctx,
+                    second,
+                    if two_pass { 2 } else { 0 },
+                    passes,
+                    progress.clone(),
+                    last_pct.clone(),
+                    cancel.clone(),
+                )
+                .await
+                {
+                    if matches!(err, Error::Cancelled) {
+                        return Err(Error::Cancelled);
+                    }
+                    last_error = Some(err);
+                    attempt_ok = false;
+                }
+            }
+            if !attempt_ok {
+                let _ = tokio::fs::remove_file(&temp_output).await;
+                break;
+            }
+            let bytes = tokio::fs::metadata(&temp_output)
+                .await
+                .map(|m| m.len())
+                .unwrap_or(0);
+            if bytes == 0 {
+                last_error = Some(Error::Invalid("ffmpeg produced an empty file".into()));
+                let _ = tokio::fs::remove_file(&temp_output).await;
+                break;
+            }
+            if let Some(limit) = cap_bytes {
+                if bytes > limit && attempt < 3 {
+                    rate = shrink_rate_for_cap(rate, limit, bytes);
+                    let _ = tokio::fs::remove_file(&temp_output).await;
+                    continue;
+                }
+                if bytes > limit {
+                    last_error = Some(Error::Invalid(format!(
+                        "could not fit the export under {} MB (last attempt {} MB)",
+                        limit / 1_000_000,
+                        (bytes as f64 / 1_000_000.0).round()
+                    )));
+                    let _ = tokio::fs::remove_file(&temp_output).await;
+                    break;
+                }
+            }
+            chosen_encoder = software.clone();
+            chosen_gpu = false;
+            chosen_passes = passes;
+            success = true;
+            break;
+        }
+        if !success {
+            return Err(last_error.unwrap_or_else(|| {
+                Error::Invalid("ffmpeg render failed before producing a file".into())
+            }));
+        }
+    }
+
+    check_cancelled(&cancel)?;
+    // Finalize atomically into either the chosen destination or the clip library.
+    let (clip_result, final_path) = if let Some(destination) = destination {
+        replace_file(&temp_output, &destination).await?;
+        (None, destination)
+    } else {
+        let final_path = paths::clips_dir().join(format!("{library_id}.mp4"));
+        replace_file(&temp_output, &final_path).await?;
+        let events: Vec<Marker> = project
+            .markers
+            .iter()
+            .map(|marker| Marker {
+                kind: marker.kind.clone(),
+                offset_s: marker.time,
+            })
+            .collect();
+        /* A Studio render is an edit of library media, not a live capture: name
+        the game outright so register() never reads the running recorder or a
+        PUBG replay for it. */
+        let source = clips::ClipSource {
+            game: "minecraft".into(),
+            ended_utc: None,
+            clip_start_utc: None,
+            replay: None,
+        };
+        let clip =
+            clips::register(&settings, library_id, final_path.clone(), None, events, Some(source))
+                .await?;
+        (Some(clip), final_path)
+    };
+    let size_bytes = tokio::fs::metadata(&final_path).await?.len();
+    let actual_duration = match &clip_result {
+        Some(clip) => clip.duration_sec.unwrap_or(duration),
+        None => probe_media(&settings, &final_path, StudioAssetKind::Video)
+            .await
+            .map(|probe| probe.duration_sec)
+            .unwrap_or(duration),
+    };
+    progress_emit(&progress, &last_pct, 100);
+    scratch.disarm();
+    Ok(StudioRenderResult {
+        project_id: project.id,
+        clip: clip_result,
+        output_path: Some(final_path.to_string_lossy().into_owned()),
+        size_bytes,
+        duration_sec: actual_duration,
+        width: req.width,
+        height: req.height,
+        fps: req.fps,
+        codec: req.codec,
+        encoder: chosen_encoder,
+        gpu: chosen_gpu,
+        passes: chosen_passes,
+        filter_graph_path: script_path.to_string_lossy().into_owned(),
+        audio_trim,
+    })
+}
+
+#[tauri::command]
+pub async fn studio_render(
+    req: StudioRenderRequest,
+    progress: tauri::ipc::Channel<u8>,
+    render_id: Option<String>,
+) -> Result<StudioRenderResult> {
+    let cancel_id = render_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned);
+    if cancel_id.as_ref().is_some_and(|id| id.len() > 128) {
+        return Err(Error::Invalid("render id is invalid".into()));
+    }
+    let cancel = cancel_id.as_deref().map(register_render_cancel);
+    let result = render_core_with_cancel(
+        &req,
+        &paths::root(),
+        move |pct| {
+            let _ = progress.send(pct);
+        },
+        cancel,
+    )
+    .await;
+    if let Some(id) = cancel_id.as_deref() {
+        finish_render_cancel(id);
+    }
+    result
+}
+
+#[tauri::command]
+pub async fn studio_render_cancel(render_id: String) -> Result<()> {
+    let id = render_id.trim();
+    if id.is_empty() || id.len() > 128 {
+        return Err(Error::Invalid("render id is invalid".into()));
+    }
+    request_render_cancel(id);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn studio_preview_trim(req: StudioPreviewTrimRequest) -> Result<StudioPreviewTrimResult> {
+    preview_trim_core(&req.project, req.capped, &paths::root()).await
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::time::Instant;
+
+    fn scratch_dir(name: &str) -> PathBuf {
+        // Prefer an explicit scratch location so evidence/test runs never need
+        // to write outside the lane build directory.
+        let base = std::env::var_os("FULLMOON_STUDIO_SCRATCH")
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("CARGO_TARGET_DIR")
+                    .map(|target| PathBuf::from(target).join("studio-test-tmp"))
+            })
+            .unwrap_or_else(std::env::temp_dir);
+        let dir = base.join(format!(
+            "fullmoon-studio-{}-{}",
+            name,
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn evidence_dir() -> PathBuf {
+        std::env::var("FULLMOON_STUDIO_EVIDENCE")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from("/mnt/ssd120/evidence/fullmoon-studio"))
+    }
+
+    fn video_clip(id: &str, asset_id: Option<&str>, start: f64, duration: f64) -> StudioClip {
+        StudioClip {
+            id: id.into(),
+            kind: StudioClipKind::Media,
+            asset_id: asset_id.map(str::to_string),
+            name: id.into(),
+            start,
+            duration,
+            source_start: 0.0,
+            source_span: duration,
+            ..StudioClip::default()
+        }
+    }
+
+    fn audio_clip(id: &str, asset_id: &str, start: f64, duration: f64) -> StudioClip {
+        StudioClip {
+            id: id.into(),
+            kind: StudioClipKind::Audio,
+            asset_id: Some(asset_id.into()),
+            name: id.into(),
+            start,
+            duration,
+            source_start: 0.0,
+            source_span: duration,
+            volume: 0.8,
+            ..StudioClip::default()
+        }
+    }
+
+    fn image_clip(id: &str, asset_id: &str, start: f64, duration: f64) -> StudioClip {
+        StudioClip {
+            id: id.into(),
+            kind: StudioClipKind::Image,
+            asset_id: Some(asset_id.into()),
+            name: id.into(),
+            start,
+            duration,
+            source_span: 0.0,
+            volume: 0.0,
+            ..StudioClip::default()
+        }
+    }
+
+    fn text_clip(id: &str, start: f64, duration: f64) -> StudioClip {
+        StudioClip {
+            id: id.into(),
+            kind: StudioClipKind::Text,
+            name: "Caption".into(),
+            start,
+            duration,
+            volume: 0.0,
+            text: Some(StudioText {
+                content: "Fullmoon Studio 자막\nSecond line".into(),
+                font_size: 48.0,
+                color: "#FFFFFF".into(),
+                background: "#0B101FE0".into(),
+                bold: true,
+                align: "center".into(),
+            }),
+            ..StudioClip::default()
+        }
+    }
+
+    fn sticker_clip(id: &str, start: f64, duration: f64) -> StudioClip {
+        StudioClip {
+            id: id.into(),
+            kind: StudioClipKind::Sticker,
+            name: "Sticker".into(),
+            start,
+            duration,
+            volume: 0.0,
+            sticker: Some(StudioSticker {
+                glyph: "★".into(),
+                size: 120.0,
+                color: "#F5D06E".into(),
+                background: "#0B101F99".into(),
+            }),
+            ..StudioClip::default()
+        }
+    }
+
+    fn keyframe(
+        id: &str,
+        at: f64,
+        pos_x: f64,
+        pos_y: f64,
+        scale: f64,
+        rotation: f64,
+        opacity: f64,
+        easing: StudioEasing,
+    ) -> StudioKeyframe {
+        StudioKeyframe {
+            id: id.into(),
+            at,
+            pos_x,
+            pos_y,
+            scale,
+            rotation,
+            opacity,
+            easing,
+        }
+    }
+
+    fn base_project(id: &str, width: u32, height: u32, fps: u32) -> StudioProject {
+        StudioProject {
+            id: id.into(),
+            name: "Studio test project".into(),
+            width,
+            height,
+            fps,
+            aspect: if height > width { "9:16".into() } else { "16:9".into() },
+            ..StudioProject::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn project_recovery_list_delete_roundtrip() {
+        let root = scratch_dir("projects");
+        let mut project = base_project("proj_roundtrip", 1920, 1080, 60);
+        project.name = "  My project  ".into();
+        let mut track = StudioTrack {
+            id: "track1".into(),
+            kind: StudioTrackKind::Video,
+            name: "Video 1".into(),
+            ..StudioTrack::default()
+        };
+        let mut clip = video_clip("clip1", Some("asset-a"), 0.0, 4.0);
+        clip.scale = 99.0;
+        clip.opacity = -2.0;
+        track.clips.push(clip);
+        project.tracks.push(track);
+        project.markers.push(StudioMarker {
+            id: "m1".into(),
+            time: 2.0,
+            label: "Beat".into(),
+            kind: "beat".into(),
+        });
+
+        let summary = save_project_in(&root, project).await.unwrap();
+        assert_eq!(summary.id, "proj_roundtrip");
+        let listed = list_projects_in(&root).await;
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].track_count, 1);
+        assert_eq!(listed[0].clip_count, 1);
+
+        let loaded = load_project_in(&root, "proj_roundtrip").await.unwrap();
+        assert_eq!(loaded.name, "My project");
+        assert_eq!(loaded.tracks[0].clips[0].scale, 8.0);
+        assert_eq!(loaded.tracks[0].clips[0].opacity, 0.0);
+        assert!(loaded.created_at.ends_with('Z'));
+
+        save_recovery_in(&root, loaded.clone()).await.unwrap();
+        let recovered = load_recovery_in(&root).await.unwrap();
+        assert_eq!(recovered.id, "proj_roundtrip");
+        assert_eq!(recovered.tracks[0].clips.len(), 1);
+        tokio::fs::remove_file(recovery_file(&root)).await.unwrap();
+        assert!(load_recovery_in(&root).await.is_none());
+
+        delete_project_in(&root, "proj_roundtrip").await.unwrap();
+        assert!(load_project_in(&root, "proj_roundtrip").await.is_err());
+        let _ = tokio::fs::remove_dir_all(&root).await;
+    }
+
+    #[test]
+    fn future_version_projects_are_rejected_before_save() {
+        let mut project = base_project("future_save", 1920, 1080, 60);
+        project.version = PROJECT_FILE_VERSION + 1;
+        assert!(ensure_supported_project_version(&project).is_err());
+        project.version = 0;
+        assert!(ensure_supported_project_version(&project).is_ok());
+        project.version = PROJECT_FILE_VERSION;
+        assert!(ensure_supported_project_version(&project).is_ok());
+    }
+
+    #[test]
+    fn project_list_orders_by_parsed_timestamp_not_raw_text() {
+        // Rfc3339 formatting drops trailing fractional zeroes: a raw string
+        // compare ranks "...00.5Z" above "...00.55Z" because 'Z' > '5'.
+        assert!(
+            timestamp_millis("2026-12-29T09:00:00.55Z") > timestamp_millis("2026-12-29T09:00:00.5Z")
+        );
+        assert!(
+            timestamp_millis("2026-12-29T09:00:01Z") > timestamp_millis("2026-12-29T09:00:00.999Z")
+        );
+        assert_eq!(timestamp_millis("not-a-timestamp"), 0);
+    }
+
+    #[test]
+    fn fmproj_codec_rejects_corrupt_partial_future_and_tampered_files() {
+        let mut project = base_project("codec_roundtrip", 1920, 1080, 60);
+        normalize_project(&mut project);
+
+        let encoded = encode_project_file(&project).unwrap();
+        let envelope: serde_json::Value = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(envelope["format"], PROJECT_FILE_FORMAT);
+        assert_eq!(envelope["version"], PROJECT_FILE_VERSION);
+        assert!(is_valid_project_checksum(
+            envelope["checksum"].as_str().unwrap_or_default()
+        ));
+
+        let decoded = decode_project_file(&encoded).unwrap();
+        assert_eq!(decoded.id, "codec_roundtrip");
+        assert_eq!(decoded.version, PROJECT_FILE_VERSION);
+        let reencoded = encode_project_file(&decoded).unwrap();
+        assert_eq!(decode_project_file(&reencoded).unwrap().id, "codec_roundtrip");
+
+        assert!(matches!(decode_project_file(b""), Err(ProjectFileError::Empty)));
+        assert!(matches!(
+            decode_project_file(b"{\"format\":\"fullmoon-studio-project\",\"version\":1"),
+            Err(ProjectFileError::MalformedJson)
+        ));
+
+        let partial = serde_json::json!({
+            "format": PROJECT_FILE_FORMAT,
+            "version": PROJECT_FILE_VERSION,
+            "project": { "id": "p1" },
+        });
+        assert!(matches!(
+            decode_project_file(&serde_json::to_vec(&partial).unwrap()),
+            Err(ProjectFileError::Partial(_))
+        ));
+
+        let future = serde_json::json!({
+            "format": PROJECT_FILE_FORMAT,
+            "version": PROJECT_FILE_VERSION + 1,
+            "project": { "id": "p1", "tracks": [] },
+        });
+        assert!(matches!(
+            decode_project_file(&serde_json::to_vec(&future).unwrap()),
+            Err(ProjectFileError::FutureVersion(_))
+        ));
+
+        let mut tampered = envelope.clone();
+        tampered["project"]["name"] = serde_json::json!("Tampered");
+        assert!(matches!(
+            decode_project_file(&serde_json::to_vec(&tampered).unwrap()),
+            Err(ProjectFileError::ChecksumMismatch)
+        ));
+
+        let mut legacy = serde_json::to_value(&project).unwrap();
+        legacy["version"] = serde_json::json!(0);
+        let migrated = decode_project_file(&serde_json::to_vec(&legacy).unwrap()).unwrap();
+        assert_eq!(migrated.version, PROJECT_FILE_VERSION);
+    }
+
+    #[tokio::test]
+    async fn legacy_json_projects_and_recovery_still_load() {
+        let root = scratch_dir("legacy_projects");
+        let mut project = base_project("legacy_proj", 1920, 1080, 60);
+        normalize_project(&mut project);
+        let bytes = serde_json::to_vec_pretty(&project).unwrap();
+        atomic_write(&legacy_project_file_path(&root, "legacy_proj"), &bytes)
+            .await
+            .unwrap();
+
+        let listed = list_projects_in(&root).await;
+        assert_eq!(listed.len(), 1);
+        let loaded = load_project_in(&root, "legacy_proj").await.unwrap();
+        assert_eq!(loaded.id, "legacy_proj");
+        assert_eq!(loaded.version, PROJECT_FILE_VERSION);
+        assert!(!project_file_path(&root, "legacy_proj").exists());
+
+        // A corrupt `.fmproj` must fail loudly and never let the stale legacy
+        // `.json` twin resurface through list or load.
+        atomic_write(&project_file_path(&root, "legacy_proj"), b"{broken")
+            .await
+            .unwrap();
+        assert!(load_project_in(&root, "legacy_proj").await.is_err());
+        assert!(list_projects_in(&root).await.is_empty());
+
+        atomic_write(&legacy_recovery_file(&root), &bytes)
+            .await
+            .unwrap();
+        assert_eq!(load_recovery_in(&root).await.unwrap().id, "legacy_proj");
+        let _ = tokio::fs::remove_dir_all(&root).await;
+    }
+
+    #[test]
+    fn audio_only_video_container_classifies_as_audio() {
+        assert_eq!(
+            effective_asset_kind(StudioAssetKind::Video, false, true),
+            StudioAssetKind::Audio
+        );
+        assert_eq!(
+            effective_asset_kind(StudioAssetKind::Video, true, true),
+            StudioAssetKind::Video
+        );
+        assert_eq!(
+            effective_asset_kind(StudioAssetKind::Video, true, false),
+            StudioAssetKind::Video
+        );
+        assert_eq!(
+            effective_asset_kind(StudioAssetKind::Video, false, false),
+            StudioAssetKind::Video
+        );
+        assert_eq!(
+            effective_asset_kind(StudioAssetKind::Audio, false, true),
+            StudioAssetKind::Audio
+        );
+        assert_eq!(
+            effective_asset_kind(StudioAssetKind::Image, false, false),
+            StudioAssetKind::Image
+        );
+    }
+
+    #[test]
+    fn extension_allowlist_and_project_normalization() {
+        assert_eq!(extension_kind(Path::new("A.MP4")).unwrap().1, StudioAssetKind::Video);
+        assert_eq!(extension_kind(Path::new("still.WEBP")).unwrap().1, StudioAssetKind::Image);
+        assert_eq!(extension_kind(Path::new("song.ogg")).unwrap().1, StudioAssetKind::Audio);
+        assert!(extension_kind(Path::new("payload.exe")).is_none());
+        assert!(extension_kind(Path::new("no-extension")).is_none());
+
+        let mut project = base_project("normalize_me", 1919, 1081, 120);
+        project.name = "   ".into();
+        let mut track = StudioTrack {
+            id: "t1".into(),
+            kind: StudioTrackKind::Video,
+            name: "  ".into(),
+            ..StudioTrack::default()
+        };
+        let mut later = video_clip("later", Some("a"), 3.0, 2.0);
+        later.crossfade = 99.0;
+        let mut earlier = video_clip("earlier", Some("a"), 0.0, 4.0);
+        earlier.keyframes = vec![
+            keyframe("k2", 1.0, 2.0, 2.0, 0.01, 400.0, 2.0, StudioEasing::Linear),
+            keyframe("k1", 0.0, 0.0, 0.0, 1.0, 0.0, 0.5, StudioEasing::EaseInOut),
+        ];
+        track.clips = vec![later, earlier];
+        project.tracks.push(track);
+        normalize_project(&mut project);
+        assert_eq!(project.width, 1920);
+        assert_eq!(project.height, 1082);
+        assert_eq!(project.fps, 60);
+        assert_eq!(project.tracks[0].name, "Video");
+        assert_eq!(project.tracks[0].clips[0].id, "earlier");
+        assert_eq!(project.tracks[0].clips[0].crossfade, 1.0);
+        assert_eq!(project.tracks[0].clips[0].keyframes[0].id, "k1");
+        assert_eq!(project.tracks[0].clips[0].keyframes[1].scale, 0.02);
+        assert_eq!(project.tracks[0].clips[0].keyframes[1].rotation, 360.0);
+        assert_eq!(project.tracks[0].clips[0].keyframes[1].opacity, 1.0);
+    }
+
+    #[test]
+    fn keyframe_interpolation_matches_linear_and_eased_curves() {
+        let linear = vec![
+            keyframe("a", 0.0, 0.0, 0.0, 1.0, 0.0, 0.2, StudioEasing::Linear),
+            keyframe("b", 2.0, 1.0, -1.0, 2.0, 90.0, 1.0, StudioEasing::Linear),
+        ];
+        let eased = vec![
+            keyframe("a", 0.0, 0.0, 0.0, 1.0, 0.0, 0.2, StudioEasing::EaseInOut),
+            keyframe("b", 2.0, 1.0, -1.0, 2.0, 90.0, 1.0, StudioEasing::Linear),
+        ];
+        let field = |k: &StudioKeyframe| k.scale;
+        assert!((keyframe_value_at(&linear, field, 1.0, 1.0) - 1.5).abs() < 1e-6);
+        assert!((keyframe_value_at(&eased, field, 1.0, 1.0) - 1.5).abs() < 1e-6);
+        assert!((keyframe_value_at(&linear, field, 1.0, 0.5) - 1.25).abs() < 1e-6);
+        assert!((keyframe_value_at(&eased, field, 1.0, 0.5) - 1.15625).abs() < 1e-6);
+        assert!((keyframe_value_at(&eased, |k| k.opacity, 1.0, 0.5) - 0.325).abs() < 1e-6);
+        assert_eq!(keyframe_value_at(&eased, |k| k.rotation, 0.0, 2.0), 90.0);
+
+        let expr = keyframe_value_expr_with_var(&eased, field, 1.0, 0.0, "in_time");
+        assert!(expr.contains("in_time"));
+        assert!(expr.contains("3-2*"));
+        let global = keyframe_value_expr(&eased, field, 1.0, 5.0);
+        assert!(global.contains("t-5.0000"));
+        assert!(clip_scale_varies(&StudioClip {
+            keyframes: linear.clone(),
+            ..StudioClip::default()
+        }));
+        assert!(!clip_scale_varies(&StudioClip::default()));
+        let (radians, rotating) = keyframe_rotation_radians(&eased, 0.0, 0.0);
+        assert!(rotating);
+        assert!(radians.contains("in_time") == false && radians.contains("lt(t,"));
+    }
+
+    #[test]
+    fn duplicate_keyframe_times_do_not_collapse_following_render_segments() {
+        let duplicate = vec![
+            keyframe("k0", 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, StudioEasing::Linear),
+            keyframe("k1", 1.0, 0.0, 0.0, 2.0, 0.0, 1.0, StudioEasing::Linear),
+            keyframe("k2", 1.0, 0.0, 0.0, 2.0, 0.0, 1.0, StudioEasing::Linear),
+            keyframe("k3", 2.0, 0.0, 0.0, 4.0, 0.0, 1.0, StudioEasing::Linear),
+        ];
+        let canonical = vec![duplicate[0].clone(), duplicate[2].clone(), duplicate[3].clone()];
+        let field = |k: &StudioKeyframe| k.scale;
+        let duplicate_expr = keyframe_value_expr_with_var(&duplicate, field, 1.0, 0.0, "t");
+        let canonical_expr = keyframe_value_expr_with_var(&canonical, field, 1.0, 0.0, "t");
+        assert_eq!(
+            duplicate_expr, canonical_expr,
+            "duplicate timestamps must not erase the segment to the next keyframe"
+        );
+        assert!(duplicate_expr.contains("4.000000"));
+
+        let mut project = base_project("dup_keyframes", 1280, 720, 30);
+        let mut clip = video_clip("dup", Some("asset"), 0.0, 2.0);
+        clip.keyframes = duplicate;
+        let mut track = StudioTrack {
+            id: "track".into(),
+            kind: StudioTrackKind::Video,
+            ..StudioTrack::default()
+        };
+        track.clips = vec![clip];
+        project.tracks.push(track);
+        normalize_project(&mut project);
+        let normalized = &project.tracks[0].clips[0].keyframes;
+        assert_eq!(normalized.len(), 3, "normalization must remove duplicate timestamps");
+        assert_eq!(
+            normalized.iter().map(|k| k.id.as_str()).collect::<Vec<_>>(),
+            vec!["k0", "k2", "k3"],
+            "the later keyframe at a duplicated timestamp wins"
+        );
+    }
+
+    #[test]
+    fn peaks_math_and_cache_names_are_bounded() {
+        let mut pcm = Vec::new();
+        for sample in [0i16, 16384, -32768, 8192, 0, 8192, 0, 0] {
+            pcm.extend_from_slice(&sample.to_le_bytes());
+        }
+        let peaks = compute_peaks(&pcm, 4);
+        assert_eq!(peaks, vec![0.5, 1.0, 0.25, 0.0]);
+        let path = peaks_cache_path(Path::new("/tmp/root"), "../../escape/asset id");
+        assert!(path.starts_with(peaks_dir(Path::new("/tmp/root"))));
+        assert_eq!(path.extension().unwrap(), "peaks");
+        assert!(path.to_string_lossy().ends_with(".v2.peaks"));
+        assert!(!path.to_string_lossy().contains(".."));
+        let frame = frame_cache_path(Path::new("/tmp/root"), "../../x", 320, 1.234);
+        assert!(frame.starts_with(frames_dir(Path::new("/tmp/root"))));
+        assert_eq!(frame.extension().unwrap(), "jpg");
+    }
+
+    #[test]
+    fn ffmpeg_args_probe_helpers_and_two_pass_codec_flags() {
+        let log = Path::new("/tmp/passlog");
+        let first = codec_args("libx264", StudioCodec::H264, 2500, true, 1, log);
+        let joined = first.join(" ");
+        assert!(joined.contains("-b:v 2500k"));
+        assert!(joined.contains("-pass 1"));
+        assert!(!joined.contains("-crf"));
+        let second = codec_args("libx264", StudioCodec::H264, 2500, true, 2, log);
+        assert!(second.join(" ").contains("-pass 2"));
+        let uncapped = codec_args("libx264", StudioCodec::H264, 12_000, false, 0, log).join(" ");
+        assert!(uncapped.contains("-crf 20"));
+        let hevc = codec_args("libx265", StudioCodec::Hevc, 3000, false, 0, log).join(" ");
+        assert!(hevc.contains("-c:v libx265") && hevc.contains("-tag:v hvc1"));
+        let av1 = codec_args("libaom-av1", StudioCodec::Av1, 3000, false, 0, log).join(" ");
+        assert!(av1.contains("-c:v libaom-av1") && av1.contains("-cpu-used 7"));
+        assert_eq!(gpu_encoder_candidates(StudioCodec::H264)[0], "h264_nvenc");
+        assert!(gpu_encoder_candidates(StudioCodec::H264).contains(&"h264_vaapi"));
+        assert!(gpu_encoder_candidates(StudioCodec::Hevc).contains(&"hevc_vaapi"));
+        assert!(gpu_encoder_candidates(StudioCodec::Av1).contains(&"av1_vaapi"));
+        assert_eq!(gpu_encoder_candidates(StudioCodec::Av1).len(), 4);
+        let vaapi = codec_args("h264_vaapi", StudioCodec::H264, 6000, false, 0, log).join(" ");
+        assert!(vaapi.contains("-c:v h264_vaapi"));
+        assert!(vaapi.contains("-rc_mode VBR") && vaapi.contains("-b:v 6000k"));
+        // Capped GPU exports use the same single-pass VBR rate control (never -crf).
+        let capped_vaapi = codec_args("h264_vaapi", StudioCodec::H264, 4885, true, 0, log).join(" ");
+        assert!(capped_vaapi.contains("-b:v 4885k") && capped_vaapi.contains("-maxrate 4885k"));
+        assert!(capped_vaapi.contains("-bufsize 9770k") && !capped_vaapi.contains("-crf"));
+        // Cap feasibility: an 8MB cap supports ~289s of timeline at the 80 kbps floor.
+        assert!(cap_video_budget_kbps(8_000_000, 12.0).unwrap() > 4800.0);
+        assert!(cap_video_budget_kbps(8_000_000, 280.0).is_some());
+        assert!(cap_video_budget_kbps(8_000_000, 300.0).is_none());
+        assert!(cap_video_budget_kbps(8_000_000, 0.0).is_none());
+        // Overshoot feedback: 8.4MB against an 8MB cap shrinks 4885kbps to ~4094kbps.
+        assert_eq!(shrink_rate_for_cap(4885, 8_000_000, 8_400_000), 4094);
+        assert_eq!(shrink_rate_for_cap(80, 1_000_000, 2_000_000), 64);
+        assert_eq!(shrink_rate_for_cap(100_000, 1_000_000, 1_000_001), 80_000);
+
+        assert_eq!(parse_progress_seconds("out_time_us=1500000"), Some(1.5));
+        assert_eq!(parse_progress_seconds("out_time=00:01:02.500000"), Some(62.5));
+        assert_eq!(parse_progress_seconds("frame=42"), None);
+        assert_eq!(atempo_chain(1.0), "");
+        assert_eq!(atempo_chain(0.25), ",atempo=0.5000,atempo=0.5000");
+        assert_eq!(atempo_chain(4.0), ",atempo=2.0000,atempo=2.0000");
+        assert_eq!(atempo_chain(1.25), ",atempo=1.2500");
+
+        let inputs = vec![
+            RenderInput {
+                path: PathBuf::from("/tmp/a.mp4"),
+                image: false,
+                start_sec: Some(1.5),
+                image_duration: 2.0,
+            },
+            RenderInput {
+                path: PathBuf::from("/tmp/a.png"),
+                image: true,
+                start_sec: None,
+                image_duration: 2.0,
+            },
+        ];
+        let args = input_args(&inputs, 60)
+            .into_iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(args[0], "-ss");
+        assert_eq!(args[1], "1.5000");
+        assert!(args.contains(&"-loop".to_string()));
+        assert_eq!(args[args.len() - 1], "/tmp/a.png");
+    }
+
+    #[test]
+    fn vaapi_upload_runs_after_the_software_timeline_graph() {
+        let dir = scratch_dir("vaapi-script");
+        let base = dir.join("base.txt");
+        std::fs::write(&base, "[0:v]scale=1280:720[vout]\n;[0:a]anull[aout]\n").unwrap();
+        let uploaded = write_vaapi_filter_script(&base, &dir).unwrap();
+        let body = std::fs::read_to_string(&uploaded).unwrap();
+        assert!(body.starts_with("[0:v]scale=1280:720[vout]\n;[0:a]anull[aout]\n"));
+        assert!(body.ends_with(";[vout]format=nv12,hwupload[vout_vaapi]\n"));
+        assert_eq!(uploaded.file_name().unwrap(), "filter-vaapi.txt");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn cap_that_cannot_fit_the_timeline_fails_fast() {
+        let root = scratch_dir("cap-infeasible");
+        let mut project = base_project("cap-infeasible", 1280, 720, 30);
+        let mut track = StudioTrack {
+            id: "t-video".into(),
+            kind: StudioTrackKind::Video,
+            name: "Video".into(),
+            ..StudioTrack::default()
+        };
+        for index in 0..60 {
+            let mut clip = video_clip(&format!("seg-{index}"), None, index as f64 * 5.0, 5.0);
+            clip.source_span = 5.0;
+            track.clips.push(clip);
+        }
+        project.tracks.push(track);
+        normalize_project(&mut project);
+        let req = StudioRenderRequest {
+            project,
+            preset: "discord-8mb".into(),
+            codec: StudioCodec::H264,
+            width: 1280,
+            height: 720,
+            fps: 30,
+            cap_mb: Some(8),
+            bitrate_kbps: 4_000,
+            destination: None,
+        };
+        let started = Instant::now();
+        let error = render_core(&req, &root, |_| {})
+            .await
+            .expect_err("a 300s timeline cannot fit an 8MB cap");
+        let message = error.to_string();
+        assert!(message.contains("8 MB") && message.contains("300s"), "unexpected error: {message}");
+        assert!(
+            started.elapsed().as_secs_f64() < 2.0,
+            "infeasible cap must fail before any encode starts"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn destination_validation_rejects_unsafe_exports() {
+        let root = scratch_dir("destination");
+        let output = scratch_dir("destination-out");
+        let source = output.join("source.mp4");
+        tokio::fs::write(&source, b"source").await.unwrap();
+        let mut resolved = HashMap::new();
+        resolved.insert(
+            "asset".to_string(),
+            ResolvedMedia {
+                path: source.clone(),
+                kind: StudioAssetKind::Video,
+                duration_sec: 4.0,
+                has_audio: true,
+                peak: 0.0,
+            },
+        );
+        let valid = output.join("render.mp4");
+        assert!(validate_destination("relative.mp4", &resolved, &root).await.is_err());
+        assert!(validate_destination(&output.join("render.mov").to_string_lossy(), &resolved, &root).await.is_err());
+        assert!(validate_destination(&output.join("missing-dir/render.mp4").to_string_lossy(), &resolved, &root).await.is_err());
+        assert!(validate_destination(&source.to_string_lossy(), &resolved, &root).await.is_err());
+        let internal = renders_dir(&root).join("nested/render.mp4");
+        std::fs::create_dir_all(internal.parent().unwrap()).unwrap();
+        assert!(validate_destination(&internal.to_string_lossy(), &resolved, &root).await.is_err());
+        assert_eq!(
+            validate_destination(&valid.to_string_lossy(), &resolved, &root)
+                .await
+                .unwrap(),
+            valid
+        );
+        let _ = tokio::fs::remove_dir_all(&root).await;
+        let _ = tokio::fs::remove_dir_all(&output).await;
+    }
+
+    #[tokio::test]
+    async fn unregistered_media_paths_are_not_resolved() {
+        let root = scratch_dir("registry");
+        let outside = scratch_dir("outside");
+        let media = outside.join("private.mp4");
+        tokio::fs::write(&media, b"not really video").await.unwrap();
+        let forged = StudioAsset {
+            id: "asset-forged".into(),
+            name: "private.mp4".into(),
+            kind: StudioAssetKind::Video,
+            path: media.to_string_lossy().into_owned(),
+            ..StudioAsset::default()
+        };
+        assert!(resolve_asset_in(&root, &forged).await.is_err());
+        let registered = StudioAsset {
+            id: "asset-registered".into(),
+            ..forged.clone()
+        };
+        save_registry(
+            &root,
+            &[StudioAsset {
+                id: "asset-other-id".into(),
+                path: media.to_string_lossy().into_owned(),
+                ..StudioAsset::default()
+            }],
+        )
+        .await
+        .unwrap();
+        // A copied project may keep its old id only when the canonical path is
+        // byte-for-byte one of the explicitly imported registry files.
+        let resolved = resolve_asset_in(&root, &registered).await.unwrap();
+        assert_eq!(resolved, tokio::fs::canonicalize(&media).await.unwrap());
+        let _ = tokio::fs::remove_dir_all(&root).await;
+        let _ = tokio::fs::remove_dir_all(&outside).await;
+    }
+
+    /// Regression: one unusable file in a multi-file drop must not discard the
+    /// valid media in the same batch.
+    #[tokio::test]
+    async fn media_import_batch_skips_unusable_files_and_keeps_valid_ones() {
+        let root = scratch_dir("import-batch");
+        let src = scratch_dir("import-batch-src");
+        let cases: Vec<(&str, Vec<&str>)> = vec![
+            (
+                "valid.png",
+                vec!["-f", "lavfi", "-i", "color=c=0x336699:s=64x64", "-frames:v", "1"],
+            ),
+            (
+                "valid.mp4",
+                vec![
+                    "-f", "lavfi", "-i", "testsrc2=s=64x64:r=30:d=0.4",
+                    "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=0.4",
+                    "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                    "-c:a", "aac", "-b:a", "64k", "-shortest",
+                ],
+            ),
+            (
+                "valid.wav",
+                vec![
+                    "-f", "lavfi", "-i", "sine=frequency=330:sample_rate=48000:duration=0.4",
+                    "-c:a", "pcm_s16le",
+                ],
+            ),
+        ];
+        for (name, args) in cases {
+            let target = src.join(name);
+            let status = std::process::Command::new("ffmpeg")
+                .args(["-hide_banner", "-loglevel", "error", "-y"])
+                .args(args)
+                .arg(&target)
+                .status()
+                .expect("ffmpeg fixture generation failed to start");
+            assert!(status.success(), "fixture generation failed for {name}");
+        }
+        // Supported extensions with empty or corrupt content, plus an
+        // unsupported extension, must each be rejected without poisoning the
+        // valid files around them.
+        std::fs::write(src.join("empty.mp4"), b"").unwrap();
+        std::fs::write(src.join("corrupt.mp4"), b"definitely not an mp4").unwrap();
+        std::fs::write(src.join("notes.txt"), b"plain text").unwrap();
+        let ordered = ["valid.png", "empty.mp4", "valid.mp4", "corrupt.mp4", "notes.txt", "valid.wav"];
+        let paths: Vec<String> = ordered
+            .iter()
+            .map(|name| src.join(name).to_string_lossy().into_owned())
+            .collect();
+
+        let result = import_media_in(&root, &paths)
+            .await
+            .expect("one unusable file must not abort the whole batch");
+        let names: Vec<&str> = result.assets.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names, vec!["valid.png", "valid.mp4", "valid.wav"]);
+        assert_eq!(result.assets[0].kind, StudioAssetKind::Image);
+        assert_eq!(result.assets[0].width, 64);
+        assert_eq!(result.assets[0].height, 64);
+        assert_eq!(result.assets[1].kind, StudioAssetKind::Video);
+        assert_eq!(result.assets[2].kind, StudioAssetKind::Audio);
+        let rejected: Vec<(&str, StudioMediaRejectReason)> = result
+            .rejected
+            .iter()
+            .map(|item| (item.name.as_str(), item.reason))
+            .collect();
+        assert_eq!(
+            rejected,
+            vec![
+                ("empty.mp4", StudioMediaRejectReason::Empty),
+                ("corrupt.mp4", StudioMediaRejectReason::Unreadable),
+                ("notes.txt", StudioMediaRejectReason::Unsupported),
+            ]
+        );
+        let registry = load_registry(&root).await;
+        let mut registered: Vec<&str> = registry.iter().map(|a| a.name.as_str()).collect();
+        registered.sort();
+        assert_eq!(registered, vec!["valid.mp4", "valid.png", "valid.wav"]);
+
+        // A batch made only of unusable files reports every rejection and
+        // leaves the registry untouched instead of failing with one opaque error.
+        let bad_paths = vec![
+            src.join("empty.mp4").to_string_lossy().into_owned(),
+            src.join("corrupt.mp4").to_string_lossy().into_owned(),
+            src.join("notes.txt").to_string_lossy().into_owned(),
+            src.join("does-not-exist.mp4").to_string_lossy().into_owned(),
+        ];
+        let only_bad = import_media_in(&root, &bad_paths).await.unwrap();
+        assert!(only_bad.assets.is_empty());
+        assert_eq!(
+            only_bad.rejected.iter().map(|item| item.reason).collect::<Vec<_>>(),
+            vec![
+                StudioMediaRejectReason::Empty,
+                StudioMediaRejectReason::Unreadable,
+                StudioMediaRejectReason::Unsupported,
+                StudioMediaRejectReason::Missing,
+            ]
+        );
+        let registry = load_registry(&root).await;
+        assert_eq!(registry.len(), 3, "a fully rejected batch must not touch the registry");
+        let _ = tokio::fs::remove_dir_all(&root).await;
+        let _ = tokio::fs::remove_dir_all(&src).await;
+    }
+
+    #[test]
+    fn multichannel_peak_filter_matches_preview_contract() {
+        // Quad/5.1/7.1 are downmixed to stereo before the shared limiter, so
+        // the normalize peak is measured after FFmpeg's stereo downmix.
+        for channels in [4u32, 6, 8] {
+            assert!(has_ffmpeg_stereo_downmix(channels));
+            assert_eq!(
+                audio_peak_filter(channels),
+                "aformat=sample_fmts=fltp:channel_layouts=stereo,astats=metadata=0:reset=0"
+            );
+        }
+        for channels in [0u32, 1, 2, 3, 5, 7, 9, 16] {
+            assert!(!has_ffmpeg_stereo_downmix(channels));
+            assert_eq!(
+                audio_peak_filter(channels),
+                "astats=metadata=0:reset=0",
+                "layout {channels} must keep the raw per-channel peak"
+            );
+        }
+    }
+
+    #[test]
+    fn normalize_gain_and_limiter_contract_match_preview() {
+        assert_eq!(normalize_gain_for_peak(0.0), 1.0);
+        assert_eq!(normalize_gain_for_peak(0.0001), 1.0);
+        assert!((normalize_gain_for_peak(0.25) - 3.52).abs() < 1e-12);
+        assert!((normalize_gain_for_peak(0.88) - 1.0).abs() < 1e-12);
+        assert!((normalize_gain_for_peak(0.9) - (0.88 / 0.9)).abs() < 1e-12);
+        assert!((normalize_gain_for_peak(1.0) - 0.88).abs() < 1e-12);
+        assert_eq!(normalize_gain_for_peak(0.01), 4.0);
+        assert_eq!(normalize_gain_for_peak(10.0), 0.25);
+        assert_eq!(normalize_gain_for_peak(f64::NAN), 1.0);
+        assert!((peak_from_buckets(&[0.2, 0.75, 0.4]) - 0.75).abs() < 1e-12);
+        assert_eq!(peak_from_buckets(&[2.0, f64::NAN]), 1.0);
+
+        let exprs = audio_limiter_exprs();
+        assert!(exprs.contains("val(0)"));
+        assert!(exprs.contains("|if("));
+        assert!(exprs.contains("min(1,abs(val(1)))"));
+        assert!(exprs.contains("sgn(val(0))"));
+        assert!(exprs.contains("0.88"));
+        assert!(exprs.contains("0.01"));
+        assert_eq!(AUDIO_MIX_CEILING, 0.89);
+        assert_eq!(AUDIO_NORMALIZE_TARGET_PEAK, 0.88);
+        assert_eq!(AUDIO_LIMITER_OVERSAMPLE_RATE, 192_000);
+        assert_eq!(AUDIO_AAC_TRUE_PEAK_TARGET_DB, -0.25);
+        assert_eq!(AUDIO_AAC_TRIM_SAFETY, 0.96);
+        assert_eq!(AUDIO_AAC_TRIM_MIN, 0.25);
+        assert_eq!(AUDIO_AAC_TRIM_ATTEMPTS, 4);
+        assert_eq!(AUDIO_AAC_TRIM_MAX_PROBES, 6);
+        assert_eq!(delivery_audio_bitrate(false), "160k");
+        assert_eq!(delivery_audio_bitrate(true), "128k");
+        let parsed = parse_ebur128_true_peak_db(b"True peak:\n  Peak:       +1.1 dBFS\n");
+        assert!((parsed - 1.1).abs() < 1e-9);
+        assert!(parse_ebur128_true_peak_db(b"no peak summary").is_nan());
+    }
+
+    #[test]
+    fn aac_trim_search_is_bounded_and_steps_down() {
+        assert!(next_aac_trim(0, 1.0, AUDIO_AAC_TRUE_PEAK_TARGET_DB).is_none());
+        assert!(next_aac_trim(0, 1.0, -1.0).is_none());
+        // Targeted steps shrink the trim toward the target and never below the
+        // floor; the search is capped by AUDIO_AAC_TRIM_MAX_PROBES.
+        let mut trim = 1.0_f64;
+        for attempt in 0..AUDIO_AAC_TRIM_ATTEMPTS - 1 {
+            let scale = 10_f64.powf((AUDIO_AAC_TRUE_PEAK_TARGET_DB - 0.6) / 20.0)
+                * AUDIO_AAC_TRIM_SAFETY;
+            let expected = (trim * scale)
+                .clamp(AUDIO_AAC_TRIM_MIN, (trim - 0.005).max(AUDIO_AAC_TRIM_MIN));
+            let next = next_aac_trim(attempt, trim, 0.6).expect("targeted step");
+            assert!((next - expected).abs() < 1e-12);
+            assert!(next < trim && next >= AUDIO_AAC_TRIM_MIN);
+            trim = next;
+        }
+        // A still-hot probe after the targeted attempts halves the trim
+        // instead of stopping with a master that exceeds the true-peak target.
+        let fallback =
+            next_aac_trim(AUDIO_AAC_TRIM_ATTEMPTS - 1, trim, 0.6).expect("fallback step");
+        assert!((fallback - (trim * 0.5).max(AUDIO_AAC_TRIM_MIN)).abs() < 1e-12);
+        let fallback2 =
+            next_aac_trim(AUDIO_AAC_TRIM_ATTEMPTS, fallback, 0.6).expect("second fallback");
+        assert!(fallback2 <= fallback && fallback2 >= AUDIO_AAC_TRIM_MIN);
+        assert!(
+            next_aac_trim(AUDIO_AAC_TRIM_MAX_PROBES - 1, fallback2, 0.6).is_none(),
+            "probe budget must be hard-capped"
+        );
+        assert!(next_aac_trim(0, AUDIO_AAC_TRIM_MIN, 3.0).is_none());
+    }
+
+    #[tokio::test]
+    async fn preview_trim_contract_reuses_export_probe_and_bounds_work() {
+        let root = scratch_dir("preview-trim-contract");
+        let empty = base_project("preview-empty", 640, 360, 30);
+        let res = preview_trim_core(&empty, false, &root).await.unwrap();
+        assert_eq!(res.audio_trim, 1.0);
+        assert!(!res.has_audio && !res.probed && !res.capped);
+
+        // A silent visual-only project must not invoke the AAC probe.
+        let mut silent = base_project("preview-silent", 640, 360, 30);
+        let mut visual = StudioAsset::default();
+        visual.id = "vis".into();
+        visual.name = "vis.mp4".into();
+        visual.path = "/nonexistent.mp4".into();
+        visual.has_audio = false;
+        silent.assets.push(visual);
+        silent.tracks.push(StudioTrack {
+            id: "t-video".into(),
+            kind: StudioTrackKind::Video,
+            name: "Video".into(),
+            clips: vec![video_clip("v", Some("vis"), 0.0, 4.0)],
+            ..StudioTrack::default()
+        });
+        let res = preview_trim_core(&silent, true, &root).await.unwrap();
+        assert_eq!(res.audio_trim, 1.0);
+        assert!(res.capped);
+        assert!(!res.has_audio && !res.probed);
+
+        // Over the preview ceiling: keep unity without resolving/encoding.
+        let mut long = base_project("preview-long", 640, 360, 30);
+        let mut audio = StudioAsset::default();
+        audio.id = "aud".into();
+        audio.name = "aud.wav".into();
+        audio.kind = StudioAssetKind::Audio;
+        audio.has_audio = true;
+        long.assets.push(audio);
+        long.tracks.push(StudioTrack {
+            id: "t-audio".into(),
+            kind: StudioTrackKind::Audio,
+            name: "Audio".into(),
+            clips: vec![audio_clip("a", "aud", 0.0, AUDIO_PREVIEW_TRIM_MAX_DURATION + 1.0)],
+            ..StudioTrack::default()
+        });
+        let res = preview_trim_core(&long, false, &root).await.unwrap();
+        assert_eq!(res.audio_trim, 1.0);
+        assert!(res.has_audio);
+        assert!(!res.probed);
+        assert_eq!(AUDIO_PREVIEW_TRIM_MAX_DURATION, 360.0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn bounded_preview_trim_keeps_measured_or_targeted_trim() {
+        // A passing probe keeps its measured trim; no pending estimate exists.
+        assert_eq!(bounded_preview_trim(0.84, -0.4, None), 0.84);
+        // Budget expired after an overshoot: use the targeted next step, not unity.
+        let targeted = bounded_preview_trim(1.0, 0.8, Some(0.85));
+        assert!((targeted - 0.85).abs() < 1e-9, "targeted trim {targeted}");
+        // A later measured trim below the pending estimate wins.
+        let measured = bounded_preview_trim(0.8, 0.2, Some(0.85));
+        assert!((measured - 0.8).abs() < 1e-9, "measured trim {measured}");
+        // The contract floor still applies.
+        assert_eq!(bounded_preview_trim(1.0, 5.0, Some(0.01)), AUDIO_AAC_TRIM_MIN);
+        // An exhausted sweep with no pending step returns the measured best.
+        assert_eq!(bounded_preview_trim(0.72, 1.5, None), 0.72);
+    }
+
+    #[test]
+    fn audio_mix_contract_matches_preview_gain_model() {
+        let job = scratch_dir("audio-contract-job");
+        let mut bed = audio_clip("bed", "aud", 0.0, 8.0);
+        bed.volume = 0.5;
+        bed.ducking = true;
+        let mut normal = audio_clip("normal", "aud", 0.5, 1.0);
+        normal.volume = 1.0;
+        normal.normalize = true;
+        let mut voice_a = audio_clip("voice-a", "aud", 2.0, 2.0);
+        voice_a.volume = 1.0;
+        let mut voice_b = audio_clip("voice-b", "aud", 3.0, 2.0);
+        voice_b.volume = 1.0;
+        let mut muted = audio_clip("muted", "aud", 6.0, 1.5);
+        muted.volume = 0.0001; // preview and Rust both drop clips at/below -80 dB
+        let mut music = audio_clip("music", "aud", 0.0, 8.0);
+        music.volume = 1.0;
+        music.normalize = true;
+        music.ducking = true;
+
+        let mut project = base_project("audio-contract", 640, 360, 30);
+        project.tracks = vec![StudioTrack {
+            id: "t-audio".into(),
+            kind: StudioTrackKind::Audio,
+            name: "Audio".into(),
+            clips: vec![bed, normal, voice_a, voice_b, muted, music],
+            ..StudioTrack::default()
+        }];
+        let mut resolved = HashMap::new();
+        resolved.insert(
+            "aud".into(),
+            ResolvedMedia {
+                path: PathBuf::from("/tmp/aud.wav"),
+                kind: StudioAssetKind::Audio,
+                duration_sec: 8.0,
+                has_audio: true,
+                peak: 0.25,
+            },
+        );
+        let plan = build_render_plan(&project, &resolved, &job, 640, 360, 30, 8.0).unwrap();
+        let script = &plan.script;
+        // Non-ducking audible clips: normal 0.5..1.5, voice-a 2..4, voice-b 3..5.
+        // voice-a/voice-b merge to 2..5, the 0.0001 clip at 6..7.5 is ignored,
+        // so both ducking clips (bed, music) share the same enable expression.
+        let enable = "volume=0.2800:enable='gte(t,0.5000)*lt(t,1.5000)+gte(t,2.0000)*lt(t,5.0000)'";
+        assert_eq!(
+            script.matches(enable).count(),
+            2,
+            "ducking clips should share the merged voice windows:\n{script}"
+        );
+        assert!(
+            !script.contains("gte(t,6.0000)"),
+            "a clip at volume 0.0001 must not duck anything:\n{script}"
+        );
+        assert!(script.contains("volume=0.5000"), "bed base gain stays 0.5:\n{script}");
+        assert!(
+            script.contains("volume=3.5200"),
+            "normalize peaks at 0.25 should apply +10.93 dB (3.52x):\n{script}"
+        );
+        assert!(
+            script.contains("aresample=192000,aeval=exprs='"),
+            "4x shared soft-knee limiter missing:\n{script}"
+        );
+        assert!(
+            script.contains(":c=stereo,aresample=48000"),
+            "4x limiter must return to 48 kHz before AAC:\n{script}"
+        );
+        assert!(
+            !script.contains("sidechaincompress=")
+                && !script.contains("dynaudnorm=")
+                && !script.contains("alimiter="),
+            "render must use the deterministic preview contract:\n{script}"
+        );
+        let trimmed = build_render_plan_with_audio(
+            &project, &resolved, &job, 640, 360, 30, 8.0, false, 0.84,
+        )
+        .unwrap();
+        assert!(
+            trimmed.script.contains("aresample=48000,volume=0.840000,apad="),
+            "final graph must apply the AAC true-peak trim after the limiter:\n{}",
+            trimmed.script
+        );
+        let audio_only = build_render_plan_with_audio(
+            &project, &resolved, &job, 640, 360, 30, 8.0, true, 0.84,
+        )
+        .unwrap();
+        assert!(audio_only.flags.audio);
+        assert!(!audio_only.script.contains("[vout]"));
+        assert!(!audio_only.script.contains("color=c=0x070B1A"));
+        assert!(audio_only.script.contains("[aout]"));
+        assert!(audio_only.script.contains("volume=0.840000"));
+        let _ = std::fs::remove_dir_all(&job);
+    }
+
+    #[test]
+    fn filter_graph_plan_exercises_every_effect_path() {
+        let job = scratch_dir("plan-job");
+        let mut project = base_project("plan", 1280, 720, 30);
+        project.auto_crossfade = true;
+
+        let mut main = video_clip("main", Some("vid"), 0.0, 4.0);
+        main.background_blur = true;
+        main.chroma_key = StudioChromaKey {
+            enabled: true,
+            color: "#00FF00".into(),
+            similarity: 0.3,
+            blend: 0.1,
+        };
+        main.color_preset = StudioColorPreset::Warm;
+        main.blend = StudioBlend::Screen;
+        main.transition = StudioTransition::Fade;
+        main.normalize = true;
+        main.ducking = true;
+        main.fade_in = 0.2;
+        main.fade_out = 0.4;
+        main.keyframes = vec![
+            keyframe("m1", 0.0, -0.2, 0.0, 1.0, 0.0, 1.0, StudioEasing::EaseInOut),
+            keyframe("m2", 3.0, 0.2, 0.1, 1.2, 15.0, 0.5, StudioEasing::Linear),
+        ];
+
+        let mut overlay = image_clip("overlay", "img", 0.5, 2.5);
+        overlay.blend = StudioBlend::Multiply;
+        overlay.scale = 0.4;
+        overlay.pos_x = 0.4;
+        overlay.pos_y = -0.4;
+        overlay.keyframes = vec![
+            keyframe("i1", 0.0, 0.4, -0.4, 0.35, -10.0, 1.0, StudioEasing::Linear),
+            keyframe("i2", 2.0, 0.2, -0.2, 0.5, 10.0, 0.7, StudioEasing::EaseInOut),
+        ];
+
+        let mut caption = text_clip("caption", 0.2, 3.4);
+        caption.keyframes = vec![
+            keyframe("t1", 0.0, -0.2, 0.6, 0.8, -2.0, 0.2, StudioEasing::EaseInOut),
+            keyframe("t2", 2.0, 0.0, 0.72, 1.1, 2.0, 1.0, StudioEasing::Linear),
+        ];
+        let mut sticker = sticker_clip("sticker", 1.0, 2.0);
+        sticker.keyframes = vec![
+            keyframe("s1", 0.0, 0.56, -0.5, 0.8, 0.0, 0.4, StudioEasing::Linear),
+            keyframe("s2", 1.5, 0.56, -0.5, 1.2, 0.0, 1.0, StudioEasing::EaseInOut),
+        ];
+
+        let mut music = audio_clip("music", "aud", 0.0, 4.0);
+        music.ducking = true;
+        music.fade_in = 0.3;
+        music.fade_out = 0.5;
+        let mut voice = audio_clip("voice", "aud", 0.5, 3.0);
+        voice.ducking = false;
+        voice.normalize = true;
+        voice.speed = 1.25;
+
+        project.tracks = vec![
+            StudioTrack {
+                id: "text".into(),
+                kind: StudioTrackKind::Text,
+                name: "Captions".into(),
+                clips: vec![caption],
+                ..StudioTrack::default()
+            },
+            StudioTrack {
+                id: "sticker".into(),
+                kind: StudioTrackKind::Sticker,
+                name: "Stickers".into(),
+                clips: vec![sticker],
+                ..StudioTrack::default()
+            },
+            StudioTrack {
+                id: "overlay".into(),
+                kind: StudioTrackKind::Overlay,
+                name: "Overlay".into(),
+                clips: vec![overlay],
+                ..StudioTrack::default()
+            },
+            StudioTrack {
+                id: "video".into(),
+                kind: StudioTrackKind::Video,
+                name: "Video".into(),
+                clips: vec![main],
+                ..StudioTrack::default()
+            },
+            StudioTrack {
+                id: "audio".into(),
+                kind: StudioTrackKind::Audio,
+                name: "Audio".into(),
+                clips: vec![music, voice],
+                ..StudioTrack::default()
+            },
+        ];
+
+        let mut resolved = HashMap::new();
+        resolved.insert(
+            "vid".into(),
+            ResolvedMedia {
+                path: PathBuf::from("/tmp/vid.mp4"),
+                kind: StudioAssetKind::Video,
+                duration_sec: 6.0,
+                has_audio: true,
+                peak: 0.5,
+            },
+        );
+        resolved.insert(
+            "img".into(),
+            ResolvedMedia {
+                path: PathBuf::from("/tmp/img.png"),
+                kind: StudioAssetKind::Image,
+                duration_sec: 5.0,
+                has_audio: false,
+                peak: 0.0,
+            },
+        );
+        resolved.insert(
+            "aud".into(),
+            ResolvedMedia {
+                path: PathBuf::from("/tmp/aud.wav"),
+                kind: StudioAssetKind::Audio,
+                duration_sec: 8.0,
+                has_audio: true,
+                peak: 0.5,
+            },
+        );
+
+        let plan = build_render_plan(&project, &resolved, &job, 1280, 720, 30, 4.0).unwrap();
+        let script = &plan.script;
+        for needle in [
+            "chromakey=",
+            "scale=w=",
+            "pad=1280:720",
+            "zoompan=z=",
+            "sendcmd=f=opacity-",
+            "rotate=angle=",
+            "colorbalance=",
+            "fade=t=in",
+            "c0_mode=screen",
+            "c0_mode=multiply",
+            "c3_mode=lighten",
+            "alphaextract,format=gray,format=gbrap",
+            "maskedmerge=planes=15",
+            "scale=1485:835:force_original_aspect_ratio=increase,crop=1280:720",
+            "boxblur=16:2",
+            "eq=saturation=1.15",
+            "drawtext=",
+            "expansion=none",
+            // Deterministic audio contract: voice (0.5..3.5) ducks every
+            // ducking clip, normalize uses the shared 0.5-peak -> 1.76x gain,
+            // and the master soft-knee aeval limiter replaces alimiter.
+            "volume=0.2800:enable='gte(t,0.5000)*lt(t,3.5000)'",
+            "volume=1.7600",
+            "aeval=exprs='",
+            "atempo=1.2500",
+            "afade=t=out",
+        ] {
+            assert!(script.contains(needle), "filter graph missing `{needle}`:\n{script}");
+        }
+        for banned in ["sidechaincompress=", "dynaudnorm=", "alimiter="] {
+            assert!(
+                !script.contains(banned),
+                "content-dependent {banned} must not drive preview/export parity:\n{script}"
+            );
+        }
+        assert!(plan.flags.chroma && plan.flags.overlay && plan.flags.drawtext);
+        assert!(plan.flags.blur && plan.flags.blend && plan.flags.audio);
+        assert!(script.contains("[vout]") && script.contains("[aout]"));
+        assert!(!script.contains("label used more than once"));
+        let audio_only = build_render_plan_with_audio(
+            &project, &resolved, &job, 1280, 720, 30, 4.0, true, 0.84,
+        )
+        .unwrap();
+        assert!(audio_only.flags.audio);
+        assert!(!audio_only.flags.chroma && !audio_only.flags.blend && !audio_only.flags.drawtext);
+        assert!(!audio_only.script.contains("[vout]"));
+        assert!(!audio_only.script.contains("chromakey="));
+        assert!(!audio_only.script.contains("zoompan="));
+        assert!(!audio_only.script.contains("drawtext="));
+        assert!(!audio_only.script.contains("color=c=0x070B1A"));
+        assert!(audio_only.script.contains("volume=0.840000"));
+        let _ = std::fs::remove_dir_all(&job);
+    }
+
+    #[test]
+    fn background_blur_normalizes_zoom_and_radius_to_canvas() {
+        let job = scratch_dir("blur-normalize-job");
+        let mut resolved = HashMap::new();
+        resolved.insert(
+            "vid".into(),
+            ResolvedMedia {
+                path: PathBuf::from("/tmp/vid.mp4"),
+                kind: StudioAssetKind::Video,
+                duration_sec: 6.0,
+                has_audio: false,
+                peak: 0.0,
+            },
+        );
+        for (w, h, radius, zw, zh) in [
+            (1080u32, 1920u32, 24u32, 1253u32, 2227u32),
+            (720, 1280, 16, 835, 1485),
+            (1280, 720, 16, 1485, 835),
+        ] {
+            let mut project = base_project("blur", w, h, 30);
+            let mut main = video_clip("main", Some("vid"), 0.0, 4.0);
+            main.background_blur = true;
+            project.tracks = vec![StudioTrack {
+                id: "video".into(),
+                kind: StudioTrackKind::Video,
+                name: "Video".into(),
+                clips: vec![main],
+                ..StudioTrack::default()
+            }];
+            let plan = build_render_plan(&project, &resolved, &job, w, h, 30, 4.0).unwrap();
+            let needle = format!(
+                "scale={zw}:{zh}:force_original_aspect_ratio=increase,crop={w}:{h},boxblur={radius}:2,eq=saturation=1.15"
+            );
+            assert!(
+                plan.script.contains(&needle),
+                "canvas {w}x{h} blur chain missing `{needle}`:\n{}",
+                plan.script
+            );
+        }
+        let _ = std::fs::remove_dir_all(&job);
+    }
+
+    #[test]
+    fn graphic_color_presets_grade_captions_and_stickers_in_export() {
+        let job = scratch_dir("graphic-grade-job");
+        let resolved = HashMap::new();
+        let script_for = |project: &StudioProject| -> String {
+            build_render_plan(project, &resolved, &job, 1080, 1920, 30, 2.0)
+                .unwrap()
+                .script
+        };
+        let graphic_part = |script: &str| -> String {
+            script
+                .split(';')
+                .find(|part| part.contains("[graphic") && part.contains("setsar=1"))
+                .expect("graphic layer missing")
+                .to_string()
+        };
+        let assert_rgb_only_grade = |part: &str| {
+            assert!(
+                !part.contains("hue=")
+                    && !part.contains("eq=")
+                    && !part.contains("colorbalance="),
+                "graphic grade must not route RGBA through YUV filters: {part}"
+            );
+        };
+
+        // 9:16 caption with keyframed scale/rotation/opacity, Screen blend and
+        // Vivid. The preview applies the CSS filter to the flattened graphic
+        // element; export grades straight RGB in GBRAP16 before resampling.
+        let mut caption = text_clip("caption", 0.0, 2.0);
+        caption.color_preset = StudioColorPreset::Vivid;
+        caption.rotation = 12.0;
+        caption.blend = StudioBlend::Screen;
+        caption.keyframes = vec![
+            keyframe("c1", 0.0, -0.1, 0.3, 0.9, -8.0, 1.0, StudioEasing::Linear),
+            keyframe("c2", 2.0, 0.1, 0.3, 1.1, 8.0, 0.8, StudioEasing::EaseInOut),
+        ];
+        let mut project = base_project("graphic-grade", 1080, 1920, 30);
+        project.aspect = "9:16".into();
+        project.tracks.push(StudioTrack {
+            id: "t-text".into(),
+            kind: StudioTrackKind::Text,
+            name: "Captions".into(),
+            clips: vec![caption],
+            ..StudioTrack::default()
+        });
+        let script = script_for(&project);
+        let part = graphic_part(&script);
+
+        // Transparent drawtext boxes would premultiply 0x0B101F@0.878 into
+        // (9,14,27,a195). Export draws opaque white coverage masks instead and
+        // applies the CSS background alpha explicitly.
+        assert!(script.contains("box=1:boxcolor=white"), "box mask missing: {script}");
+        assert!(script.contains("fontcolor=white:box=0"), "text mask missing: {script}");
+        assert!(script.contains("alphaextract,format=gray"), "mask extraction missing: {script}");
+        assert!(script.contains("alphamerge"), "straight RGB + mask merge missing: {script}");
+        assert!(script.contains("colorchannelmixer=aa=0.878431"), "box alpha missing: {script}");
+        assert!(script.contains("overlay=format=gbrp[graphicmerge"), "box/text merge missing: {script}");
+        assert!(!script.contains("0x0B101F@0.878"), "drawtext premultiplied box colour returned: {script}");
+        assert!(!script.contains("alpha='"), "drawtext alpha option returned: {script}");
+
+        assert!(script.contains("sendcmd=f=opacity-"), "keyframed opacity missing: {script}");
+        assert!(script.contains("c0_mode=screen"), "caption blend missing: {script}");
+        assert!(script.contains("maskedmerge=planes=15"), "alpha mask missing: {script}");
+
+        // Grade, then premultiply for geometric interpolation, then opacity,
+        // zoom/rotate and unpremultiply back to straight alpha.
+        assert!(part.contains("s=1080x1920"), "9:16 graphic canvas missing: {part}");
+        assert_rgb_only_grade(&part);
+        let grade16_at = part
+            .find("format=gbrap16")
+            .unwrap_or_else(|| panic!("16-bit RGB grade missing: {part}"));
+        let vivid_at = part
+            .find("colorchannelmixer=rr=1.35415000:rg=-0.32175000:rb=-0.03240000:gr=-0.09585000:gg=1.12825000:gb=-0.03240000:br=-0.09585000:bg=-0.32175000:bb=1.41760000")
+            .unwrap_or_else(|| panic!("vivid CSS matrix missing: {part}"));
+        let contrast_at = part
+            .find("lutrgb=r='clip(val*1.12000000-3916.8000+0.5,0,65280)'")
+            .unwrap_or_else(|| panic!("vivid CSS contrast missing: {part}"));
+        let premultiply_at = part.find("premultiply=inplace=1").unwrap();
+        let zoompan_at = part.find("zoompan=z='").unwrap();
+        let rotate_at = part.find("rotate=angle='").unwrap();
+        let unpremultiply_at = part.find("unpremultiply=inplace=1").unwrap();
+        let setsar_at = part.find(",setsar=1").unwrap();
+        assert!(grade16_at < vivid_at && vivid_at < contrast_at);
+        assert!(contrast_at < premultiply_at && premultiply_at < zoompan_at);
+        assert!(zoompan_at < rotate_at && rotate_at < unpremultiply_at);
+        assert!(unpremultiply_at < setsar_at);
+
+        // Sticker Mono uses the CSS grayscale matrix + contrast, not hue/eq.
+        let mut sticker = sticker_clip("sticker", 0.0, 2.0);
+        sticker.color_preset = StudioColorPreset::Mono;
+        let mut project = base_project("graphic-mono", 1080, 1920, 30);
+        project.tracks.push(StudioTrack {
+            id: "t-sticker".into(),
+            kind: StudioTrackKind::Sticker,
+            name: "Stickers".into(),
+            clips: vec![sticker],
+            ..StudioTrack::default()
+        });
+        let part = graphic_part(&script_for(&project));
+        assert_rgb_only_grade(&part);
+        assert!(
+            part.contains("colorchannelmixer=rr=0.21260000:rg=0.71520000:rb=0.07220000"),
+            "mono CSS grayscale matrix missing: {part}"
+        );
+        assert!(part.contains("lutrgb=r='clip(val*1.12000000-3916.8000+0.5,0,65280)'"));
+
+        // None must stay an ungraded straight-alpha layer (opacity only).
+        let mut plain = text_clip("plain", 0.0, 2.0);
+        plain.text.as_mut().unwrap().background = "#00000000".into();
+        let mut project = base_project("graphic-none", 1080, 1920, 30);
+        project.tracks.push(StudioTrack {
+            id: "t-plain".into(),
+            kind: StudioTrackKind::Text,
+            name: "Captions".into(),
+            clips: vec![plain],
+            ..StudioTrack::default()
+        });
+        let script = script_for(&project);
+        let part = graphic_part(&script);
+        assert!(!part.contains("format=gbrap16") && !part.contains("lutrgb="));
+        assert!(!part.contains("hue=") && !part.contains("eq=") && !part.contains("colorbalance="));
+        assert!(!script.contains("box=1:boxcolor=white"), "transparent background must not draw a box");
+        assert!(script.contains("fontcolor=white:box=0"));
+        assert!(script.contains("alphamerge"), "text coverage mask missing: {script}");
+
+        let _ = std::fs::remove_dir_all(&job);
+    }
+
+    #[test]
+    fn graphic_color_presets_avoid_yuv_and_keep_css_order() {
+        let job = scratch_dir("graphic-preset-order");
+        let resolved = HashMap::new();
+        for (preset, needles) in [
+            (StudioColorPreset::Warm, vec!["colorchannelmixer=rr=0.89074000", "colorchannelmixer=rr=1.12592000", "val*1.04000000-1305.6000"]),
+            (StudioColorPreset::Cool, vec!["colorchannelmixer=rr=0.90272", "val*1.06000000-1958.4000"]),
+            (StudioColorPreset::Vivid, vec!["colorchannelmixer=rr=1.35415000", "val*1.12000000-3916.8000"]),
+            (StudioColorPreset::Mono, vec!["colorchannelmixer=rr=0.21260000", "val*1.12000000-3916.8000"]),
+            (StudioColorPreset::Cinematic, vec!["colorchannelmixer=rr=0.82428", "val*1.16000000-5222.4000"]),
+        ] {
+            let mut clip = text_clip("caption", 0.0, 1.0);
+            clip.color_preset = preset;
+            let text = clip.text.as_mut().unwrap();
+            text.color = "#FF4D4D".into();
+            text.background = "#0B101FE0".into();
+            let mut project = base_project("graphic-order", 640, 360, 30);
+            project.tracks.push(StudioTrack {
+                id: "t-text".into(),
+                kind: StudioTrackKind::Text,
+                name: "Captions".into(),
+                clips: vec![clip],
+                ..StudioTrack::default()
+            });
+            let script = build_render_plan(&project, &resolved, &job, 640, 360, 30, 1.0)
+                .unwrap()
+                .script;
+            let part = script
+                .split(';')
+                .find(|part| part.contains("[graphic") && part.contains("setsar=1"))
+                .expect("graphic chain missing");
+            assert!(
+                !part.contains("hue=") && !part.contains("eq=") && !part.contains("colorbalance="),
+                "{preset:?} routed graphic RGBA through YUV: {part}"
+            );
+            assert!(part.contains("format=gbrap16") && part.contains("format=gbrap"));
+            for needle in needles {
+                assert!(part.contains(needle), "{preset:?} missing `{needle}`: {part}");
+            }
+            if matches!(preset, StudioColorPreset::Cinematic) {
+                assert!(
+                    part.find("lutrgb=").unwrap() < part.find("colorchannelmixer=rr=").unwrap(),
+                    "cinematic contrast must precede saturate/sepia: {part}"
+                );
+            }
+            if matches!(preset, StudioColorPreset::Warm) {
+                assert!(
+                    part.find("rr=0.89074000").unwrap() < part.find("rr=1.12592000").unwrap(),
+                    "warm sepia must precede saturate: {part}"
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(&job);
+    }
+
+    #[test]
+    fn long_captions_wrap_identically_to_preview_and_use_rgb_blends() {
+        let korean = "가".repeat(80);
+        let expected_korean = format!(
+            "{}\n{}\n{}",
+            "가".repeat(35),
+            "가".repeat(35),
+            "가".repeat(10)
+        );
+        assert_eq!(wrap_caption_text(&korean, 42.0), expected_korean);
+        let mixed = "Fullmoon Clip Studio 긴 한글 자막 자동 줄바꿈과 overlay multiply 블렌드 정합";
+        assert_eq!(
+            wrap_caption_text(mixed, 48.0),
+            "Fullmoon Clip Studio 긴 한글 자막 자동 줄바꿈과 overlay\nmultiply 블렌드 정합"
+        );
+        assert_eq!(wrap_caption_text("A\r\nB", 42.0), "A\nB");
+        assert_eq!(wrap_caption_text("", 42.0), "");
+        let wrapped = wrap_caption_text(&korean, 42.0);
+        let max_width = caption_max_line_milli(42.0);
+        assert!(wrapped.split('\n').all(|line| {
+            line.chars().map(caption_char_width_milli).sum::<i32>() <= max_width
+        }));
+
+        // The render plan writes the same wrapped text to drawtext's textfile.
+        let job = scratch_dir("caption-wrap-job");
+        let mut caption = text_clip("caption", 0.0, 2.0);
+        caption.text.as_mut().unwrap().content = korean.clone();
+        caption.text.as_mut().unwrap().font_size = 42.0;
+        let mut project = base_project("caption-wrap", 640, 360, 30);
+        project.tracks = vec![StudioTrack {
+            id: "t-text".into(),
+            kind: StudioTrackKind::Text,
+            name: "Captions".into(),
+            clips: vec![caption],
+            ..StudioTrack::default()
+        }];
+        let resolved = HashMap::new();
+        let plan = build_render_plan(&project, &resolved, &job, 640, 360, 30, 2.0).unwrap();
+        assert!(plan.script.contains("drawtext="));
+        assert!(plan.script.contains("line_spacing="));
+        assert!(plan.script.contains("y_align=font"));
+        let text_file = job.join("text1.txt");
+        assert_eq!(
+            std::fs::read_to_string(&text_file).unwrap(),
+            expected_korean,
+            "FFmpeg textfile must receive the pre-wrapped caption"
+        );
+        let _ = std::fs::remove_dir_all(&job);
+
+        // Multiply and Overlay must blend full-resolution RGB in GBRAP, with
+        // the canvas (backdrop) as FFmpeg's first input, matching CSS
+        // mix-blend-mode's Overlay formula (condition on the backdrop).
+        let mut multiply = image_clip("multiply", "img", 0.0, 2.0);
+        multiply.blend = StudioBlend::Multiply;
+        let mut overlay = image_clip("overlay", "img", 0.0, 2.0);
+        overlay.blend = StudioBlend::Overlay;
+        let mut project = base_project("blend-wrap", 640, 360, 30);
+        project.tracks = vec![
+            StudioTrack {
+                id: "t-overlay".into(),
+                kind: StudioTrackKind::Overlay,
+                name: "Overlay".into(),
+                clips: vec![overlay],
+                ..StudioTrack::default()
+            },
+            StudioTrack {
+                id: "t-multiply".into(),
+                kind: StudioTrackKind::Overlay,
+                name: "Multiply".into(),
+                clips: vec![multiply],
+                ..StudioTrack::default()
+            },
+        ];
+        let mut resolved = HashMap::new();
+        resolved.insert(
+            "img".into(),
+            ResolvedMedia {
+                path: PathBuf::from("/tmp/img.png"),
+                kind: StudioAssetKind::Image,
+                duration_sec: 5.0,
+                has_audio: false,
+                peak: 0.0,
+            },
+        );
+        let job = scratch_dir("blend-rgb-job");
+        let script = build_render_plan(&project, &resolved, &job, 640, 360, 30, 2.0)
+            .unwrap()
+            .script;
+        assert!(script.contains("format=gbrap[canvas0]"));
+        assert!(script.contains("overlay=format=gbrp:"));
+        assert!(script.contains("split=2[blendfull"));
+        assert!(script.contains("alphaextract,format=gray,format=gbrap"));
+        for mode in ["multiply", "overlay"] {
+            let line = script
+                .lines()
+                .find(|line| line.contains(&format!("blend=c0_mode={mode}")))
+                .unwrap_or_else(|| panic!("missing {mode} blend line:\n{script}"));
+            assert!(line.contains("c3_mode=lighten"), "alpha must stay opaque: {line}");
+            let base_at = line.find("[blendbase").expect("missing blend base");
+            let full_at = line.find("[blendfull").expect("missing blend source");
+            assert!(base_at < full_at, "canvas must remain FFmpeg input #0: {line}");
+        }
+        assert!(script.contains("maskedmerge=planes=15"));
+        let _ = std::fs::remove_dir_all(&job);
+    }
+
+    // ── real FFmpeg evidence harness ─────────────────────────
+
+    fn ensure_fixtures(dir: &Path) {
+        std::fs::create_dir_all(dir).unwrap();
+        let ffmpeg = "ffmpeg";
+        let cases: Vec<(&str, Vec<&str>)> = vec![
+            (
+                "clip_a.mp4",
+                vec![
+                    "-f", "lavfi", "-i", "testsrc2=s=640x360:r=30:d=5",
+                    "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=5",
+                    "-c:v", "libx264", "-preset", "veryfast", "-crf", "26", "-pix_fmt", "yuv420p",
+                    "-c:a", "aac", "-b:a", "96k", "-shortest",
+                ],
+            ),
+            (
+                "clip_b.mp4",
+                vec![
+                    "-f", "lavfi", "-i", "smptebars=s=640x360:r=30:d=4",
+                    "-f", "lavfi", "-i", "sine=frequency=660:sample_rate=48000:duration=4",
+                    "-c:v", "libx264", "-preset", "veryfast", "-crf", "26", "-pix_fmt", "yuv420p",
+                    "-c:a", "aac", "-b:a", "96k", "-shortest",
+                ],
+            ),
+            (
+                "green.mp4",
+                vec![
+                    "-f", "lavfi", "-i", "color=c=0x00FF00:s=640x360:r=30:d=4",
+                    "-vf", "drawbox=x='mod(t*160,420)':y=100:w=180:h=160:color=red@1.0:t=fill",
+                    "-c:v", "libx264", "-preset", "veryfast", "-crf", "24", "-pix_fmt", "yuv420p",
+                ],
+            ),
+            (
+                "overlay.png",
+                vec![
+                    "-f", "lavfi", "-i", "color=c=0x00000000:s=256x256,format=rgba",
+                    "-vf", "drawbox=x=32:y=32:w=192:h=192:color=0xF5D06E@1.0:t=fill,drawbox=x=72:y=72:w=112:h=112:color=0x0B101F@1.0:t=fill",
+                    "-frames:v", "1",
+                ],
+            ),
+            (
+                "music.wav",
+                vec![
+                    "-f", "lavfi", "-i", "sine=frequency=220:sample_rate=48000:duration=8",
+                    "-f", "lavfi", "-i", "sine=frequency=330:sample_rate=48000:duration=8",
+                    "-filter_complex", "[0:a][1:a]amix=inputs=2:normalize=0,volume=0.35,pan=stereo|c0=c0|c1=c0[a]",
+                    "-map", "[a]", "-c:a", "pcm_s16le",
+                ],
+            ),
+            (
+                "voice.wav",
+                vec![
+                    "-f", "lavfi", "-i", "sine=frequency=880:sample_rate=48000:duration=4,volume='if(lt(mod(t,0.5),0.28),0.7,0.04)':eval=frame",
+                    "-ac", "2", "-c:a", "pcm_s16le",
+                ],
+            ),
+            (
+                "sine025-4s.wav",
+                vec![
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "aevalsrc=0.25*sin(2*PI*1000*t)|0.25*sin(2*PI*1000*t):s=48000:d=4",
+                    "-c:a",
+                    "pcm_s16le",
+                ],
+            ),
+            (
+                "stereo-antiphase-4s.wav",
+                vec![
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "aevalsrc=0.35*sin(2*PI*1000*t)|-0.35*sin(2*PI*1000*t):s=48000:d=4",
+                    "-c:a",
+                    "pcm_s16le",
+                ],
+            ),
+            (
+                "tone16k-4s.wav",
+                vec![
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "aevalsrc=0.25*sin(2*PI*16000*t)|0.25*sin(2*PI*16000*t):s=48000:d=4",
+                    "-c:a",
+                    "pcm_s16le",
+                ],
+            ),
+            (
+                "noise-4s.wav",
+                vec![
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "anoisesrc=color=white:amplitude=0.25:seed=424242:sample_rate=48000:duration=4",
+                    "-ac",
+                    "2",
+                    "-c:a",
+                    "pcm_s16le",
+                ],
+            ),
+            (
+                "long-noise-190s.wav",
+                vec![
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "anoisesrc=color=white:amplitude=0.25:seed=424242:sample_rate=48000:duration=190",
+                    "-ac",
+                    "2",
+                    "-c:a",
+                    "pcm_s16le",
+                ],
+            ),
+            (
+                "multich-quad-4s.wav",
+                vec![
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=frequency=1000:duration=4:sample_rate=48000",
+                    "-af",
+                    "volume=4,pan=quad|FL=c0|FR=c0|BL=c0|BR=c0",
+                    "-c:a",
+                    "pcm_s24le",
+                ],
+            ),
+            (
+                "multich-51-4s.wav",
+                vec![
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=frequency=1000:duration=4:sample_rate=48000",
+                    "-af",
+                    "volume=4,pan=5.1|FL=c0|FR=c0|FC=c0|LFE=c0|BL=c0|BR=c0",
+                    "-c:a",
+                    "pcm_s24le",
+                ],
+            ),
+            (
+                "multich-71-4s.wav",
+                vec![
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=frequency=1000:duration=4:sample_rate=48000",
+                    "-af",
+                    "volume=4,pan=7.1|FL=c0|FR=c0|FC=c0|LFE=c0|BL=c0|BR=c0|SL=c0|SR=c0",
+                    "-c:a",
+                    "pcm_s24le",
+                ],
+            ),
+        ];
+        for (name, args) in cases {
+            let target = dir.join(name);
+            if target.is_file() && std::fs::metadata(&target).map(|m| m.len() > 0).unwrap_or(false) {
+                continue;
+            }
+            let status = std::process::Command::new(ffmpeg)
+                .args(["-hide_banner", "-loglevel", "error", "-y"])
+                .args(args)
+                .arg(&target)
+                .status()
+                .expect("ffmpeg fixture generation failed to start");
+            assert!(status.success(), "fixture generation failed for {name}");
+        }
+    }
+
+    fn sha256_file(path: &Path) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(std::fs::read(path).unwrap());
+        hex::encode(hasher.finalize())
+    }
+
+    fn ensure_solid_png(path: &Path, color: &str, width: u32, height: u32) {
+        if path.is_file() && std::fs::metadata(path).map(|m| m.len() > 0).unwrap_or(false) {
+            return;
+        }
+        let status = std::process::Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i"])
+            .arg(format!("color=c={color}:s={width}x{height},format=rgb24"))
+            .args(["-frames:v", "1"])
+            .arg(path)
+            .status()
+            .expect("ffmpeg solid fixture generation failed to start");
+        assert!(status.success(), "solid fixture failed for {}", path.display());
+    }
+
+    fn ensure_alpha_box_png(
+        path: &Path,
+        width: u32,
+        height: u32,
+        color: &str,
+        x: u32,
+        y: u32,
+        box_width: u32,
+        box_height: u32,
+    ) {
+        // Regenerate unconditionally: drawbox leaves alpha untouched on a
+        // transparent canvas, while an opaque source padded with transparent
+        // black gives the layer a real alpha border to blend against.
+        let _ = std::fs::remove_file(path);
+        let status = std::process::Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i"])
+            .arg(format!(
+                "color=c={color}:s={box_width}x{box_height},format=rgba,pad={width}:{height}:{x}:{y}:color=0x00000000"
+            ))
+            .args(["-frames:v", "1"])
+            .arg(path)
+            .status()
+            .expect("ffmpeg alpha fixture generation failed to start");
+        assert!(status.success(), "alpha fixture failed for {}", path.display());
+    }
+
+    fn rgb_at_from_mp4(path: &Path, at: &str, x: u32, y: u32) -> [u8; 3] {
+        let crop = format!("format=rgb24,crop=1:1:{x}:{y}");
+        let output = std::process::Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-ss", at, "-i"])
+            .arg(path)
+            .args([
+                "-frames:v", "1", "-vf", &crop, "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
+            ])
+            .output()
+            .expect("ffmpeg pixel sample failed to start");
+        assert!(output.status.success(), "ffmpeg pixel sample failed for {}", path.display());
+        assert_eq!(output.stdout.len(), 3, "expected one packed RGB pixel");
+        [output.stdout[0], output.stdout[1], output.stdout[2]]
+    }
+
+    fn ffprobe_info(path: &Path) -> serde_json::Value {
+        let output = std::process::Command::new("ffprobe")
+            .args([
+                "-v", "error", "-print_format", "json", "-show_format", "-show_streams",
+            ])
+            .arg(path)
+            .output()
+            .expect("ffprobe failed");
+        assert!(output.status.success(), "ffprobe rejected {}", path.display());
+        serde_json::from_slice(&output.stdout).unwrap()
+    }
+
+    fn ffmpeg_mean_max_db(path: &Path) -> (f64, f64) {
+        let output = std::process::Command::new("ffmpeg")
+            .args(["-hide_banner", "-nostats", "-i"])
+            .arg(path)
+            .args(["-af", "volumedetect", "-f", "null", "-"])
+            .output()
+            .expect("ffmpeg volumedetect failed to start");
+        let text = String::from_utf8_lossy(&output.stderr);
+        let parse = |key: &str| -> f64 {
+            text.lines()
+                .find_map(|line| {
+                    let idx = line.find(key)?;
+                    line[idx + key.len()..]
+                        .trim()
+                        .trim_end_matches("dB")
+                        .trim()
+                        .parse::<f64>()
+                        .ok()
+                })
+                .unwrap_or(f64::NAN)
+        };
+        (parse("mean_volume:"), parse("max_volume:"))
+    }
+
+    /// Exact decoded float sample peak. `volumedetect` clamps at 0 dBFS and
+    /// hides lossy-codec overshoot, so decode to f32le and inspect every sample.
+    fn ffmpeg_decoded_peak_db(path: &Path) -> f64 {
+        let output = std::process::Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-i"])
+            .arg(path)
+            .args(["-vn", "-f", "f32le", "-acodec", "pcm_f32le", "-"])
+            .output()
+            .expect("ffmpeg float decode failed to start");
+        assert!(
+            output.status.success(),
+            "ffmpeg float decode failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let mut peak = 0.0_f64;
+        for chunk in output.stdout.chunks_exact(4) {
+            let value = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as f64;
+            let level = value.abs();
+            if level.is_finite() && level > peak {
+                peak = level;
+            }
+        }
+        if peak > 0.0 {
+            20.0 * peak.log10()
+        } else {
+            -120.0
+        }
+    }
+
+    /// EBU R128 4x-oversampled true peak from the decoded final AAC stream.
+    fn ffmpeg_true_peak_db(path: &Path) -> f64 {
+        let output = std::process::Command::new("ffmpeg")
+            .args(["-hide_banner", "-nostats", "-i"])
+            .arg(path)
+            .args(["-vn", "-af", "ebur128=peak=true", "-f", "null", "-"])
+            .output()
+            .expect("ffmpeg ebur128 true-peak probe failed to start");
+        assert!(
+            output.status.success(),
+            "ffmpeg ebur128 true-peak probe failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let text = String::from_utf8_lossy(&output.stderr);
+        let tail = text.rsplit("True peak:").next().unwrap_or("");
+        tail.lines()
+            .find_map(|line| {
+                let idx = line.find("Peak:")?;
+                line[idx + "Peak:".len()..]
+                    .trim()
+                    .trim_end_matches("dBFS")
+                    .trim()
+                    .parse::<f64>()
+                    .ok()
+            })
+            .unwrap_or(f64::NAN)
+    }
+
+    fn ffmpeg_segment_mean_db(path: &Path, start: f64, duration: f64) -> f64 {
+        let start_arg = format!("{start:.3}");
+        let duration_arg = format!("{duration:.3}");
+        let output = std::process::Command::new("ffmpeg")
+            .args(["-hide_banner", "-nostats", "-ss", start_arg.as_str(), "-t", duration_arg.as_str(), "-i"])
+            .arg(path)
+            .args(["-af", "volumedetect", "-f", "null", "-"])
+            .output()
+            .expect("ffmpeg segment volumedetect failed to start");
+        let text = String::from_utf8_lossy(&output.stderr);
+        text.lines()
+            .find_map(|line| {
+                let idx = line.find("mean_volume:")?;
+                line[idx + "mean_volume:".len()..]
+                    .trim()
+                    .trim_end_matches("dB")
+                    .trim()
+                    .parse::<f64>()
+                    .ok()
+            })
+            .unwrap_or(f64::NAN)
+    }
+
+    fn ffmpeg_segment_peak_db(path: &Path, start: f64, duration: f64) -> f64 {
+        let start_arg = format!("{start:.3}");
+        let duration_arg = format!("{duration:.3}");
+        let output = std::process::Command::new("ffmpeg")
+            .args(["-hide_banner", "-nostats", "-ss", start_arg.as_str(), "-t", duration_arg.as_str(), "-i"])
+            .arg(path)
+            .args(["-vn", "-af", "volumedetect", "-f", "null", "-"])
+            .output()
+            .expect("ffmpeg segment peak detection failed to start");
+        let text = String::from_utf8_lossy(&output.stderr);
+        text.lines()
+            .find_map(|line| {
+                let idx = line.find("max_volume:")?;
+                line[idx + "max_volume:".len()..]
+                    .trim()
+                    .trim_end_matches("dB")
+                    .trim()
+                    .parse::<f64>()
+                    .ok()
+            })
+            .unwrap_or(f64::NAN)
+    }
+
+    /// Measure the post-filter, pre-AAC audio peak from a generated render
+    /// graph. The final AAC encode adds codec ringing/startup overshoot, so
+    /// this isolates the exact limiter ceiling both engines share.
+    fn ffmpeg_filter_audio_peak(source: &Path, script: &Path) -> f64 {
+        let output = std::process::Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-i"])
+            .arg(source)
+            .args(["-filter_complex_script"])
+            .arg(script)
+            .args(["-map", "[vout]", "-f", "null", "-", "-map", "[aout]", "-f", "f32le", "pipe:1"])
+            .output()
+            .expect("ffmpeg pre-AAC peak probe failed to start");
+        assert!(
+            output.status.success(),
+            "pre-AAC peak probe failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let mut peak = 0.0_f64;
+        for chunk in output.stdout.chunks_exact(4) {
+            let value = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as f64;
+            let level = value.abs();
+            if level.is_finite() && level > peak {
+                peak = level;
+            }
+        }
+        peak
+    }
+
+    /// Measure the post-filter, pre-AAC 4x-oversampled true peak. This is the
+    /// signal that reaches the AAC encoder, so it separates the shared limiter
+    /// contract from encoder-specific reconstructed overshoot.
+    fn ffmpeg_filter_audio_true_peak_db(source: &Path, script: &Path) -> f64 {
+        let pre = std::process::Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-i"])
+            .arg(source)
+            .args(["-filter_complex_script"])
+            .arg(script)
+            .args(["-map", "[vout]", "-f", "null", "-", "-map", "[aout]", "-f", "f32le", "pipe:1"])
+            .output()
+            .expect("ffmpeg pre-AAC true-peak probe failed to start");
+        assert!(
+            pre.status.success(),
+            "pre-AAC true-peak probe failed: {}",
+            String::from_utf8_lossy(&pre.stderr)
+        );
+        let mut child = std::process::Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-nostats",
+                "-f",
+                "f32le",
+                "-ar",
+                "48000",
+                "-ac",
+                "2",
+                "-i",
+                "pipe:0",
+                "-af",
+                "ebur128=peak=true",
+                "-f",
+                "null",
+                "-",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("ffmpeg ebur128 true-peak probe failed to start");
+        child
+            .stdin
+            .take()
+            .expect("true-peak probe stdin missing")
+            .write_all(&pre.stdout)
+            .expect("writing pre-AAC samples to true-peak probe failed");
+        let output = child.wait_with_output().expect("true-peak probe wait failed");
+        assert!(
+            output.status.success(),
+            "pre-AAC ebur128 probe failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let text = String::from_utf8_lossy(&output.stderr);
+        let tail = text.rsplit("True peak:").next().unwrap_or("");
+        tail.lines()
+            .find_map(|line| {
+                let idx = line.find("Peak:")?;
+                line[idx + "Peak:".len()..]
+                    .trim()
+                    .trim_end_matches("dBFS")
+                    .trim()
+                    .parse::<f64>()
+                    .ok()
+            })
+            .unwrap_or(f64::NAN)
+    }
+
+    async fn imported_assets(root: &Path, fixtures: &Path, names: &[&str]) -> Vec<StudioAsset> {
+        let paths = names
+            .iter()
+            .map(|name| fixtures.join(name).to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        import_media_in(root, &paths).await.unwrap().assets
+    }
+
+    fn asset_by_name<'a>(assets: &'a [StudioAsset], name: &str) -> &'a StudioAsset {
+        assets.iter().find(|asset| asset.name == name).unwrap()
+    }
+
+    fn fancy_evidence_project(assets: &[StudioAsset], width: u32, height: u32, fps: u32) -> StudioProject {
+        let clip_a = asset_by_name(assets, "clip_a.mp4");
+        let clip_b = asset_by_name(assets, "clip_b.mp4");
+        let green = asset_by_name(assets, "green.mp4");
+        let logo = asset_by_name(assets, "overlay.png");
+        let music = asset_by_name(assets, "music.wav");
+        let voice = asset_by_name(assets, "voice.wav");
+
+        let mut main = video_clip("main", Some(&clip_a.id), 0.0, 4.8);
+        main.source_span = 4.8;
+        main.fit = StudioFit::Cover;
+        main.background_blur = true;
+        main.color_preset = StudioColorPreset::Cinematic;
+        main.volume = 0.75;
+        main.normalize = true;
+        main.ducking = true;
+        main.fade_in = 0.2;
+        main.fade_out = 0.35;
+        main.keyframes = vec![
+            keyframe("main-k1", 0.0, -0.04, 0.0, 1.0, 0.0, 1.0, StudioEasing::EaseInOut),
+            keyframe("main-k2", 4.5, 0.04, 0.02, 1.08, 2.0, 0.86, StudioEasing::Linear),
+        ];
+
+        let mut green_clip = video_clip("green", Some(&green.id), 0.4, 3.4);
+        green_clip.source_span = 3.4;
+        green_clip.chroma_key = StudioChromaKey {
+            enabled: true,
+            color: "#00FF00".into(),
+            similarity: 0.32,
+            blend: 0.12,
+        };
+        green_clip.blend = StudioBlend::Screen;
+        green_clip.scale = 0.55;
+        green_clip.pos_x = 0.38;
+        green_clip.pos_y = -0.24;
+        green_clip.keyframes = vec![
+            keyframe("green-k1", 0.0, 0.46, -0.28, 0.48, -6.0, 0.65, StudioEasing::EaseInOut),
+            keyframe("green-k2", 2.5, 0.22, -0.16, 0.62, 8.0, 1.0, StudioEasing::Linear),
+        ];
+
+        let mut second = video_clip("second", Some(&clip_b.id), 2.6, 1.8);
+        second.source_span = 1.8;
+        second.blend = StudioBlend::Multiply;
+        second.color_preset = StudioColorPreset::Warm;
+        second.scale = 0.34;
+        second.pos_x = -0.54;
+        second.pos_y = 0.46;
+        second.transition = StudioTransition::Fade;
+        second.transition_duration = 0.35;
+        second.opacity = 0.9;
+
+        let mut image = image_clip("logo", &logo.id, 0.7, 3.0);
+        image.scale = 0.22;
+        image.pos_x = 0.62;
+        image.pos_y = 0.46;
+        // Exercise the asymmetric Overlay path in the real render alongside
+        // Multiply on the warm insert (Screen and Lighten were covered before).
+        image.blend = StudioBlend::Overlay;
+        image.keyframes = vec![
+            keyframe("img-k1", 0.0, 0.62, 0.46, 0.16, -10.0, 0.75, StudioEasing::EaseInOut),
+            keyframe("img-k2", 2.4, 0.62, 0.46, 0.24, 10.0, 1.0, StudioEasing::Linear),
+        ];
+
+        let mut caption = text_clip("caption", 0.25, 3.7);
+        caption.text.as_mut().unwrap().content =
+            "Fullmoon Clip Studio 긴 한글 자막 자동 줄바꿈과 overlay multiply 블렌드 정합".into();
+        // Red caption under Mono proves the text-layer grade reaches the real
+        // FFmpeg render (previously the preset was preview-only).
+        caption.text.as_mut().unwrap().color = "#FF4D4D".into();
+        caption.color_preset = StudioColorPreset::Mono;
+        caption.pos_y = 0.72;
+        caption.keyframes = vec![
+            keyframe("cap-k1", 0.0, -0.18, 0.68, 0.85, -2.0, 0.1, StudioEasing::EaseInOut),
+            keyframe("cap-k2", 1.2, 0.0, 0.72, 1.08, 1.5, 1.0, StudioEasing::EaseInOut),
+            keyframe("cap-k3", 3.2, 0.12, 0.72, 1.0, 0.0, 0.75, StudioEasing::Linear),
+        ];
+
+        let mut sticker = sticker_clip("sticker", 1.1, 2.0);
+        sticker.pos_x = 0.58;
+        sticker.pos_y = -0.52;
+        sticker.blend = StudioBlend::Screen;
+        sticker.keyframes = vec![
+            keyframe("st-k1", 0.0, 0.58, -0.52, 0.75, -8.0, 0.5, StudioEasing::EaseInOut),
+            keyframe("st-k2", 1.3, 0.58, -0.52, 1.2, 8.0, 1.0, StudioEasing::Linear),
+        ];
+
+        let mut music_clip = audio_clip("music", &music.id, 0.0, 4.8);
+        music_clip.volume = 0.42;
+        music_clip.ducking = true;
+        music_clip.fade_in = 0.5;
+        music_clip.fade_out = 0.7;
+        let mut voice_clip = audio_clip("voice", &voice.id, 0.25, 3.6);
+        voice_clip.source_span = 3.6;
+        voice_clip.volume = 1.0;
+        voice_clip.normalize = true;
+        voice_clip.fade_in = 0.1;
+        voice_clip.fade_out = 0.2;
+        voice_clip.speed = 1.0;
+
+        let mut project = base_project("evidence-multitrack", width, height, fps);
+        project.name = "Fullmoon evidence multitrack".into();
+        project.assets = assets.to_vec();
+        project.tracks = vec![
+            StudioTrack { id: "t-text".into(), kind: StudioTrackKind::Text, name: "Captions".into(), clips: vec![caption], ..StudioTrack::default() },
+            StudioTrack { id: "t-sticker".into(), kind: StudioTrackKind::Sticker, name: "Stickers".into(), clips: vec![sticker], ..StudioTrack::default() },
+            StudioTrack { id: "t-green".into(), kind: StudioTrackKind::Overlay, name: "Chroma overlay".into(), clips: vec![green_clip], ..StudioTrack::default() },
+            StudioTrack { id: "t-logo".into(), kind: StudioTrackKind::Overlay, name: "Logo + blend".into(), clips: vec![image], ..StudioTrack::default() },
+            StudioTrack { id: "t-second".into(), kind: StudioTrackKind::Video, name: "Warm insert".into(), clips: vec![second], ..StudioTrack::default() },
+            StudioTrack { id: "t-main".into(), kind: StudioTrackKind::Video, name: "Main".into(), clips: vec![main], ..StudioTrack::default() },
+            StudioTrack { id: "t-audio".into(), kind: StudioTrackKind::Audio, name: "Music + voice".into(), clips: vec![music_clip, voice_clip], ..StudioTrack::default() },
+        ];
+        project.markers = vec![
+            StudioMarker { id: "mk1".into(), time: 0.75, label: "Intro".into(), kind: "intro".into() },
+            StudioMarker { id: "mk2".into(), time: 2.4, label: "Beat".into(), kind: "beat".into() },
+        ];
+        normalize_project(&mut project);
+        project
+    }
+
+    fn simple_project(assets: &[StudioAsset], width: u32, height: u32, fps: u32, duration: f64, repeats: usize) -> StudioProject {
+        let clip_a = asset_by_name(assets, "clip_a.mp4");
+        let mut track = StudioTrack {
+            id: "t-video".into(),
+            kind: StudioTrackKind::Video,
+            name: "Video".into(),
+            ..StudioTrack::default()
+        };
+        let part = if repeats > 1 { duration / repeats as f64 } else { duration };
+        for index in 0..repeats {
+            let mut clip = video_clip(
+                &format!("seg-{index}"),
+                Some(&clip_a.id),
+                index as f64 * part,
+                part.min(5.0),
+            );
+            clip.source_span = part.min(5.0).min(clip_a.duration_sec);
+            track.clips.push(clip);
+        }
+        let mut project = base_project("preset-evidence", width, height, fps);
+        project.name = "Preset evidence".into();
+        project.assets = assets.to_vec();
+        project.tracks.push(track);
+        normalize_project(&mut project);
+        project
+    }
+
+    async fn run_evidence_render(
+        root: &Path,
+        out_dir: &Path,
+        name: &str,
+        req: &StudioRenderRequest,
+        log: &mut Vec<serde_json::Value>,
+    ) -> StudioRenderResult {
+        let progress = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let sink = Arc::clone(&progress);
+        let started = Instant::now();
+        let result = render_core(req, root, move |pct| {
+            sink.lock().unwrap().push(pct);
+        })
+        .await
+        .unwrap_or_else(|error| panic!("{name} render failed: {error}"));
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        let mp4 = out_dir.join(format!("{name}.mp4"));
+        assert!(mp4.is_file(), "{name} did not create {}", mp4.display());
+        assert_eq!(result.output_path.as_deref(), Some(mp4.to_string_lossy().as_ref()));
+        let graph = out_dir.join(format!("{name}.filter.txt"));
+        if result.filter_graph_path != graph.to_string_lossy() {
+            std::fs::copy(&result.filter_graph_path, &graph).unwrap();
+        }
+        let probe = ffprobe_info(&mp4);
+        std::fs::write(
+            out_dir.join(format!("{name}.ffprobe.json")),
+            serde_json::to_vec_pretty(&probe).unwrap(),
+        )
+        .unwrap();
+        if let Some(cap) = req.cap_mb {
+            assert!(
+                result.size_bytes <= u64::from(cap) * 1_000_000,
+                "{name} exceeded {} MB cap with {} bytes",
+                cap,
+                result.size_bytes
+            );
+        }
+        for at in ["0.5", "1.5", "3.0"] {
+            let frame = out_dir.join(format!("{name}-{at}s.png"));
+            let _ = std::process::Command::new("ffmpeg")
+                .args(["-hide_banner", "-loglevel", "error", "-y", "-ss", at, "-i"])
+                .arg(&mp4)
+                .args(["-frames:v", "1"])
+                .arg(&frame)
+                .status();
+        }
+        let progress_values = progress.lock().unwrap().clone();
+        log.push(serde_json::json!({
+            "case": name,
+            "elapsedMs": elapsed_ms,
+            "width": result.width,
+            "height": result.height,
+            "fps": result.fps,
+            "codec": format!("{:?}", result.codec).to_lowercase(),
+            "encoder": result.encoder,
+            "gpu": result.gpu,
+            "passes": result.passes,
+            "sizeBytes": result.size_bytes,
+            "durationSec": result.duration_sec,
+            "progressEvents": progress_values.len(),
+            "progressLast": progress_values.last().copied(),
+            "filterGraphPath": result.filter_graph_path,
+        }));
+        result
+    }
+
+    #[tokio::test]
+    async fn r4_replaymod_first_third_person_multicam_real_ffmpeg() {
+        let root = scratch_dir("r4-replaymod-multicam");
+        let fixtures = root.join("fixtures");
+        std::fs::create_dir_all(&fixtures).unwrap();
+        let first = fixtures.join("first-person.mp4");
+        let third = fixtures.join("third-person.mp4");
+        for (path, source) in [
+            (&first, "testsrc2=s=1280x720:r=30:d=2.5"),
+            (&third, "smptebars=s=1280x720:r=30:d=2.5"),
+        ] {
+            let status = std::process::Command::new("ffmpeg")
+                .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i"])
+                .arg(source)
+                .args([
+                    "-an",
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "ultrafast",
+                    "-crf",
+                    "30",
+                    "-pix_fmt",
+                    "yuv420p",
+                ])
+                .arg(path)
+                .status()
+                .expect("ffmpeg multicam fixture generation failed to start");
+            assert!(status.success(), "multicam fixture generation failed");
+        }
+
+        let imported = import_media_in(
+            &root,
+            &[
+                first.to_string_lossy().into_owned(),
+                third.to_string_lossy().into_owned(),
+            ],
+        )
+        .await
+        .unwrap()
+        .assets;
+        assert_eq!(imported.len(), 2);
+        let first_asset = asset_by_name(&imported, "first-person.mp4");
+        let third_asset = asset_by_name(&imported, "third-person.mp4");
+
+        let mut first_person = video_clip("cam-1p", Some(&first_asset.id), 0.0, 2.5);
+        first_person.name = "1인칭 캠".into();
+        first_person.source_span = 2.5;
+        first_person.fit = StudioFit::Cover;
+
+        let mut third_person = video_clip("cam-3p", Some(&third_asset.id), 0.0, 2.5);
+        third_person.name = "3인칭 캠".into();
+        third_person.source_span = 2.5;
+        third_person.fit = StudioFit::Cover;
+        third_person.scale = 0.34;
+        third_person.pos_x = 0.64;
+        third_person.pos_y = -0.64;
+        third_person.opacity = 0.96;
+
+        let mut project = StudioProject {
+            id: "r4-replaymod-multicam".into(),
+            name: "R4 1인칭·3인칭 멀티캠".into(),
+            width: 1280,
+            height: 720,
+            fps: 30,
+            assets: imported.clone(),
+            tracks: vec![
+                StudioTrack {
+                    id: "track-third".into(),
+                    kind: StudioTrackKind::Overlay,
+                    name: "3인칭 캠".into(),
+                    clips: vec![third_person],
+                    ..StudioTrack::default()
+                },
+                StudioTrack {
+                    id: "track-first".into(),
+                    kind: StudioTrackKind::Video,
+                    name: "1인칭 캠".into(),
+                    clips: vec![first_person],
+                    ..StudioTrack::default()
+                },
+            ],
+            markers: vec![
+                StudioMarker {
+                    id: "bridge-m1".into(),
+                    time: 0.8,
+                    label: "보스 처치".into(),
+                    kind: "kill".into(),
+                },
+                StudioMarker {
+                    id: "bridge-m2".into(),
+                    time: 1.9,
+                    label: "마지막 클러치".into(),
+                    kind: "clutch".into(),
+                },
+            ],
+            ..StudioProject::default()
+        };
+        normalize_project(&mut project);
+
+        let evidence = std::env::var_os("FULLMOON_R4_EVIDENCE").map(PathBuf::from);
+        let output_dir = evidence
+            .as_deref()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| root.join("output"));
+        std::fs::create_dir_all(&output_dir).unwrap();
+        let destination = output_dir.join("studio-multicam.mp4");
+        let _ = std::fs::remove_file(&destination);
+
+        let req = StudioRenderRequest {
+            project: project.clone(),
+            preset: "local".into(),
+            codec: StudioCodec::H264,
+            width: 1280,
+            height: 720,
+            fps: 30,
+            cap_mb: None,
+            bitrate_kbps: 4000,
+            destination: Some(destination.to_string_lossy().into_owned()),
+        };
+        let result = render_core(&req, &root, |_| {})
+            .await
+            .expect("multicam render failed");
+        assert_eq!(
+            result.output_path.as_deref(),
+            Some(destination.to_string_lossy().as_ref())
+        );
+        assert_eq!(result.width, 1280);
+        assert_eq!(result.height, 720);
+        assert_eq!(result.fps, 30);
+        assert!(destination.is_file());
+        assert!(result.size_bytes > 10_000);
+
+        let graph = std::fs::read_to_string(&result.filter_graph_path).unwrap();
+        assert!(
+            graph.contains("overlay="),
+            "multicam overlay missing from filter graph"
+        );
+        assert!(
+            graph.contains("scale="),
+            "third-person camera overlay was not scaled"
+        );
+
+        let probe = ffprobe_info(&destination);
+        let video = probe["streams"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|stream| stream["codec_type"] == "video")
+            .expect("rendered mp4 has no video stream");
+        assert_eq!(video["codec_name"], "h264");
+        assert_eq!(video["width"], 1280);
+        assert_eq!(video["height"], 720);
+        let duration: f64 = video["duration"].as_str().unwrap().parse().unwrap();
+        assert!(
+            (duration - 2.5).abs() < 0.25,
+            "unexpected render duration {duration}"
+        );
+        let frames: u64 = video["nb_frames"].as_str().unwrap().parse().unwrap();
+        assert!(frames >= 65, "expected at least 65 rendered frames, got {frames}");
+        assert_eq!(
+            project
+                .tracks
+                .iter()
+                .filter(|track| track.name.contains("인칭 캠"))
+                .count(),
+            2
+        );
+        assert_eq!(project.markers.len(), 2);
+
+        if let Some(dir) = evidence {
+            std::fs::write(
+                dir.join("studio-multicam-project.json"),
+                serde_json::to_vec_pretty(&project).unwrap(),
+            )
+            .unwrap();
+            std::fs::write(
+                dir.join("studio-multicam-ffprobe.json"),
+                serde_json::to_vec_pretty(&probe).unwrap(),
+            )
+            .unwrap();
+            std::fs::write(
+                dir.join("studio-multicam-result.json"),
+                serde_json::to_vec_pretty(&serde_json::json!({
+                    "projectId": result.project_id,
+                    "outputPath": result.output_path,
+                    "width": result.width,
+                    "height": result.height,
+                    "fps": result.fps,
+                    "codec": format!("{:?}", result.codec).to_lowercase(),
+                    "encoder": result.encoder,
+                    "gpu": result.gpu,
+                    "passes": result.passes,
+                    "durationSec": result.duration_sec,
+                    "sizeBytes": result.size_bytes,
+                    "tracks": project.tracks.iter().map(|track| serde_json::json!({
+                        "name": track.name,
+                        "kind": format!("{:?}", track.kind).to_lowercase(),
+                        "clips": track.clips.len(),
+                    })).collect::<Vec<_>>(),
+                    "markers": project.markers.len(),
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            std::fs::copy(
+                &result.filter_graph_path,
+                dir.join("studio-multicam-filter.txt"),
+            )
+            .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "runs real FFmpeg renders and writes evidence"]
+    async fn real_multitrack_render_evidence() {
+        let evidence = evidence_dir();
+        let fixtures = evidence.join("fixtures");
+        ensure_fixtures(&fixtures);
+        let outputs = evidence.join("outputs");
+        std::fs::create_dir_all(&outputs).unwrap();
+        let root = evidence.join("render-root");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let names = ["clip_a.mp4", "clip_b.mp4", "green.mp4", "overlay.png", "music.wav", "voice.wav"];
+        let assets = imported_assets(&root, &fixtures, &names).await;
+        let source_hashes_before: Vec<String> = names
+            .iter()
+            .map(|name| sha256_file(&fixtures.join(name)))
+            .collect();
+        let project = fancy_evidence_project(&assets, 640, 360, 30);
+        let destination = outputs.join("evidence-multitrack.mp4");
+        let _ = std::fs::remove_file(&destination);
+        let mut log = Vec::new();
+        let req = StudioRenderRequest {
+            project,
+            preset: "local".into(),
+            codec: StudioCodec::H264,
+            width: 640,
+            height: 360,
+            fps: 30,
+            cap_mb: None,
+            bitrate_kbps: 3500,
+            destination: Some(destination.to_string_lossy().into_owned()),
+        };
+        let result = run_evidence_render(&root, &outputs, "evidence-multitrack", &req, &mut log).await;
+        assert_eq!(result.width, 640);
+        assert_eq!(result.height, 360);
+        assert_eq!(result.fps, 30);
+        if result.gpu {
+            assert!(
+                ["_nvenc", "_qsv", "_amf", "_vaapi", "_videotoolbox"]
+                    .iter()
+                    .any(|suffix| result.encoder.ends_with(suffix)),
+                "gpu=true requires a hardware encoder, got {}",
+                result.encoder
+            );
+        } else {
+            assert_eq!(result.encoder, "libx264");
+        }
+        assert_eq!(result.passes, 1);
+        let source_hashes_after: Vec<String> = names
+            .iter()
+            .map(|name| sha256_file(&fixtures.join(name)))
+            .collect();
+        assert_eq!(source_hashes_before, source_hashes_after, "source media was modified");
+        let graph = std::fs::read_to_string(outputs.join("evidence-multitrack.filter.txt")).unwrap();
+        for needle in [
+            "chromakey=",
+            "zoompan=z=",
+            "sendcmd=f=opacity-",
+            "format=gbrap",
+            "overlay=format=gbrp",
+            "c0_mode=multiply",
+            "c0_mode=overlay",
+            "maskedmerge=planes=15",
+            "drawtext=",
+            "alphaextract,format=gray",
+            "alphamerge",
+            "format=gbrap16",
+            "premultiply=inplace=1",
+            "unpremultiply=inplace=1",
+            "volume=0.2800:enable='gte(t,0.2500)*lt(t,4.4000)'",
+            "volume=3.0000",
+            "volume=4.0000",
+            "aeval=exprs='",
+            "scale=742:418:force_original_aspect_ratio=increase,crop=640:360",
+            "boxblur=8:2",
+        ] {
+            assert!(graph.contains(needle), "real render graph missing {needle}");
+        }
+        let out = ffprobe_info(&destination);
+        assert_eq!(out["streams"][0]["codec_type"], "video");
+        assert!(out["streams"].as_array().unwrap().iter().any(|s| s["codec_type"] == "audio"));
+        std::fs::write(
+            outputs.join("multitrack-summary.json"),
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "cases": log,
+                "sourceHashesUnchanged": source_hashes_before == source_hashes_after,
+                "sourceHashes": source_hashes_before,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "runs real FFmpeg audio renders and writes mix parity evidence"]
+    async fn audio_mix_parity_evidence() {
+        let evidence = evidence_dir();
+        let fixtures = evidence.join("fixtures");
+        ensure_fixtures(&fixtures);
+        let outputs = evidence.join("outputs");
+        std::fs::create_dir_all(&outputs).unwrap();
+        let root = evidence.join("mix-parity-root");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let assets = imported_assets(
+            &root,
+            &fixtures,
+            &[
+                "music.wav",
+                "voice.wav",
+                "sine025-4s.wav",
+                "stereo-antiphase-4s.wav",
+                "tone16k-4s.wav",
+                "noise-4s.wav",
+            ],
+        )
+        .await;
+        let music_asset = asset_by_name(&assets, "music.wav").id.clone();
+        let voice_asset = asset_by_name(&assets, "voice.wav").id.clone();
+        let sine_asset = asset_by_name(&assets, "sine025-4s.wav").id.clone();
+        let antiphase_asset = asset_by_name(&assets, "stereo-antiphase-4s.wav").id.clone();
+        let tone_asset = asset_by_name(&assets, "tone16k-4s.wav").id.clone();
+        let noise_asset = asset_by_name(&assets, "noise-4s.wav").id.clone();
+
+        let music_probe = peaks_for(&root, asset_by_name(&assets, "music.wav")).await.unwrap();
+        let voice_probe = peaks_for(&root, asset_by_name(&assets, "voice.wav")).await.unwrap();
+        let sine_probe = peaks_for(&root, asset_by_name(&assets, "sine025-4s.wav")).await.unwrap();
+        let antiphase_probe =
+            peaks_for(&root, asset_by_name(&assets, "stereo-antiphase-4s.wav")).await.unwrap();
+        let tone_probe =
+            peaks_for(&root, asset_by_name(&assets, "tone16k-4s.wav")).await.unwrap();
+        let noise_probe =
+            peaks_for(&root, asset_by_name(&assets, "noise-4s.wav")).await.unwrap();
+        let music_peak = music_probe.peak.unwrap_or(0.0);
+        let voice_peak = voice_probe.peak.unwrap_or(0.0);
+        let sine_peak = sine_probe.peak.unwrap_or(0.0);
+        let antiphase_peak = antiphase_probe.peak.unwrap_or(0.0);
+        let tone_peak = tone_probe.peak.unwrap_or(0.0);
+        let noise_peak = noise_probe.peak.unwrap_or(0.0);
+        assert!(music_peak > 0.0 && voice_peak > 0.0 && sine_peak > 0.0);
+        assert!(
+            (tone_peak - 0.2165).abs() < 0.01,
+            "16 kHz sine sampled at 48 kHz should keep the 0.2165 sample peak, got {tone_peak}"
+        );
+        assert!(
+            (antiphase_peak - 0.35).abs() < 0.002,
+            "anti-phase stereo must keep the per-channel 0.35 peak, got {antiphase_peak}"
+        );
+        let music_gain = normalize_gain_for_peak(music_peak);
+        let sine_gain = normalize_gain_for_peak(sine_peak);
+        let antiphase_gain = normalize_gain_for_peak(antiphase_peak);
+        let tone_gain = normalize_gain_for_peak(tone_peak);
+        let noise_gain = normalize_gain_for_peak(noise_peak);
+        let sine_limiter_gain = sine_gain * 1.2;
+
+        let make_clip = |id: &str,
+                         asset_id: &str,
+                         start: f64,
+                         duration: f64,
+                         volume: f64,
+                         ducking: bool,
+                         normalize: bool| {
+            let mut clip = audio_clip(id, asset_id, start, duration);
+            clip.volume = volume;
+            clip.ducking = ducking;
+            clip.normalize = normalize;
+            clip
+        };
+        let project_for = |clips: Vec<StudioClip>| {
+            let mut project = base_project("mix-parity", 640, 360, 30);
+            project.name = "mix parity".into();
+            project.assets = assets.clone();
+            project.tracks = vec![StudioTrack {
+                id: "t-audio".into(),
+                kind: StudioTrackKind::Audio,
+                name: "Audio".into(),
+                clips,
+                ..StudioTrack::default()
+            }];
+            normalize_project(&mut project);
+            project
+        };
+
+        let specs: Vec<(&str, Vec<StudioClip>, Option<f64>, f64, Option<u32>)> = vec![
+            (
+                "mix-parity-bed",
+                vec![make_clip("bed", &music_asset, 0.0, 8.0, 1.0, false, false)],
+                None,
+                8.0,
+                None,
+            ),
+            (
+                "mix-parity-duck-quietvoice",
+                vec![
+                    make_clip("bed", &music_asset, 0.0, 8.0, 1.0, true, false),
+                    make_clip("voice", &voice_asset, 0.0, 4.0, 0.0002, false, false),
+                ],
+                None,
+                8.0,
+                None,
+            ),
+            (
+                "mix-parity-normalize-clamped",
+                vec![make_clip("bed", &music_asset, 0.0, 8.0, 1.0, false, true)],
+                Some(music_gain),
+                8.0,
+                None,
+            ),
+            (
+                "mix-parity-duck-voice",
+                vec![
+                    make_clip("bed", &music_asset, 0.0, 8.0, 1.0, true, false),
+                    make_clip("voice", &voice_asset, 0.0, 4.0, 1.0, false, false),
+                ],
+                None,
+                8.0,
+                None,
+            ),
+            (
+                "mix-parity-sine-bed",
+                vec![make_clip("sine", &sine_asset, 0.0, 4.0, 1.0, false, false)],
+                None,
+                4.0,
+                None,
+            ),
+            (
+                "mix-parity-sine-normalize",
+                vec![make_clip("sine", &sine_asset, 0.0, 4.0, 1.0, false, true)],
+                Some(sine_gain),
+                4.0,
+                None,
+            ),
+            (
+                "mix-parity-sine-limiter",
+                vec![make_clip("sine", &sine_asset, 0.0, 4.0, 1.2, false, true)],
+                Some(sine_limiter_gain),
+                4.0,
+                None,
+            ),
+            (
+                "mix-parity-antiphase",
+                vec![make_clip(
+                    "antiphase",
+                    &antiphase_asset,
+                    0.0,
+                    4.0,
+                    1.0,
+                    false,
+                    true,
+                )],
+                Some(antiphase_gain),
+                4.0,
+                None,
+            ),
+            (
+                "mix-parity-tone16k-normalize",
+                vec![make_clip("tone16k", &tone_asset, 0.0, 4.0, 1.0, false, true)],
+                Some(tone_gain),
+                4.0,
+                None,
+            ),
+            (
+                "mix-parity-noise-normalize",
+                vec![make_clip("noise", &noise_asset, 0.0, 4.0, 1.0, false, true)],
+                Some(noise_gain),
+                4.0,
+                None,
+            ),
+            (
+                "mix-parity-tone16k-capped-128k",
+                vec![make_clip("tone16k", &tone_asset, 0.0, 4.0, 1.0, false, true)],
+                Some(tone_gain),
+                4.0,
+                Some(1),
+            ),
+            (
+                "mix-parity-noise-capped-128k",
+                vec![make_clip("noise", &noise_asset, 0.0, 4.0, 1.0, false, true)],
+                Some(noise_gain),
+                4.0,
+                Some(1),
+            ),
+        ];
+
+        let mut cases = Vec::new();
+        for (name, clips, expected_gain, expected_duration, cap_mb) in specs {
+            let destination = outputs.join(format!("{name}.mp4"));
+            let _ = std::fs::remove_file(&destination);
+            let req = StudioRenderRequest {
+                project: project_for(clips),
+                preset: "local".into(),
+                codec: StudioCodec::H264,
+                width: 640,
+                height: 360,
+                fps: 30,
+                cap_mb,
+                bitrate_kbps: 1000,
+                destination: Some(destination.to_string_lossy().into_owned()),
+            };
+            let result = render_core(&req, &root, |_| {})
+                .await
+                .unwrap_or_else(|error| panic!("{name} render failed: {error}"));
+            let graph = std::fs::read_to_string(&result.filter_graph_path).unwrap();
+            std::fs::write(outputs.join(format!("{name}.filter.txt")), &graph).unwrap();
+            let (mean, max) = ffmpeg_mean_max_db(&destination);
+            let decoded_peak_db = ffmpeg_decoded_peak_db(&destination);
+            let true_peak_db = ffmpeg_true_peak_db(&destination);
+            let probe = ffprobe_info(&destination);
+            let audio_duration = probe["streams"]
+                .as_array()
+                .and_then(|streams| streams.iter().find(|s| s["codec_type"] == "audio"))
+                .and_then(|s| s["duration"].as_str())
+                .and_then(|d| d.parse::<f64>().ok())
+                .unwrap_or(f64::NAN);
+            let audio_bitrate = probe["streams"]
+                .as_array()
+                .and_then(|streams| streams.iter().find(|s| s["codec_type"] == "audio"))
+                .and_then(|s| s["bit_rate"].as_str())
+                .and_then(|b| b.parse::<f64>().ok())
+                .unwrap_or(f64::NAN);
+            let window_db = ffmpeg_segment_mean_db(&destination, 0.5, 3.0);
+            let steady_peak_db = ffmpeg_segment_peak_db(&destination, 0.5, 3.0);
+            let tail_db = if expected_duration >= 8.0 {
+                ffmpeg_segment_mean_db(&destination, 4.5, 3.0)
+            } else {
+                f64::NAN
+            };
+            let has_normalize_gain = expected_gain
+                .map(|gain| graph.contains(&format!("volume={gain:.4}")))
+                .unwrap_or(false);
+            let has_limiter = graph.contains(&format!(
+                "aresample={AUDIO_LIMITER_OVERSAMPLE_RATE},aeval=exprs='"
+            )) && graph.contains("aeval=exprs='")
+                && graph.contains(":c=stereo,aresample=48000")
+                && !graph.contains("alimiter=");
+            let has_audio_trim = result.audio_trim >= 1.0 - 1e-6
+                || graph.contains(&format!("volume={:.6}", result.audio_trim));
+            cases.push(serde_json::json!({
+                "case": name,
+                "expectedDurationSec": expected_duration,
+                "expectedNormalizeGain": expected_gain,
+                "hasNormalizeGain": has_normalize_gain,
+                "hasLimiter": has_limiter,
+                "audioTrim": result.audio_trim,
+                "hasAudioTrim": has_audio_trim,
+                "limiterOversampleRate": AUDIO_LIMITER_OVERSAMPLE_RATE,
+                "hasDuckEnable": graph.contains("volume=0.2800:enable='"),
+                "hasSidechain": graph.contains("sidechaincompress="),
+                "hasDynaudnorm": graph.contains("dynaudnorm="),
+                "sizeBytes": result.size_bytes,
+                "capMb": cap_mb,
+                "audioBitrate": audio_bitrate,
+                "audioDurationSec": audio_duration,
+                "meanDb": mean,
+                "maxDb": max,
+                "decodedPeakDb": decoded_peak_db,
+                "truePeakDb": true_peak_db,
+                "windowDb": window_db,
+                "steadyPeakDb": steady_peak_db,
+                "postVoiceTailDb": tail_db,
+            }));
+        }
+
+        for (index, case) in cases.iter().enumerate() {
+            let name = case["case"].as_str().unwrap_or("unknown");
+            let decoded_peak = case["decodedPeakDb"].as_f64().unwrap_or(f64::NAN);
+            let true_peak = case["truePeakDb"].as_f64().unwrap_or(f64::NAN);
+            let audio_trim = case["audioTrim"].as_f64().unwrap_or(f64::NAN);
+            let has_audio_trim = case["hasAudioTrim"].as_bool().unwrap_or(false);
+            assert!(decoded_peak.is_finite() && true_peak.is_finite(), "{name}: missing peak metrics");
+            assert!(
+                audio_trim.is_finite() && (AUDIO_AAC_TRIM_MIN..=1.0).contains(&audio_trim),
+                "{name}: audio trim {audio_trim} outside [{AUDIO_AAC_TRIM_MIN}, 1.0]"
+            );
+            assert!(has_audio_trim, "{name}: final filter graph is missing the computed audio trim");
+            // Every case must survive the native AAC-LC round trip below
+            // 0 dBFS. The 16 kHz tone and white-noise fixtures exercise the
+            // 4x limiter plus the audio-only AAC true-peak preflight trim,
+            // which compensates for codec reconstruction overshoot, both at
+            // the default 160k bitrate and on the capped 128k delivery path.
+            assert!(
+                decoded_peak < 0.0,
+                "{name}: decoded sample peak {decoded_peak:.2} dBFS must stay below 0 dBFS"
+            );
+            assert!(
+                true_peak < 0.0,
+                "{name}: decoded true peak {true_peak:.2} dBFS must stay below 0 dBFS"
+            );
+            if index >= 8 {
+                assert!(
+                    audio_trim < 1.0,
+                    "{name}: pathological AAC fixture must apply a true-peak preflight trim"
+                );
+            }
+            if let Some(cap) = case["capMb"].as_u64() {
+                let size = case["sizeBytes"].as_u64().unwrap_or(u64::MAX);
+                assert!(
+                    size <= cap * 1_000_000,
+                    "{name}: capped export wrote {size} bytes past the {cap} MB cap"
+                );
+                let audio_bitrate = case["audioBitrate"].as_f64().unwrap_or(f64::NAN);
+                assert!(
+                    audio_bitrate.is_finite() && audio_bitrate < 150_000.0,
+                    "{name}: capped export audio bitrate {audio_bitrate} did not use the 128k track"
+                );
+            }
+        }
+        let limiter_input_peak = sine_peak * sine_limiter_gain;
+        assert!(
+            limiter_input_peak > AUDIO_MIX_CEILING,
+            "limiter case must exceed the ceiling: {limiter_input_peak}"
+        );
+        let sine_normalize_pre_aac = ffmpeg_filter_audio_peak(
+            &fixtures.join("sine025-4s.wav"),
+            &outputs.join("mix-parity-sine-normalize.filter.txt"),
+        );
+        let sine_limiter_pre_aac = ffmpeg_filter_audio_peak(
+            &fixtures.join("sine025-4s.wav"),
+            &outputs.join("mix-parity-sine-limiter.filter.txt"),
+        );
+        let antiphase_pre_aac = ffmpeg_filter_audio_peak(
+            &fixtures.join("stereo-antiphase-4s.wav"),
+            &outputs.join("mix-parity-antiphase.filter.txt"),
+        );
+        let tone16k_pre_aac = ffmpeg_filter_audio_peak(
+            &fixtures.join("tone16k-4s.wav"),
+            &outputs.join("mix-parity-tone16k-normalize.filter.txt"),
+        );
+        let noise_pre_aac = ffmpeg_filter_audio_peak(
+            &fixtures.join("noise-4s.wav"),
+            &outputs.join("mix-parity-noise-normalize.filter.txt"),
+        );
+        let tone16k_pre_aac_true = ffmpeg_filter_audio_true_peak_db(
+            &fixtures.join("tone16k-4s.wav"),
+            &outputs.join("mix-parity-tone16k-normalize.filter.txt"),
+        );
+        let noise_pre_aac_true = ffmpeg_filter_audio_true_peak_db(
+            &fixtures.join("noise-4s.wav"),
+            &outputs.join("mix-parity-noise-normalize.filter.txt"),
+        );
+        assert!(
+            (antiphase_pre_aac - AUDIO_NORMALIZE_TARGET_PEAK).abs() < 0.002,
+            "anti-phase stereo normalize peak {antiphase_pre_aac:.4} != target {}",
+            AUDIO_NORMALIZE_TARGET_PEAK
+        );
+        assert!(
+            tone16k_pre_aac <= AUDIO_MIX_CEILING + 0.005,
+            "16 kHz sine post-limiter sample peak {tone16k_pre_aac:.4} exceeds the shared ceiling {}",
+            AUDIO_MIX_CEILING
+        );
+        assert!(
+            tone16k_pre_aac_true < 0.8,
+            "4x limiter must keep the 16 kHz pre-AAC true peak below 0.8 dBFS, got {tone16k_pre_aac_true:.1}"
+        );
+        assert!(
+            noise_pre_aac <= AUDIO_MIX_CEILING + 0.005,
+            "white-noise normalize peak {noise_pre_aac:.4} exceeds the shared ceiling {}",
+            AUDIO_MIX_CEILING
+        );
+        assert!(
+            noise_pre_aac_true < 1.5,
+            "4x limiter must keep white-noise pre-AAC true peak below 1.5 dBFS, got {noise_pre_aac_true:.1}"
+        );
+        assert!(
+            cases[7]["hasNormalizeGain"].as_bool().unwrap_or(false),
+            "anti-phase stereo normalize gain must be emitted: {}",
+            antiphase_gain
+        );
+
+        let base_window = cases[0]["windowDb"].as_f64().unwrap();
+        let quiet_window = cases[1]["windowDb"].as_f64().unwrap();
+        let norm_window = cases[2]["windowDb"].as_f64().unwrap();
+        let duck_gain_db = quiet_window - base_window;
+        let normalize_gain_db = norm_window - base_window;
+        let expected_duck_db = 20.0 * AUDIO_DUCKING_GAIN.log10();
+        let expected_normalize_db = 20.0 * music_gain.log10();
+        let sine_base_window = cases[4]["windowDb"].as_f64().unwrap();
+        let sine_norm_window = cases[5]["windowDb"].as_f64().unwrap();
+        let sine_normalize_db = sine_norm_window - sine_base_window;
+        let expected_sine_db = 20.0 * sine_gain.log10();
+        let ceiling_db = 20.0 * AUDIO_MIX_CEILING.log10();
+        let sine_limiter_decoded_max = cases[6]["maxDb"].as_f64().unwrap();
+        let sine_limiter_decoded_peak = cases[6]["decodedPeakDb"].as_f64().unwrap();
+        let sine_limiter_true_peak = cases[6]["truePeakDb"].as_f64().unwrap();
+        let sine_limiter_steady_peak = cases[6]["steadyPeakDb"].as_f64().unwrap();
+        let mut summary = serde_json::json!({
+            "at": now_iso(),
+            "cases": cases,
+            "musicPeak": music_peak,
+            "voicePeak": voice_peak,
+            "sinePeak": sine_peak,
+            "musicNormalizeGain": music_gain,
+            "sineNormalizeGain": sine_gain,
+            "limiterInputPeak": limiter_input_peak,
+            "limiterCeiling": AUDIO_MIX_CEILING,
+            "limiterCeilingDb": ceiling_db,
+            "sineNormalizePreAacPeak": sine_normalize_pre_aac,
+            "sineLimiterPreAacPeak": sine_limiter_pre_aac,
+            "sineLimiterDecodedMaxDb": sine_limiter_decoded_max,
+            "sineLimiterDecodedPeakDb": sine_limiter_decoded_peak,
+            "sineLimiterTruePeakDb": sine_limiter_true_peak,
+            "sineLimiterSteadyPeakDb": sine_limiter_steady_peak,
+            "antiphasePeak": antiphase_peak,
+            "antiphaseNormalizeGain": antiphase_gain,
+            "antiphasePreAacPeak": antiphase_pre_aac,
+            "limiterOversampleRate": AUDIO_LIMITER_OVERSAMPLE_RATE,
+            "tone16kPeak": tone_peak,
+            "tone16kNormalizeGain": tone_gain,
+            "tone16kPreAacPeak": tone16k_pre_aac,
+            "tone16kPreAacTruePeakDb": tone16k_pre_aac_true,
+            "tone16kDecodedPeakDb": cases[8]["decodedPeakDb"],
+            "tone16kTruePeakDb": cases[8]["truePeakDb"],
+            "noisePeak": noise_peak,
+            "noiseNormalizeGain": noise_gain,
+            "noisePreAacPeak": noise_pre_aac,
+            "noisePreAacTruePeakDb": noise_pre_aac_true,
+            "noiseDecodedPeakDb": cases[9]["decodedPeakDb"],
+            "noiseTruePeakDb": cases[9]["truePeakDb"],
+            "duckGainDb": duck_gain_db,
+            "expectedDuckDb": expected_duck_db,
+            "musicNormalizeGainDb": normalize_gain_db,
+            "expectedMusicNormalizeDb": expected_normalize_db,
+            "sineNormalizeGainDb": sine_normalize_db,
+            "expectedSineNormalizeDb": expected_sine_db,
+            "duckVoiceMixMeanDb": cases[3]["meanDb"],
+        });
+        // Built after the main object so the flat `json!` stays under
+        // serde_json's macro recursion limit.
+        summary["capped128k"] = serde_json::json!({
+            "tone16k": {
+                "decodedPeakDb": cases[10]["decodedPeakDb"],
+                "truePeakDb": cases[10]["truePeakDb"],
+                "audioTrim": cases[10]["audioTrim"],
+                "sizeBytes": cases[10]["sizeBytes"],
+                "audioBitrate": cases[10]["audioBitrate"],
+            },
+            "noise": {
+                "decodedPeakDb": cases[11]["decodedPeakDb"],
+                "truePeakDb": cases[11]["truePeakDb"],
+                "audioTrim": cases[11]["audioTrim"],
+                "sizeBytes": cases[11]["sizeBytes"],
+                "audioBitrate": cases[11]["audioBitrate"],
+            },
+        });
+        std::fs::write(
+            evidence.join("mix-parity-ffmpeg.json"),
+            serde_json::to_vec_pretty(&summary).unwrap(),
+        )
+        .unwrap();
+
+        assert!(
+            (duck_gain_db - expected_duck_db).abs() < 0.25,
+            "ducked bed gain {duck_gain_db:.2} dB != preview {expected_duck_db:.2} dB"
+        );
+        assert!(
+            (normalize_gain_db - expected_normalize_db).abs() < 0.30,
+            "music normalize gain {normalize_gain_db:.2} dB != preview {expected_normalize_db:.2} dB"
+        );
+        assert!(
+            (sine_normalize_db - expected_sine_db).abs() < 0.30,
+            "sine normalize gain {sine_normalize_db:.2} dB != preview {expected_sine_db:.2} dB"
+        );
+        assert!(
+            (sine_normalize_pre_aac - AUDIO_NORMALIZE_TARGET_PEAK).abs() < 0.002,
+            "pre-AAC normalized peak {sine_normalize_pre_aac:.4} != target {}",
+            AUDIO_NORMALIZE_TARGET_PEAK
+        );
+        assert!(
+            (sine_limiter_pre_aac - AUDIO_MIX_CEILING).abs() < 0.002,
+            "pre-AAC limiter peak {sine_limiter_pre_aac:.4} != ceiling {}",
+            AUDIO_MIX_CEILING
+        );
+        assert!(
+            sine_limiter_pre_aac < limiter_input_peak - 0.05,
+            "liniter must reduce {limiter_input_peak:.3} to {sine_limiter_pre_aac:.3}"
+        );
+        let tail_db = cases[3]["postVoiceTailDb"].as_f64().unwrap();
+        assert!(
+            tail_db > cases[0]["meanDb"].as_f64().unwrap() - 3.0,
+            "bed must stay audible after voice ends, tail {tail_db:.2} dB"
+        );
+        for case in &cases {
+            let expected_duration = case["expectedDurationSec"].as_f64().unwrap();
+            assert!(
+                (case["audioDurationSec"].as_f64().unwrap() - expected_duration).abs() < 0.05,
+                "audio must cover the {expected_duration}s timeline: {case}"
+            );
+            assert!(
+                case["hasLimiter"].as_bool().unwrap(),
+                "4x shared aeval limiter missing: {case}"
+            );
+            assert_eq!(
+                case["limiterOversampleRate"].as_u64(),
+                Some(AUDIO_LIMITER_OVERSAMPLE_RATE as u64),
+                "limiter sample rate contract drifted: {case}"
+            );
+            if case["expectedNormalizeGain"].is_number() {
+                assert!(
+                    case["hasNormalizeGain"].as_bool().unwrap(),
+                    "peak-derived normalize gain missing from graph: {case}"
+                );
+            }
+            assert!(!case["hasSidechain"].as_bool().unwrap_or(true), "sidechain must be gone: {case}");
+            assert!(!case["hasDynaudnorm"].as_bool().unwrap_or(true), "dynaudnorm must be gone: {case}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    #[ignore = "runs real FFmpeg preview-trim probes and renders, writes evidence"]
+    async fn preview_trim_evidence() {
+        let evidence = evidence_dir();
+        let fixtures = evidence.join("fixtures");
+        ensure_fixtures(&fixtures);
+        let outputs = evidence.join("outputs");
+        std::fs::create_dir_all(&outputs).unwrap();
+        let root = evidence.join("preview-trim-root");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let assets = imported_assets(&root, &fixtures, &["tone16k-4s.wav", "noise-4s.wav"]).await;
+        let cases = [
+            ("tone16k-160k", "tone16k-4s.wav", "preview-trim-tone16k-160k", None),
+            ("noise-160k", "noise-4s.wav", "preview-trim-noise-160k", None),
+            ("tone16k-128k", "tone16k-4s.wav", "preview-trim-tone16k-128k", Some(1)),
+            ("noise-128k", "noise-4s.wav", "preview-trim-noise-128k", Some(1)),
+        ];
+        let mut log = Vec::new();
+        for (label, file_name, output_stem, cap_mb) in cases {
+            let asset_id = asset_by_name(&assets, file_name).id.clone();
+            let mut clip = audio_clip("clip", &asset_id, 0.0, 4.0);
+            clip.volume = 1.0;
+            clip.normalize = true;
+            let mut project = base_project("preview-trim", 640, 360, 30);
+            project.assets = assets.clone();
+            project.tracks = vec![StudioTrack {
+                id: "t-audio".into(),
+                kind: StudioTrackKind::Audio,
+                name: "Audio".into(),
+                clips: vec![clip],
+                ..StudioTrack::default()
+            }];
+            normalize_project(&mut project);
+
+            let capped = cap_mb.is_some();
+            let started = Instant::now();
+            let preview = preview_trim_core(&project, capped, &root).await.unwrap();
+            let probe_ms = started.elapsed().as_millis() as u64;
+            assert!(preview.probed, "{label}: preview trim probe did not run");
+            assert!(preview.has_audio, "{label}: preview probe missed the audio clip");
+            assert_eq!(preview.capped, capped, "{label}: capped flag drifted");
+
+            let destination = outputs.join(format!("{output_stem}.mp4"));
+            let _ = std::fs::remove_file(&destination);
+            let req = StudioRenderRequest {
+                project,
+                preset: "local".into(),
+                codec: StudioCodec::H264,
+                width: 640,
+                height: 360,
+                fps: 30,
+                cap_mb,
+                bitrate_kbps: 1000,
+                destination: Some(destination.to_string_lossy().into_owned()),
+            };
+            let rendered = render_core(&req, &root, |_| {}).await.unwrap();
+            assert!(
+                (preview.audio_trim - rendered.audio_trim).abs() < 1e-12,
+                "{label}: preview trim {} != export trim {}",
+                preview.audio_trim,
+                rendered.audio_trim
+            );
+            assert!(
+                preview.audio_trim < 1.0,
+                "{label}: pathological fixture must need a delivery trim"
+            );
+            let true_peak = ffmpeg_true_peak_db(&destination);
+            assert!(
+                true_peak < 0.0,
+                "{label}: rendered AAC true peak {true_peak} dBFS must stay below 0 dBFS"
+            );
+            log.push(serde_json::json!({
+                "case": label,
+                "audioFile": file_name,
+                "capped": capped,
+                "capMb": cap_mb,
+                "previewTrim": preview.audio_trim,
+                "exportTrim": rendered.audio_trim,
+                "trimsMatch": true,
+                "probed": preview.probed,
+                "probeMs": probe_ms,
+                "truePeakDb": true_peak,
+                "sizeBytes": rendered.size_bytes,
+                "output": destination.to_string_lossy(),
+            }));
+        }
+        std::fs::write(
+            evidence.join("preview-trim-evidence.json"),
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "at": "2026-12-28",
+                "cases": log,
+                "previewDurationCeilingSec": AUDIO_PREVIEW_TRIM_MAX_DURATION,
+                "previewTimeoutSec": AUDIO_PREVIEW_TRIM_TIMEOUT.as_secs(),
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    #[ignore = "runs real multichannel FFmpeg downmix/limiter renders and writes evidence"]
+    async fn multichannel_downmix_limiter_evidence() {
+        let evidence = evidence_dir();
+        let fixtures = evidence.join("fixtures");
+        ensure_fixtures(&fixtures);
+        let outputs = evidence.join("outputs");
+        std::fs::create_dir_all(&outputs).unwrap();
+        let root = evidence.join("multichannel-root");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let assets = imported_assets(
+            &root,
+            &fixtures,
+            &["multich-quad-4s.wav", "multich-51-4s.wav", "multich-71-4s.wav"],
+        )
+        .await;
+        let half = std::f64::consts::FRAC_1_SQRT_2;
+        let cases = [
+            ("quad", "multich-quad-4s.wav", 4u32, 0.5 * (1.0 + half)),
+            ("51", "multich-51-4s.wav", 6u32, 0.5 * (1.0 + 2.0 * half)),
+            ("71", "multich-71-4s.wav", 8u32, 0.5 * (1.0 + 3.0 * half)),
+        ];
+        let project_for = |asset_id: &str, normalize: bool| {
+            let mut clip = audio_clip("clip", asset_id, 0.0, 4.0);
+            clip.volume = 1.0;
+            clip.normalize = normalize;
+            let mut project = base_project("multichannel", 640, 360, 30);
+            project.assets = assets.clone();
+            project.tracks = vec![StudioTrack {
+                id: "t-audio".into(),
+                kind: StudioTrackKind::Audio,
+                name: "Audio".into(),
+                clips: vec![clip],
+                ..StudioTrack::default()
+            }];
+            normalize_project(&mut project);
+            project
+        };
+        let mut log = Vec::new();
+        for (label, file_name, channels, expected_downmix_peak) in cases {
+            let asset = asset_by_name(&assets, file_name);
+            assert_eq!(asset.channels, channels, "{label}: probe channels drifted");
+            let peaks = peaks_for(&root, asset).await.unwrap();
+            let peak = peaks.peak.unwrap();
+            assert!(
+                (peak - expected_downmix_peak).abs() < 0.002,
+                "{label}: normalize peak {peak:.4} != FFmpeg stereo downmix {expected_downmix_peak:.4}"
+            );
+            let project = project_for(&asset.id, false);
+            let preview = preview_trim_core(&project, false, &root).await.unwrap();
+            assert!(preview.probed, "{label}: preview trim probe did not run");
+
+            let destination = outputs.join(format!("multichannel-{label}.mp4"));
+            let _ = std::fs::remove_file(&destination);
+            let req = StudioRenderRequest {
+                project: project.clone(),
+                preset: "local".into(),
+                codec: StudioCodec::H264,
+                width: 640,
+                height: 360,
+                fps: 30,
+                cap_mb: None,
+                bitrate_kbps: 1000,
+                destination: Some(destination.to_string_lossy().into_owned()),
+            };
+            let rendered = render_core(&req, &root, |_| {}).await.unwrap();
+            assert!(
+                (preview.audio_trim - rendered.audio_trim).abs() < 1e-12,
+                "{label}: preview trim {} != export trim {}",
+                preview.audio_trim,
+                rendered.audio_trim
+            );
+            let graph = std::fs::read_to_string(&rendered.filter_graph_path).unwrap();
+            std::fs::write(outputs.join(format!("multichannel-{label}.filter.txt")), &graph).unwrap();
+            let pre_aac_peak = ffmpeg_filter_audio_peak(
+                &fixtures.join(file_name),
+                Path::new(&rendered.filter_graph_path),
+            );
+            let expected_limited = if expected_downmix_peak <= AUDIO_LIMITER_KNEE {
+                expected_downmix_peak
+            } else {
+                AUDIO_MIX_CEILING
+            };
+            // The final graph folds the delivery AAC trim in after the limiter,
+            // so the measured pre-AAC peak is limiter_ceiling * audio_trim.
+            let expected_pre_aac = expected_limited * rendered.audio_trim;
+            assert!(
+                (pre_aac_peak - expected_pre_aac).abs() < 0.01,
+                "{label}: pre-AAC stereo peak {pre_aac_peak:.4} != expected {expected_pre_aac:.4} (limit {expected_limited:.4} x trim {:.6})",
+                rendered.audio_trim
+            );
+            assert!(
+                pre_aac_peak <= AUDIO_MIX_CEILING + 0.005,
+                "{label}: stereo downmix must pass through the shared limiter ceiling"
+            );
+            let decoded_peak_db = ffmpeg_decoded_peak_db(&destination);
+            let true_peak_db = ffmpeg_true_peak_db(&destination);
+            assert!(
+                decoded_peak_db < 0.0 && true_peak_db < 0.0,
+                "{label}: decoded {decoded_peak_db:.2} / true {true_peak_db:.2} dBFS must stay below 0 dBFS"
+            );
+            log.push(serde_json::json!({
+                "case": label,
+                "audioFile": file_name,
+                "channels": channels,
+                "rawChannelPeak": 0.5,
+                "expectedDownmixPeak": expected_downmix_peak,
+                "normalizePeak": peak,
+                "preAacPeak": pre_aac_peak,
+                "decodedPeakDb": decoded_peak_db,
+                "truePeakDb": true_peak_db,
+                "audioTrim": rendered.audio_trim,
+                "previewTrim": preview.audio_trim,
+                "trimsMatch": true,
+                "sizeBytes": rendered.size_bytes,
+                "output": destination.to_string_lossy(),
+            }));
+        }
+
+        // Normalize must target the stereo downmix: 5.1 at 0.5/channel has a
+        // 1.207 downmix peak, so gain is 0.88/1.207 = 0.729 instead of the
+        // 1.76 the raw per-channel peak used to allow (which slammed the
+        // limiter into its 0.89 ceiling).
+        let asset51 = asset_by_name(&assets, "multich-51-4s.wav");
+        let measured_peak = peaks_for(&root, asset51).await.unwrap().peak.unwrap();
+        assert!(
+            (measured_peak - 0.5 * (1.0 + 2.0 * half)).abs() < 0.002,
+            "5.1 measured peak {measured_peak:.6} drifted from the stereo downmix"
+        );
+        let normalized = project_for(&asset51.id, true);
+        let norm_gain = normalize_gain_for_peak(measured_peak);
+        assert!(
+            (norm_gain - 0.88 / measured_peak).abs() < 1e-9 && (norm_gain - 0.729).abs() < 0.002,
+            "5.1 normalize gain drifted: {norm_gain} (peak {measured_peak})"
+        );
+        let destination = outputs.join("multichannel-51-normalize.mp4");
+        let _ = std::fs::remove_file(&destination);
+        let req = StudioRenderRequest {
+            project: normalized.clone(),
+            preset: "local".into(),
+            codec: StudioCodec::H264,
+            width: 640,
+            height: 360,
+            fps: 30,
+            cap_mb: None,
+            bitrate_kbps: 1000,
+            destination: Some(destination.to_string_lossy().into_owned()),
+        };
+        let rendered = render_core(&req, &root, |_| {}).await.unwrap();
+        let graph = std::fs::read_to_string(&rendered.filter_graph_path).unwrap();
+        std::fs::write(outputs.join("multichannel-51-normalize.filter.txt"), &graph).unwrap();
+        assert!(
+            graph.contains(&format!("volume={norm_gain:.4}")),
+            "5.1 normalize gain {norm_gain:.4} missing from the graph"
+        );
+        let pre_aac_peak = ffmpeg_filter_audio_peak(
+            &fixtures.join("multich-51-4s.wav"),
+            Path::new(&rendered.filter_graph_path),
+        );
+        let expected_norm_peak = AUDIO_NORMALIZE_TARGET_PEAK * rendered.audio_trim;
+        assert!(
+            (pre_aac_peak - expected_norm_peak).abs() < 0.01,
+            "5.1 normalize pre-AAC peak {pre_aac_peak:.4} != target {} x trim {:.6}",
+            AUDIO_NORMALIZE_TARGET_PEAK,
+            rendered.audio_trim
+        );
+        let true_peak_db = ffmpeg_true_peak_db(&destination);
+        assert!(true_peak_db < 0.0, "5.1 normalize true peak {true_peak_db} dBFS");
+        log.push(serde_json::json!({
+            "case": "51-normalize",
+            "audioFile": "multich-51-4s.wav",
+            "channels": 6,
+            "normalizeGain": norm_gain,
+            "preAacPeak": pre_aac_peak,
+            "truePeakDb": true_peak_db,
+            "audioTrim": rendered.audio_trim,
+            "output": destination.to_string_lossy(),
+        }));
+        std::fs::write(
+            evidence.join("multichannel-downmix-evidence.json"),
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "at": "2026-12-28",
+                "supportedLayouts": [4, 6, 8],
+                "cases": log,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    #[ignore = "runs a real HE-AAC import + FFmpeg render and writes evidence"]
+    async fn he_aac_audio_only_mp4_evidence() {
+        let evidence = evidence_dir();
+        let fixtures = evidence.join("fixtures");
+        let fixture = fixtures.join("ct_nero-heaac.mp4");
+        assert!(
+            fixture.is_file(),
+            "missing real HE-AAC fixture: {} (see STUDIO_STATUS.md)",
+            fixture.display()
+        );
+        assert_eq!(
+            sha256_file(&fixture),
+            "e1890d642f7703961caa4954d59d858d755248d6118cb42c7d15c90bdf8b26a4",
+            "HE-AAC fixture hash drifted"
+        );
+        let source_probe = ffprobe_info(&fixture);
+        let source_audio = source_probe["streams"]
+            .as_array()
+            .and_then(|streams| streams.iter().find(|s| s["codec_type"] == "audio"))
+            .expect("HE-AAC fixture audio stream missing");
+        let source_codec = source_audio["codec_name"].as_str().unwrap_or("");
+        let source_profile = source_audio["profile"].as_str().unwrap_or("");
+        let source_sample_rate = source_audio["sample_rate"].as_str().unwrap_or("");
+        assert_eq!(source_codec, "aac");
+        assert_eq!(source_profile, "HE-AAC");
+        assert_eq!(source_sample_rate, "44100");
+        let settings = clips::load_settings().await;
+        let video_ext_probe = probe_media(&settings, &fixture, StudioAssetKind::Video)
+            .await
+            .unwrap();
+        assert_eq!(video_ext_probe.kind, StudioAssetKind::Audio);
+        assert_eq!((video_ext_probe.width, video_ext_probe.height), (0, 0));
+        assert!(video_ext_probe.has_audio);
+
+        let outputs = evidence.join("outputs");
+        std::fs::create_dir_all(&outputs).unwrap();
+        let root = evidence.join("he-aac-root");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let assets = imported_assets(&root, &fixtures, &["ct_nero-heaac.mp4"]).await;
+        let asset = asset_by_name(&assets, "ct_nero-heaac.mp4");
+        assert_eq!(
+            asset.kind,
+            StudioAssetKind::Audio,
+            "audio-only MP4 with HE-AAC must be imported as audio, not video"
+        );
+        assert!(asset.has_audio);
+        assert!((asset.duration_sec - 19.9516).abs() < 0.05);
+
+        let peaks = peaks_for(&root, asset).await.unwrap();
+        let source_peak = peaks.peak.unwrap_or(0.0);
+        assert!(
+            source_peak > 1.0,
+            "real HE-AAC fixture should demonstrate decoded >0 dBFS peaks, got {source_peak}"
+        );
+        let normalize_gain = normalize_gain_for_peak(source_peak);
+        assert!(normalize_gain < 1.0 && normalize_gain >= AUDIO_NORMALIZE_MIN_GAIN);
+
+        let mut clip = audio_clip("he-aac", &asset.id, 0.0, 4.0);
+        clip.volume = 1.0;
+        clip.normalize = true;
+        let mut project = base_project("he-aac-real", 640, 360, 30);
+        project.name = "HE-AAC real".into();
+        project.assets = assets.clone();
+        project.tracks = vec![StudioTrack {
+            id: "t-audio".into(),
+            kind: StudioTrackKind::Audio,
+            name: "Audio".into(),
+            clips: vec![clip],
+            ..StudioTrack::default()
+        }];
+        normalize_project(&mut project);
+
+        let destination = outputs.join("he-aac-4s.mp4");
+        let _ = std::fs::remove_file(&destination);
+        let req = StudioRenderRequest {
+            project,
+            preset: "local".into(),
+            codec: StudioCodec::H264,
+            width: 640,
+            height: 360,
+            fps: 30,
+            cap_mb: None,
+            bitrate_kbps: 1000,
+            destination: Some(destination.to_string_lossy().into_owned()),
+        };
+        let result = render_core(&req, &root, |_| {})
+            .await
+            .unwrap_or_else(|error| panic!("HE-AAC render failed: {error}"));
+        let graph = std::fs::read_to_string(&result.filter_graph_path).unwrap();
+        std::fs::write(outputs.join("he-aac-4s.filter.txt"), &graph).unwrap();
+
+        let graph_path = Path::new(&result.filter_graph_path);
+        let pre_aac_peak = ffmpeg_filter_audio_peak(&fixture, graph_path);
+        let pre_aac_true_peak_db =
+            ffmpeg_filter_audio_true_peak_db(&fixture, graph_path);
+        let decoded_peak_db = ffmpeg_decoded_peak_db(&destination);
+        let true_peak_db = ffmpeg_true_peak_db(&destination);
+        let probe = ffprobe_info(&destination);
+        let output_audio = probe["streams"]
+            .as_array()
+            .and_then(|streams| streams.iter().find(|s| s["codec_type"] == "audio"))
+            .expect("rendered audio stream missing");
+        let audio_bitrate = output_audio["bit_rate"]
+            .as_str()
+            .and_then(|value| value.parse::<f64>().ok())
+            .unwrap_or(f64::NAN);
+        let audio_duration = output_audio["duration"]
+            .as_str()
+            .and_then(|value| value.parse::<f64>().ok())
+            .unwrap_or(f64::NAN);
+        let has_normalize_gain = graph.contains(&format!("volume={normalize_gain:.4}"));
+        let has_limiter = graph.contains(&format!(
+            "aresample={AUDIO_LIMITER_OVERSAMPLE_RATE},aeval=exprs='"
+        )) && graph.contains(":c=stereo,aresample=48000")
+            && !graph.contains("alimiter=");
+        let has_audio_trim = result.audio_trim >= 1.0 - 1e-6
+            || graph.contains(&format!("volume={:.6}", result.audio_trim));
+
+        let summary = serde_json::json!({
+            "fixture": "ct_nero-heaac.mp4",
+            "fixtureSha256": sha256_file(&fixture),
+            "sourceCodec": source_codec,
+            "sourceProfile": source_profile,
+            "sourceSampleRate": source_sample_rate,
+            "sourcePeak": source_peak,
+            "importedKind": asset.kind,
+            "normalizeGain": normalize_gain,
+            "hasNormalizeGain": has_normalize_gain,
+            "hasLimiter": has_limiter,
+            "audioTrim": result.audio_trim,
+            "hasAudioTrim": has_audio_trim,
+            "preAacPeak": pre_aac_peak,
+            "preAacTruePeakDb": pre_aac_true_peak_db,
+            "decodedPeakDb": decoded_peak_db,
+            "truePeakDb": true_peak_db,
+            "audioBitrate": audio_bitrate,
+            "audioDurationSec": audio_duration,
+            "sizeBytes": result.size_bytes,
+            "hasSidechain": graph.contains("sidechaincompress="),
+            "hasDynaudnorm": graph.contains("dynaudnorm="),
+        });
+        std::fs::write(
+            evidence.join("he-aac-render.json"),
+            serde_json::to_vec_pretty(&summary).unwrap(),
+        )
+        .unwrap();
+
+        assert!(has_normalize_gain, "normalize gain missing from HE-AAC render graph");
+        assert!(has_limiter, "4x shared limiter missing from HE-AAC render graph");
+        assert!(has_audio_trim, "computed AAC trim missing from HE-AAC render graph");
+        assert!(pre_aac_peak <= AUDIO_MIX_CEILING + 0.005);
+        assert!(decoded_peak_db < 0.0, "HE-AAC source render decoded peak {decoded_peak_db:.2} dBFS");
+        assert!(true_peak_db < 0.0, "HE-AAC source render true peak {true_peak_db:.2} dBFS");
+        assert!(audio_bitrate > 140_000.0 && audio_bitrate < 180_000.0);
+        assert!((audio_duration - 4.0).abs() < 0.05);
+        assert!(!summary["hasSidechain"].as_bool().unwrap());
+        assert!(!summary["hasDynaudnorm"].as_bool().unwrap());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    #[ignore = "runs real FFmpeg blend renders and writes evidence"]
+    async fn rgb_blend_render_evidence() {
+        let evidence = evidence_dir();
+        let fixtures = evidence.join("fixtures");
+        std::fs::create_dir_all(&fixtures).unwrap();
+        let base_png = fixtures.join("blend-base.png");
+        let top_png = fixtures.join("blend-top-alpha.png");
+        ensure_solid_png(&base_png, "0x336699", 640, 360);
+        // Keep the blend operand opaque only in the center so the outside
+        // corner proves overlay/multiply never bleed past the alpha mask.
+        ensure_alpha_box_png(&top_png, 640, 360, "0xD08030", 160, 90, 320, 180);
+        let outputs = evidence.join("outputs");
+        std::fs::create_dir_all(&outputs).unwrap();
+
+        let mut cases = Vec::new();
+        for (mode, blend) in [
+            ("multiply", StudioBlend::Multiply),
+            ("overlay", StudioBlend::Overlay),
+        ] {
+            let root = evidence.join(format!("render-root-blend-{mode}"));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(&root).unwrap();
+            let assets = imported_assets(&root, &fixtures, &["blend-base.png", "blend-top-alpha.png"]).await;
+            let base_asset = asset_by_name(&assets, "blend-base.png");
+            let top_asset = asset_by_name(&assets, "blend-top-alpha.png");
+            let bottom = image_clip("base", &base_asset.id, 0.0, 3.0);
+            let mut upper = image_clip("top", &top_asset.id, 0.0, 3.0);
+            upper.blend = blend;
+            let mut project = base_project("blend-parity", 640, 360, 30);
+            project.assets = assets.to_vec();
+            project.tracks = vec![
+                StudioTrack {
+                    id: "t-top".into(),
+                    kind: StudioTrackKind::Overlay,
+                    name: "Top".into(),
+                    clips: vec![upper],
+                    ..StudioTrack::default()
+                },
+                StudioTrack {
+                    id: "t-base".into(),
+                    kind: StudioTrackKind::Video,
+                    name: "Base".into(),
+                    clips: vec![bottom],
+                    ..StudioTrack::default()
+                },
+            ];
+            normalize_project(&mut project);
+            let name = format!("blend-{mode}");
+            let destination = outputs.join(format!("{name}.mp4"));
+            let _ = std::fs::remove_file(&destination);
+            let req = StudioRenderRequest {
+                project,
+                preset: "local".into(),
+                codec: StudioCodec::H264,
+                width: 640,
+                height: 360,
+                fps: 30,
+                cap_mb: None,
+                bitrate_kbps: 3500,
+                destination: Some(destination.to_string_lossy().into_owned()),
+            };
+            let mut log = Vec::new();
+            let result = run_evidence_render(&root, &outputs, &name, &req, &mut log).await;
+            let graph = std::fs::read_to_string(outputs.join(format!("{name}.filter.txt"))).unwrap();
+            assert!(graph.contains("format=gbrap[canvas0]"), "missing GBRAP canvas: {graph}");
+            assert!(graph.contains("overlay=format=gbrp:"), "missing planar RGB overlay: {graph}");
+            assert!(
+                graph.contains(&format!(
+                    "c0_mode={mode}:c1_mode={mode}:c2_mode={mode}:c3_mode=lighten"
+                )),
+                "missing {mode} RGB blend: {graph}"
+            );
+            let rgb = rgb_at_from_mp4(&destination, "0.5", 320, 180);
+            let css_rgb = match mode {
+                "multiply" => [42, 51, 29],
+                "overlay" => [83, 102, 89],
+                _ => unreachable!(),
+            };
+            let max_delta = rgb
+                .iter()
+                .zip(css_rgb)
+                .map(|(actual, expected)| (*actual as i32 - expected as i32).abs())
+                .max()
+                .unwrap();
+            assert!(
+                max_delta <= 5,
+                "{mode} final RGB {rgb:?} drifted from CSS {css_rgb:?} (max delta {max_delta})"
+            );
+            let outside = rgb_at_from_mp4(&destination, "0.5", 10, 10);
+            let base_rgb = [51, 102, 153];
+            let outside_delta = outside
+                .iter()
+                .zip(base_rgb)
+                .map(|(actual, expected)| (*actual as i32 - expected as i32).abs())
+                .max()
+                .unwrap();
+            assert!(
+                outside_delta <= 5,
+                "{mode} blended outside the layer alpha mask: {outside:?} vs base {base_rgb:?} (max delta {outside_delta})"
+            );
+            cases.push(serde_json::json!({
+                "mode": mode,
+                "centerRgb": rgb,
+                "cssRgb": css_rgb,
+                "maxDelta": max_delta,
+                "outsideRgb": outside,
+                "baseRgb": base_rgb,
+                "outsideMaxDelta": outside_delta,
+                "sizeBytes": result.size_bytes,
+                "filterGraphPath": result.filter_graph_path,
+            }));
+            let _ = std::fs::remove_dir_all(&root);
+        }
+        std::fs::write(
+            outputs.join("blend-rgb-summary.json"),
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "baseHex": "#336699",
+                "topHex": "#D08030",
+                "topAlphaBox": [160, 90, 320, 180],
+                "cases": cases,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn white_bbox_from_mp4(
+        path: &Path,
+        at: &str,
+        width: u32,
+        height: u32,
+    ) -> (usize, Option<[u32; 4]>, Vec<(u32, u32)>) {
+        let output = std::process::Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-ss", at, "-i"])
+            .arg(path)
+            .args(["-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
+            .output()
+            .expect("ffmpeg caption frame sample failed to start");
+        assert!(output.status.success(), "ffmpeg caption frame sample failed");
+        let data = output.stdout;
+        let w = width as usize;
+        let h = height as usize;
+        assert_eq!(data.len(), w * h * 3, "unexpected decoded frame size");
+        let mut rows = vec![false; h];
+        let mut white = 0usize;
+        let mut min_x = w;
+        let mut min_y = h;
+        let mut max_x = 0usize;
+        let mut max_y = 0usize;
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y * w + x) * 3;
+                if data[i] >= 100 && data[i + 1] >= 100 && data[i + 2] >= 100 {
+                    white += 1;
+                    rows[y] = true;
+                    min_x = min_x.min(x);
+                    min_y = min_y.min(y);
+                    max_x = max_x.max(x);
+                    max_y = max_y.max(y);
+                }
+            }
+        }
+        let mut bands = Vec::new();
+        let mut start: Option<u32> = None;
+        for (y, hit) in rows.into_iter().enumerate() {
+            if hit {
+                if start.is_none() {
+                    start = Some(y as u32);
+                }
+            } else if let Some(first) = start.take() {
+                bands.push((first, y as u32 - 1));
+            }
+        }
+        if let Some(first) = start {
+            bands.push((first, height - 1));
+        }
+        let bbox = (white > 0).then(|| [min_x as u32, min_y as u32, max_x as u32, max_y as u32]);
+        (white, bbox, bands)
+    }
+
+    #[tokio::test]
+    #[ignore = "runs a real FFmpeg caption render and writes evidence"]
+    async fn caption_wrap_render_evidence() {
+        let evidence = evidence_dir();
+        let outputs = evidence.join("outputs");
+        std::fs::create_dir_all(&outputs).unwrap();
+        let root = evidence.join("caption-wrap-root");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let input = "Fullmoon Clip Studio 긴 한글 자막 자동 줄바꿈과 overlay multiply 블렌드 정합";
+        let expected = wrap_caption_text(input, 48.0);
+        assert_eq!(expected.lines().count(), 2);
+        let mut caption = text_clip("caption", 0.0, 2.0);
+        caption.pos_y = 0.74;
+        caption.text.as_mut().unwrap().content = input.into();
+        let mut project = base_project("caption-wrap-parity", 640, 360, 30);
+        project.tracks = vec![StudioTrack {
+            id: "t-text".into(),
+            kind: StudioTrackKind::Text,
+            name: "Captions".into(),
+            clips: vec![caption],
+            ..StudioTrack::default()
+        }];
+        normalize_project(&mut project);
+
+        let destination = outputs.join("caption-wrap-parity.mp4");
+        let _ = std::fs::remove_file(&destination);
+        let req = StudioRenderRequest {
+            project,
+            preset: "local".into(),
+            codec: StudioCodec::H264,
+            width: 640,
+            height: 360,
+            fps: 30,
+            cap_mb: None,
+            bitrate_kbps: 3500,
+            destination: Some(destination.to_string_lossy().into_owned()),
+        };
+        let mut log = Vec::new();
+        let result = run_evidence_render(&root, &outputs, "caption-wrap-parity", &req, &mut log).await;
+
+        let graph = std::fs::read_to_string(outputs.join("caption-wrap-parity.filter.txt")).unwrap();
+        assert!(graph.contains("line_spacing="));
+        assert!(graph.contains("y_align=font"));
+        // The actual render job must contain the exact pre-wrapped caption.
+        let mut text_job = None;
+        for job in std::fs::read_dir(renders_dir(&root)).unwrap().flatten() {
+            for file in std::fs::read_dir(job.path()).unwrap().flatten() {
+                if file.file_name().to_string_lossy().starts_with("text")
+                    && file.file_name().to_string_lossy().ends_with(".txt")
+                {
+                    text_job = Some((file.path(), std::fs::read_to_string(file.path()).unwrap()));
+                }
+            }
+        }
+        let (text_path, textfile) = text_job.expect("real caption job did not write a textfile");
+        assert_eq!(textfile, expected, "render textfile must match shared wrapping");
+        let (white, bbox, bands) = white_bbox_from_mp4(&destination, "0.5", 640, 360);
+        assert!(white > 100, "caption pixels missing from real render: {white}");
+        let bbox = bbox.expect("caption bbox missing");
+        assert_eq!(bands.len(), 2, "real render did not preserve two caption lines: {bands:?}");
+        assert!(bbox[0] > 0 && bbox[1] > 0 && bbox[2] < 639 && bbox[3] < 359, "caption clipped: {bbox:?}");
+        let normalized = serde_json::json!({
+            "left": bbox[0] as f64 / 640.0,
+            "right": (bbox[2] + 1) as f64 / 640.0,
+            "top": bbox[1] as f64 / 360.0,
+            "bottom": (bbox[3] + 1) as f64 / 360.0,
+            "centerX": (bbox[0] + bbox[2] + 1) as f64 / 2.0 / 640.0,
+            "centerY": (bbox[1] + bbox[3] + 1) as f64 / 2.0 / 360.0,
+        });
+        std::fs::write(
+            outputs.join("caption-wrap-summary.json"),
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "input": input,
+                "expected": expected,
+                "expectedLines": expected.lines().count(),
+                "textfilePath": text_path,
+                "textfileMatches": true,
+                "width": 640,
+                "height": 360,
+                "whitePixels": white,
+                "bbox": bbox,
+                "normalizedBBox": normalized,
+                "lineBands": bands,
+                "sizeBytes": result.size_bytes,
+                "filterGraphPath": result.filter_graph_path,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "runs export preset, codec and size-cap FFmpeg benchmarks"]
+    async fn real_export_presets_and_codecs_evidence() {
+        let evidence = evidence_dir();
+        let fixtures = evidence.join("fixtures");
+        ensure_fixtures(&fixtures);
+        let outputs = evidence.join("outputs");
+        std::fs::create_dir_all(&outputs).unwrap();
+        let root = evidence.join("preset-render-root");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let assets = imported_assets(&root, &fixtures, &["clip_a.mp4"]).await;
+        let mut log = Vec::new();
+
+        let cases: Vec<(&str, StudioProject, StudioCodec, u32, u32, u32, Option<u32>, u32)> = vec![
+            ("youtube-1080p60", simple_project(&assets, 1920, 1080, 60, 1.5, 1), StudioCodec::H264, 1920, 1080, 60, None, 12_000),
+            ("youtube-4k60", simple_project(&assets, 3840, 2160, 60, 0.75, 1), StudioCodec::H264, 3840, 2160, 60, None, 40_000),
+            ("shorts-9x16", {
+                let mut p = simple_project(&assets, 1080, 1920, 60, 1.5, 1);
+                p.aspect = "9:16".into();
+                for track in &mut p.tracks {
+                    for clip in &mut track.clips {
+                        clip.background_blur = true;
+                    }
+                }
+                p
+            }, StudioCodec::H264, 1080, 1920, 60, None, 10_000),
+            ("discord-8mb", simple_project(&assets, 1280, 720, 30, 12.0, 3), StudioCodec::H264, 1280, 720, 30, Some(8), 30_000),
+            ("discord-25mb", simple_project(&assets, 1920, 1080, 30, 12.0, 3), StudioCodec::H264, 1920, 1080, 30, Some(25), 30_000),
+            ("clip-sns-300mb", simple_project(&assets, 1280, 720, 60, 2.0, 1), StudioCodec::H264, 1280, 720, 60, Some(300), 12_000),
+            ("codec-hevc", simple_project(&assets, 640, 360, 30, 1.0, 1), StudioCodec::Hevc, 640, 360, 30, None, 2_000),
+            ("codec-av1", simple_project(&assets, 640, 360, 30, 1.0, 1), StudioCodec::Av1, 640, 360, 30, None, 2_000),
+        ];
+
+        for (name, project, codec, width, height, fps, cap_mb, bitrate_kbps) in cases {
+            let destination = outputs.join(format!("export-{name}.mp4"));
+            let _ = std::fs::remove_file(&destination);
+            let req = StudioRenderRequest {
+                project,
+                preset: name.into(),
+                codec,
+                width,
+                height,
+                fps,
+                cap_mb,
+                bitrate_kbps,
+                destination: Some(destination.to_string_lossy().into_owned()),
+            };
+            let result = run_evidence_render(&root, &outputs, &format!("export-{name}"), &req, &mut log).await;
+            if cap_mb.is_some() {
+                if result.gpu {
+                    assert_eq!(result.passes, 1, "{name} capped GPU export is single-pass VBR");
+                } else {
+                    assert_eq!(result.passes, 2, "{name} must use H.264 two-pass");
+                }
+            }
+            if name == "codec-hevc" {
+                assert!(
+                    result.encoder == "libx265" || result.encoder.ends_with("_vaapi"),
+                    "unexpected hevc encoder {}",
+                    result.encoder
+                );
+            }
+            if name == "codec-av1" {
+                assert!(
+                    result.encoder == "libaom-av1" || result.encoder.ends_with("_vaapi"),
+                    "unexpected av1 encoder {}",
+                    result.encoder
+                );
+            }
+        }
+        std::fs::write(
+            outputs.join("export-presets-summary.json"),
+            serde_json::to_vec_pretty(&serde_json::json!({ "cases": log })).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "runs a real VA-API hardware encode and writes evidence"]
+    async fn real_vaapi_gpu_encode_evidence() {
+        if std::env::var("FULLMOON_STUDIO_VAAPI").as_deref() != Ok("1") {
+            eprintln!("skipped: FULLMOON_STUDIO_VAAPI=1 is required for the VA-API boundary");
+            return;
+        }
+        let evidence = evidence_dir();
+        let fixtures = evidence.join("fixtures");
+        ensure_fixtures(&fixtures);
+        let outputs = evidence.join("outputs");
+        std::fs::create_dir_all(&outputs).unwrap();
+        let root = evidence.join("vaapi-render-root");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let assets = imported_assets(&root, &fixtures, &["clip_a.mp4"]).await;
+        let device = vaapi_device().expect("VA-API render node must be readable");
+        let mut log = Vec::new();
+
+        let gpu_destination = outputs.join("vaapi-h264.mp4");
+        let _ = std::fs::remove_file(&gpu_destination);
+        let gpu_req = StudioRenderRequest {
+            project: simple_project(&assets, 1280, 720, 30, 3.0, 1),
+            preset: "youtube-1080p60".into(),
+            codec: StudioCodec::H264,
+            width: 1280,
+            height: 720,
+            fps: 30,
+            cap_mb: None,
+            bitrate_kbps: 6_000,
+            destination: Some(gpu_destination.to_string_lossy().into_owned()),
+        };
+        let gpu = run_evidence_render(&root, &outputs, "vaapi-h264", &gpu_req, &mut log).await;
+        assert_eq!(gpu.encoder, "h264_vaapi", "uncapped H.264 did not pick VA-API");
+        assert!(gpu.gpu, "VA-API encode must report gpu=true");
+        let vaapi_graph = PathBuf::from(&gpu.filter_graph_path)
+            .parent()
+            .map(|dir| dir.join("filter-vaapi.txt"))
+            .unwrap();
+        assert!(vaapi_graph.is_file(), "VA-API upload script was not written");
+        let vaapi_script = std::fs::read_to_string(&vaapi_graph).unwrap();
+        assert!(vaapi_script.contains(";[vout]format=nv12,hwupload[vout_vaapi]"));
+        let _ = std::fs::copy(&vaapi_graph, outputs.join("vaapi-h264.filter-vaapi.txt"));
+        let _ = std::fs::copy(
+            PathBuf::from(&gpu.filter_graph_path),
+            outputs.join("vaapi-h264.filter.txt"),
+        );
+
+        // Same timeline through the capped software two-pass path as a CPU reference.
+        let cpu_destination = outputs.join("vaapi-cpu-reference.mp4");
+        let _ = std::fs::remove_file(&cpu_destination);
+        let cpu_req = StudioRenderRequest {
+            project: simple_project(&assets, 1280, 720, 30, 3.0, 1),
+            preset: "discord-25mb".into(),
+            codec: StudioCodec::H264,
+            width: 1280,
+            height: 720,
+            fps: 30,
+            cap_mb: Some(25),
+            bitrate_kbps: 6_000,
+            destination: Some(cpu_destination.to_string_lossy().into_owned()),
+        };
+        let cpu = run_evidence_render(&root, &outputs, "vaapi-cpu-reference", &cpu_req, &mut log).await;
+        assert_eq!(cpu.encoder, "libx264");
+        assert!(!cpu.gpu);
+        assert_eq!(cpu.passes, 2);
+
+        let ssim = std::process::Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "info", "-i"])
+            .arg(&cpu_destination)
+            .arg("-i")
+            .arg(&gpu_destination)
+            .args(["-lavfi", "[0:v][1:v]ssim", "-f", "null", "-"])
+            .output()
+            .expect("ffmpeg ssim failed to start");
+        let stderr = String::from_utf8_lossy(&ssim.stderr);
+        let ssim_line = stderr
+            .lines()
+            .find(|line| line.contains("SSIM") && line.contains("All:"))
+            .map(|line| line.trim().to_string())
+            .unwrap_or_else(|| panic!("ssim output missing: {stderr}"));
+        let ssim_all: f64 = ssim_line
+            .split("All:")
+            .nth(1)
+            .and_then(|rest| rest.split_whitespace().next())
+            .and_then(|value| value.parse::<f64>().ok())
+            .expect("ssim All value");
+        assert!(
+            ssim_all > 0.90,
+            "VA-API output diverged from the CPU reference: SSIM {ssim_all}"
+        );
+
+        let summary = serde_json::json!({
+            "device": device,
+            "gpuEncoder": gpu.encoder,
+            "cpuEncoder": cpu.encoder,
+            "ssimAll": ssim_all,
+            "ssimLine": ssim_line,
+            "cases": log,
+        });
+        std::fs::write(
+            outputs.join("vaapi-evidence-summary.json"),
+            serde_json::to_vec_pretty(&summary).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "runs a real capped GPU-first VA-API encode plus a software 2-pass reference"]
+    async fn real_vaapi_capped_gpu_evidence() {
+        if std::env::var("FULLMOON_STUDIO_VAAPI_CAP").as_deref() != Ok("1") {
+            eprintln!("skipped: FULLMOON_STUDIO_VAAPI_CAP=1 is required");
+            return;
+        }
+        let evidence = evidence_dir();
+        let fixtures = evidence.join("fixtures");
+        ensure_fixtures(&fixtures);
+        let outputs = evidence.join("outputs");
+        std::fs::create_dir_all(&outputs).unwrap();
+        let root = evidence.join("vaapi-capped-root");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let assets = imported_assets(&root, &fixtures, &["clip_a.mp4"]).await;
+        let mut log = Vec::new();
+        let cap_mb = 2u32;
+
+        let gpu_destination = outputs.join("vaapi-capped-gpu.mp4");
+        let _ = std::fs::remove_file(&gpu_destination);
+        let gpu_req = StudioRenderRequest {
+            project: simple_project(&assets, 1280, 720, 30, 6.0, 2),
+            preset: "discord-8mb".into(),
+            codec: StudioCodec::H264,
+            width: 1280,
+            height: 720,
+            fps: 30,
+            cap_mb: Some(cap_mb),
+            bitrate_kbps: 30_000,
+            destination: Some(gpu_destination.to_string_lossy().into_owned()),
+        };
+        let gpu = run_evidence_render(&root, &outputs, "vaapi-capped-gpu", &gpu_req, &mut log).await;
+        assert_eq!(gpu.encoder, "h264_vaapi", "capped H.264 did not try VA-API first");
+        assert!(gpu.gpu, "capped VA-API encode must report gpu=true");
+        assert_eq!(gpu.passes, 1);
+        assert!(gpu.size_bytes <= u64::from(cap_mb) * 1_000_000);
+
+        // Same request with VA-API disabled: software two-pass must still honor the cap.
+        std::env::set_var("FULLMOON_VAAPI_DEVICE", "");
+        let software_destination = outputs.join("vaapi-capped-software.mp4");
+        let _ = std::fs::remove_file(&software_destination);
+        let software_req = StudioRenderRequest {
+            destination: Some(software_destination.to_string_lossy().into_owned()),
+            ..gpu_req
+        };
+        let software =
+            run_evidence_render(&root, &outputs, "vaapi-capped-software", &software_req, &mut log).await;
+        std::env::remove_var("FULLMOON_VAAPI_DEVICE");
+        assert_eq!(software.encoder, "libx264");
+        assert!(!software.gpu);
+        assert_eq!(software.passes, 2);
+        assert!(software.size_bytes <= u64::from(cap_mb) * 1_000_000);
+
+        let ssim = std::process::Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "info", "-i"])
+            .arg(&software_destination)
+            .arg("-i")
+            .arg(&gpu_destination)
+            .args(["-lavfi", "[0:v][1:v]ssim", "-f", "null", "-"])
+            .output()
+            .expect("ffmpeg ssim failed to start");
+        let stderr = String::from_utf8_lossy(&ssim.stderr);
+        let ssim_line = stderr
+            .lines()
+            .find(|line| line.contains("SSIM") && line.contains("All:"))
+            .map(|line| line.trim().to_string())
+            .unwrap_or_else(|| panic!("ssim output missing: {stderr}"));
+        let ssim_all: f64 = ssim_line
+            .split("All:")
+            .nth(1)
+            .and_then(|rest| rest.split_whitespace().next())
+            .and_then(|value| value.parse::<f64>().ok())
+            .expect("ssim All value");
+        assert!(
+            ssim_all > 0.90,
+            "capped VA-API output diverged from the software 2-pass reference: SSIM {ssim_all}"
+        );
+
+        // Tight short cap: the hardware VBR burst can overshoot a 1MB budget, which
+        // exercises the shrink retry (and the software 2-pass fallback if needed).
+        let tight_destination = outputs.join("vaapi-capped-tight.mp4");
+        let _ = std::fs::remove_file(&tight_destination);
+        let tight_req = StudioRenderRequest {
+            project: simple_project(&assets, 1280, 720, 30, 1.0, 1),
+            preset: "discord-8mb".into(),
+            codec: StudioCodec::H264,
+            width: 1280,
+            height: 720,
+            fps: 30,
+            cap_mb: Some(1),
+            bitrate_kbps: 30_000,
+            destination: Some(tight_destination.to_string_lossy().into_owned()),
+        };
+        let tight =
+            run_evidence_render(&root, &outputs, "vaapi-capped-tight", &tight_req, &mut log).await;
+        assert!(tight.size_bytes <= 1_000_000, "tight cap was not enforced");
+        assert!(
+            tight.gpu || (tight.encoder == "libx264" && tight.passes == 2),
+            "tight capped export must be a GPU single pass or the software 2-pass fallback"
+        );
+
+        std::fs::write(
+            outputs.join("vaapi-capped-summary.json"),
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "capMb": cap_mb,
+                "ssimAll": ssim_all,
+                "ssimLine": ssim_line,
+                "cases": log,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "runs real 1080p/25MB and 30s UI-shaped capped exports with GPU and software references"]
+    async fn real_vaapi_capped_hd_long_evidence() {
+        if std::env::var("FULLMOON_STUDIO_VAAPI_HD").as_deref() != Ok("1") {
+            eprintln!("skipped: FULLMOON_STUDIO_VAAPI_HD=1 is required");
+            return;
+        }
+        let evidence = evidence_dir();
+        let fixtures = evidence.join("fixtures");
+        ensure_fixtures(&fixtures);
+        let outputs = evidence.join("outputs");
+        std::fs::create_dir_all(&outputs).unwrap();
+        let root = evidence.join("vaapi-hd-root");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let assets = imported_assets(&root, &fixtures, &["clip_a.mp4"]).await;
+        let mut log = Vec::new();
+
+        // 1) The exact UI `discord-25mb` request: 1080p30, 12s, 25MB cap, 10 Mbps.
+        let hd_gpu_dest = outputs.join("vaapi-hd25-gpu.mp4");
+        let _ = std::fs::remove_file(&hd_gpu_dest);
+        let hd_gpu_req = StudioRenderRequest {
+            project: simple_project(&assets, 1920, 1080, 30, 12.0, 3),
+            preset: "discord-25mb".into(),
+            codec: StudioCodec::H264,
+            width: 1920,
+            height: 1080,
+            fps: 30,
+            cap_mb: Some(25),
+            bitrate_kbps: 10_000,
+            destination: Some(hd_gpu_dest.to_string_lossy().into_owned()),
+        };
+        let hd_gpu =
+            run_evidence_render(&root, &outputs, "vaapi-hd25-gpu", &hd_gpu_req, &mut log).await;
+        assert_eq!(hd_gpu.encoder, "h264_vaapi", "1080p capped export must try VA-API first");
+        assert!(hd_gpu.gpu && hd_gpu.passes == 1);
+        assert!(hd_gpu.size_bytes <= 25_000_000);
+
+        // 2) Same UI request with VA-API disabled: software 2-pass reference.
+        std::env::set_var("FULLMOON_VAAPI_DEVICE", "");
+        let hd_sw_dest = outputs.join("vaapi-hd25-software.mp4");
+        let _ = std::fs::remove_file(&hd_sw_dest);
+        let hd_sw_req = StudioRenderRequest {
+            destination: Some(hd_sw_dest.to_string_lossy().into_owned()),
+            ..hd_gpu_req
+        };
+        let hd_sw =
+            run_evidence_render(&root, &outputs, "vaapi-hd25-software", &hd_sw_req, &mut log).await;
+        std::env::remove_var("FULLMOON_VAAPI_DEVICE");
+        assert_eq!(hd_sw.encoder, "libx264");
+        assert!(!hd_sw.gpu && hd_sw.passes == 2);
+        assert!(hd_sw.size_bytes <= 25_000_000);
+
+        let ssim = std::process::Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "info", "-i"])
+            .arg(&hd_sw_dest)
+            .arg("-i")
+            .arg(&hd_gpu_dest)
+            .args(["-lavfi", "[0:v][1:v]ssim", "-f", "null", "-"])
+            .output()
+            .expect("ffmpeg ssim failed to start");
+        let stderr = String::from_utf8_lossy(&ssim.stderr);
+        let ssim_line = stderr
+            .lines()
+            .find(|line| line.contains("SSIM") && line.contains("All:"))
+            .map(|line| line.trim().to_string())
+            .unwrap_or_else(|| panic!("ssim output missing: {stderr}"));
+        let ssim_all: f64 = ssim_line
+            .split("All:")
+            .nth(1)
+            .and_then(|rest| rest.split_whitespace().next())
+            .and_then(|value| value.parse::<f64>().ok())
+            .expect("ssim All value");
+        assert!(ssim_all > 0.90, "1080p capped VA-API diverged: SSIM {ssim_all}");
+
+        // 3) Long 30s timeline with the UI `discord-8mb` request (4 Mbps request,
+        //    8MB cap -> the cap budget binds to ~1877 kbps).
+        let long_dest = outputs.join("vaapi-long30-gpu.mp4");
+        let _ = std::fs::remove_file(&long_dest);
+        let long_req = StudioRenderRequest {
+            project: simple_project(&assets, 1280, 720, 30, 30.0, 6),
+            preset: "discord-8mb".into(),
+            codec: StudioCodec::H264,
+            width: 1280,
+            height: 720,
+            fps: 30,
+            cap_mb: Some(8),
+            bitrate_kbps: 4_000,
+            destination: Some(long_dest.to_string_lossy().into_owned()),
+        };
+        let long = run_evidence_render(&root, &outputs, "vaapi-long30-gpu", &long_req, &mut log).await;
+        assert!(long.size_bytes <= 8_000_000, "30s export exceeded the 8MB cap");
+        assert!(
+            long.gpu || (long.encoder == "libx264" && long.passes == 2),
+            "30s capped export must be a GPU single pass or the software 2-pass fallback"
+        );
+
+        // 4) 1080p30 30s with the same 25MB cap: the cap budget binds to ~6.1 Mbps.
+        let hd_long_dest = outputs.join("vaapi-hd25-long30-gpu.mp4");
+        let _ = std::fs::remove_file(&hd_long_dest);
+        let hd_long_req = StudioRenderRequest {
+            project: simple_project(&assets, 1920, 1080, 30, 30.0, 6),
+            preset: "discord-25mb".into(),
+            codec: StudioCodec::H264,
+            width: 1920,
+            height: 1080,
+            fps: 30,
+            cap_mb: Some(25),
+            bitrate_kbps: 10_000,
+            destination: Some(hd_long_dest.to_string_lossy().into_owned()),
+        };
+        let hd_long = run_evidence_render(
+            &root,
+            &outputs,
+            "vaapi-hd25-long30-gpu",
+            &hd_long_req,
+            &mut log,
+        )
+        .await;
+        assert!(hd_long.size_bytes <= 25_000_000, "1080p 30s export exceeded the 25MB cap");
+        assert!(
+            hd_long.gpu || (hd_long.encoder == "libx264" && hd_long.passes == 2),
+            "1080p 30s capped export must be a GPU single pass or the software 2-pass fallback"
+        );
+
+        std::fs::write(
+            outputs.join("vaapi-hd-long-summary.json"),
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "ssimAll": ssim_all,
+                "ssimLine": ssim_line,
+                "cases": log,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "runs a real software-fallback render when VA-API is unavailable"]
+    async fn real_vaapi_fallback_evidence() {
+        if std::env::var("FULLMOON_STUDIO_VAAPI_FALLBACK").as_deref() != Ok("1") {
+            eprintln!("skipped: FULLMOON_STUDIO_VAAPI_FALLBACK=1 is required");
+            return;
+        }
+        // Simulates an unreadable /dev/dri/renderD* node: discovery must decline
+        // instead of failing the export, and the render must land on libx264.
+        std::env::set_var("FULLMOON_VAAPI_DEVICE", "");
+        let evidence = evidence_dir();
+        let fixtures = evidence.join("fixtures");
+        ensure_fixtures(&fixtures);
+        let outputs = evidence.join("outputs");
+        std::fs::create_dir_all(&outputs).unwrap();
+        let root = evidence.join("vaapi-fallback-root");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let assets = imported_assets(&root, &fixtures, &["clip_a.mp4"]).await;
+        let destination = outputs.join("vaapi-fallback-h264.mp4");
+        let _ = std::fs::remove_file(&destination);
+        let req = StudioRenderRequest {
+            project: simple_project(&assets, 1280, 720, 30, 2.0, 1),
+            preset: "youtube-1080p60".into(),
+            codec: StudioCodec::H264,
+            width: 1280,
+            height: 720,
+            fps: 30,
+            cap_mb: None,
+            bitrate_kbps: 6_000,
+            destination: Some(destination.to_string_lossy().into_owned()),
+        };
+        let mut log = Vec::new();
+        let result = run_evidence_render(&root, &outputs, "vaapi-fallback-h264", &req, &mut log).await;
+        std::env::remove_var("FULLMOON_VAAPI_DEVICE");
+        assert!(!result.gpu, "VA-API must not be selected when the render node is unavailable");
+        assert_eq!(result.encoder, "libx264");
+        assert!(ffprobe_info(&destination)["streams"][0]["codec_name"] == "h264");
+        std::fs::write(
+            outputs.join("vaapi-fallback-summary.json"),
+            serde_json::to_vec_pretty(&serde_json::json!({ "cases": log, "vaapiDevice": null })).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn emoji_clusters_wrap_identically_to_preview() {
+        let family = "👨‍👩‍👧‍👦";
+        let flag = "🇰🇷";
+        let heart = "❤️";
+        let thumb = "👍🏽";
+        let keycap = "1️⃣";
+        let technologist = "👩‍💻";
+
+        assert_eq!(wrap_caption_text(&family.repeat(12), 42.0), family.repeat(12));
+        let fam_lines: Vec<String> = wrap_caption_text(&family.repeat(40), 42.0)
+            .split('\n')
+            .map(str::to_string)
+            .collect();
+        assert_eq!(
+            fam_lines.iter().map(|l| l.chars().count()).collect::<Vec<_>>(),
+            vec![210, 70]
+        );
+        assert_eq!(fam_lines.join(""), family.repeat(40));
+        assert!(fam_lines
+            .iter()
+            .all(|l| !l.starts_with('\u{200d}') && !l.ends_with('\u{200d}')));
+
+        let flag_lines: Vec<String> = wrap_caption_text(&flag.repeat(40), 42.0)
+            .split('\n')
+            .map(str::to_string)
+            .collect();
+        assert_eq!(
+            flag_lines.iter().map(|l| l.chars().count()).collect::<Vec<_>>(),
+            vec![60, 20]
+        );
+        assert_eq!(flag_lines.join(""), flag.repeat(40));
+
+        let heart_lines: Vec<String> = wrap_caption_text(&heart.repeat(31), 42.0)
+            .split('\n')
+            .map(str::to_string)
+            .collect();
+        assert_eq!(
+            heart_lines.iter().map(|l| l.chars().count()).collect::<Vec<_>>(),
+            vec![60, 2]
+        );
+        assert_eq!(heart_lines.join(""), heart.repeat(31));
+
+        let thumb_lines: Vec<String> = wrap_caption_text(&thumb.repeat(31), 42.0)
+            .split('\n')
+            .map(str::to_string)
+            .collect();
+        assert_eq!(
+            thumb_lines.iter().map(|l| l.chars().count()).collect::<Vec<_>>(),
+            vec![60, 2]
+        );
+        assert_eq!(thumb_lines.join(""), thumb.repeat(31));
+
+        let tech_lines: Vec<String> = wrap_caption_text(&technologist.repeat(31), 42.0)
+            .split('\n')
+            .map(str::to_string)
+            .collect();
+        assert_eq!(
+            tech_lines.iter().map(|l| l.chars().count()).collect::<Vec<_>>(),
+            vec![90, 3]
+        );
+        assert_eq!(tech_lines.join(""), technologist.repeat(31));
+
+        assert_eq!(wrap_caption_text(&keycap.repeat(5), 42.0), keycap.repeat(5));
+        let korean = "가".repeat(80);
+        assert_eq!(
+            wrap_caption_text(&korean, 42.0),
+            format!("{}\n{}\n{}", "가".repeat(35), "가".repeat(35), "가".repeat(10))
+        );
+    }
+    #[tokio::test]
+    #[ignore = "runs a real 190s preview-trim + render and writes long-timeline evidence"]
+    async fn long_timeline_preview_trim_evidence() {
+        let evidence = evidence_dir();
+        let fixtures = evidence.join("fixtures");
+        ensure_fixtures(&fixtures);
+        let outputs = evidence.join("outputs");
+        std::fs::create_dir_all(&outputs).unwrap();
+        let root = evidence.join("long-timeline-root");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let assets = imported_assets(&root, &fixtures, &["long-noise-190s.wav"]).await;
+        let asset_id = asset_by_name(&assets, "long-noise-190s.wav").id.clone();
+        let mut clip = audio_clip("clip", &asset_id, 0.0, 190.0);
+        clip.volume = 1.0;
+        clip.normalize = true;
+        let mut project = base_project("long-timeline", 320, 320, 15);
+        project.assets = assets.clone();
+        project.tracks = vec![StudioTrack {
+            id: "t-audio".into(),
+            kind: StudioTrackKind::Audio,
+            name: "Audio".into(),
+            clips: vec![clip],
+            ..StudioTrack::default()
+        }];
+        normalize_project(&mut project);
+        assert_eq!(project_duration(&project), 190.0);
+
+        // The old 180s ceiling returned unity instantly here. The deadline-aware
+        // probe must now produce the same delivery trim as the real export.
+        let started = Instant::now();
+        let preview = preview_trim_core(&project, false, &root).await.unwrap();
+        let preview_ms = started.elapsed().as_millis() as u64;
+        assert!(preview.has_audio, "long timeline must report audio");
+        assert!(preview.probed, "360s ceiling must let a 190s timeline probe");
+        assert!(
+            preview.audio_trim < 1.0,
+            "normalized white noise needs a delivery trim"
+        );
+        assert!(
+            preview_ms < 30_000,
+            "preview trim must stay inside the bounded window: {preview_ms}ms"
+        );
+
+        let destination = outputs.join("long-timeline-190s.mp4");
+        let _ = std::fs::remove_file(&destination);
+        let req = StudioRenderRequest {
+            project: project.clone(),
+            preset: "local".into(),
+            codec: StudioCodec::H264,
+            width: 320,
+            height: 320,
+            fps: 15,
+            cap_mb: None,
+            bitrate_kbps: 500,
+            destination: Some(destination.to_string_lossy().into_owned()),
+        };
+        let started = Instant::now();
+        let rendered = render_core(&req, &root, |_| {}).await.unwrap();
+        let render_ms = started.elapsed().as_millis() as u64;
+        assert!(rendered.audio_trim < 1.0, "export trim must be active");
+        assert!(
+            (preview.audio_trim - rendered.audio_trim).abs() < 1e-12,
+            "preview trim {} != export trim {}",
+            preview.audio_trim,
+            rendered.audio_trim
+        );
+        let true_peak = ffmpeg_true_peak_db_async(
+            Path::new("ffmpeg"),
+            &destination,
+            Duration::from_secs(300),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(
+            true_peak < 0.0,
+            "rendered AAC true peak {true_peak} dBFS must stay below 0 dBFS"
+        );
+        let settings = clips::load_settings().await;
+        let probe = probe_media(&settings, &destination, StudioAssetKind::Video)
+            .await
+            .unwrap();
+        assert!(
+            (probe.duration_sec - 190.0).abs() < 0.25,
+            "output duration drifted: {}",
+            probe.duration_sec
+        );
+        assert_eq!(
+            (probe.width, probe.height),
+            (320, 320),
+            "output dimensions drifted"
+        );
+        assert!(rendered.size_bytes > 0);
+        let log = serde_json::json!({
+            "at": "2026-12-28",
+            "durationSec": 190.0,
+            "project": {"width": 320, "height": 320, "fps": 15},
+            "previewDurationCeilingSec": AUDIO_PREVIEW_TRIM_MAX_DURATION,
+            "previewTimeoutSec": AUDIO_PREVIEW_TRIM_TIMEOUT.as_secs(),
+            "previewTrim": preview.audio_trim,
+            "previewProbed": preview.probed,
+            "previewMs": preview_ms,
+            "exportTrim": rendered.audio_trim,
+            "trimsMatch": true,
+            "truePeakDb": true_peak,
+            "outputDurationSec": probe.duration_sec,
+            "outputWidth": probe.width,
+            "outputHeight": probe.height,
+            "renderMs": render_ms,
+            "sizeBytes": rendered.size_bytes,
+            "output": destination.to_string_lossy(),
+        });
+        std::fs::write(
+            evidence.join("long-timeline-preview-trim.json"),
+            serde_json::to_vec_pretty(&log).unwrap(),
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn cancelled_render_kills_ffmpeg_and_removes_scratch_outputs() {
+        let root = scratch_dir("cancel-after");
+        let fixtures = scratch_dir("cancel-fixture");
+        let outputs = scratch_dir("cancel-output");
+        let png = fixtures.join("white.png");
+        ensure_solid_png(&png, "white", 64, 64);
+        let assets = imported_assets(&root, &fixtures, &["white.png"]).await;
+
+        let mut project = base_project("cancel-after", 1920, 1080, 60);
+        project.assets = assets.clone();
+        let mut clip = image_clip("long-image", &assets[0].id, 0.0, 60.0);
+        clip.source_span = 60.0;
+        project.tracks.push(StudioTrack {
+            id: "t-video".into(),
+            kind: StudioTrackKind::Video,
+            name: "Video".into(),
+            clips: vec![clip],
+            ..StudioTrack::default()
+        });
+        normalize_project(&mut project);
+        let destination = outputs.join("cancelled.mp4");
+        std::fs::write(&destination, b"previous export").unwrap();
+        let req = StudioRenderRequest {
+            project,
+            preset: "youtube-1080p60".into(),
+            codec: StudioCodec::H264,
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            cap_mb: None,
+            bitrate_kbps: 12_000,
+            destination: Some(destination.to_string_lossy().into_owned()),
+        };
+
+        let render_id = "cancel-after-render";
+        let cancel = register_render_cancel(render_id);
+        let progress_seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let progress_flag = Arc::clone(&progress_seen);
+        let started = Instant::now();
+        let error = render_core_with_cancel(
+            &req,
+            &root,
+            move |pct| {
+                if pct > 0 {
+                    progress_flag.store(true, Ordering::SeqCst);
+                    request_render_cancel(render_id);
+                }
+            },
+            Some(cancel),
+        )
+        .await
+        .expect_err("a cancelled render must not return a result");
+        finish_render_cancel(render_id);
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+
+        assert!(matches!(error, Error::Cancelled), "unexpected error: {error}");
+        assert!(
+            progress_seen.load(Ordering::SeqCst),
+            "cancellation must interrupt an encode that has started"
+        );
+        assert_eq!(
+            std::fs::read(&destination).unwrap(),
+            b"previous export",
+            "cancelling must not overwrite an existing destination"
+        );
+        let partial_outputs: Vec<String> = std::fs::read_dir(&outputs)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".fullmoon-render-"))
+            .collect();
+        let leftover_job_dirs: Vec<String> = std::fs::read_dir(renders_dir(&root))
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert!(partial_outputs.is_empty(), "partial MP4 leaked: {partial_outputs:?}");
+        assert!(leftover_job_dirs.is_empty(), "render scratch leaked: {leftover_job_dirs:?}");
+        assert!(elapsed_ms < 20_000, "cancel took too long: {elapsed_ms}ms");
+
+        let evidence = serde_json::json!({
+            "error": error.to_string(),
+            "progressObserved": progress_seen.load(Ordering::SeqCst),
+            "elapsedMs": elapsed_ms,
+            "existingDestinationPreserved": true,
+            "partialOutputs": partial_outputs,
+            "leftoverJobDirs": leftover_job_dirs,
+        });
+        std::fs::write(
+            evidence_dir().join("render-cancel-backend-after.json"),
+            serde_json::to_vec_pretty(&evidence).unwrap(),
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&fixtures);
+        let _ = std::fs::remove_dir_all(&outputs);
+    }
+
+    fn list_hidden_proxy_files(root: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(proxies_dir(root))
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                    .filter(|name| name.starts_with('.') && name.ends_with(".mp4"))
+                    .collect()
+            })
+            .unwrap_or_default();
+        names.sort();
+        names
+    }
+
+    fn ffprobe_json(path: &Path) -> serde_json::Value {
+        let output = std::process::Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-print_format",
+                "json",
+                "-show_format",
+                "-show_streams",
+            ])
+            .arg(path)
+            .output()
+            .expect("ffprobe failed to start");
+        assert!(
+            output.status.success(),
+            "ffprobe failed for {}: {}",
+            path.display(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice(&output.stdout).expect("ffprobe returned invalid JSON")
+    }
+
+    /// Regression (R7): cancelling an active proxy transcode must kill FFmpeg
+    /// and remove the hidden partial MP4. A successful retry must still produce
+    /// a real 480p H.264 proxy with audio that ffprobe can validate.
+    #[tokio::test]
+    async fn r7_proxy_transcode_cancel_removes_partial_temp_and_success_verifies_with_ffprobe() {
+        let root = scratch_dir("r7-proxy-cancel");
+        let fixtures = root.join("fixtures");
+        std::fs::create_dir_all(&fixtures).unwrap();
+        let evidence = evidence_dir();
+        std::fs::create_dir_all(&evidence).unwrap();
+
+        let source = fixtures.join("한글 리플레이 전환.mp4");
+        let status = std::process::Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=s=3840x2160:r=60:d=4",
+                "-an",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-crf",
+                "30",
+                "-pix_fmt",
+                "yuv420p",
+            ])
+            .arg(&source)
+            .status()
+            .expect("ffmpeg long fixture generation failed to start");
+        assert!(status.success(), "long proxy fixture generation failed");
+
+        let source_probe = ffprobe_json(&source);
+        let source_stream = source_probe["streams"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|stream| stream["codec_type"] == "video")
+            .expect("source fixture must have a video stream");
+        assert_eq!(source_stream["width"].as_u64(), Some(3840));
+        assert_eq!(source_stream["height"].as_u64(), Some(2160));
+
+        let mut imported = import_media_in(&root, &[source.to_string_lossy().into_owned()])
+            .await
+            .unwrap();
+        let asset = imported.assets.remove(0);
+        assert_eq!(asset.kind, StudioAssetKind::Video);
+        assert_eq!((asset.width, asset.height), (3840, 2160));
+
+        let proxies = proxies_dir(&root);
+        let key = sanitize_key(&asset.id, "asset");
+        let temp_prefix = format!(".{key}-480-");
+        let cache = proxies.join(format!("{key}-480.mp4"));
+        let root_for_task = root.clone();
+        let asset_for_task = asset.clone();
+        let started = Instant::now();
+        let task =
+            tokio::spawn(async move { proxy_for(&root_for_task, &asset_for_task, 480).await });
+
+        let mut observed_temp = None;
+        let mut observed_bytes = 0u64;
+        while started.elapsed() < Duration::from_secs(15) {
+            if let Ok(entries) = std::fs::read_dir(&proxies) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if name.starts_with(&temp_prefix) && name.ends_with(".mp4") {
+                        let path = entry.path();
+                        let len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                        if len > 0 {
+                            observed_temp = Some(path);
+                            observed_bytes = len;
+                            break;
+                        }
+                    }
+                }
+            }
+            if observed_temp.is_some() {
+                break;
+            }
+            if task.is_finished() {
+                let outcome = task.await;
+                panic!(
+                    "proxy transcode finished before cancellation could be exercised: {outcome:?}"
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let temp_path = observed_temp.expect("proxy transcode never created a partial temp file");
+        let temp_name = temp_path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let elapsed_before_cancel_ms = started.elapsed().as_millis() as u64;
+
+        task.abort();
+        let joined = task.await;
+        assert!(
+            joined.is_err() && joined.unwrap_err().is_cancelled(),
+            "proxy task must be cancelled while FFmpeg is active"
+        );
+        tokio::time::sleep(Duration::from_millis(350)).await;
+
+        let leftovers = list_hidden_proxy_files(&root);
+        let cancel_evidence = serde_json::json!({
+            "source": {
+                "path": source.to_string_lossy(),
+                "width": source_stream["width"],
+                "height": source_stream["height"],
+                "durationSec": source_probe["format"]["duration"],
+            },
+            "tempObserved": temp_name,
+            "tempBytesBeforeCancel": observed_bytes,
+            "elapsedBeforeCancelMs": elapsed_before_cancel_ms,
+            "taskCancelled": true,
+            "leftoverTempFiles": leftovers,
+            "cacheCreatedAfterCancel": cache.exists(),
+        });
+        std::fs::write(
+            evidence.join("proxy-cancel-observed.json"),
+            serde_json::to_vec_pretty(&cancel_evidence).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            leftovers.is_empty(),
+            "cancelled proxy transcode leaked temporary MP4 files: {leftovers:?}"
+        );
+        assert!(
+            !cache.exists(),
+            "cancelled proxy must not publish a cache file"
+        );
+
+        let small = fixtures.join("한글 리플레이 정상.mp4");
+        let status = std::process::Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=s=1280x720:r=30:d=1.2",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000:duration=1.2",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "64k",
+                "-shortest",
+                "-movflags",
+                "+faststart",
+            ])
+            .arg(&small)
+            .status()
+            .expect("ffmpeg small fixture generation failed to start");
+        assert!(status.success(), "small proxy fixture generation failed");
+        let mut imported_small = import_media_in(&root, &[small.to_string_lossy().into_owned()])
+            .await
+            .unwrap();
+        let small_asset = imported_small.assets.remove(0);
+        let (proxy_path, cached) = proxy_for(&root, &small_asset, 480).await.unwrap();
+        assert!(!cached, "first proxy encode must not report a cache hit");
+        assert!(proxy_path.is_file(), "proxy output was not written");
+        assert!(
+            list_hidden_proxy_files(&root).is_empty(),
+            "completed proxy left a hidden temp file behind"
+        );
+        let proxy_probe = ffprobe_json(&proxy_path);
+        let video = proxy_probe["streams"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|stream| stream["codec_type"] == "video")
+            .expect("proxy must contain a video stream");
+        let audio = proxy_probe["streams"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|stream| stream["codec_type"] == "audio")
+            .expect("proxy must contain an audio stream");
+        assert_eq!(video["codec_name"], "h264");
+        // 1280x720 scaled to height 480 keeps aspect with an even width.
+        assert_eq!(video["width"].as_u64(), Some(854));
+        assert_eq!(video["height"].as_u64(), Some(480));
+        assert_eq!(audio["codec_name"], "aac");
+        let duration: f64 = proxy_probe["format"]["duration"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(
+            (duration - 1.2).abs() < 0.2,
+            "proxy duration drifted: {duration}"
+        );
+        let (cached_path, hit) = proxy_for(&root, &small_asset, 480).await.unwrap();
+        assert!(
+            hit && cached_path == proxy_path,
+            "second proxy request must hit the cache"
+        );
+
+        std::fs::write(
+            evidence.join("proxy-output-ffprobe.json"),
+            serde_json::to_vec_pretty(&proxy_probe).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            evidence.join("proxy-success-observed.json"),
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "asset": small_asset.name,
+                "proxy": proxy_path.to_string_lossy(),
+                "cached": hit,
+                "codec": video["codec_name"],
+                "width": video["width"],
+                "height": video["height"],
+                "audioCodec": audio["codec_name"],
+                "durationSec": duration,
+                "hiddenTemps": list_hidden_proxy_files(&root),
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Regression (R9): a valid font path containing Korean, spaces, and
+    /// FFmpeg filtergraph/option metacharacters must render through the
+    /// production drawtext option builder. The rendered frame is compared to
+    /// the same font copied under a safe name so a silent fallback font
+    /// cannot mask a broken escape.
+    #[test]
+    fn r9_fontfile_escaping_handles_unicode_spaces_and_filter_metacharacters() {
+        let work = scratch_dir("r9-font-path");
+        let evidence = std::env::var_os("FULLMOON_R9_EVIDENCE").map(PathBuf::from);
+        if let Some(dir) = &evidence {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+
+        let serif = Path::new("/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf");
+        let sans = Path::new("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf");
+        assert!(
+            serif.is_file(),
+            "missing DejaVu Serif fixture font: {}",
+            serif.display()
+        );
+        assert!(
+            sans.is_file(),
+            "missing DejaVu Sans reference font: {}",
+            sans.display()
+        );
+
+        let safe_serif = work.join("safe-serif.ttf");
+        std::fs::copy(serif, &safe_serif).unwrap();
+        let tricky_name = "한글 '어포스트로피' [1],:;%&=$#!\\폰트.ttf";
+        let tricky_font = work.join(tricky_name);
+        std::fs::copy(serif, &tricky_font).unwrap();
+        let sans_ref = work.join("sans-reference.ttf");
+        std::fs::copy(sans, &sans_ref).unwrap();
+        std::fs::write(work.join("caption.txt"), b"WAVE").unwrap();
+
+        fn render_probe(
+            work: &Path,
+            label: &str,
+            font: &Path,
+        ) -> (std::process::Output, PathBuf, PathBuf) {
+            let script_path = work.join(format!("{label}.filter.txt"));
+            let output_path = work.join(format!("{label}.mp4"));
+            let font_text = font.to_string_lossy();
+            let font_opt = drawtext_font_option(Some(font_text.as_ref()));
+            let script = format!(
+                "[0:v]drawtext={font_opt}:textfile=caption.txt:expansion=none:fontsize=80:fontcolor=white:x=20:y=30,format=rgb24[vout]\n"
+            );
+            std::fs::write(&script_path, script.as_bytes()).unwrap();
+            let output = std::process::Command::new("ffmpeg")
+                .current_dir(work)
+                .args([
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-y",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=c=black:s=320x180:r=10:d=0.2",
+                    "-filter_complex_script",
+                ])
+                .arg(&script_path)
+                .args([
+                    "-map",
+                    "[vout]",
+                    "-frames:v",
+                    "1",
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "ultrafast",
+                    "-crf",
+                    "0",
+                ])
+                .arg(&output_path)
+                .output()
+                .expect("ffmpeg font-path probe failed to start");
+            (output, script_path, output_path)
+        }
+
+        fn decoded_rgb_frame(path: &Path) -> Vec<u8> {
+            let output = std::process::Command::new("ffmpeg")
+                .args(["-hide_banner", "-loglevel", "error", "-i"])
+                .arg(path)
+                .args(["-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
+                .output()
+                .expect("ffmpeg font-frame decode failed to start");
+            assert!(
+                output.status.success(),
+                "ffmpeg font-frame decode failed for {}: {}",
+                path.display(),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            output.stdout
+        }
+
+        let tricky_text = tricky_font.to_string_lossy();
+        let tricky_option = drawtext_font_option(Some(tricky_text.as_ref()));
+        let (tricky_output, tricky_script, tricky_mp4) =
+            render_probe(&work, "tricky", &tricky_font);
+        let tricky_script_text = std::fs::read_to_string(&tricky_script).unwrap();
+        let tricky_log = format!(
+            "font={}\nescapedFontOption={}\nffmpegExit={:?}\nffmpegStdout={}\nffmpegStderr={}\nfilterScript=\n{}",
+            tricky_font.display(),
+            tricky_option,
+            tricky_output.status.code(),
+            String::from_utf8_lossy(&tricky_output.stdout),
+            String::from_utf8_lossy(&tricky_output.stderr),
+            tricky_script_text,
+        );
+        if let Some(dir) = &evidence {
+            std::fs::write(dir.join("font-path-ffmpeg.log"), &tricky_log).unwrap();
+            std::fs::write(
+                dir.join("font-path-ffmpeg.exit"),
+                format!("{}\n", tricky_output.status.code().unwrap_or(-1)),
+            )
+            .unwrap();
+            std::fs::write(dir.join("tricky-filter.txt"), &tricky_script_text).unwrap();
+        }
+        assert!(
+            tricky_output.status.success(),
+            "FFmpeg drawtext rejected a valid Unicode/apostrophe font path (exit {:?}): {}",
+            tricky_output.status.code(),
+            String::from_utf8_lossy(&tricky_output.stderr),
+        );
+
+        let (safe_output, _, safe_mp4) = render_probe(&work, "safe", &safe_serif);
+        assert!(
+            safe_output.status.success(),
+            "safe font reference render failed: {}",
+            String::from_utf8_lossy(&safe_output.stderr)
+        );
+        let (sans_output, _, sans_mp4) = render_probe(&work, "sans", &sans_ref);
+        assert!(
+            sans_output.status.success(),
+            "sans font reference render failed: {}",
+            String::from_utf8_lossy(&sans_output.stderr)
+        );
+
+        let tricky_probe = ffprobe_info(&tricky_mp4);
+        let safe_probe = ffprobe_info(&safe_mp4);
+        let tricky_video = tricky_probe["streams"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|stream| stream["codec_type"] == "video")
+            .expect("tricky font render must contain a video stream");
+        let safe_video = safe_probe["streams"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|stream| stream["codec_type"] == "video")
+            .expect("safe font render must contain a video stream");
+        assert_eq!(tricky_video["codec_name"], "h264");
+        assert_eq!(tricky_video["width"].as_u64(), Some(320));
+        assert_eq!(tricky_video["height"].as_u64(), Some(180));
+        assert_eq!(safe_video["codec_name"], "h264");
+
+        let tricky_rgb = decoded_rgb_frame(&tricky_mp4);
+        let safe_rgb = decoded_rgb_frame(&safe_mp4);
+        let sans_rgb = decoded_rgb_frame(&sans_mp4);
+        assert_eq!(
+            tricky_rgb.len(),
+            320 * 180 * 3,
+            "unexpected decoded frame size"
+        );
+        assert_eq!(
+            tricky_rgb, safe_rgb,
+            "escaped Unicode/metacharacter font path did not load the same DejaVu Serif face"
+        );
+        assert_ne!(
+            safe_rgb, sans_rgb,
+            "reference Serif and Sans renders must differ so font selection is observable"
+        );
+
+        if let Some(dir) = &evidence {
+            std::fs::copy(&tricky_mp4, dir.join("tricky-font.mp4")).unwrap();
+            std::fs::copy(&safe_mp4, dir.join("safe-font.mp4")).unwrap();
+            std::fs::copy(&sans_mp4, dir.join("sans-font.mp4")).unwrap();
+            let observed = serde_json::json!({
+                "fontPath": tricky_font.to_string_lossy(),
+                "escapedFontOption": tricky_option,
+                "trickyFfmpegExit": tricky_output.status.code(),
+                "filterScript": tricky_script_text,
+                "trickyProbe": tricky_probe,
+                "safeProbe": safe_probe,
+                "frameBytes": tricky_rgb.len(),
+                "trickyRgbSha256": hex::encode(Sha256::digest(&tricky_rgb)),
+                "safeRgbSha256": hex::encode(Sha256::digest(&safe_rgb)),
+                "sansRgbSha256": hex::encode(Sha256::digest(&sans_rgb)),
+                "escapedPathMatchesSafeFontPixels": tricky_rgb == safe_rgb,
+                "serifDiffersFromSansPixels": safe_rgb != sans_rgb,
+                "trickyMp4Sha256": sha256_file(&tricky_mp4),
+                "safeMp4Sha256": sha256_file(&safe_mp4),
+                "sansMp4Sha256": sha256_file(&sans_mp4),
+            });
+            std::fs::write(
+                dir.join("font-path-observed.json"),
+                serde_json::to_vec_pretty(&observed).unwrap(),
+            )
+            .unwrap();
+            std::fs::write(
+                dir.join("font-path-ffmpeg.log"),
+                format!(
+                    "font={}\nescapedFontOption={}\nffmpegExit=0\nffprobe=tricky/safe valid H.264 320x180\npixelMatch=serif\nfilterScript=\n{}",
+                    tricky_font.display(),
+                    tricky_option,
+                    tricky_script_text,
+                ),
+            )
+            .unwrap();
+            std::fs::write(dir.join("font-path-ffmpeg.exit"), "0\n").unwrap();
+        }
+
+        let _ = std::fs::remove_dir_all(&work);
+    }
+}

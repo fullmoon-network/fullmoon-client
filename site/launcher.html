@@ -15,6 +15,7 @@
 <meta property="og:description" content="풀문 클라이언트 런처의 소스 해설. bindings.ts 계약, Rust core의 설치 파이프라인, Microsoft 계정 흐름을 코드와 함께 읽는다.">
 <meta property="og:url" content="https://client.fullmoon.ink/launcher.html">
 <link rel="stylesheet" href="assets/style.css">
+<script src="assets/site.js" defer></script>
 </head>
 <body>
 <a class="skip-link" href="#main">본문으로 건너뛰기</a>
@@ -39,7 +40,7 @@
   </div>
 </header>
 
-<main class="wrap article">
+<main id="main" class="wrap article">
   <div class="page-head">
     <p class="eyebrow">01&nbsp;&nbsp;║&nbsp;&nbsp;LAUNCHER</p>
     <h1>런처</h1>
@@ -54,17 +55,17 @@
     <span class="file-ref">launcher/src/core/bindings.ts</span>
     <p>
       UI가 core에 시킬 수 있는 일의 전 목록이 타입과 함께 이 한 파일에 있다.
-      37개 함수 — 설정 조회부터 게임 실행까지. UI는 이 시그니처만 보고 짜였고,
+      설정 조회부터 게임 실행, 리플레이 편집까지 UI는 이 시그니처만 보고 짜였고,
       core는 이 시그니처만 지키면 된다.
     </p>
 <pre><span class="cm">// 계약의 일부 — 전문은 파일 참고</span>
-<span class="kw">export interface</span> Core {
-  versions_manifest(): Promise&lt;VersionManifest&gt;;
-  instance_install(id: string, version: string): Promise&lt;void&gt;;
-  auth_begin_device_code(): Promise&lt;DeviceCode&gt;;
-  launch_quickplay(req: QuickPlay): Promise&lt;void&gt;;
+<span class="kw">export interface</span> PinionCore {
+  auth_begin_device_code(): Promise&lt;DeviceCodePrompt&gt;;
+  versions_manifest(): Promise&lt;VersionSummary[]&gt;;
+  instance_install(id: string): Promise&lt;string&gt;; <span class="cm">// -&gt; taskId</span>
+  launch_quickplay(instanceId: string, server: string): Promise&lt;string&gt;;
   news_feed(): Promise&lt;NewsItem[]&gt;;
-  <span class="cm">// …37개 전체</span>
+  <span class="cm">// …</span>
 }</pre>
     <p>
       이 계약의 구현은 두 개다. <code>mockCore.ts</code> — 가짜 데이터로 UI만

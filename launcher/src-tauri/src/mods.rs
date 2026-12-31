@@ -45,14 +45,48 @@ pub struct InstanceModState {
     /// switched on once; after that the game's pack list is the player's.
     #[serde(default)]
     pub packs: Vec<String>,
+    /// default-off catalogue entries (Iris) have been copied into `disabled`.
+    /// Without this, every `state()` read would put Iris back after the user
+    /// turned it on but before the jar landed in `managed`.
+    #[serde(default)]
+    pub defaults_seeded: bool,
 }
 
 pub async fn state(instance_id: &str) -> InstanceModState {
-    store::read_or(
+    let mut st = store::read_or(
         &paths::instance_state_file(instance_id),
         InstanceModState::default,
     )
-    .await
+    .await;
+    if !st.defaults_seeded {
+        seed_default_off(&mut st);
+        st.defaults_seeded = true;
+        let _ = update_state_at(&paths::instance_state_file(instance_id), |mut fresh| {
+            if !fresh.defaults_seeded {
+                seed_default_off(&mut fresh);
+                fresh.defaults_seeded = true;
+            }
+            fresh
+        })
+        .await;
+    }
+    st
+}
+
+/// Mods that default off (Iris) must sit in `disabled` until the user turns
+/// them on. Otherwise `apply` would treat an empty list as "install everything".
+fn seed_default_off(st: &mut InstanceModState) {
+    for m in &catalog::get().mods {
+        if m.default_enabled {
+            continue;
+        }
+        if st.managed.contains_key(&m.id) {
+            continue;
+        }
+        if !st.disabled.contains(&m.id) {
+            st.disabled.push(m.id.clone());
+        }
+    }
 }
 
 /// One lock per state file, for the lifetime of the process. Two tasks
@@ -162,7 +196,7 @@ pub async fn installed(instance_id: &str) -> BTreeMap<String, String> {
     let dir = paths::instance_mods_dir(instance_id);
     let mut present = BTreeMap::new();
     for (id, file) in state(instance_id).await.managed {
-        if tokio::fs::metadata(dir.join(&file)).await.is_ok() {
+        if safe_jar_file(&file) && tokio::fs::metadata(dir.join(&file)).await.is_ok() {
             present.insert(id, file);
         }
     }
@@ -179,6 +213,20 @@ pub fn version_from_file(file: &str) -> Option<String> {
         .windows(2)
         .position(|w| w[0] == b'-' && w[1].is_ascii_digit())
         .map(|i| stem[i + 1..].to_string())
+}
+
+/// A managed jar is one plain file name inside `mods/`. Remote metadata
+/// (Modrinth filenames, maven versions) and the saved state must never be able
+/// to name a path that leaves that folder.
+fn safe_jar_file(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && name.len() > 4
+        && name.ends_with(".jar")
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains('\0')
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -215,6 +263,11 @@ pub async fn resolve(
 ) -> Result<Option<Resolved>> {
     match source {
         ModSource::Bundled { file } => {
+            if !safe_jar_file(file) {
+                return Err(Error::Invalid(format!(
+                    "bundled mod {file} is not a plain jar file name"
+                )));
+            }
             let local = resources.join("mods").join(file);
             if !local.is_file() {
                 return Err(Error::NotFound(format!(
@@ -278,6 +331,11 @@ async fn maven(
     };
 
     let file = format!("{artifact}-{version}.jar");
+    if !safe_jar_file(&file) {
+        return Err(Error::Invalid(format!(
+            "{group}:{artifact} maven metadata produced an unsafe jar name: {file}"
+        )));
+    }
     let url = format!("{base}/{version}/{file}");
     let sha1 = client
         .get(format!("{url}.sha1"))
@@ -319,10 +377,35 @@ struct MrHashes {
     sha1: Option<String>,
 }
 
+fn modrinth_loaders_query(loaders: &[&str]) -> String {
+    let inner = loaders
+        .iter()
+        .map(|l| format!("%22{l}%22"))
+        .collect::<Vec<_>>()
+        .join("%2C");
+    format!("%5B{inner}%5D")
+}
+
+/// The primary Modrinth file, or the first one, but only among safe names.
+fn choose_jar(files: &[MrFile]) -> Option<&MrFile> {
+    let safe: Vec<&MrFile> = files.iter().filter(|f| safe_jar_file(&f.filename)).collect();
+    safe.iter().copied().find(|f| f.primary).or_else(|| safe.first().copied())
+}
+
 async fn modrinth(client: &reqwest::Client, project: &str, game: &str) -> Result<Option<Resolved>> {
+    modrinth_with(client, project, game, &["fabric"]).await
+}
+
+pub(crate) async fn modrinth_with(
+    client: &reqwest::Client,
+    project: &str,
+    game: &str,
+    loaders: &[&str],
+) -> Result<Option<Resolved>> {
     let url = format!(
         "https://api.modrinth.com/v2/project/{project}/version\
-         ?game_versions=%5B%22{game}%22%5D&loaders=%5B%22fabric%22%5D"
+         ?game_versions=%5B%22{game}%22%5D&loaders={}",
+        modrinth_loaders_query(loaders)
     );
     let res = client.get(&url).send().await?;
     if !res.status().is_success() {
@@ -335,12 +418,7 @@ async fn modrinth(client: &reqwest::Client, project: &str, game: &str) -> Result
     let Some(first) = versions.into_iter().next() else {
         return Ok(None);
     };
-    let Some(file) = first
-        .files
-        .iter()
-        .find(|f| f.primary)
-        .or_else(|| first.files.first())
-    else {
+    let Some(file) = choose_jar(&first.files) else {
         return Ok(None);
     };
 
@@ -381,12 +459,16 @@ pub async fn apply(
     /* The state is read fail-closed here: a corrupt state file must fail the
     sync before any jar is touched, with a named recovery error, instead of
     syncing from defaults and then refusing to save. */
-    let st = store::read_bounded::<InstanceModState>(
+    let mut st = store::read_bounded::<InstanceModState>(
         &paths::instance_state_file(instance_id),
         MAX_STATE_BYTES,
     )
     .await?
     .unwrap_or_default();
+    if !st.defaults_seeded {
+        seed_default_off(&mut st);
+        st.defaults_seeded = true;
+    }
     let enabled: Vec<String> = catalog::get()
         .mods
         .iter()
@@ -415,7 +497,12 @@ pub async fn apply(
     computed must be merged into the freshest state, not written back from this
     snapshot over a pack selection or a toggle that happened meanwhile. */
     update_state_at(&paths::instance_state_file(instance_id), move |fresh| {
-        InstanceModState { managed, ..fresh }
+        let mut next = InstanceModState { managed, ..fresh };
+        if !next.defaults_seeded {
+            seed_default_off(&mut next);
+            next.defaults_seeded = true;
+        }
+        next
     })
     .await
 }
@@ -474,7 +561,9 @@ async fn sync(
             if !enabled.iter().any(|e| e == id) {
                 continue;
             }
-            let on_disk = managed.get(id).filter(|f| dir.join(f.as_str()).is_file());
+            let on_disk = managed
+                .get(id)
+                .filter(|f| safe_jar_file(f.as_str()) && dir.join(f.as_str()).is_file());
             if let (
                 Policy::Reuse,
                 ModSource::Maven { .. } | ModSource::Modrinth { .. },
@@ -524,6 +613,12 @@ async fn sync(
             let Some(res) = res else {
                 continue; // no build for this game version
             };
+            if !safe_jar_file(&res.file) {
+                return Err(Error::Invalid(format!(
+                    "mod {id} resolved to an unsafe file name: {}",
+                    res.file
+                )));
+            }
             let target = dir.join(&res.file);
             next.insert(id.clone(), res.file.clone());
 
@@ -553,7 +648,7 @@ async fn sync(
     // anything we put there before and no longer want goes away; a jar the user
     // dropped in by hand was never ours and is left alone
     for (id, file) in managed {
-        if next.get(id).map(String::as_str) != Some(file.as_str()) {
+        if safe_jar_file(file) && next.get(id).map(String::as_str) != Some(file.as_str()) {
             let _ = tokio::fs::remove_file(dir.join(file)).await;
         }
     }

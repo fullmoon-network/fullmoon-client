@@ -1,9 +1,10 @@
 import { useMemo } from "react";
 import { Moon } from "../components/Moon";
+import { Icon } from "../components/Icon";
 import { PlayLabel } from "../components/Dock";
 import { useStore } from "../state/store";
 import { usePlayAction } from "../state/playAction";
-import { isRealCore } from "../core/client";
+import { isRealCore, openExternal } from "../core/client";
 import { play as cue } from "../core/uiSounds";
 import { daysToFull, daysToNextFull, isFull, moonAt, moonName } from "../core/moonPhase";
 import { useT } from "../i18n";
@@ -61,7 +62,7 @@ export function PlayScreen() {
     const inst =
       (selectedInstance?.installed ? selectedInstance : null) ?? instances.find((i) => i.installed);
     if (!inst) {
-      toast("error", t("toast.launchFail", { reason: "no installed instance" }));
+      toast("error", t("toast.noInstalled"));
       return;
     }
     cue("confirm");
@@ -134,6 +135,20 @@ export function PlayScreen() {
             <div className="hero-news-kicker">{t("home.newsKicker", { date: monthDay(featured.date, t) })}</div>
             <h2>{featured.title}</h2>
             <p>{featured.summary}</p>
+            {featured.url && (
+              <button
+                type="button"
+                className="hero-news-link"
+                onClick={() =>
+                  void openExternal(featured.url!).catch(() =>
+                    toast("error", t("common.linkError")),
+                  )
+                }
+              >
+                {t("play.readMore")}
+                <Icon name="arrowRight" size={13} />
+              </button>
+            )}
           </aside>
         )}
       </section>
