@@ -176,8 +176,11 @@ struct Features {
     /// differs from the previous frame. A new/shifted row changes glyph
     /// shapes; an alpha fade leaves the mask intact until brightness collapse.
     top_shape_changed: f32,
+    /// True when the top band is a different row from the previous top band
+    /// (not merely the same row shifting down or fading in place).
+    top_band_replaced: bool,
     /// True when the top band's peak foreground luma fell relative to the
-    /// previous frame, as happens while an existing row fades out.
+    /// previous frame for the same row, as happens while it fades out.
     top_fading: bool,
     /// Fraction of the ROI's samples that stayed inside the captured frame.
     /// It drops below 1.0 when only part of a Wayland window is on-screen.
@@ -212,6 +215,10 @@ pub struct Vision {
     /// text band in FEED_ROI-local coordinates. A new or shifted row changes
     /// the glyph mask; a fade keeps it and only lowers its brightness.
     feed_prev_mask: Vec<u8>,
+    /// Row span of the previous frame's topmost kill-feed band. Comparing
+    /// bands relative to this span distinguishes a moved older row from a new
+    /// row inserted above it, even when the new row is still fading in.
+    feed_prev_band: Option<(usize, usize)>,
     /// Peak foreground luma in the previous frame's topmost kill-feed band,
     /// used to recognise an in-place fade rather than a new row.
     feed_prev_peak: Option<u8>,
@@ -607,6 +614,59 @@ fn classify(r: u8, g: u8, b: u8, fg_floor: u8) -> (bool, bool, bool, bool, bool)
     (fg, white, gold, red, cyan)
 }
 
+/// Compare two kill-feed text bands by their content, ignoring where each
+/// band sits inside FEED_ROI. PUBG shifts older rows down when it inserts a
+/// new row; an unchanged older row must therefore compare equal after the
+/// vertical shift rather than looking like a brand-new row.
+///
+/// Returns `(shape_change, previous_subset_current, current_subset_previous)`
+/// where the fractions are measured over the taller band's rows. Pixel values
+/// may be either full ROI mask cells or the binary `feed_prev_mask` cells.
+fn band_relative_shape_change(
+    current: &[u8],
+    current_band: (usize, usize),
+    previous: &[u8],
+    previous_band: (usize, usize),
+    width: usize,
+) -> (f32, bool, bool) {
+    let occupied = |value: u8| value & CELL_FG_MASK != 0 && value & CELL_BACKGROUND == 0;
+    let cur_h = current_band.1.saturating_sub(current_band.0);
+    let prev_h = previous_band.1.saturating_sub(previous_band.0);
+    let rows = cur_h.max(prev_h);
+    let mut changed = 0usize;
+    let mut cells = 0usize;
+    let mut only_current = 0usize;
+    let mut only_previous = 0usize;
+    for row in 0..rows {
+        for x in 0..width {
+            let cur = row < cur_h
+                && current
+                    .get((current_band.0 + row) * width + x)
+                    .is_some_and(|&value| occupied(value));
+            let prev = row < prev_h
+                && previous
+                    .get((previous_band.0 + row) * width + x)
+                    .is_some_and(|&value| occupied(value));
+            cells += 1;
+            if cur != prev {
+                changed += 1;
+            }
+            if cur && !prev {
+                only_current += 1;
+            }
+            if prev && !cur {
+                only_previous += 1;
+            }
+        }
+    }
+    let shape = if cells > 0 {
+        changed as f32 / cells as f32
+    } else {
+        0.0
+    };
+    (shape, only_previous == 0, only_current == 0)
+}
+
 impl Vision {
     pub fn new() -> Self {
         Self::with_content(None)
@@ -623,6 +683,7 @@ impl Vision {
             feed_last_emit: None,
             feed_pending: false,
             feed_prev_mask: vec![0; FEED_ROI.w * FEED_ROI.h],
+            feed_prev_band: None,
             feed_prev_peak: None,
             center_state: None,
             center_quiet: 0,
@@ -667,6 +728,7 @@ impl Vision {
 
     fn clear_feed_tracking(&mut self) {
         self.feed_prev_mask.fill(0);
+        self.feed_prev_band = None;
         self.feed_prev_peak = None;
     }
 
@@ -1146,29 +1208,68 @@ impl Vision {
                     .sum(),
             )
         });
-        let (top_shape_changed, top_fading) = if roi == FEED_ROI {
+        let (top_shape_changed, top_band_replaced, top_fading) = if roi == FEED_ROI {
             if let Some((start, end)) = top_band {
-                let mut changed_cells = 0usize;
-                let mut cells = 0usize;
-                for yy in start..end {
-                    for xx in 0..roi.w {
-                        let idx = yy * roi.w + xx;
-                        let current =
-                            (mask[idx] & CELL_FG_MASK) != 0 && (mask[idx] & BACKGROUND) == 0;
-                        let previous = self.feed_prev_mask.get(idx).copied().unwrap_or(0) != 0;
-                        if current != previous {
-                            changed_cells += 1;
+                let peak = row_peak[start..end].iter().copied().max().unwrap_or(0);
+                let mut shape = 0.0f32;
+                let mut same_band = false;
+                let mut replaced = false;
+                if previous_same {
+                    if let Some(previous_band) = self.feed_prev_band {
+                        // A band that appeared well above the previous top
+                        // band is a new row. Otherwise compare the band's
+                        // content relative to its own top edge: a row that
+                        // merely shifted down keeps the same glyph mask and
+                        // must not look like a fresh event.
+                        if start + 2 < previous_band.0 {
+                            shape = 1.0;
+                            replaced = true;
+                        } else {
+                            let (aligned, previous_subset_current, current_subset_previous) =
+                                band_relative_shape_change(
+                                    &mask[..roi.w * roi.h],
+                                    (start, end),
+                                    &self.feed_prev_mask,
+                                    previous_band,
+                                    roi.w,
+                                );
+                            let same_position = start.abs_diff(previous_band.0) <= 2;
+                            same_band = aligned <= FEED_SHAPE_CHANGE_MIN
+                                || current_subset_previous
+                                || (previous_subset_current && same_position);
+                            shape = if same_band { 0.0 } else { aligned };
+                            replaced =
+                                !same_band && !previous_subset_current && !current_subset_previous;
                         }
-                        cells += 1;
+                    } else {
+                        // No previous band (for example after feed tracking
+                        // was cleared) keeps the original absolute comparison,
+                        // where the cleared mask makes the current band look
+                        // new.
+                        let mut changed_cells = 0usize;
+                        let mut cells = 0usize;
+                        for yy in start..end {
+                            for xx in 0..roi.w {
+                                let idx = yy * roi.w + xx;
+                                let current = (mask[idx] & CELL_FG_MASK) != 0
+                                    && (mask[idx] & BACKGROUND) == 0;
+                                let previous =
+                                    self.feed_prev_mask.get(idx).copied().unwrap_or(0) != 0;
+                                if current != previous {
+                                    changed_cells += 1;
+                                }
+                                cells += 1;
+                            }
+                        }
+                        shape = if cells > 0 {
+                            changed_cells as f32 / cells as f32
+                        } else {
+                            0.0
+                        };
                     }
                 }
-                let peak = row_peak[start..end].iter().copied().max().unwrap_or(0);
-                let shape = if previous_same && cells > 0 {
-                    changed_cells as f32 / cells as f32
-                } else {
-                    0.0
-                };
                 let fading = previous_same
+                    && same_band
                     && self.feed_prev_peak.is_some_and(|previous| {
                         previous > 0 && (peak as f32) < (previous as f32) * FEED_FADE_PEAK_RATIO
                     });
@@ -1181,14 +1282,15 @@ impl Vision {
                         }
                     }
                 }
+                self.feed_prev_band = Some((start, end));
                 self.feed_prev_peak = (peak > 0).then_some(peak);
-                (shape, fading)
+                (shape, replaced, fading)
             } else {
                 self.clear_feed_tracking();
-                (0.0, false)
+                (0.0, false, false)
             }
         } else {
-            (0.0, false)
+            (0.0, false, false)
         };
         let span_x = if fg > 0 {
             (max_x.saturating_sub(min_x) + 1) as f32 / visible_w as f32
@@ -1227,6 +1329,7 @@ impl Vision {
             bands,
             changed: normalise_area(changed as f32 / count),
             top_shape_changed,
+            top_band_replaced,
             top_fading,
             coverage: (sampled as f32 / SUB_SQ as f32) / (roi.w * roi.h) as f32,
         }
@@ -1536,9 +1639,9 @@ impl Vision {
             // real change in the top band's glyph mask and reject a frame
             // whose peak foreground brightness is falling.
             let new_row = !self.feed_active
-                || (feed.changed > 0.075
-                    && feed.top_shape_changed > FEED_SHAPE_CHANGE_MIN
-                    && !feed.top_fading);
+                || (feed.top_shape_changed > FEED_SHAPE_CHANGE_MIN
+                    && !feed.top_fading
+                    && (feed.changed > 0.075 || feed.top_band_replaced));
             let spacing_ok = self
                 .feed_last_emit
                 .is_none_or(|last| now.duration_since(last) >= Duration::from_millis(650));
@@ -5271,6 +5374,124 @@ mod tests {
 
         run_case("knock", [75, 195, 255], EventKind::Knock);
         run_case("headshot", [255, 190, 55], EventKind::Headshot);
+    }
+
+    #[test]
+    fn fading_in_finish_row_does_not_reemit_stale_knock() {
+        // PUBG inserts the finish-kill feed row at the top while the old
+        // knocked row (with its cyan marker) shifts down. If the new row
+        // fades in, it can be too faint to form the topmost text band for a
+        // frame. Comparing the band at its absolute ROI row then sees the
+        // shifted knock row as a brand-new row and re-emits a duplicate
+        // Knock. Once the finish row is visible, the real Kill must still be
+        // emitted exactly once while the stale Knock marker stays silent.
+        let (w, h) = (1920, 1080);
+        let s = w / CANON_W;
+        let cyan = [75, 195, 255];
+        let start = Instant::now();
+        let clock = std::cell::Cell::new(0u64);
+        let mut vision = Vision::new();
+        let mut tracker = Tracker::default();
+        let mut step = |bytes: &[u8]| -> Vec<EventKind> {
+            let ms = clock.get() + 333;
+            clock.set(ms);
+            let now = start + Duration::from_millis(ms);
+            let mut added = Vec::new();
+            for detection in vision.analyze(
+                &Frame {
+                    width: w,
+                    height: h,
+                    rgb: bytes,
+                },
+                now,
+            ) {
+                if tracker.push_from(now, detection.kind, detection.roi) == Push::Added {
+                    added.push(detection.kind);
+                }
+            }
+            added
+        };
+
+        for phase in 100..106 {
+            assert!(
+                step(&world(w, h, phase)).is_empty(),
+                "quiet in-match baseline must not emit"
+            );
+        }
+
+        let marked = world_feed_stack(
+            w,
+            h,
+            140,
+            ("ALPHA", "BETA"),
+            ("GAMMA", "DELTA"),
+            ("ECHO", "FOXTROT"),
+            Some(cyan),
+            None,
+        );
+        let initial = step(&marked);
+        assert_eq!(
+            initial,
+            vec![EventKind::Knock],
+            "initial knock row was not classified as one Knock"
+        );
+        assert!(step(&marked).is_empty(), "held knock row must not repeat");
+
+        let finished = world_feed_stack(
+            w,
+            h,
+            140,
+            ("OMEGA", "SIGMA"),
+            ("ALPHA", "BETA"),
+            ("GAMMA", "DELTA"),
+            None,
+            Some(cyan),
+        );
+        let base = world(w, h, 140);
+        let fade_top_row = |alpha: f32| -> Vec<u8> {
+            let mut frame = finished.clone();
+            // Only the new top row fades in; the shifted knock row below is
+            // already opaque and carries the stale cyan marker.
+            let top_end = 18 * s * w * 3;
+            for i in 0..top_end {
+                frame[i] = (base[i] as f32 * (1.0 - alpha) + finished[i] as f32 * alpha)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+            }
+            frame
+        };
+
+        let faint = step(&fade_top_row(0.15));
+        assert!(
+            faint.is_empty(),
+            "faint finish row must not re-emit the shifted knock row: {faint:?}"
+        );
+
+        let mut finish_events = Vec::new();
+        for alpha in [0.35f32, 1.0] {
+            finish_events.extend(step(&fade_top_row(alpha)));
+        }
+        assert_eq!(
+            finish_events,
+            vec![EventKind::Kill],
+            "the finish row must emit exactly one Kill: {finish_events:?}"
+        );
+
+        let knock_markers = tracker
+            .events
+            .iter()
+            .filter(|event| event.kind == EventKind::Knock)
+            .count();
+        let kill_markers = tracker
+            .events
+            .iter()
+            .filter(|event| event.kind == EventKind::Kill)
+            .count();
+        assert_eq!(knock_markers, 1, "stale knock marker was duplicated");
+        assert_eq!(kill_markers, 1, "finish kill marker was lost or duplicated");
+        println!(
+            "PUBG_FADEIN_FINISH_MEASURE {{\"faint_alpha\":0.15,\"faint_events\":{faint:?},\"finish_events\":{finish_events:?},\"knock_markers\":{knock_markers},\"kill_markers\":{kill_markers}}}"
+        );
     }
 
     #[test]
