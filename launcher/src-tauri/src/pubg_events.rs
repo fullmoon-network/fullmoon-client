@@ -54,6 +54,10 @@ const FEED_SHAPE_CHANGE_MIN: f32 = 0.02;
 /// Maximum drop in the top band's peak foreground luma relative to the
 /// previous frame before it is treated as a fade of the existing row.
 const FEED_FADE_PEAK_RATIO: f32 = 0.90;
+/// Most kill-feed rows that can queue behind the 650 ms spacing guard. A
+/// four-player squad wipe scrolls only a handful of rows in one burst; the
+/// cap just keeps an anomalous runaway flow from growing the queue forever.
+const FEED_PENDING_MAX: usize = 8;
 /// Minimum luma separation above the kill-feed ROI's dark background for a
 /// low-contrast glyph to count as foreground. Night maps and fading feed rows
 /// can render neutral text around luma 120-140, below the fixed 145 floor
@@ -207,10 +211,12 @@ pub struct Vision {
     feed_active: bool,
     feed_quiet: u8,
     feed_last_emit: Option<Instant>,
-    /// A new feed row arrived while the 650 ms spacing guard was closed and
-    /// is still on screen. Keep it so the row can be emitted once the guard
-    /// opens instead of being lost when later frames show no pixel change.
-    feed_pending: bool,
+    /// Feed rows that arrived while the 650 ms spacing guard was closed,
+    /// classified when they first became the top band and kept in arrival
+    /// order. A squad wipe scrolls several rows in faster than the guard
+    /// opens; a single pending flag lost the already-held row as soon as the
+    /// next row scrolled in. Emit one entry each time the guard opens.
+    feed_pending: VecDeque<(EventKind, f32)>,
     /// Binary foreground occupancy of the previous frame's topmost kill-feed
     /// text band in FEED_ROI-local coordinates. A new or shifted row changes
     /// the glyph mask; a fade keeps it and only lowers its brightness.
@@ -681,7 +687,7 @@ impl Vision {
             feed_active: false,
             feed_quiet: 0,
             feed_last_emit: None,
-            feed_pending: false,
+            feed_pending: VecDeque::new(),
             feed_prev_mask: vec![0; FEED_ROI.w * FEED_ROI.h],
             feed_prev_band: None,
             feed_prev_peak: None,
@@ -739,7 +745,7 @@ impl Vision {
         self.feed_active = false;
         self.feed_quiet = 0;
         self.feed_last_emit = None;
-        self.feed_pending = false;
+        self.feed_pending.clear();
         self.clear_feed_tracking();
         self.center_state = None;
         self.center_quiet = 0;
@@ -1648,25 +1654,14 @@ impl Vision {
             // Rows shown while dead belong to the killer / spectated player.
             let eligible = !dead_hold && !self.non_gameplay && !menu_ui_active;
             if !eligible {
-                self.feed_pending = false;
+                self.feed_pending.clear();
             }
-            let emit_row = if !eligible {
-                false
-            } else if new_row && spacing_ok {
-                self.feed_pending = false;
-                true
-            } else if new_row {
-                // A distinct row landed inside the 650 ms spacing guard. Hold
-                // it so a still-visible row is emitted once the guard opens.
-                self.feed_pending = true;
-                false
-            } else if self.feed_pending && spacing_ok {
-                self.feed_pending = false;
-                true
-            } else {
-                false
-            };
-            if emit_row {
+            if eligible && new_row {
+                // Classify the row when it first lands at the top of the
+                // feed, then queue it behind the 650 ms spacing guard. Keep
+                // the queue in arrival order: a squad wipe can scroll the
+                // next row in before the guard opens, and the held row must
+                // still be emitted instead of being forgotten.
                 let (kind, confidence) = if feed.gold > 0.0016 {
                     (EventKind::Headshot, (0.55 + feed.gold * 80.0).min(0.98))
                 } else if feed.cyan > 0.0016 {
@@ -1674,19 +1669,27 @@ impl Vision {
                 } else {
                     (EventKind::Kill, (0.48 + (feed_energy - feed_bg_energy) * 2.0).min(0.94))
                 };
-                detections.push(Detection {
-                    kind,
-                    confidence,
-                    roi: "killfeed",
-                });
-                if kind == EventKind::Headshot {
+                if self.feed_pending.len() >= FEED_PENDING_MAX {
+                    self.feed_pending.pop_front();
+                }
+                self.feed_pending.push_back((kind, confidence));
+            }
+            if eligible && spacing_ok {
+                if let Some((kind, confidence)) = self.feed_pending.pop_front() {
                     detections.push(Detection {
-                        kind: EventKind::Kill,
-                        confidence: (confidence * 0.9).min(0.9),
+                        kind,
+                        confidence,
                         roi: "killfeed",
                     });
+                    if kind == EventKind::Headshot {
+                        detections.push(Detection {
+                            kind: EventKind::Kill,
+                            confidence: (confidence * 0.9).min(0.9),
+                            roi: "killfeed",
+                        });
+                    }
+                    self.feed_last_emit = Some(now);
                 }
-                self.feed_last_emit = Some(now);
             }
             self.feed_active = true;
             self.feed_quiet = 0;
@@ -1695,7 +1698,7 @@ impl Vision {
             self.feed_quiet = self.feed_quiet.saturating_add(1);
             if self.feed_quiet >= 3 {
                 self.feed_active = false;
-                self.feed_pending = false;
+                self.feed_pending.clear();
             }
         }
 
@@ -9031,9 +9034,161 @@ mod tests {
         );
     }
 
+    /// Kill feed with `rows` stacked entries (newest at the top), using the
+    /// same 14-row cadence as `world_feed_shifted`. An optional marker is
+    /// drawn on the newest row's icon slot.
+    fn world_feed_rows(
+        w: usize,
+        h: usize,
+        phase: u32,
+        rows: &[(&str, &str)],
+        marker: Option<[u8; 3]>,
+    ) -> Vec<u8> {
+        let mut f = world(w, h, phase);
+        let s = w / CANON_W;
+        let pill_h = (rows.len() * 14 + 2) * s;
+        fill(&mut f, w, 208 * s, 2 * s, 108 * s, pill_h, [8, 12, 18]);
+        for (i, (a, b)) in rows.iter().enumerate() {
+            let y = (5 + i * 14) * s;
+            text(&mut f, w, 216 * s, y, s, a, [245, 245, 245]);
+            text(&mut f, w, 268 * s, y, s, b, [245, 245, 245]);
+        }
+        if let Some(color) = marker {
+            fill(&mut f, w, 252 * s, 4 * s, 5 * s, 8 * s, color);
+        }
+        f
+    }
 
+    #[test]
+    fn squad_four_kill_feed_scroll_reports_every_row() {
+        // A 4-player squad wipe scrolls four kill-feed rows in at the 3 Hz
+        // capture cadence. Row 4 lands at the bottom scroll boundary of
+        // FEED_ROI (its last glyph rows fall past y=52) while row 3 is still
+        // held by the 650 ms spacing guard. The held row must survive the
+        // next scroll-in row; a single pending flag forgot it and the middle
+        // kill vanished from the timeline and auto-save triggers.
+        let (w, h) = (1920, 1080);
+        let start = Instant::now();
+        let clock = std::cell::Cell::new(0u64);
+        let mut vision = Vision::new();
+        let mut tracker = Tracker::default();
+        let step = |vision: &mut Vision, tracker: &mut Tracker, bytes: &[u8]| -> Vec<EventKind> {
+            let ms = clock.get() + 333;
+            clock.set(ms);
+            let now = start + Duration::from_millis(ms);
+            let mut added = Vec::new();
+            for detection in vision.analyze(
+                &Frame {
+                    width: w,
+                    height: h,
+                    rgb: bytes,
+                },
+                now,
+            ) {
+                if tracker.push_from(now, detection.kind, detection.roi) == Push::Added {
+                    added.push(detection.kind);
+                }
+            }
+            added
+        };
+        for phase in 100..106 {
+            assert!(
+                step(&mut vision, &mut tracker, &world(w, h, phase)).is_empty(),
+                "quiet in-match baseline must not emit"
+            );
+        }
 
+        let cyan = [75, 195, 255];
+        let gold = [255, 190, 55];
+        let row1: &[(&str, &str)] = &[("ALPHA", "BETA")];
+        let row2: &[(&str, &str)] = &[("GAMMA", "DELTA"), ("ALPHA", "BETA")];
+        let row3: &[(&str, &str)] = &[
+            ("ECHO", "FOXTROT"),
+            ("GAMMA", "DELTA"),
+            ("ALPHA", "BETA"),
+        ];
+        let row4: &[(&str, &str)] = &[
+            ("GOLF", "HOTEL"),
+            ("ECHO", "FOXTROT"),
+            ("GAMMA", "DELTA"),
+            ("ALPHA", "BETA"),
+        ];
 
+        let mut emitted = Vec::new();
+        emitted.extend(step(
+            &mut vision,
+            &mut tracker,
+            &world_feed_rows(w, h, 140, row1, None),
+        ));
+        // Row 2 is a knock (cyan marker) and lands inside the spacing guard.
+        emitted.extend(step(
+            &mut vision,
+            &mut tracker,
+            &world_feed_rows(w, h, 140, row2, Some(cyan)),
+        ));
+        emitted.extend(step(
+            &mut vision,
+            &mut tracker,
+            &world_feed_rows(w, h, 140, row2, Some(cyan)),
+        ));
+        // Row 3 still lands inside the spacing guard and is held.
+        emitted.extend(step(
+            &mut vision,
+            &mut tracker,
+            &world_feed_rows(w, h, 140, row3, None),
+        ));
+        // Row 4 (a gold headshot) scrolls in on the next sample, filling the
+        // feed to its 4-row scroll boundary.
+        emitted.extend(step(
+            &mut vision,
+            &mut tracker,
+            &world_feed_rows(w, h, 140, row4, Some(gold)),
+        ));
+        // The feed is static while the spacing guard opens: every held row
+        // must still be emitted, in arrival order.
+        for _ in 0..3 {
+            emitted.extend(step(
+                &mut vision,
+                &mut tracker,
+                &world_feed_rows(w, h, 140, row4, Some(gold)),
+            ));
+        }
 
-
+        let kill = emitted.iter().filter(|k| **k == EventKind::Kill).count();
+        let knock = emitted.iter().filter(|k| **k == EventKind::Knock).count();
+        let headshot = emitted
+            .iter()
+            .filter(|k| **k == EventKind::Headshot)
+            .count();
+        println!(
+            "PUBG_SQUAD_SCROLL_MEASURE {{\"rows\":4,\"emitted\":{emitted:?},\"kills\":{kill},\"knocks\":{knock},\"headshots\":{headshot}}}"
+        );
+        assert_eq!(
+            emitted,
+            vec![
+                EventKind::Kill,
+                EventKind::Knock,
+                EventKind::Kill,
+                EventKind::Headshot,
+                EventKind::Kill,
+            ],
+            "four scrolled squad kill-feed rows must each report exactly once, in order"
+        );
+        let markers = tracker.markers(start + Duration::from_millis(clock.get()), 30.0);
+        assert_eq!(
+            markers.iter().filter(|m| m.kind == "kill").count(),
+            3,
+            "kill markers were lost or duplicated: {markers:?}"
+        );
+        assert_eq!(
+            markers.iter().filter(|m| m.kind == "knock").count(),
+            1,
+            "knock marker was lost or duplicated: {markers:?}"
+        );
+        assert_eq!(
+            markers.iter().filter(|m| m.kind == "headshot").count(),
+            1,
+            "headshot marker was lost or duplicated: {markers:?}"
+        );
+    }
 }
