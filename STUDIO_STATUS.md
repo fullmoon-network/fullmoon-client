@@ -1435,3 +1435,29 @@ E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 �
   - 실측은 640×360@30 2.0초 합성 H.264 + 2.1초 AAC 픽스처의 production `render_core()` 내보내기이며, 실제 레코더 파일·VFR 소재·UI E2E 검증은 아니다. 픽스처 수치는 합성 테스트 조건이다.
   - 이번 홀드는 클립 입력 시작점이 비디오 EOF 이전인 경우를 고친다. `source_start`가 이미 비디오 EOF 이후인 오디오-only 오버행 구간에서 시작하는 클립은 FFmpeg `-ss`가 비디오 프레임을 하나도 만들지 않아 `tpad=clone`이 복제할 프레임이 없으므로 별도 설계가 필요하다(이번 회귀 범위 밖).
   - 스트림 `duration`은 ffprobe가 보고한 값을 사용한다. 오디오/비디오 스트림 길이가 컨테이너와 다른 실사 VFR·비정상 타임스탬프 파일에서는 추가 검증이 필요하다.
+
+### 실결함 수정: 96개 이상 키프레임 애니메이션이 FFmpeg 내보내기에서 누락되던 문제 (2027-01-01)
+
+- **원인**:
+  - 편집기와 프로젝트 정규화는 클립당 키프레임을 최대 256개까지 보존하고, 프리뷰 `transformAt()`은 모든 구간을 선형/ease-in-out 보간한다. 반면 Rust `keyframe_value_expr_with_var()`는 FFmpeg 표현식 길이를 줄이려고 `sorted.len() > 48`일 때 `step_by(len / 48)`로 키프레임을 솎아냈다.
+  - 실제로는 49~95개는 `step=1`이라 그대로였고 96개부터 `step=2`가 되어 홀수 인덱스 키프레임이 사라졌다. 256개 상한에서도 5개 중 4개가 버려져 위치·스케일·회전 키프레임이 프리뷰와 다른 내보내기를 만들었다. 예를 들어 30fps 프레임 경계마다 좌우로 번갈아 점프하는 96개 위치 키프레임은 홀수 프레임에서 프리뷰 `posX=+0.85`인데 내보내기는 이전 짝수 값을 유지했다.
+  - 단순히 선형 `if()` 체인을 늘리면 FFmpeg 7.1.5 표현식 파서가 중첩 한도를 넘어 `Missing ')' or too many args`로 실패하므로, 키프레임을 버리지 않으면서 식 깊이를 낮추는 방식이 필요했다.
+- **수정(`launcher/src-tauri/src/studio.rs`만 변경, Rust 프로덕션 그래프 + 테스트)**:
+  - `keyframe_value_expr_with_var()`에서 48개 샘플로 줄이던 `step_by` 로직을 제거해 정규화된 키프레임 전체를 내보내기 표현식에 반영했다.
+  - `keyframe_segment_expr()`로 각 인접 구간의 기존 선형/ease-in-out 공식을 그대로 만들고, `keyframe_expr_tree()`가 구간 배열을 균형 이진 탐색 트리의 `if(lt(t, split), left, right)`로 결합한다. 첫/마지막 시각 바깥은 기존과 동일하게 첫/마지막 키프레임 값으로 클램프한다. 256개에서도 표현식 분기 깊이가 `O(log n)`이고 구간 선택 평가는 최대 8회 수준이라 기존 48단 선형 체인보다 평가 부담도 작다.
+  - 단위 회귀 테스트 `editor_limit_keyframes_emit_one_search_branch_per_keyframe`은 256개(선형/ease-in-out 혼합) 위치 키프레임에서 `if(lt(` 분기가 정확히 256개(254개 구간 분기 + 2개 경계 가드)이고 첫/끝 구간이 남는지 검증한다.
+  - 실제 FFmpeg 회귀 테스트 `dense_position_keyframes_keep_every_segment_in_ffmpeg_export`는 320×320, 30fps, 32×32 초록 PNG를 `scale=0.25`로 96개 위치 키프레임과 함께 production `render_core()`로 내보낸다. 31번·63번 프레임의 초록 박스 실제 중심 X와 프리뷰 `keyframe_value_at()` 기준 중심 X를 비교하고, 필터·ffprobe·MP4·SHA256을 기록한다.
+- **수정 전/후 실측** (`/mnt/ssd120/evidence/fullmoon-studio/dense-keyframes/`, `SHA256SUMS` 포함):
+  - 픽스처: `320×320`, 30fps, 3.2초, 32×32 초록 PNG, `scale=0.25`, `fit=contain`, 96개 위치 키프레임(`index/30`초마다 `-0.85`/`+0.85` 교대), `posX=0.0`.
+  - 수정 전(`pre-fix/summary.json`, `pre-fix/test.log`; HEAD `96e126e` 프로덕션 코드에 동일 회귀 테스트 적용): 31번 프레임(1.0333s)과 63번 프레임(2.1s) 모두 기대 중심 X **276.96px**에 대해 실제 **42.5px**(초록 bbox `[3,120,82,199]`), 오차 **234.46px**, 필터그래프 6,357자, `pass=false` — 회귀 테스트 **FAILED**. 출력 sha256 `54b58d2e…94fbe8e7`, 필터 sha256 `d75a3b8f…b1238c64`.
+  - 수정 후(`post-fix/summary.json`, `post-fix/test.log`): 같은 프레임에서 실제 중심 X **275.5px**(초록 bbox `[236,120,315,199]`, 기대 276.96px, 오차 **1.46px ≤ 5px**)로 프리뷰와 일치했고, 필터그래프는 11,950자로 모든 구간을 포함하면서 256 키프레임에서도 제한된 깊이를 유지한다. `pass=true` — 회귀 테스트 **PASS**. 출력 sha256 `4f48bbd5…3a3786a9`, 필터 sha256 `77538fa4…ef8e37db8`.
+  - 증거 파일: `pre-fix/`·`post-fix/`의 `summary.json`, `filter.txt`, `fixture.png`, `output.mp4`, `output.ffprobe.json`, `render-result.json`, `test.log`, 그리고 `verification/`의 `cargo-test-studio.log`, `npm-test.log`, `tsc.log`, `npm-build.log`, `environment.txt`, `change.patch`, `SHA256SUMS`.
+- **검증** (Haswell 4 logical cores Intel i5-4460, FFmpeg 7.1.5, Node v22.23.5):
+  - `cargo test --offline -j 2 studio` → **46 passed / 0 failed / 21 ignored**(`verification/cargo-test-studio.log`; 신규 256개 단위 테스트와 실제 FFmpeg 회귀 포함).
+  - `npm test` → **172 passed / 0 failed**(`verification/npm-test.log`).
+  - `npx tsc --noEmit` → 통과, 출력 0바이트(`verification/tsc.log`).
+  - `npm run build` → 통과(`index-gBBZhCoo.js` 497.41 kB / gzip 157.64 kB, `verification/npm-build.log`).
+  - `git diff --check` 통과. 테스트용 FFmpeg/ffprobe/Vite/Chromium 잔여 프로세스 0개. `release/client-1231-rc`·메인 저장소·타 레인·Opus·push·프로덕션 무접촉. 로컬 커밋 1건 후 clean 유지.
+- **한계(정직)**:
+  - 실제 FFmpeg 픽셀 실측은 96개 선형 키프레임·위치 축 단일 케이스다. 256개 한도는 별도 단위 테스트로 분기 수·구간 보존·표현식 크기(<40,000자)를 확인했고, 스케일(`zoompan`)·회전(`rotate`)도 같은 `keyframe_value_expr_with_var()` 경로를 쓰지만 각각의 실렌더는 이번 범위에 포함하지 않았다.
+  - 실시간 64트랙 프리뷰 성능 재측정이나 UI 드래그 E2E는 이번 범위가 아니다. 수정은 내보내기 필터그래프의 키프레임 보존·표현식 깊이에만 국한되며 TS 프리뷰 경로는 변경하지 않았다.

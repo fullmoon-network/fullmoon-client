@@ -2542,45 +2542,68 @@ fn keyframe_value_expr_with_var(
         }
         unique.push(keyframe);
     }
-    let mut sorted = unique;
-    if sorted.len() > 48 {
-        let step = (sorted.len() / 48).max(1);
-        let mut reduced: Vec<&StudioKeyframe> = sorted.iter().step_by(step).copied().collect();
-        if reduced.last().map(|k| k.id.as_str()) != sorted.last().map(|k| k.id.as_str()) {
-            reduced.push(sorted[sorted.len() - 1]);
-        }
-        sorted = reduced;
-    }
+    let sorted = unique;
     if sorted.len() == 1 {
         return format!("{:.6}", field(sorted[0]));
     }
-    let mut expr = format!("{:.6}", field(sorted[sorted.len() - 1]));
-    for index in (0..sorted.len() - 1).rev() {
-        let a = sorted[index];
-        let b = sorted[index + 1];
-        let ga = clip_start + a.at.max(0.0);
-        let gb = clip_start + b.at.max(0.0);
-        let va = field(a);
-        let vb = field(b);
-        if gb - ga < 0.0001 {
-            // Keep the already-built later segment: replacing `expr` with `vb`
-            // silently erased every keyframe after a duplicate timestamp.
-            continue;
-        }
-        let p = format!("(({time_var}-{ga:.4})/{:.4})", gb - ga);
-        let eased = if a.easing == StudioEasing::EaseInOut {
-            format!("(({p})*({p})*(3-2*({p})))")
-        } else {
-            p
-        };
-        let segment = format!("({va:.6}+({:.6})*{eased})", vb - va);
-        expr = format!("if(lt({time_var},{gb:.4}),{segment},{expr})");
-    }
-    let first = field(sorted[0]);
+    // Build a balanced search tree over the interpolation segments instead of
+    // a linear if() chain. FFmpeg's expression parser rejects deeply nested
+    // expressions, while the editor allows 256 keyframes; dropping or thinning
+    // keyframes makes export visibly diverge from transformAt(). A balanced
+    // tree keeps O(log n) nesting and preserves every segment.
+    let expr = keyframe_expr_tree(&sorted, 0, sorted.len() - 1, field, clip_start, time_var);
+    let first_at = clip_start + sorted[0].at.max(0.0);
+    let last_at = clip_start + sorted[sorted.len() - 1].at.max(0.0);
     format!(
-        "if(lt({time_var},{:.4}),{first:.6},{expr})",
-        clip_start + sorted[0].at.max(0.0)
+        "if(lt({time_var},{first_at:.4}),{:.6},if(lt({time_var},{last_at:.4}),{expr},{:.6}))",
+        field(sorted[0]),
+        field(sorted[sorted.len() - 1])
     )
+}
+
+fn keyframe_segment_expr(
+    a: &StudioKeyframe,
+    b: &StudioKeyframe,
+    field: fn(&StudioKeyframe) -> f64,
+    clip_start: f64,
+    time_var: &str,
+) -> String {
+    let ga = clip_start + a.at.max(0.0);
+    let gb = clip_start + b.at.max(0.0);
+    let span = (gb - ga).max(0.0001);
+    let va = field(a);
+    let vb = field(b);
+    let p = format!("(({time_var}-{ga:.4})/{span:.4})");
+    let eased = if a.easing == StudioEasing::EaseInOut {
+        format!("(({p})*({p})*(3-2*({p})))")
+    } else {
+        p
+    };
+    format!("({va:.6}+({:.6})*{eased})", vb - va)
+}
+
+fn keyframe_expr_tree(
+    keyframes: &[&StudioKeyframe],
+    lo: usize,
+    hi: usize,
+    field: fn(&StudioKeyframe) -> f64,
+    clip_start: f64,
+    time_var: &str,
+) -> String {
+    if hi - lo == 1 {
+        return keyframe_segment_expr(
+            keyframes[lo],
+            keyframes[lo + 1],
+            field,
+            clip_start,
+            time_var,
+        );
+    }
+    let mid = lo + (hi - lo) / 2;
+    let split = clip_start + keyframes[mid].at.max(0.0);
+    let left = keyframe_expr_tree(keyframes, lo, mid, field, clip_start, time_var);
+    let right = keyframe_expr_tree(keyframes, mid, hi, field, clip_start, time_var);
+    format!("if(lt({time_var},{split:.4}),{left},{right})")
 }
 
 fn keyframe_value_expr(
@@ -6471,6 +6494,41 @@ mod tests {
     }
 
     #[test]
+    fn editor_limit_keyframes_emit_one_search_branch_per_keyframe() {
+        let keyframes: Vec<StudioKeyframe> = (0..256)
+            .map(|index| {
+                keyframe(
+                    &format!("limit-{index:03}"),
+                    index as f64 / 30.0,
+                    if index % 2 == 0 { -1.0 } else { 1.0 },
+                    0.0,
+                    1.0,
+                    0.0,
+                    if index % 3 == 0 { 0.5 } else { 1.0 },
+                    if index % 2 == 0 {
+                        StudioEasing::Linear
+                    } else {
+                        StudioEasing::EaseInOut
+                    },
+                )
+            })
+            .collect();
+        let expr = keyframe_value_expr_with_var(
+            &keyframes,
+            |keyframe| keyframe.pos_x,
+            0.0,
+            0.0,
+            "t",
+        );
+        // 254 interval splits plus the two clamp guards cover all 256 samples.
+        // The old 48-sample thinning produced only 50 branches here.
+        assert_eq!(expr.matches("if(lt(").count(), keyframes.len());
+        assert!(expr.len() < 40_000, "dense expression grew to {} bytes", expr.len());
+        assert!(expr.contains("((t-0.0000)/0.0333)"), "first dense interval missing");
+        assert!(expr.contains("((t-8.4667)/0.0333)"), "final dense interval missing");
+    }
+
+    #[test]
     fn opacity_keyframes_apply_to_their_sampled_frame_not_the_next_one() {
         let job = scratch_dir("opacity-frame-sync");
         let mut project = base_project("opacity_frame_sync", 640, 360, 30);
@@ -6589,6 +6647,181 @@ mod tests {
             normalized.iter().map(|k| k.id.as_str()).collect::<Vec<_>>(),
             vec!["k0", "k2", "k3"],
             "the later keyframe at a duplicated timestamp wins"
+        );
+    }
+
+    /// The editor accepts up to 256 keyframes per clip and previews every
+    /// segment through `transformAt()`. Export used to thin curves down to 48
+    /// samples, which erased dense position spikes on odd keyframes. Exercise
+    /// the production FFmpeg path with 96 per-frame position keyframes and
+    /// compare the rendered green box centre against the preview value.
+    #[tokio::test]
+    async fn dense_position_keyframes_keep_every_segment_in_ffmpeg_export() {
+        const WIDTH: u32 = 320;
+        const HEIGHT: u32 = 320;
+        const FPS: u32 = 30;
+        const KEYFRAMES: usize = 96;
+        const SCALE: f64 = 0.25;
+
+        let root = scratch_dir("dense-keyframe-root");
+        let fixtures = scratch_dir("dense-keyframe-fixtures");
+        let outputs = scratch_dir("dense-keyframe-outputs");
+        std::fs::create_dir_all(&fixtures).unwrap();
+        std::fs::create_dir_all(&outputs).unwrap();
+        let image = fixtures.join("dense-keyframe-dot.png");
+        ensure_solid_png(&image, "0x00FF00", 32, 32);
+        let assets = imported_assets(&root, &fixtures, &["dense-keyframe-dot.png"]).await;
+        let asset = asset_by_name(&assets, "dense-keyframe-dot.png");
+
+        let mut clip = image_clip("dense-keyframes", &asset.id, 0.0, 3.2);
+        clip.scale = SCALE;
+        clip.fit = StudioFit::Contain;
+        clip.pos_x = 0.0;
+        clip.pos_y = 0.0;
+        clip.keyframes = (0..KEYFRAMES)
+            .map(|index| {
+                // Place every keyframe on an exact 30 fps frame boundary. Odd
+                // frames jump to +0.85, so a 2:1 thinning pass erases them.
+                let pos_x = if index % 2 == 0 { -0.85 } else { 0.85 };
+                keyframe(
+                    &format!("dense-k{index:02}"),
+                    index as f64 / f64::from(FPS),
+                    pos_x,
+                    0.0,
+                    SCALE,
+                    0.0,
+                    1.0,
+                    StudioEasing::Linear,
+                )
+            })
+            .collect();
+
+        let mut project = base_project("dense-keyframes", WIDTH, HEIGHT, FPS);
+        project.assets = assets.to_vec();
+        project.tracks.push(StudioTrack {
+            id: "dense-track".into(),
+            kind: StudioTrackKind::Video,
+            name: "Video".into(),
+            clips: vec![clip.clone()],
+            ..StudioTrack::default()
+        });
+        normalize_project(&mut project);
+
+        let destination = outputs.join("dense-position-keyframes.mp4");
+        let req = StudioRenderRequest {
+            project,
+            preset: "local".into(),
+            codec: StudioCodec::H264,
+            width: WIDTH,
+            height: HEIGHT,
+            fps: FPS,
+            cap_mb: None,
+            bitrate_kbps: 3_500,
+            destination: Some(destination.to_string_lossy().into_owned()),
+        };
+        let result = render_core(&req, &root, |_| {}).await.unwrap();
+        let graph = std::fs::read_to_string(&result.filter_graph_path).unwrap();
+        let probe = ffprobe_info(&destination);
+        let layer_w = round_even(f64::from(WIDTH) * SCALE) as f64;
+        let mut checks = Vec::new();
+        let mut max_center_delta = 0.0_f64;
+        let mut all_boxes_found = true;
+        for frame in [31u32, 63u32] {
+            let time = f64::from(frame) / f64::from(FPS);
+            let preview_pos_x = keyframe_value_at(
+                &clip.keyframes,
+                |keyframe| keyframe.pos_x,
+                clip.pos_x,
+                time,
+            );
+            let expected_center_x = (f64::from(WIDTH) - layer_w) / 2.0
+                + preview_pos_x * f64::from(WIDTH) * 0.43
+                + layer_w / 2.0;
+            let frame_rgb = rgb_frame_from_mp4(&destination, frame, WIDTH, HEIGHT);
+            let mut min_x = WIDTH;
+            let mut min_y = HEIGHT;
+            let mut max_x = 0u32;
+            let mut max_y = 0u32;
+            let mut green_pixels = 0usize;
+            for y in 0..HEIGHT {
+                for x in 0..WIDTH {
+                    let offset = ((y * WIDTH + x) * 3) as usize;
+                    let (r, g, b) = (
+                        frame_rgb[offset],
+                        frame_rgb[offset + 1],
+                        frame_rgb[offset + 2],
+                    );
+                    if g > 140 && g > r.saturating_add(60) && g > b.saturating_add(60) {
+                        green_pixels += 1;
+                        min_x = min_x.min(x);
+                        min_y = min_y.min(y);
+                        max_x = max_x.max(x);
+                        max_y = max_y.max(y);
+                    }
+                }
+            }
+            let bbox = (green_pixels > 0).then_some([min_x, min_y, max_x, max_y]);
+            let actual_center_x = bbox.map(|box_| (f64::from(box_[0]) + f64::from(box_[2])) / 2.0);
+            let delta = actual_center_x
+                .map(|actual| (actual - expected_center_x).abs())
+                .unwrap_or(f64::INFINITY);
+            if actual_center_x.is_none() {
+                all_boxes_found = false;
+            }
+            max_center_delta = max_center_delta.max(delta);
+            checks.push(serde_json::json!({
+                "frame": frame,
+                "time": time,
+                "previewPosX": preview_pos_x,
+                "expectedCenterX": expected_center_x,
+                "actualCenterX": actual_center_x,
+                "centerDeltaPx": delta.is_finite().then_some(delta),
+                "greenPixels": green_pixels,
+                "greenBBox": bbox,
+            }));
+        }
+        let pass = all_boxes_found && max_center_delta <= 5.0;
+        let summary = serde_json::json!({
+            "purpose": "dense position keyframes stay identical in preview and FFmpeg export",
+            "fixture": "320x320 solid green 32x32 image, scale 0.25, 96 keyframes on 30 fps boundaries",
+            "keyframeCount": KEYFRAMES,
+            "checkedFrames": checks,
+            "maxCenterDeltaPx": max_center_delta.is_finite().then_some(max_center_delta),
+            "maxCenterDeltaAllowedPx": 5.0,
+            "filterGraphChars": graph.len(),
+            "filterGraphSha256": sha256_file(Path::new(&result.filter_graph_path)),
+            "outputSha256": sha256_file(&destination),
+            "sizeBytes": result.size_bytes,
+            "pass": pass,
+        });
+
+        if let Ok(tag) = std::env::var("FULLMOON_STUDIO_EVIDENCE_TAG") {
+            let evidence = evidence_dir().join("dense-keyframes").join(tag);
+            std::fs::create_dir_all(&evidence).unwrap();
+            std::fs::write(
+                evidence.join("summary.json"),
+                serde_json::to_vec_pretty(&summary).unwrap(),
+            )
+            .unwrap();
+            let _ = std::fs::copy(&destination, evidence.join("output.mp4"));
+            let _ = std::fs::copy(&result.filter_graph_path, evidence.join("filter.txt"));
+            let _ = std::fs::copy(&image, evidence.join("fixture.png"));
+            let _ = std::fs::write(
+                evidence.join("output.ffprobe.json"),
+                serde_json::to_vec_pretty(&probe).unwrap(),
+            );
+            let _ = std::fs::write(
+                evidence.join("render-result.json"),
+                serde_json::to_vec_pretty(&result).unwrap(),
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&fixtures);
+        let _ = std::fs::remove_dir_all(&outputs);
+        assert!(
+            pass,
+            "dense keyframe export drifted from preview:\n{}",
+            serde_json::to_string_pretty(&summary).unwrap()
         );
     }
 
