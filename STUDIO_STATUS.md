@@ -1461,3 +1461,31 @@ E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 �
 - **한계(정직)**:
   - 실제 FFmpeg 픽셀 실측은 96개 선형 키프레임·위치 축 단일 케이스다. 256개 한도는 별도 단위 테스트로 분기 수·구간 보존·표현식 크기(<40,000자)를 확인했고, 스케일(`zoompan`)·회전(`rotate`)도 같은 `keyframe_value_expr_with_var()` 경로를 쓰지만 각각의 실렌더는 이번 범위에 포함하지 않았다.
   - 실시간 64트랙 프리뷰 성능 재측정이나 UI 드래그 E2E는 이번 범위가 아니다. 수정은 내보내기 필터그래프의 키프레임 보존·표현식 깊이에만 국한되며 TS 프리뷰 경로는 변경하지 않았다.
+
+### 실결함 수정: 16:9 프로젝트에서 배경 블러가 프리뷰에만 빠지던 문제 (2027-01-01)
+
+- **원인**:
+  - Inspector 효과 탭의 `쇼츠 배경 블러` 토글은 프로젝트 비율과 무관하게 노출되고 `clip.backgroundBlur=true`를 저장한다(타임라인에도 `BLUR` 배지가 붙는다). TS `presetToRenderRequest()`는 Shorts 프리셋에서 이 값을 켜고, 16:9 프리셋(YouTube 1080p/4K, Discord 등) 렌더 복사본에서는 사용자가 켠 값을 그대로 유지한다. Rust `build_media_layer()` 역시 `clip.background_blur`만 보고 캔버스 비율과 무관하게 `boxblur` 배경 레이어를 합성하며, 단위 테스트 `background_blur_normalizes_zoom_and_radius_to_canvas`가 1280×720(16:9) 케이스까지 잠그고 있다.
+  - 그런데 `StudioPreview.tsx`는 `.studio-layer-bg`를 `shorts && clip.backgroundBlur`로 감싸 **9:16에서만** 배경 블러 레이어를 마운트했다. 그래서 16:9 프로젝트에서는 세로/정사각 클립의 좌우 필러박스 바가 스테이지 void로 남고, 같은 문서를 FFmpeg로 내보내면 바가 블러로 채워졌다. 프리뷰-내보내기 정밀도 불일치이며, 토글을 켜도 16:9 프리뷰에서는 아무 변화가 없어 기능이 동작하지 않는 것처럼 보였다.
+  - CSS 쪽은 이미 캔버스 상대 지오메트리였다. `.studio-layer-bg { inset: -8%; filter: blur(calc(0.0185185 * min(100cqw, 100cqw / var(--stage-ratio, 1.7777778)))) saturate(1.15) }`이고 스테이지가 16:9일 때 `--stage-ratio: 1.7777778`을 넣으므로, 잘못된 것은 마운트 게이트 한 곳뿐이었다.
+- **수정(`launcher/src/screens/StudioPreview.tsx` + 계약 테스트 + Rust ignored 증거 테스트; Rust 프로덕션 그래프 무변경)**:
+  - `.studio-layer-bg` 조건에서 `shorts &&`를 제거해 `clip.backgroundBlur && (kind media|image)`이면 어떤 비율에서도 Rust처럼 배경 레이어를 마운트한다. `previewMediaEqual`·`syncVideo` effect 의존성(배경 `<video>` seek/rate 동기화, `0.82 × transitionAlpha`)은 그대로라 16:9에서도 9:16과 같은 페이드·동기화 의미를 따른다. 관련 주석의 "9:16" 문구를 실제 동작에 맞게 고쳤다.
+  - 계약 테스트 `E3: background blur preview layer follows clip.backgroundBlur on 16:9 too` 추가: `.studio-layer-bg` 직전 조건이 `clip.backgroundBlur`를 쓰고 `shorts`에 묶이지 않는지, CSS가 `--stage-ratio`(16:9=1.7777778)로 반지름을 정규화하는지, Rust `build_media_layer()`와 16:9 1280×720 단위 테스트가 비율 무관 합성을 잠그는지, `presetToRenderRequest(project, "youtube-1080p60")`이 16:9 렌더 복사본에서 명시적 `backgroundBlur`를 유지하는지 단언한다.
+  - 실제 FFmpeg 증거 테스트 `background_blur_16x9_preview_parity_evidence`(ignored) 추가: TS 모델이 만든 `project.json`(640×360·30fps·16:9·정사각 PNG·`backgroundBlur=true`)을 `render_core()`로 실제 내보내고, 헤드리스 Chromium이 측정한 프리뷰 스테이지 픽셀과 비교한다.
+- **재현·실측** (`/mnt/ssd120/evidence/fullmoon-studio/blur-16x9-parity/`, `SHA256SUMS` 포함):
+  - 픽스처: 360×360 6색 세로 줄무늬 PNG(`fixtures/blur-square-stripes.png`). 16:9(`?studio=stress` → 새 빈 프로젝트)에 업로드·타임라인 추가 후 Inspector 효과 탭에서 `쇼츠 배경 블러` ON. 프리뷰 스테이지 760×428(Chromium 1259, 1600×1000, mock core, 오류 0). 좌우 필러박스 바(가로 7~17% / 84~96%, 세로 35~65%)와 중앙(46~54%) 평균 RGB를 샘플링했다.
+  - 수정 전(`pre-fix/browser.json`, `pre-fix/pre-fix-stage-blur-on.png`): 토글 `aria-checked=true`·클립 배지 `BLUR`인데도 `.studio-layer-bg` **0개**, 좌측 바 **[5,6,8]**, 우측 바 **[5,6,8]**로 blur OFF 상태와 완전히 동일(토글 전후 델타 **0.0**)했다. 중앙은 **[55,195,144]**로 정상.
+  - 수정 후(`post-fix/browser.json`, `post-fix/post-fix-stage-blur-on.png`): `.studio-layer-bg` **1개**, `filter: blur(7.89583px) saturate(1.15)`·`opacity: 0.82`·바운드 879.25×493.56. 좌측 바 **[197,101,29]**, 우측 바 **[126,53,180]**, 중앙 **[55,195,144]**(전경 변화 없음). 토글 OFF 시 배경 레이어 **0개**·바 **[5,6,8]**로 복귀(토글 델타 **192.0**), 오류 **0**.
+  - 실제 FFmpeg(`pre-fix/ffmpeg.json`·`post-fix/ffmpeg.json`, `render_core()` 640×360@30, `libx264` 31,756 B): 필터그래프에 `[bgraw2]scale=742:418:force_original_aspect_ratio=increase,crop=640:360,boxblur=8:2,eq=saturation=1.15,format=rgba,colorchannelmixer=aa=0.8200,setpts=PTS+0.0000/TB[bglayer4]` + `overlay=format=gbrp:x=0:y=0`가 포함된다(16:9에서도 `boxblur=8` = 24×360/1080). 내보내기 바 픽셀은 좌 **[193.63,102.80,27.53]**, 우 **[122.18,52.95,177.56]**, 중앙 **[54.0,194.0,144.5]**로 수정 전/후 동일하다.
+  - 프리뷰-내보내기 채널 최대 델타: 수정 전 좌 **188.63**·우 **169.56**(중앙 1.0) → 수정 후 좌 **3.37**·우 **3.82**(중앙 1.0). 두 단계 모두 `ffmpeg.json`의 `pass=true`(수정 전은 불일치 재현, 수정 후는 일치 확인). `comparison.json`에 전/후 요약과 필터·MP4·브라우저 리포트 SHA256을 기록했다.
+  - 회귀 테스트: `node --experimental-strip-types --test scripts/studio-contract.test.ts` 수정 전 **116 pass / 1 fail**(`the blur layer must not be gated on the 9:16 aspect`) → 수정 후 **117 pass / 0 fail**(`pre-fix/contract-test.log`, `post-fix/contract-test.log`).
+- **검증** (Haswell 4 logical cores Intel i5-4460, FFmpeg 7.1.5, Node v22.23.5):
+  - `npm test` → **173 passed / 0 failed**(`verification/npm-test.log`).
+  - `npx tsc --noEmit` → 통과, 출력 0바이트(`verification/tsc.log`).
+  - `npm run build` → 통과(`index-CW3aaHj4.js` 497.41 kB / gzip 157.64 kB, `verification/npm-build.log`).
+  - `cargo test --offline -j 2 studio` → **46 passed / 0 failed / 22 ignored**(`verification/cargo-test-studio.log`; 신규 FFmpeg 증거 테스트는 ignored 1건 추가).
+  - 테스트용 Vite(5947)·Chromium은 실행 스크립트 트랩으로 즉시 종료했고 잔여 프로세스 0개·포트 5947 닫힘 확인. `release/client-1231-rc`·메인 저장소·타 레인·Opus·push·프로덕션 무접촉. 로컬 커밋 1건 후 clean 유지.
+- **한계(정직)**:
+  - 실측은 16:9·정지 재생(플레이헤드 0s)·정사각 PNG 클립 1개 조건이다. 16:9에서의 영상 배경 레이어 재생 동기화, 다중 클립·키프레임 스케일 변형 중 바 픽셀, 4K 캔버스는 이번 범위에서 렌더 실측하지 않았다(같은 마운트 경로와 기존 9:16 영상 동기화 테스트가 커버).
+  - CSS `blur(7.90px)`와 FFmpeg `boxblur=8`은 반지름 정규화 계수가 완전히 같지는 않아(24/1080 vs 0.0185185) 경계 근처 픽셀은 수 RGB 차이가 남는다. 바 내부 평균은 3~4 수준으로 일치했다.
+  - 제품 문구(`쇼츠 배경 블러`)는 그대로다. 이제 16:9에서도 실제로 보이고 내보내기와 일치하지만, 라벨을 "배경 블러"로 바꾸는 카피 변경은 이번 최소 수정 범위 밖이다.

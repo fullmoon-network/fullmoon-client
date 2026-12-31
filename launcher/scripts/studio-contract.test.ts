@@ -2935,7 +2935,7 @@ test("E3: shorts background blur mirrors media transport and clip fades", () => 
   assert.ok(studioRs.includes("self.width.min(self.height) as f64"));
   assert.ok(!studioRs.includes("eq=brightness=-0.10:saturation=1.06"));
 
-  // The background <video> mounts later on 9:16, so the effect must retrigger
+  // The background <video> mounts after the clip, so the effect must retrigger
   // and seek/rate-sync it alongside the foreground media element.
   assert.ok(preview.includes("[clip.backgroundBlur, clip.kind, mediaRate, reverse, shouldPlay, shorts, target, url]"));
   assert.ok(preview.includes("if (bgVideo.current) syncVideo(bgVideo.current);"));
@@ -2946,6 +2946,41 @@ test("E3: shorts background blur mirrors media transport and clip fades", () => 
   assert.equal(previewSync.PREVIEW_PAUSED_SYNC_TOLERANCE, 0.002);
   assert.ok(preview.includes("previewVideoSyncDecision({"));
   assert.ok(!preview.includes("muted loop playsInline"));
+});
+
+test("E3: background blur preview layer follows clip.backgroundBlur on 16:9 too", () => {
+  // Rust `build_media_layer()` applies `clip.background_blur` on every canvas,
+  // not only 9:16: `background_blur_normalizes_zoom_and_radius_to_canvas`
+  // locks the 16:9 1280x720 case and `presetToRenderRequest()` keeps an
+  // explicit blur when exporting with a 16:9 preset. The preview wrapped
+  // `.studio-layer-bg` in `shorts &&`, so a 16:9 project showed the BLUR badge
+  // and sharp pillarbox bars while FFmpeg exported blurred bars.
+  const lines = preview.split("\n");
+  const layerLine = lines.findIndex((line) => line.includes('className="studio-layer-bg"'));
+  assert.ok(layerLine > 0, "preview must render .studio-layer-bg");
+  const layerCondition = lines.slice(Math.max(0, layerLine - 3), layerLine).join("\n");
+  assert.ok(layerCondition.includes("clip.backgroundBlur"), "the blur layer must key off clip.backgroundBlur");
+  assert.ok(!/\bshorts\b/.test(layerCondition), "the blur layer must not be gated on the 9:16 aspect");
+  assert.ok(!preview.includes("shorts && clip.backgroundBlur"));
+  // The preview geometry is already canvas-relative at both aspects: the CSS
+  // normalizes the radius to the stage short side via --stage-ratio.
+  assert.ok(studioCss.includes("var(--stage-ratio, 1.7777778)"));
+  assert.ok(studioCss.includes("0.0185185 * min(100cqw"));
+  assert.ok(preview.includes('"--stage-ratio": shorts ? "0.5625" : "1.7777778"'));
+  // Export contract the preview has to mirror.
+  assert.ok(studioRs.includes("let raw_label = if clip.background_blur {"));
+  assert.ok(studioRs.includes("(1280, 720, 16, 1485, 835)"));
+  let project = model.createProjectFromClip({ id: "clip", path: "/media/clip.mp4", durationSec: 10 });
+  const clipId = project.tracks.flatMap((track) => track.clips)[0].id;
+  project = model.updateClip(project, clipId, { backgroundBlur: true });
+  const req = model.presetToRenderRequest(project, "youtube-1080p60");
+  assert.equal(req.project.aspect, "16:9");
+  assert.deepEqual([req.width, req.height], [1920, 1080]);
+  assert.equal(
+    req.project.tracks.flatMap((track) => track.clips).filter((clip) => clip.backgroundBlur).length,
+    1,
+    "a 16:9 preset render copy keeps the clip's explicit background blur",
+  );
 });
 
 test("E3: fade controls are available for every visual clip kind", () => {

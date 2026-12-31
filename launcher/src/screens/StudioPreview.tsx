@@ -250,7 +250,9 @@ const PreviewMedia = memo(function PreviewMedia({
 
   /* Only the active clip range is decoded. The <video> elements mount/unmount
    * with the playhead, never one per timeline clip. The background copy mounts
-   * separately on 9:16, so it needs the same seek, rate and transport sync. */
+   * separately whenever `backgroundBlur` is set (any canvas aspect, matching
+   * Rust `build_media_layer()`), so it needs the same seek, rate and transport
+   * sync as the foreground element. */
   useEffect(() => {
     if (video.current) syncVideo(video.current);
     if (bgVideo.current) syncVideo(bgVideo.current);
@@ -346,7 +348,7 @@ const PreviewMedia = memo(function PreviewMedia({
   return (
     <>
       {chromaFilter && chromaMatrix && chromaRamp && <ChromaKeyFilter id={chromaFilter} matrix={chromaMatrix} ramp={chromaRamp} />}
-      {shorts && clip.backgroundBlur && (clip.kind === "media" || clip.kind === "image") && (
+      {clip.backgroundBlur && (clip.kind === "media" || clip.kind === "image") && (
         <div className="studio-layer-bg" aria-hidden style={{ opacity: bgOpacity }}>
           {url && clip.kind === "image" && <img src={url} alt="" />}
           {url && clip.kind === "media" && (

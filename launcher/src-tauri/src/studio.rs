@@ -14637,6 +14637,239 @@ mod tests {
         );
     }
 
+    fn mean_rgb_in_region(
+        frame: &[u8],
+        width: u32,
+        height: u32,
+        x0: f64,
+        x1: f64,
+        y0: f64,
+        y1: f64,
+    ) -> [f64; 3] {
+        let ax = (x0 * f64::from(width)).floor().max(0.0) as u32;
+        let bx = (x1 * f64::from(width)).ceil().min(f64::from(width)) as u32;
+        let ay = (y0 * f64::from(height)).floor().max(0.0) as u32;
+        let by = (y1 * f64::from(height)).ceil().min(f64::from(height)) as u32;
+        let mut sum = [0.0_f64; 3];
+        let mut count = 0.0_f64;
+        for y in ay..by {
+            for x in ax..bx {
+                let i = ((y * width + x) * 3) as usize;
+                for channel in 0..3 {
+                    sum[channel] += f64::from(frame[i + channel]);
+                }
+                count += 1.0;
+            }
+        }
+        let n = count.max(1.0);
+        [sum[0] / n, sum[1] / n, sum[2] / n]
+    }
+
+    fn rgb_saturation(rgb: [f64; 3]) -> f64 {
+        let max = rgb[0].max(rgb[1]).max(rgb[2]);
+        let min = rgb[0].min(rgb[1]).min(rgb[2]);
+        if max <= 0.0 { 0.0 } else { (max - min) / max }
+    }
+
+    fn max_channel_delta(a: [f64; 3], b: [f64; 3]) -> f64 {
+        (0..3).map(|i| (a[i] - b[i]).abs()).fold(0.0_f64, f64::max)
+    }
+
+    fn browser_rgb(value: &serde_json::Value, section: &str, region: &str, channel: usize) -> f64 {
+        value[section][region]["rgb"][channel]
+            .as_f64()
+            .unwrap_or_else(|| panic!("browser.json missing {section}.{region}.rgb[{channel}]"))
+    }
+
+    fn browser_triplet(value: &serde_json::Value, section: &str, region: &str) -> [f64; 3] {
+        [
+            browser_rgb(value, section, region, 0),
+            browser_rgb(value, section, region, 1),
+            browser_rgb(value, section, region, 2),
+        ]
+    }
+
+    /// Real FFmpeg evidence for the 16:9 background-blur preview mismatch.
+    /// TS `presetToRenderRequest()` + Rust `build_media_layer()` blur the
+    /// pillarbox bars on every canvas (the 16:9 1280x720 formula is already
+    /// locked by `background_blur_normalizes_zoom_and_radius_to_canvas`), while
+    /// the preview used to gate `.studio-layer-bg` behind `shorts &&`. Renders
+    /// the exact TS project through `render_core()` and compares the exported
+    /// pillarbox bars with the pixels the headless-Chromium probe measured in
+    /// the real 16:9 preview stage. Before the fix the preview bars stay at the
+    /// stage void while the export is blurred; after the fix both match.
+    #[tokio::test]
+    #[ignore = "runs a real FFmpeg 16:9 background-blur render and compares it with the browser preview evidence"]
+    async fn background_blur_16x9_preview_parity_evidence() {
+        let phase = std::env::var("FULLMOON_BLUR_16X9_PHASE").unwrap_or_else(|_| "post-fix".into());
+        assert!(
+            phase == "pre-fix" || phase == "post-fix",
+            "FULLMOON_BLUR_16X9_PHASE must be pre-fix or post-fix, got {phase}"
+        );
+        let evidence = evidence_dir().join("blur-16x9-parity");
+        let fixture_dir = evidence.join("fixtures");
+        let fixture = fixture_dir.join("blur-square-stripes.png");
+        assert!(fixture.is_file(), "missing fixture {}", fixture.display());
+        let project_text = std::fs::read_to_string(evidence.join("project.json"))
+            .expect("blur-16x9-parity/project.json missing; run make-project.mjs first");
+        let project: StudioProject =
+            serde_json::from_str(&project_text).expect("project.json must parse as StudioProject");
+        assert_eq!(project.aspect, "16:9");
+        assert_eq!((project.width, project.height), (640, 360));
+        let browser_path = evidence.join(&phase).join("browser.json");
+        let browser: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(&browser_path)
+                .unwrap_or_else(|error| panic!("could not read {}: {error}", browser_path.display())),
+        )
+        .expect("browser.json must parse");
+
+        let out_dir = evidence.join(&phase);
+        let root = scratch_dir("blur-16x9-evidence");
+        let assets = imported_assets(&root, &fixture_dir, &["blur-square-stripes.png"]).await;
+        let imported_id = assets[0].id.clone();
+        let mut imported = project.clone();
+        imported.assets = assets;
+        for track in &mut imported.tracks {
+            for clip in &mut track.clips {
+                if clip.asset_id.is_some() {
+                    clip.asset_id = Some(imported_id.clone());
+                }
+            }
+        }
+        let name = format!("blur-16x9-{phase}");
+        let destination = out_dir.join(format!("{name}.mp4"));
+        let _ = std::fs::remove_file(&destination);
+        let req = StudioRenderRequest {
+            project: imported,
+            preset: "youtube-1080p60".into(),
+            codec: StudioCodec::H264,
+            width: 640,
+            height: 360,
+            fps: 30,
+            cap_mb: None,
+            bitrate_kbps: 3_500,
+            destination: Some(destination.to_string_lossy().into_owned()),
+        };
+        let mut log = Vec::new();
+        let result = run_evidence_render(&root, &out_dir, &name, &req, &mut log).await;
+        let graph_path = out_dir.join(format!("{name}.filter.txt"));
+        let graph = std::fs::read_to_string(&graph_path).unwrap_or_default();
+        // 640x360 canvas -> 1.16x cover crop 742x418, short side 360 -> boxblur 8:2.
+        let blur_chain = "scale=742:417:force_original_aspect_ratio=increase,crop=640:360,boxblur=8:2,eq=saturation=1.15";
+        let blur_chain_alt = "scale=742:418:force_original_aspect_ratio=increase,crop=640:360,boxblur=8:2,eq=saturation=1.15";
+        assert!(
+            graph.contains(blur_chain) || graph.contains(blur_chain_alt),
+            "16:9 export graph lost the background blur chain:\n{graph}"
+        );
+        assert!(
+            graph.contains("overlay=format=gbrp:x=0:y=0") && graph.contains("colorchannelmixer=aa=0.8200"),
+            "16:9 export graph lost the 0.82 blurred background overlay:\n{graph}"
+        );
+
+        // Frame 0 matches the browser probe's playhead (t=0, scale keyframe 1.0).
+        let frame = rgb_frame_from_mp4(&destination, 0, 640, 360);
+        let ff_left = mean_rgb_in_region(&frame, 640, 360, 0.07, 0.17, 0.35, 0.65);
+        let ff_right = mean_rgb_in_region(&frame, 640, 360, 0.84, 0.96, 0.35, 0.65);
+        let ff_center = mean_rgb_in_region(&frame, 640, 360, 0.46, 0.54, 0.35, 0.65);
+
+        let preview_left = browser_triplet(&browser, "afterBlur", "leftBar");
+        let preview_right = browser_triplet(&browser, "afterBlur", "rightBar");
+        let preview_center = browser_triplet(&browser, "afterBlur", "center");
+        let preview_off_left = browser_triplet(&browser, "beforeBlur", "leftBar");
+        let bg_count = browser["afterBlur"]["bgCount"].as_u64().unwrap_or(0);
+        let toggle_checked = browser["afterBlur"]["blurToggle"]["checked"]
+            .as_str()
+            .unwrap_or("false")
+            == "true";
+        let preview_errors = browser["errors"].as_array().map(|errors| errors.len()).unwrap_or(0);
+
+        let preview_bar_is_void = preview_left.iter().cloned().fold(0.0_f64, f64::max) <= 20.0;
+        let export_bar_is_blurred = ff_left.iter().cloned().fold(0.0_f64, f64::max) >= 40.0
+            && rgb_saturation(ff_left) >= 0.25;
+        let left_delta = max_channel_delta(ff_left, preview_left);
+        let right_delta = max_channel_delta(ff_right, preview_right);
+        let center_delta = max_channel_delta(ff_center, preview_center);
+        let off_delta = max_channel_delta(ff_left, preview_off_left);
+        // Toggling blur on must change nothing in the pre-fix preview (the gate
+        // drops the layer) and must repaint the bars after the fix.
+        let toggle_delta = max_channel_delta(preview_left, preview_off_left);
+        let parallax_match = left_delta <= 25.0 && right_delta <= 25.0 && center_delta <= 25.0;
+
+        let pass = preview_errors == 0
+            && toggle_checked
+            && export_bar_is_blurred
+            && if phase == "pre-fix" {
+                bg_count == 0
+                    && preview_bar_is_void
+                    && toggle_delta <= 2.0
+                    && left_delta >= 40.0
+                    && right_delta >= 40.0
+            } else {
+                bg_count >= 1 && !preview_bar_is_void && toggle_delta >= 40.0 && parallax_match
+            };
+
+        let summary = serde_json::json!({
+            "at": now_iso(),
+            "phase": phase,
+            "purpose": "16:9 background blur: preview must mount the blurred background bar that FFmpeg exports",
+            "fixture": fixture.to_string_lossy(),
+            "canvas": [640, 360],
+            "fps": 30,
+            "browserReport": browser_path.to_string_lossy(),
+            "filterGraph": graph_path.to_string_lossy(),
+            "output": {
+                "path": destination.to_string_lossy(),
+                "sizeBytes": result.size_bytes,
+                "encoder": result.encoder,
+                "videoWidth": result.width,
+                "videoHeight": result.height,
+            },
+            "preview": {
+                "bgCount": bg_count,
+                "blurToggleChecked": toggle_checked,
+                "leftBar": preview_left,
+                "rightBar": preview_right,
+                "center": preview_center,
+                "blurOffLeftBar": preview_off_left,
+                "leftBarIsStageVoid": preview_bar_is_void,
+                "errors": preview_errors,
+            },
+            "export": {
+                "blurLine": graph.lines().find(|line| line.contains("boxblur=")).unwrap_or("").trim(),
+                "leftBar": ff_left,
+                "rightBar": ff_right,
+                "center": ff_center,
+                "leftBarSaturation": rgb_saturation(ff_left),
+                "leftBarIsBlurred": export_bar_is_blurred,
+            },
+            "delta": {
+                "previewVsExportLeftBar": left_delta,
+                "previewVsExportRightBar": right_delta,
+                "previewVsExportCenter": center_delta,
+                "previewBlurOffVsExportLeftBar": off_delta,
+                "previewToggleOnVsOffLeftBar": toggle_delta,
+            },
+            "tolerances": {
+                "postFixPreviewExportMaxChannelDelta": 25.0,
+                "preFixExpectedMinLeftBarDelta": 40.0,
+                "preFixToggleDelta": 2.0,
+                "postFixToggleDelta": 40.0,
+            },
+            "renderLog": log,
+            "pass": pass,
+        });
+        std::fs::write(
+            out_dir.join("ffmpeg.json"),
+            serde_json::to_vec_pretty(&summary).unwrap(),
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(
+            pass,
+            "16:9 blur preview/export parity failed for phase {phase}: bgCount={bg_count}, previewLeft={preview_left:?}, exportLeft={ff_left:?}, leftDelta={left_delta:.1}, rightDelta={right_delta:.1}, centerDelta={center_delta:.1}\n{graph}"
+        );
+    }
+
     /// Real FFmpeg 7.1.5 evidence for the preview AAC delivery-trim cache key.
     /// `transitionAlpha()` and Rust `clip_fades()` apply explicit fades,
     /// one-click transitionDuration and auto-crossfade to the normalized /
