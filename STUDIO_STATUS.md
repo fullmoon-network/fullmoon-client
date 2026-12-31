@@ -1304,3 +1304,29 @@ E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 �
 - **한계(정직)**:
   - 폭 표는 이 호스트에 설치된 번들 Pretendard Regular/SemiBold/ExtraBold와 Noto Sans CJK KR VF, 1920×1080 42px 자막에서 실측한 advance를 기준으로 했다. 다른 폰트 폴백(컬러 이모지 폰트, 사용자 지정 `FULLMOON_STUDIO_FONT`)은 실측 범위 밖이며, 이모지 클러스터 폭 1.2em은 종전 값을 유지했다.
   - 실렌더 증거는 단일 자막 클립·0.5초 프레임 샘플 기준이다. 텍스트의 줄바꿈과 5% 세이프에어리어, 배경 박스 패딩을 포함한 폭 예산은 검증했지만 9:16 세로 캔버스는 별도 실렌더하지 않았다.
+
+### 실결함 수정: 다중 세그먼트 트림·스피드·크로스페이드 A/V 싱크 드리프트 (2026-12-31)
+
+- **원인**:
+  - FFmpeg 입력 `-ss`의 accurate seek는 비디오의 첫 출력 프레임을 `ceil(source_start * fps)` 프레임 경계로 올리지만, 오디오는 요청한 `source_start` 시각부터 읽는다. 프레임 경계에 맞지 않는 클립 시작(예: 30fps에서 `0.37s`→`0.4s`)은 비디오 대비 오디오가 최대 1프레임(**29.94ms**) 먼저 시작했다.
+  - `atempo`(WSOLA)는 48kHz에서 2048-sample 창의 절반인 1024 samples(**21.33ms**)를 초기 latency로 소비한다. 스피드 클립의 오디오가 트림 인점보다 먼저 재생되어, 비프 마커 기준 **최대 29.94ms**의 A/V 차이를 만들었다.
+- **수정(`launcher/src-tauri/src/studio.rs`, 프로덕션 그래프 및 FFmpeg 입력 경로만 변경)**:
+  - `resolve_project_media()`의 ffprobe 결과에서 `ResolvedMedia.fps`를 보존하고, `render_clip_timing()`/`clip_source_timing()`으로 미디어 클립의 비디오 인점을 프레임 그리드(`ceil`)에 정렬했다. 컨테이너 timebase 반올림으로 다음 프레임을 건너뛰지 않도록 `-0.0001s` guard를 두고 asset 끝을 넘지 않게 제한하며, 입력 `-ss` 출력 정밀도를 `:.4`에서 `:.6`으로 올렸다.
+  - `atempo_stages()`와 `atempo_prime_sec()`을 분리하고, 스피드 클립의 오디오는 `atrim=start=0:duration=...`, `aresample=48000`, `adelay=<atempo_prime>:all=1`, `atempo=...` 순서로 **무음 priming**을 넣었다. 트림 이전 소스를 읽지 않으면서 WSOLA 초기 소비를 흡수해 비디오 프레임과 같은 소스 시각에서 속도 변환이 시작된다. speed 1.0 경로는 기존과 동일한 직결 trim을 유지한다.
+  - 프리뷰 트림/최종 내보내기가 공유하는 `build_render_plan_with_audio()`의 미디어·오디오 트랙 입력과 `build_audio_node()`/`build_media_layer()`가 모두 같은 `ClipSourceTiming`을 사용하도록 통일했다.
+  - 회귀 테스트: non-ignored `speed_clip_graph_aligns_video_in_point_and_primes_audio`(그래프 계약 + 0초 클립 무음 priming)와 실제 FFmpeg/ffprobe 테스트 `multisegment_trim_speed_crossfade_keeps_av_in_sync`를 추가했다.
+- **실측 비교** (`/mnt/ssd120/evidence/fullmoon-studio/multisegment-av-sync/`):
+  - 640×360@30 H.264/AAC 12초 합성 fixture, 4개 세그먼트(트림 `0.37/4.13/6.61/9.17s`, span `2.20/2.55/1.92/1.875s`, speed `1.0/1.5/0.8/1.25`, 3번째 freeze `0.2s`), `autoCrossfade=true`, 880Hz 비프 + 화이트 플래시 마커를 디코딩해 14개 기대 마커를 측정했다.
+  - 수정 전(`pre-fix/`, `pre-fix-test.log`): `expectedMarkers=14`, `missing=0`, `maxAudioError=0.02994s`, `maxAvDelta=0.02994s`, `maxFlashError=0.01667s`, `pass=false` — 회귀 테스트 **FAILED**.
+  - 수정 후(`post-fix/`, `post-fix-test.log`): 동일 조건에서 `expectedMarkers=14`, `missing=0`, `maxAudioError=0.01044s`, `maxAvDelta=0.01723s`, `maxFlashError=0.01667s`, `pass=true` — 회귀 테스트 **PASS**. ffprobe에서 비디오 `h264` 640×360@30, 오디오 `aac`를 확인했다(`post-fix/ffprobe.json`, `pre-fix/ffprobe.json`).
+  - 필터 그래프와 실제 렌더 산출물: `pre-fix/filter.txt`(수정 전 `atrim→atempo` 직결, `-ss 0.37` 등)와 `post-fix/filter.txt`(프레임 정렬 `-ss 0.399900`, `aresample=48000,adelay=21.3333:all=1,atempo`), 각 `render.mp4`·`summary.json`·`render-result.json`.
+- **검증**:
+  - `cargo test --offline -j 2 studio` → **37 passed / 0 failed / 21 ignored**(`cargo-test-studio.log`; 신규 회귀 2건 통과 포함).
+  - `PATH=/opt/node22/bin:$PATH npm test` → **171 passed / 0 failed**(`npm-test.log`).
+  - `npx tsc --noEmit` → 통과, 출력 0바이트(`tsc.log`).
+  - `PATH=/opt/node22/bin:$PATH npm run build` → 통과(`index-D5swCzU-.js` 497.09 kB / gzip 157.52 kB, `npm-build.log`).
+  - `git diff --check` 통과. 테스트용 Vite/Chromium/FFmpeg/ffprobe 잔여 프로세스 없음. `release/client-1231-rc`·메인 저장소·타 레인·Opus·push·프로덕션 무접촉.
+- **한계(정직)**:
+  - 실측은 640×360@30 H.264/AAC 12초 합성 소재의 4세그먼트 수동 트림·speed `0.8/1.0/1.25/1.5`·freeze 조합이며, UI 드래그 E2E나 실사 소재 전체 구간 검증은 아니다.
+  - 비디오 인점을 다음 프레임(`ceil`)으로 정렬하므로 비정렬 트림에서는 기존 비디오 출력과 동일하게 최대 1프레임 trim phase가 이동할 수 있다. 이번 수정은 그 프레임에 오디오를 맞추는 방향이며, WSOLA 잔여 오차는 실측 최대 **10.44ms**(오디오) / **17.23ms**(A/V) 수준이다(허용 임계 15ms/25ms).
+  - 극단 speed `0.25/4.0`의 다단 `atempo` priming은 단위 테스트로만 확인했고 실제 FFmpeg 디코드 실측은 하지 않았다.
