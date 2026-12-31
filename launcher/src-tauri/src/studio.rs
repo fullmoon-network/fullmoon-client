@@ -1696,7 +1696,7 @@ async fn probe_media_inner(
     })
 }
 
-async fn load_registry(root: &Path) -> Vec<StudioAsset> {
+pub(crate) async fn load_registry(root: &Path) -> Vec<StudioAsset> {
     match tokio::fs::read(media_registry_file(root)).await {
         Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
         Err(_) => Vec::new(),
@@ -1706,6 +1706,14 @@ async fn load_registry(root: &Path) -> Vec<StudioAsset> {
 async fn save_registry(root: &Path, assets: &[StudioAsset]) -> Result<()> {
     let bytes = serde_json::to_vec_pretty(assets)?;
     atomic_write(&media_registry_file(root), &bytes).await
+}
+
+/// Serializes only the short media.json read-merge-write step. Replay video
+/// probes stay concurrent, while simultaneous handoffs can no longer overwrite
+/// one another's registry entries.
+fn media_registry_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
 fn asset_id_for_path(path: &Path) -> String {
@@ -1740,7 +1748,6 @@ pub(crate) async fn import_media_in(root: &Path, raw_paths: &[String]) -> Result
         return Err(Error::Invalid("import at most 1000 files at once".into()));
     }
     let settings = clips::load_settings().await;
-    let mut registry = load_registry(root).await;
     let mut result = StudioMediaImportResult::default();
     let mut seen = HashSet::new();
     for raw in raw_paths {
@@ -1815,14 +1822,18 @@ pub(crate) async fn import_media_in(root: &Path, raw_paths: &[String]) -> Result
             size_bytes: metadata.len(),
             missing: false,
         };
-        if let Some(existing) = registry.iter_mut().find(|a| a.id == id) {
-            *existing = asset.clone();
-        } else {
-            registry.push(asset.clone());
-        }
         result.assets.push(asset);
     }
     if !result.assets.is_empty() {
+        let _registry_guard = media_registry_lock().lock().await;
+        let mut registry = load_registry(root).await;
+        for asset in &result.assets {
+            if let Some(existing) = registry.iter_mut().find(|known| known.id == asset.id) {
+                *existing = asset.clone();
+            } else {
+                registry.push(asset.clone());
+            }
+        }
         save_registry(root, &registry).await?;
     }
     Ok(result)

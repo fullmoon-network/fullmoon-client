@@ -4462,4 +4462,177 @@ mod tests {
         );
     }
 
+    /// Regression (R8): two ReplayMod video handoffs started together must both
+    /// survive Studio's media-registry read-modify-write instead of the later
+    /// save silently dropping the first request's asset.
+    #[tokio::test]
+    async fn r8_concurrent_replay_video_handoffs_keep_both_studio_registry_assets() {
+        let workspace = TempWorkspace::new("r8-concurrent-handoff");
+        let videos = workspace.root.join(REPLAY_VIDEOS_DIR);
+        let fixtures = [
+            (
+                "한글 리플레이 동시 A.mp4",
+                "testsrc2=s=160x90:r=30:d=1.0",
+                "sine=frequency=440:sample_rate=48000:duration=1.0",
+            ),
+            (
+                "한글 리플레이 동시 B.mp4",
+                "smptebars=s=192x108:r=30:d=1.2",
+                "sine=frequency=660:sample_rate=48000:duration=1.2",
+            ),
+        ];
+        for (name, video_src, audio_src) in fixtures {
+            let path = videos.join(name);
+            let status = std::process::Command::new("ffmpeg")
+                .args([
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-y",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    video_src,
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    audio_src,
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "ultrafast",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-c:a",
+                    "aac",
+                    "-b:a",
+                    "64k",
+                    "-shortest",
+                    "-movflags",
+                    "+faststart",
+                ])
+                .arg(&path)
+                .status()
+                .expect("ffmpeg concurrent-handoff fixture failed to start");
+            assert!(
+                status.success(),
+                "ffmpeg fixture generation failed for {name}"
+            );
+        }
+
+        let mut source_probes = Vec::new();
+        for (name, ..) in fixtures {
+            let output = std::process::Command::new("ffprobe")
+                .args([
+                    "-v",
+                    "error",
+                    "-print_format",
+                    "json",
+                    "-show_format",
+                    "-show_streams",
+                ])
+                .arg(videos.join(name))
+                .output()
+                .expect("ffprobe failed to start");
+            assert!(
+                output.status.success(),
+                "ffprobe failed for {name}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let probe: Value = serde_json::from_slice(&output.stdout).unwrap();
+            let video_stream = probe["streams"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|stream| stream["codec_type"] == "video")
+                .expect("fixture must have a video stream");
+            source_probes.push(json!({
+                "name": name,
+                "width": video_stream["width"],
+                "height": video_stream["height"],
+                "durationSec": probe["format"]["duration"],
+            }));
+        }
+
+        let items = discover_in(&workspace.root).await;
+        let first = items
+            .iter()
+            .find(|item| item.name == "한글 리플레이 동시 A")
+            .expect("first replay video must be discovered")
+            .clone();
+        let second = items
+            .iter()
+            .find(|item| item.name == "한글 리플레이 동시 B")
+            .expect("second replay video must be discovered")
+            .clone();
+
+        let (first_result, second_result) = tokio::join!(
+            send_to_studio_in(
+                &workspace.root,
+                ReplayStudioRequest {
+                    id: first.id.clone(),
+                },
+            ),
+            send_to_studio_in(
+                &workspace.root,
+                ReplayStudioRequest {
+                    id: second.id.clone(),
+                },
+            ),
+        );
+        let first_handoff = first_result.unwrap();
+        let second_handoff = second_result.unwrap();
+        assert_eq!(first_handoff.media_bin.assets.len(), 1);
+        assert_eq!(second_handoff.media_bin.assets.len(), 1);
+        let first_asset = &first_handoff.media_bin.assets[0];
+        let second_asset = &second_handoff.media_bin.assets[0];
+        assert_eq!(first_asset.name, "한글 리플레이 동시 A.mp4");
+        assert_eq!(second_asset.name, "한글 리플레이 동시 B.mp4");
+        assert_eq!((first_asset.width, first_asset.height), (160, 90));
+        assert_eq!((second_asset.width, second_asset.height), (192, 108));
+        assert!(
+            first_asset.has_audio,
+            "first asset must retain its audio stream"
+        );
+        assert!(
+            second_asset.has_audio,
+            "second asset must retain its audio stream"
+        );
+
+        let registry = studio::load_registry(&workspace.root).await;
+        let registry_names: Vec<String> = registry
+            .iter()
+            .map(|asset| asset.name.clone())
+            .collect();
+        let first_present = registry.iter().any(|asset| asset.id == first_asset.id);
+        let second_present = registry.iter().any(|asset| asset.id == second_asset.id);
+        let evidence = json!({
+            "concurrentRequests": 2,
+            "returnedAssets": [first_asset.name, second_asset.name],
+            "registryLength": registry.len(),
+            "registryNames": registry_names,
+            "firstPresent": first_present,
+            "secondPresent": second_present,
+            "sourceProbes": source_probes,
+        });
+        let evidence_dir = std::env::var_os("FULLMOON_R8_EVIDENCE")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/mnt/ssd120/evidence/fullmoon-replay/r8-artifacts"));
+        std::fs::create_dir_all(&evidence_dir).unwrap();
+        std::fs::write(
+            evidence_dir.join("concurrent-handoff-observed.json"),
+            serde_json::to_vec_pretty(&evidence).unwrap(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            registry.len(),
+            2,
+            "concurrent replay handoffs lost a Studio registry entry: {registry_names:?}"
+        );
+        assert!(
+            first_present && second_present,
+            "both returned replay assets must remain registered: {registry_names:?}"
+        );
+    }
 }

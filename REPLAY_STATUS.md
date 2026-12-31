@@ -17,6 +17,7 @@
 | **R5** | 대용량 성능·캐시, 버전 호환 매트릭스, 복구 시나리오, 접근성, 별도 승인·릴리즈 노트 초안 | **구현·검증 완료** |
 | **R6** | ReplayMod→Studio 절단 MP4 인계 검증, 유니코드 경로·기존 복구·취소 경로 안정성 재검증 | **구현·검증 완료** |
 | **R7** | ReplayMod→Studio 프록시 트랜스코드 취소·시간 초과 시 부분 임시 MP4 잔여물 정리 안정화 | **구현·검증 완료** |
+| **R8** | ReplayMod 다중 동시 인계 시 Studio 미디어 레지스트리 유실 경합 보호 | **구현·검증 완료** |
 
 ## R1 완료 범위
 
@@ -169,6 +170,16 @@
 - [x] 검증: `npm test` 297개, `npx tsc --noEmit`, `npm run build`
 - [x] R7 증거: `/mnt/ssd120/evidence/fullmoon-replay/` (`R7_GATE.md`, `R7_pre-fix-fail.log`, `R7_post-fix-pass.log`, `r7-artifacts/`, `R7_SHA256SUMS`)
 
+## R8 안정화 완료 범위
+
+- [x] 다중 리플레이 동시 Studio 인계 시 미디어 레지스트리 유실(lost update) 실결함 수정
+  - `import_media_in`의 `media.json` 읽기-병합-쓰기 구간을 `media_registry_lock` 비동기 뮤텍스로 직렬화
+  - FFmpeg/ffprobe 검증은 락 밖에서 병렬 수행해 대기 시간을 늘리지 않고 경합만 제거
+  - 한글 경로 ReplayMod 영상 2개를 `send_to_studio_in`으로 동시 인계: 패치 전 레지스트리 1개(1건 유실, exit 101), 패치 후 2개 모두 유지(exit 0)
+  - 실제 FFmpeg 생성·ffprobe 검증 및 R4 멀티캠·R7 프록시·렌더 취소·배치 가져오기 회귀 통과
+- [x] 검증: replaymod 24개, Studio 회귀 4개, `npm test` 297개, `npx tsc --noEmit`, `npm run build`
+- [x] R8 증거: `/mnt/ssd120/evidence/fullmoon-replay/` (`R8_GATE.md`, `R8_pre-fix-fail.log`, `R8_post-fix-pass.log`, `r8-artifacts/`, `R8_SHA256SUMS`)
+
 ## R2 공개 계약
 
 R2에서 기존 6개 ReplayMod IPC에 아래 2개를 추가했다.
@@ -221,6 +232,7 @@ npm run build
 - R5 검증 증거: `/mnt/ssd240/evidence/fullmoon-replay/r5/` (R5_GATE, 대용량 성능 실측, 1.16–1.21 호환 매트릭스, 복구 시나리오, UI 접근성·대형 라이브러리 실측, 전체 명령 로그)
 - R6 안정화 증거: `/mnt/ssd120/evidence/fullmoon-replay/` (fix-first 실패·통과 로그, 한글 경로 MP4 ffprobe/ffmpeg 실측, 전체 게이트 로그, SHA256SUMS)
 - R7 안정화 증거: `/mnt/ssd120/evidence/fullmoon-replay/` (프록시 취소 fix-first 실패·통과 로그, 한글 경로 MP4 FFmpeg/ffprobe 실측, 전체 게이트 로그, R7_SHA256SUMS)
+- R8 안정화 증거: `/mnt/ssd120/evidence/fullmoon-replay/` (동시 리플레이 인계 레지스트리 경합 fix-first 실패·통과 로그, 한글 경로 MP4 FFmpeg/ffprobe 실측, 전체 게이트 로그, R8_SHA256SUMS)
 - R4 통합 검증 증거: `/mnt/ssd240/evidence/fullmoon-replay/r4/` (R4_GATE, 브리지 UI 캡처, `.mcpr` SHA-256 왕복 실측, 멀티캠 FFmpeg 렌더·ffprobe, 전체 명령 로그)
 - R3 브리지 검증 증거: `/mnt/ssd240/evidence/fullmoon-replay/r3/` (Java 테스트·모드 빌드, Rust replaymod 테스트, TS 계약, 의존성 스캔)
 - R2 스크린샷·브라우저 검증 증거: `/mnt/ssd240/evidence/fullmoon-replay/r2-ui/`
