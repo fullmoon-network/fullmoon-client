@@ -4622,15 +4622,14 @@ mod tests {
             "secondPresent": second_present,
             "sourceProbes": source_probes,
         });
-        let evidence_dir = std::env::var_os("FULLMOON_R8_EVIDENCE")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("/mnt/ssd120/evidence/fullmoon-replay/r8-artifacts"));
-        std::fs::create_dir_all(&evidence_dir).unwrap();
-        std::fs::write(
-            evidence_dir.join("concurrent-handoff-observed.json"),
-            serde_json::to_vec_pretty(&evidence).unwrap(),
-        )
-        .unwrap();
+        if let Some(dir) = std::env::var_os("FULLMOON_R8_EVIDENCE").map(PathBuf::from) {
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("concurrent-handoff-observed.json"),
+                serde_json::to_vec_pretty(&evidence).unwrap(),
+            )
+            .unwrap();
+        }
 
         assert_eq!(
             registry.len(),

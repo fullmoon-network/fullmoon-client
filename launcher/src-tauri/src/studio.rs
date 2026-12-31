@@ -6123,9 +6123,16 @@ mod tests {
     }
 
     fn evidence_dir() -> PathBuf {
-        std::env::var("FULLMOON_STUDIO_EVIDENCE")
+        let dir = std::env::var_os("FULLMOON_STUDIO_EVIDENCE")
             .map(PathBuf::from)
-            .unwrap_or_else(|_| PathBuf::from("/mnt/ssd120/evidence/fullmoon-studio"))
+            .unwrap_or_else(|| {
+                std::env::var_os("CARGO_TARGET_DIR")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target"))
+                    .join("studio-evidence")
+            });
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
     }
 
     fn video_clip(id: &str, asset_id: Option<&str>, start: f64, duration: f64) -> StudioClip {
@@ -12816,7 +12823,6 @@ mod tests {
         let fixtures = root.join("fixtures");
         std::fs::create_dir_all(&fixtures).unwrap();
         let evidence = evidence_dir();
-        std::fs::create_dir_all(&evidence).unwrap();
 
         let source = fixtures.join("한글 리플레이 전환.mp4");
         let status = std::process::Command::new("ffmpeg")

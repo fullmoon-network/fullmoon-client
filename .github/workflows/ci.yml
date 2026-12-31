@@ -44,18 +44,15 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: launcher/src-tauri
-      # Tauri's Linux deps are not needed for `cargo check` to type-check,
-      # but glib/soup headers are: install the minimal set.
+      # Studio and ReplayMod exercise real FFmpeg renders, probes and font paths.
       - run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             libglib2.0-dev libgtk-3-dev libwebkit2gtk-4.1-dev \
-            libayatana-appindicator3-dev librsvg2-dev
-      - run: cargo check
+            libayatana-appindicator3-dev librsvg2-dev ffmpeg fonts-dejavu-core
+      - run: cargo check --locked
         working-directory: launcher/src-tauri
-      # hud.rs tests were already stale against the catalogue defaults (8,8 vs 16,56) before
-      # this branch touched Linux; they are not part of this gate until someone owns them.
-      - run: cargo test -- --skip hud
+      - run: cargo test --locked -- --test-threads=1
         working-directory: launcher/src-tauri
 
   mod:
@@ -70,6 +67,9 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
       - run: ./gradlew build
         working-directory: i3/mod
+      - name: Build and test the optional ReplayMod bridge
+        run: ./gradlew build
+        working-directory: pinion-mod
       - uses: actions/upload-artifact@v4
         with:
           name: fullmoon-client-jar
