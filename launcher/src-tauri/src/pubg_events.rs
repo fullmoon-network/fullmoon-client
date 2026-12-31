@@ -54,6 +54,15 @@ const FEED_SHAPE_CHANGE_MIN: f32 = 0.02;
 /// Maximum drop in the top band's peak foreground luma relative to the
 /// previous frame before it is treated as a fade of the existing row.
 const FEED_FADE_PEAK_RATIO: f32 = 0.90;
+/// Maximum share of the previous top-band foreground cells that may become
+/// newly foreground while a row is fading under lossy compression. A fade
+/// drops glyph cells (with only a little codec noise); a genuinely new row
+/// replaces most of the band's glyph mask.
+const FEED_FADE_NEW_CELL_RATIO: f32 = 0.15;
+/// Maximum number of top rows the band comparison may slide the previous band
+/// down to re-align a fading row whose dimmest top glyph rows fell below the
+/// foreground floor.
+const FEED_FADE_ALIGN_ROWS: usize = 6;
 /// Most kill-feed rows that can queue behind the 650 ms spacing guard. A
 /// four-player squad wipe scrolls only a handful of rows in one burst; the
 /// cap just keeps an anomalous runaway flow from growing the queue forever.
@@ -625,52 +634,91 @@ fn classify(r: u8, g: u8, b: u8, fg_floor: u8) -> (bool, bool, bool, bool, bool)
 /// new row; an unchanged older row must therefore compare equal after the
 /// vertical shift rather than looking like a brand-new row.
 ///
-/// Returns `(shape_change, previous_subset_current, current_subset_previous)`
-/// where the fractions are measured over the taller band's rows. Pixel values
-/// may be either full ROI mask cells or the binary `feed_prev_mask` cells.
+/// Returns the shape comparison measured over the taller band's rows, plus
+/// the directional foreground-cell counts used to tell a fading row from a
+/// genuinely new one under lossy compression. Pixel values may be either full
+/// ROI mask cells or the binary `feed_prev_mask` cells.
+#[derive(Clone, Copy, Debug, Default)]
+struct BandShapeChange {
+    shape: f32,
+    previous_subset_current: bool,
+    current_subset_previous: bool,
+    only_current: usize,
+    only_previous: usize,
+    previous_cells: usize,
+}
+
 fn band_relative_shape_change(
     current: &[u8],
     current_band: (usize, usize),
     previous: &[u8],
     previous_band: (usize, usize),
     width: usize,
-) -> (f32, bool, bool) {
+) -> BandShapeChange {
     let occupied = |value: u8| value & CELL_FG_MASK != 0 && value & CELL_BACKGROUND == 0;
     let cur_h = current_band.1.saturating_sub(current_band.0);
     let prev_h = previous_band.1.saturating_sub(previous_band.0);
+    // A fading row loses its dimmest top glyph rows first, so the band's top
+    // edge slides down while the surviving rows stay in place. Compare the
+    // current band with the previous band's top aligned to each of its first
+    // few rows (shift 0 is the plain top alignment that also absorbs a
+    // whole-row shift when a new row pushes an older one down) and keep the
+    // best fit. A genuinely different row disagrees under every alignment.
+    let max_shift = prev_h.saturating_sub(cur_h).min(FEED_FADE_ALIGN_ROWS);
     let rows = cur_h.max(prev_h);
-    let mut changed = 0usize;
-    let mut cells = 0usize;
-    let mut only_current = 0usize;
-    let mut only_previous = 0usize;
-    for row in 0..rows {
-        for x in 0..width {
-            let cur = row < cur_h
-                && current
-                    .get((current_band.0 + row) * width + x)
-                    .is_some_and(|&value| occupied(value));
-            let prev = row < prev_h
-                && previous
-                    .get((previous_band.0 + row) * width + x)
-                    .is_some_and(|&value| occupied(value));
-            cells += 1;
-            if cur != prev {
-                changed += 1;
-            }
-            if cur && !prev {
-                only_current += 1;
-            }
-            if prev && !cur {
-                only_previous += 1;
+    let mut best: Option<BandShapeChange> = None;
+    let mut best_changed = usize::MAX;
+    for shift in 0..=max_shift {
+        let mut changed = 0usize;
+        let mut cells = 0usize;
+        let mut only_current = 0usize;
+        let mut only_previous = 0usize;
+        let mut previous_cells = 0usize;
+        for row in 0..rows {
+            for x in 0..width {
+                let cur = row < cur_h
+                    && current
+                        .get((current_band.0 + row) * width + x)
+                        .is_some_and(|&value| occupied(value));
+                // Previous row `row + shift` lines up with current row `row`.
+                let prev_row = row + shift;
+                let prev = prev_row < prev_h
+                    && previous
+                        .get((previous_band.0 + prev_row) * width + x)
+                        .is_some_and(|&value| occupied(value));
+                cells += 1;
+                if cur != prev {
+                    changed += 1;
+                }
+                if cur && !prev {
+                    only_current += 1;
+                }
+                if prev {
+                    previous_cells += 1;
+                    if !cur {
+                        only_previous += 1;
+                    }
+                }
             }
         }
+        if best.is_none() || changed < best_changed {
+            best_changed = changed;
+            let shape = if cells > 0 {
+                changed as f32 / cells as f32
+            } else {
+                0.0
+            };
+            best = Some(BandShapeChange {
+                shape,
+                previous_subset_current: only_previous == 0,
+                current_subset_previous: only_current == 0,
+                only_current,
+                only_previous,
+                previous_cells,
+            });
+        }
     }
-    let shape = if cells > 0 {
-        changed as f32 / cells as f32
-    } else {
-        0.0
-    };
-    (shape, only_previous == 0, only_current == 0)
+    best.unwrap_or_default()
 }
 
 impl Vision {
@@ -1220,6 +1268,7 @@ impl Vision {
                 let mut shape = 0.0f32;
                 let mut same_band = false;
                 let mut replaced = false;
+                let mut change = BandShapeChange::default();
                 if previous_same {
                     if let Some(previous_band) = self.feed_prev_band {
                         // A band that appeared well above the previous top
@@ -1231,21 +1280,21 @@ impl Vision {
                             shape = 1.0;
                             replaced = true;
                         } else {
-                            let (aligned, previous_subset_current, current_subset_previous) =
-                                band_relative_shape_change(
-                                    &mask[..roi.w * roi.h],
-                                    (start, end),
-                                    &self.feed_prev_mask,
-                                    previous_band,
-                                    roi.w,
-                                );
+                            change = band_relative_shape_change(
+                                &mask[..roi.w * roi.h],
+                                (start, end),
+                                &self.feed_prev_mask,
+                                previous_band,
+                                roi.w,
+                            );
                             let same_position = start.abs_diff(previous_band.0) <= 2;
-                            same_band = aligned <= FEED_SHAPE_CHANGE_MIN
-                                || current_subset_previous
-                                || (previous_subset_current && same_position);
-                            shape = if same_band { 0.0 } else { aligned };
-                            replaced =
-                                !same_band && !previous_subset_current && !current_subset_previous;
+                            same_band = change.shape <= FEED_SHAPE_CHANGE_MIN
+                                || change.current_subset_previous
+                                || (change.previous_subset_current && same_position);
+                            shape = if same_band { 0.0 } else { change.shape };
+                            replaced = !same_band
+                                && !change.previous_subset_current
+                                && !change.current_subset_previous;
                         }
                     } else {
                         // No previous band (for example after feed tracking
@@ -1274,11 +1323,21 @@ impl Vision {
                         };
                     }
                 }
-                let fading = previous_same
-                    && same_band
-                    && self.feed_prev_peak.is_some_and(|previous| {
-                        previous > 0 && (peak as f32) < (previous as f32) * FEED_FADE_PEAK_RATIO
-                    });
+                let peak_fell = self.feed_prev_peak.is_some_and(|previous| {
+                    previous > 0 && (peak as f32) < (previous as f32) * FEED_FADE_PEAK_RATIO
+                });
+                // Under lossy compression an alpha fade no longer keeps a
+                // bit-exact glyph mask: quantisation drops some foreground
+                // cells and invents a few noise cells, so the band no longer
+                // looks "same" (or peaks can even stay clipped). Treat a
+                // mostly-dropping mask with only sparse new foreground cells
+                // as a fade of the same row instead of re-emitting it.
+                let compressed_fade = !same_band
+                    && change.only_previous > 0
+                    && change.previous_cells > 0
+                    && (change.only_current as f32)
+                        <= (change.previous_cells as f32) * FEED_FADE_NEW_CELL_RATIO;
+                let fading = previous_same && ((same_band && peak_fell) || compressed_fade);
                 self.feed_prev_mask.fill(0);
                 for yy in start..end {
                     for xx in 0..roi.w {
@@ -5655,6 +5714,272 @@ mod tests {
         assert!(
             !later.contains(&EventKind::Knock) && !later.contains(&EventKind::Headshot),
             "the new row after the fade was misclassified: {later:?}"
+        );
+    }
+
+    /// Deterministic 4:2:0 + block-quantiser stand-in for the lossy H.264/JPEG
+    /// encode between the game and the detector. ffmpeg JPEG (q≈28) and 4:2:0
+    /// YUV quantisation at a 640x360 capture scale churn the kill-feed glyph
+    /// mask during an alpha fade — dropping some foreground cells and
+    /// inventing a few noise cells — which used to read as a brand-new row.
+    /// Keeping the quantiser inline lets this unit regression run without an
+    /// external encoder.
+    fn quantise_like_420(frame: &[u8], w: usize, h: usize, qy: i32, qc: i32) -> Vec<u8> {
+        let mut y = vec![0i32; w * h];
+        let mut cb = vec![0i32; w * h];
+        let mut cr = vec![0i32; w * h];
+        for i in 0..w * h {
+            let r = frame[i * 3] as i32;
+            let g = frame[i * 3 + 1] as i32;
+            let b = frame[i * 3 + 2] as i32;
+            y[i] = ((77 * r + 150 * g + 29 * b) >> 8).clamp(0, 255);
+            cb[i] = ((-43 * r - 85 * g + 128 * b) >> 8) + 128;
+            cr[i] = ((128 * r - 107 * g - 21 * b) >> 8) + 128;
+        }
+        // Round symmetrically around the mid-grey origin so quantising
+        // chroma does not bias it toward neutral.
+        let quant = |v: i32, q: i32| -> i32 {
+            let d = v - 128;
+            let step = if d >= 0 { (d + q / 2) / q } else { -((-d + q / 2) / q) };
+            (128 + step * q).clamp(0, 255)
+        };
+        let mut out = vec![0u8; w * h * 3];
+        for by in (0..h).step_by(8) {
+            for bx in (0..w).step_by(8) {
+                let (mut cb_sum, mut cr_sum) = (0i32, 0i32);
+                for yy in by..(by + 8).min(h) {
+                    for xx in bx..(bx + 8).min(w) {
+                        cb_sum += cb[yy * w + xx];
+                        cr_sum += cr[yy * w + xx];
+                    }
+                }
+                let n = (((by + 8).min(h) - by) * ((bx + 8).min(w) - bx)) as i32;
+                let cb_avg = quant(cb_sum / n, qc);
+                let cr_avg = quant(cr_sum / n, qc);
+                for yy in by..(by + 8).min(h) {
+                    for xx in bx..(bx + 8).min(w) {
+                        let i = yy * w + xx;
+                        let yq = quant(y[i], qy);
+                        let r = yq + (((cr_avg - 128) * 359) >> 8);
+                        let g = yq - (((cb_avg - 128) * 88 + (cr_avg - 128) * 183) >> 8);
+                        let b = yq + (((cb_avg - 128) * 454) >> 8);
+                        out[i * 3] = r.clamp(0, 255) as u8;
+                        out[i * 3 + 1] = g.clamp(0, 255) as u8;
+                        out[i * 3 + 2] = b.clamp(0, 255) as u8;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Bilinear resample of a `gw x gh` window frame into the `rect` (x, y, w, h)
+    /// of an `out_w x out_h` capture frame, modelling a 21:9 ultrawide window
+    /// rendered inside a 16:9 capture with letterbox / pillarbox bars.
+    fn resample_into_rect(
+        game: &[u8],
+        gw: usize,
+        gh: usize,
+        out_w: usize,
+        out_h: usize,
+        rect: (usize, usize, usize, usize),
+    ) -> Vec<u8> {
+        let mut out = vec![0u8; out_w * out_h * 3];
+        let (rx, ry, rw, rh) = rect;
+        for y in 0..rh {
+            for x in 0..rw {
+                let gx = (x as f32 + 0.5) * gw as f32 / rw as f32 - 0.5;
+                let gy = (y as f32 + 0.5) * gh as f32 / rh as f32 - 0.5;
+                let x0 = gx.floor().max(0.0) as usize;
+                let y0 = gy.floor().max(0.0) as usize;
+                let x1 = (x0 + 1).min(gw - 1);
+                let y1 = (y0 + 1).min(gh - 1);
+                let fx = (gx - gx.floor()).clamp(0.0, 1.0);
+                let fy = (gy - gy.floor()).clamp(0.0, 1.0);
+                let oi = ((ry + y) * out_w + rx + x) * 3;
+                for c in 0..3 {
+                    let p00 = game[(y0 * gw + x0) * 3 + c] as f32;
+                    let p10 = game[(y0 * gw + x1) * 3 + c] as f32;
+                    let p01 = game[(y1 * gw + x0) * 3 + c] as f32;
+                    let p11 = game[(y1 * gw + x1) * 3 + c] as f32;
+                    let top = p00 * (1.0 - fx) + p10 * fx;
+                    let bot = p01 * (1.0 - fx) + p11 * fx;
+                    out[oi + c] = (top * (1.0 - fy) + bot * fy).round() as u8;
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn compressed_letterboxed_ultrawide_fade_does_not_reemit_feed_row() {
+        // Real captures sit behind a lossy H.264/JPEG encoder, and a 21:9
+        // ultrawide window fitted into a 16:9 capture lands on non-integer
+        // bounds. As the kill-feed row fades, the codec drops its dimmest
+        // glyph rows and invents a little noise, so both the band's top edge
+        // and its bit-exact glyph mask move. The row used to be read as a
+        // brand-new row and the same Kill was emitted again once the 650 ms
+        // spacing guard opened. Model the capture pipeline deterministically
+        // (4:2:0 quantisation + letterbox/pillarbox resample, no external
+        // encoder) and require exactly one Kill per row with a quiet fade.
+        const FW: usize = 640;
+        const FH: usize = 360;
+
+        let moving = |phase: u32| -> Vec<u8> {
+            let mut out = vec![0u8; FW * FH * 3];
+            for y in 0..FH {
+                for x in 0..FW {
+                    let i = (y * FW + x) * 3;
+                    let gx = (x / 2) as u32;
+                    let gy = (y / 2) as u32;
+                    let wave = ((gx / 3 + gy / 5 + phase) % 40) as u8;
+                    out[i] = 22 + wave;
+                    out[i + 1] = 28 + wave;
+                    out[i + 2] = 38 + wave;
+                }
+            }
+            draw_alive_hud(&mut out, FW);
+            out
+        };
+
+        // (label, window size, HUD qx, content in 320x180 canonical, content
+        // rect in the 640x360 capture). The 21:9 window is both width-fitted
+        // (letterbox bars top/bottom) and placed on a mixed non-integer
+        // letterbox/pillarbox rect; the 4:3 window is pillarboxed.
+        let cases: [(&str, (u32, u32), f32, (i32, i32, i32, i32), (usize, usize, usize, usize)); 3] = [
+            (
+                "21:9-letterbox-fit",
+                (3440, 1440),
+                0.75,
+                (0, 23, 320, 134),
+                (0, 46, 640, 268),
+            ),
+            (
+                "21:9-letterbox-mixed",
+                (3440, 1440),
+                0.75,
+                (17, 30, 286, 120),
+                (33, 60, 573, 240),
+            ),
+            (
+                "4:3-pillarbox",
+                (1920, 1440),
+                1.0,
+                (40, 0, 240, 180),
+                (80, 0, 480, 360),
+            ),
+        ];
+
+        let mut failures: Vec<String> = Vec::new();
+        for (label, (window_w, window_h), qx, (cx, cy, cw, ch), rect) in cases {
+            let content = ContentMap {
+                x: cx,
+                y: cy,
+                w: cw,
+                h: ch,
+                rotation: 0,
+                flipped: false,
+            };
+            let render = |phase: u32, feed: Option<(&[u8], f32)>| -> Vec<u8> {
+                let base = moving(phase);
+                let game = match feed {
+                    Some((overlay, alpha)) => fade_frame(&base, overlay, alpha),
+                    None => base,
+                };
+                resample_into_rect(&game, FW, FH, FW, FH, rect)
+            };
+
+            let kill = ui_feed(FW, FH, qx, 1.0, false, false);
+            let headshot = ui_feed(FW, FH, qx, 1.0, true, false);
+
+            let mut frames: Vec<Vec<u8>> = Vec::new();
+            for phase in 100..106 {
+                frames.push(render(phase, None));
+            }
+            let mut phase = 106u32;
+            frames.push(render(phase, Some((&kill, 1.0))));
+            for step in 1..=10 {
+                phase += 1;
+                frames.push(render(phase, Some((&kill, 1.0 - step as f32 * 0.07))));
+            }
+            for _ in 0..4 {
+                phase += 1;
+                frames.push(render(phase, None));
+            }
+            phase += 1;
+            frames.push(render(phase, Some((&headshot, 1.0))));
+
+            // Model the encoder: 4:2:0 chroma subsampling plus luma/chroma
+            // quantisation at a strength matching the ffmpeg JPEG q=28 and
+            // low-bitrate H.264 measurements.
+            let frames: Vec<Vec<u8>> = frames
+                .iter()
+                .map(|frame| quantise_like_420(frame, FW, FH, 16, 8))
+                .collect();
+
+            let start = Instant::now();
+            let mut vision = Vision::with_content(Some(content));
+            vision.set_window_size(window_w, window_h);
+            let mut tracker = Tracker::default();
+            let mut emitted: Vec<(usize, Vec<EventKind>)> = Vec::new();
+            let mut clock = 0u64;
+            for (idx, frame) in frames.iter().enumerate() {
+                clock += 333;
+                let now = start + Duration::from_millis(clock);
+                let mut added = Vec::new();
+                for detection in vision.analyze(
+                    &Frame {
+                        width: FW,
+                        height: FH,
+                        rgb: frame,
+                    },
+                    now,
+                ) {
+                    if tracker.push_from(now, detection.kind, detection.roi) == Push::Added {
+                        added.push(detection.kind);
+                    }
+                }
+                if !added.is_empty() {
+                    emitted.push((idx, added));
+                }
+            }
+
+            let summary: Vec<String> = emitted
+                .iter()
+                .map(|(idx, kinds)| format!("{idx}:{kinds:?}"))
+                .collect();
+            let flat: Vec<EventKind> =
+                emitted.iter().flat_map(|(_, kinds)| kinds.iter().copied()).collect();
+            let kills = flat.iter().filter(|&&k| k == EventKind::Kill).count();
+            let headshots = flat.iter().filter(|&&k| k == EventKind::Headshot).count();
+            let knocks = flat.iter().filter(|&&k| k == EventKind::Knock).count();
+            println!(
+                "PUBG_COMPRESSED_FADE_MEASURE {{\"case\":\"{label}\",\"frames\":{},\"emitted\":{summary:?},\"kills\":{kills},\"headshots\":{headshots},\"knocks\":{knocks}}}",
+                frames.len()
+            );
+
+            // Frame 6 is the opaque Kill row, frames 7-16 its alpha fade
+            // (1.00 -> 0.30), frames 17-20 quiet, frame 21 the Headshot row.
+            let kill_frames: Vec<usize> = emitted
+                .iter()
+                .filter(|(_, kinds)| kinds.contains(&EventKind::Kill))
+                .map(|(idx, _)| *idx)
+                .collect();
+            if kill_frames != vec![6, 21] || kills != 2 {
+                failures.push(format!(
+                    "{label}: expected one Kill on frames [6, 21], emitted {summary:?}"
+                ));
+            }
+            if headshots != 1 || knocks != 0 {
+                failures.push(format!(
+                    "{label}: expected 1 Headshot and 0 Knock, got headshots={headshots} knocks={knocks}: {summary:?}"
+                ));
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "compressed ultrawide fade re-emitted or misclassified feed rows: {}",
+            failures.join("; ")
         );
     }
 
