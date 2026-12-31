@@ -2027,6 +2027,32 @@ async fn ffmpeg_true_peak_db_async(
 
 // ── proxy cache (480p / 720p) ────────────────────────────────
 
+/// Removes an unpublished temporary output when a transcode future is
+/// cancelled, times out, or returns an error before the atomic rename.
+/// `Drop` is synchronous because async cleanup cannot run when a future is
+/// cancelled.
+struct TempOutputGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempOutputGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for TempOutputGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 async fn proxy_for(root: &Path, asset: &StudioAsset, height: u32) -> Result<(PathBuf, bool)> {
     if !matches!(height, 480 | 720) {
         return Err(Error::Invalid("proxy height must be 480 or 720".into()));
@@ -2051,6 +2077,7 @@ async fn proxy_for(root: &Path, asset: &StudioAsset, height: u32) -> Result<(Pat
         ".{key}-{height}-{}.mp4",
         uuid::Uuid::new_v4().simple()
     ));
+    let mut temp_guard = TempOutputGuard::new(temp.clone());
     let scale = if asset.width >= asset.height && asset.width > 0 {
         format!("scale=-2:min(ih\\,{height})")
     } else {
@@ -2096,13 +2123,13 @@ async fn proxy_for(root: &Path, asset: &StudioAsset, height: u32) -> Result<(Pat
     ];
     let output = run_capped(&ffmpeg, args, None, Duration::from_secs(180)).await?;
     if !output.status.success() {
-        let _ = tokio::fs::remove_file(&temp).await;
         return Err(Error::Invalid(format!(
             "proxy encode failed: {}",
             stderr_tail(&output.stderr)
         )));
     }
     replace_file(&temp, &cache).await?;
+    temp_guard.disarm();
     Ok((cache, false))
 }
 
@@ -10399,4 +10426,277 @@ mod tests {
         let _ = std::fs::remove_dir_all(&outputs);
     }
 
+    fn list_hidden_proxy_files(root: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(proxies_dir(root))
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                    .filter(|name| name.starts_with('.') && name.ends_with(".mp4"))
+                    .collect()
+            })
+            .unwrap_or_default();
+        names.sort();
+        names
+    }
+
+    fn ffprobe_json(path: &Path) -> serde_json::Value {
+        let output = std::process::Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-print_format",
+                "json",
+                "-show_format",
+                "-show_streams",
+            ])
+            .arg(path)
+            .output()
+            .expect("ffprobe failed to start");
+        assert!(
+            output.status.success(),
+            "ffprobe failed for {}: {}",
+            path.display(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice(&output.stdout).expect("ffprobe returned invalid JSON")
+    }
+
+    /// Regression (R7): cancelling an active proxy transcode must kill FFmpeg
+    /// and remove the hidden partial MP4. A successful retry must still produce
+    /// a real 480p H.264 proxy with audio that ffprobe can validate.
+    #[tokio::test]
+    async fn r7_proxy_transcode_cancel_removes_partial_temp_and_success_verifies_with_ffprobe() {
+        let root = scratch_dir("r7-proxy-cancel");
+        let fixtures = root.join("fixtures");
+        std::fs::create_dir_all(&fixtures).unwrap();
+        let evidence = evidence_dir();
+        std::fs::create_dir_all(&evidence).unwrap();
+
+        let source = fixtures.join("한글 리플레이 전환.mp4");
+        let status = std::process::Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=s=3840x2160:r=60:d=4",
+                "-an",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-crf",
+                "30",
+                "-pix_fmt",
+                "yuv420p",
+            ])
+            .arg(&source)
+            .status()
+            .expect("ffmpeg long fixture generation failed to start");
+        assert!(status.success(), "long proxy fixture generation failed");
+
+        let source_probe = ffprobe_json(&source);
+        let source_stream = source_probe["streams"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|stream| stream["codec_type"] == "video")
+            .expect("source fixture must have a video stream");
+        assert_eq!(source_stream["width"].as_u64(), Some(3840));
+        assert_eq!(source_stream["height"].as_u64(), Some(2160));
+
+        let mut imported = import_media_in(&root, &[source.to_string_lossy().into_owned()])
+            .await
+            .unwrap();
+        let asset = imported.assets.remove(0);
+        assert_eq!(asset.kind, StudioAssetKind::Video);
+        assert_eq!((asset.width, asset.height), (3840, 2160));
+
+        let proxies = proxies_dir(&root);
+        let key = sanitize_key(&asset.id, "asset");
+        let temp_prefix = format!(".{key}-480-");
+        let cache = proxies.join(format!("{key}-480.mp4"));
+        let root_for_task = root.clone();
+        let asset_for_task = asset.clone();
+        let started = Instant::now();
+        let task =
+            tokio::spawn(async move { proxy_for(&root_for_task, &asset_for_task, 480).await });
+
+        let mut observed_temp = None;
+        let mut observed_bytes = 0u64;
+        while started.elapsed() < Duration::from_secs(15) {
+            if let Ok(entries) = std::fs::read_dir(&proxies) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if name.starts_with(&temp_prefix) && name.ends_with(".mp4") {
+                        let path = entry.path();
+                        let len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                        if len > 0 {
+                            observed_temp = Some(path);
+                            observed_bytes = len;
+                            break;
+                        }
+                    }
+                }
+            }
+            if observed_temp.is_some() {
+                break;
+            }
+            if task.is_finished() {
+                let outcome = task.await;
+                panic!(
+                    "proxy transcode finished before cancellation could be exercised: {outcome:?}"
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let temp_path = observed_temp.expect("proxy transcode never created a partial temp file");
+        let temp_name = temp_path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let elapsed_before_cancel_ms = started.elapsed().as_millis() as u64;
+
+        task.abort();
+        let joined = task.await;
+        assert!(
+            joined.is_err() && joined.unwrap_err().is_cancelled(),
+            "proxy task must be cancelled while FFmpeg is active"
+        );
+        tokio::time::sleep(Duration::from_millis(350)).await;
+
+        let leftovers = list_hidden_proxy_files(&root);
+        let cancel_evidence = serde_json::json!({
+            "source": {
+                "path": source.to_string_lossy(),
+                "width": source_stream["width"],
+                "height": source_stream["height"],
+                "durationSec": source_probe["format"]["duration"],
+            },
+            "tempObserved": temp_name,
+            "tempBytesBeforeCancel": observed_bytes,
+            "elapsedBeforeCancelMs": elapsed_before_cancel_ms,
+            "taskCancelled": true,
+            "leftoverTempFiles": leftovers,
+            "cacheCreatedAfterCancel": cache.exists(),
+        });
+        std::fs::write(
+            evidence.join("proxy-cancel-observed.json"),
+            serde_json::to_vec_pretty(&cancel_evidence).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            leftovers.is_empty(),
+            "cancelled proxy transcode leaked temporary MP4 files: {leftovers:?}"
+        );
+        assert!(
+            !cache.exists(),
+            "cancelled proxy must not publish a cache file"
+        );
+
+        let small = fixtures.join("한글 리플레이 정상.mp4");
+        let status = std::process::Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=s=1280x720:r=30:d=1.2",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000:duration=1.2",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "64k",
+                "-shortest",
+                "-movflags",
+                "+faststart",
+            ])
+            .arg(&small)
+            .status()
+            .expect("ffmpeg small fixture generation failed to start");
+        assert!(status.success(), "small proxy fixture generation failed");
+        let mut imported_small = import_media_in(&root, &[small.to_string_lossy().into_owned()])
+            .await
+            .unwrap();
+        let small_asset = imported_small.assets.remove(0);
+        let (proxy_path, cached) = proxy_for(&root, &small_asset, 480).await.unwrap();
+        assert!(!cached, "first proxy encode must not report a cache hit");
+        assert!(proxy_path.is_file(), "proxy output was not written");
+        assert!(
+            list_hidden_proxy_files(&root).is_empty(),
+            "completed proxy left a hidden temp file behind"
+        );
+        let proxy_probe = ffprobe_json(&proxy_path);
+        let video = proxy_probe["streams"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|stream| stream["codec_type"] == "video")
+            .expect("proxy must contain a video stream");
+        let audio = proxy_probe["streams"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|stream| stream["codec_type"] == "audio")
+            .expect("proxy must contain an audio stream");
+        assert_eq!(video["codec_name"], "h264");
+        // 1280x720 scaled to height 480 keeps aspect with an even width.
+        assert_eq!(video["width"].as_u64(), Some(854));
+        assert_eq!(video["height"].as_u64(), Some(480));
+        assert_eq!(audio["codec_name"], "aac");
+        let duration: f64 = proxy_probe["format"]["duration"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(
+            (duration - 1.2).abs() < 0.2,
+            "proxy duration drifted: {duration}"
+        );
+        let (cached_path, hit) = proxy_for(&root, &small_asset, 480).await.unwrap();
+        assert!(
+            hit && cached_path == proxy_path,
+            "second proxy request must hit the cache"
+        );
+
+        std::fs::write(
+            evidence.join("proxy-output-ffprobe.json"),
+            serde_json::to_vec_pretty(&proxy_probe).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            evidence.join("proxy-success-observed.json"),
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "asset": small_asset.name,
+                "proxy": proxy_path.to_string_lossy(),
+                "cached": hit,
+                "codec": video["codec_name"],
+                "width": video["width"],
+                "height": video["height"],
+                "audioCodec": audio["codec_name"],
+                "durationSec": duration,
+                "hiddenTemps": list_hidden_proxy_files(&root),
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

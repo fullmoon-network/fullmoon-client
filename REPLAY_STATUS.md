@@ -16,6 +16,7 @@
 | **R4** | 인게임 브리지 UI 원클릭 연결, `.mcpr` SHA-256 무손실 왕복 실측, 1인칭·3인칭 멀티캠 Studio 실제 FFmpeg 렌더 검증 | **구현·검증 완료** |
 | **R5** | 대용량 성능·캐시, 버전 호환 매트릭스, 복구 시나리오, 접근성, 별도 승인·릴리즈 노트 초안 | **구현·검증 완료** |
 | **R6** | ReplayMod→Studio 절단 MP4 인계 검증, 유니코드 경로·기존 복구·취소 경로 안정성 재검증 | **구현·검증 완료** |
+| **R7** | ReplayMod→Studio 프록시 트랜스코드 취소·시간 초과 시 부분 임시 MP4 잔여물 정리 안정화 | **구현·검증 완료** |
 
 ## R1 완료 범위
 
@@ -156,6 +157,18 @@
 - [x] 검증: `cargo test`(replaymod 23개, import/cancel 2개), `npm test` 297개, `npx tsc --noEmit`, `npm run build`
 - [x] R6 증거: `/mnt/ssd120/evidence/fullmoon-replay/` (`R6_GATE.md`, `pre-fix-fail.log`, `post-fix-pass.log`, `r6-artifacts/truncation-sweep.json`, `SHA256SUMS`)
 
+## R7 안정화 완료 범위
+
+- [x] ReplayMod 영상 인계 후 Studio가 생성하는 480p/720p 프록시 트랜스코드의 임시 파일 잔여 실결함 수정
+  - `proxy_for`가 생성한 숨김 임시 MP4를 `TempOutputGuard`로 추적하고, 취소(future drop)·타임아웃·FFmpeg 실패·원자적 교체 실패 시 동기 `Drop`으로 정리
+  - 정상 완료 시 원자적 교체 후 guard를 해제해 캐시 파일만 게시
+  - 실제 FFmpeg로 만든 4K 60fps 한글 경로 MP4의 진행 중 트랜스코드를 취소해 부분 임시 MP4가 남지 않고 캐시가 게시되지 않음을 확인
+  - 같은 테스트에서 정상 1280×720 한글 경로 MP4의 480p 프록시를 생성하고 실제 `ffprobe`로 H.264 854×480·AAC·1.216초를 검증한 뒤 재요청 캐시 적중 확인
+  - fix-first: 패치 전 누수 실패(exit 101), 패치 후 동일 테스트 통과
+- [x] 기존 회귀 확인: replaymod 23개, 프록시 취소·정상 1개, 내보내기 취소 1개, 미디어 가져오기 배치 1개
+- [x] 검증: `npm test` 297개, `npx tsc --noEmit`, `npm run build`
+- [x] R7 증거: `/mnt/ssd120/evidence/fullmoon-replay/` (`R7_GATE.md`, `R7_pre-fix-fail.log`, `R7_post-fix-pass.log`, `r7-artifacts/`, `R7_SHA256SUMS`)
+
 ## R2 공개 계약
 
 R2에서 기존 6개 ReplayMod IPC에 아래 2개를 추가했다.
@@ -207,6 +220,7 @@ npm run build
 
 - R5 검증 증거: `/mnt/ssd240/evidence/fullmoon-replay/r5/` (R5_GATE, 대용량 성능 실측, 1.16–1.21 호환 매트릭스, 복구 시나리오, UI 접근성·대형 라이브러리 실측, 전체 명령 로그)
 - R6 안정화 증거: `/mnt/ssd120/evidence/fullmoon-replay/` (fix-first 실패·통과 로그, 한글 경로 MP4 ffprobe/ffmpeg 실측, 전체 게이트 로그, SHA256SUMS)
+- R7 안정화 증거: `/mnt/ssd120/evidence/fullmoon-replay/` (프록시 취소 fix-first 실패·통과 로그, 한글 경로 MP4 FFmpeg/ffprobe 실측, 전체 게이트 로그, R7_SHA256SUMS)
 - R4 통합 검증 증거: `/mnt/ssd240/evidence/fullmoon-replay/r4/` (R4_GATE, 브리지 UI 캡처, `.mcpr` SHA-256 왕복 실측, 멀티캠 FFmpeg 렌더·ffprobe, 전체 명령 로그)
 - R3 브리지 검증 증거: `/mnt/ssd240/evidence/fullmoon-replay/r3/` (Java 테스트·모드 빌드, Rust replaymod 테스트, TS 계약, 의존성 스캔)
 - R2 스크린샷·브라우저 검증 증거: `/mnt/ssd240/evidence/fullmoon-replay/r2-ui/`
