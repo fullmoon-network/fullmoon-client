@@ -1280,3 +1280,27 @@ E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 �
 - **한계(정직)**:
   - 비트레이트 회귀 실측은 2초 720p30 고엔트로피 픽스처에서 1,000 kbps 경계를 분리 검증한 것이다. 프리셋 4종 실측은 짧은 `testsrc2` 픽스처(12초 Discord 포함) 기준이므로 장편 실사 소재의 VBV 수렴·품질은 별도 측정이 필요하다.
   - 2초 VBV 버퍼는 클립 시작에서 1초분 버스트를 허용하므로 회귀 임계는 요청의 2배로 두었다. HEVC/AV1 하드웨어 인코더(NVENC/QSV/AMF/VideoToolbox/VA-API) 경로는 이번 소프트웨어 실측 범위 밖이다.
+
+### 실결함 수정: 좁게 계산된 자막 폭 예산으로 긴 숫자·기호·굵은 자막이 프레임/세이프에어리어 밖으로 잘리던 문제 (2026-12-31)
+
+- **원인**:
+  - `wrapCaptionText()`와 Rust `wrap_caption_text()`가 공유하는 문자 폭 모델이 `'1'`·`'J'`를 좁은 글자(0.34em)로, `~ + = < > $ ^ \``와 일부 기호를 0.48em로 계산했다. 번들 Pretendard(Regular/SemiBold/ExtraBold; CSS `font-weight: 700`은 800 ExtraBold로 매칭)와 FFmpeg 폴백 Noto Sans CJK의 실제 advance는 `'1'` 0.521em, `'J'` 0.558em, `'~'` 0.662em, `'W'` 1.027em, `'%'` 0.992em, `'가'` 0.920em이다.
+  - 42px 자막은 `0.82*1920 - 0.48*42 = 1554.24px`의 텍스트 예산 안에 들어가야 하는데, 모델이 108자리 숫자를 한 줄(37.005em)로 허용해 Noto 렌더 폭이 108×0.521×42 = 2363px가 되었다. 결과적으로 1920px 프레임 양끝이 잘리고 5% 세이프에어리어를 벗어났으며, 굵은 자막의 `W`/`%`/대문자/숫자도 ExtraBold 실측보다 좁게 계산됐다.
+  - 수정 전 1920×1080 실렌더(굵은 42px `"주문번호 " + "1"×120`): 줄바꿈 2줄, 흰 글자 bbox `[7,504,1919,582]`로 오른쪽 프레임 경계(1919)에 닿아 잘림, `edgesTouched=true`, `insideFivePercentSafeArea=false`, `pass=false`.
+- **수정(TS `model.ts` + Rust `studio.rs`, 동일 폭 표)**:
+  - 폭 버킷을 번들 Pretendard 3개 웨이트와 Noto Sans CJK 실측 최댓값 이상으로 재책정했다: `W`/`%` 1.060em, `M m w @ # &` 0.920em, `A-Z` 0.800em, `a-z`/`0-9` 0.720em, 좁은 글자(`i I l j t f r | . , : ; ' !`) 0.440em, 기타 ASCII 0.700em. CJK 1.040em과 이모지 클러스터 1.200em은 유지했다.
+  - `'1'`과 `'J'`를 좁은 버킷에서 제거해 각각 숫자/대문자 버킷으로 보냈다. 두 언어의 줄바꿈 결과는 여전히 동일하며, 기존 한글/혼합 자막 계약 문자열(42px 한글 80자, 48px 혼합 문장)은 바뀌지 않았다.
+  - 회귀 테스트: TS `E3: wide digit, symbol and bold caption lines stay inside the 82% safe-area budget`, Rust `caption_width_model_keeps_measured_wide_glyphs_inside_the_line_budget`. 실제 FFmpeg 증거 테스트 `caption_safe_area_render_evidence`(ignored) 추가.
+- **수정 전/후 실측** (`/mnt/ssd120/evidence/fullmoon-studio/caption-safe-area/{pre-fix,post-fix}/outputs/`, `pre-fix-*.log`, `post-fix-*.log`):
+  - 수정 전: TS/Rust 신규 회귀 테스트 실패(108/12자 vs 51/51/18자), 실렌더 `pass=false`, bbox `[7,504,1919,582]`, 2줄, `edgesTouched=true` (`pre-fix-ffmpeg.log`, `pre-fix-npm-test.log`, `pre-fix-rust-unit.log`).
+  - 수정 후: 동일 1920×1080@30 H.264/yuv420p 2.0s 렌더(`ffprobe`: `h264`, `1920×1080`, `30/1`, `yuv420p`, `bit_rate 71,104`)에서 3줄, bbox `[388,475,1530,607]`(정규화 x 0.202–0.797, y 0.440–0.563), `edgesTouched=false`, `insideFivePercentSafeArea=true`, `pass=true`. 렌더 textfile은 공유 wrap 결과와 byte-for-byte 일치.
+- **검증**:
+  - `PATH=/opt/node22/bin:$PATH npm test` → **171 passed / 0 failed** (`post-fix-npm-test.log`; 수정 전 170 passed / 1 failed: `pre-fix-npm-test.log`).
+  - `npx tsc --noEmit` → 통과, 출력 0바이트 (`post-fix-tsc.log`).
+  - `PATH=/opt/node22/bin:$PATH npm run build` → 통과(`index-D5swCzU-.js` 497.09 kB / gzip 157.52 kB, `post-fix-build.log`).
+  - `cargo test --offline -j 2 studio` → **35 passed / 0 failed / 21 ignored** (`post-fix-cargo-studio.log`).
+  - ignored 실렌더: `caption_safe_area_render_evidence` 수정 전 **1 failed** / 수정 후 **1 passed** (`pre-fix-ffmpeg.log`, `post-fix-ffmpeg.log`). `git diff --check` 통과.
+  - 테스트용 Vite/Chromium/FFmpeg 잔여 프로세스 없음. `release/client-1231-rc`·메인 저장소·타 레인·Opus·push·프로덕션 무접촉.
+- **한계(정직)**:
+  - 폭 표는 이 호스트에 설치된 번들 Pretendard Regular/SemiBold/ExtraBold와 Noto Sans CJK KR VF, 1920×1080 42px 자막에서 실측한 advance를 기준으로 했다. 다른 폰트 폴백(컬러 이모지 폰트, 사용자 지정 `FULLMOON_STUDIO_FONT`)은 실측 범위 밖이며, 이모지 클러스터 폭 1.2em은 종전 값을 유지했다.
+  - 실렌더 증거는 단일 자막 클립·0.5초 프레임 샘플 기준이다. 텍스트의 줄바꿈과 5% 세이프에어리어, 배경 박스 패딩을 포함한 폭 예산은 검증했지만 9:16 세로 캔버스는 별도 실렌더하지 않았다.

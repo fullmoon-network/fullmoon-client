@@ -3733,6 +3733,54 @@ test("E3: long Korean and English captions wrap identically in preview and FFmpe
   assert.ok(textLayer.includes("y_align=font"));
 });
 
+test("E3: wide digit, symbol and bold caption lines stay inside the 82% safe-area budget", () => {
+  // Measured advances (em) across bundled Pretendard Regular/SemiBold/
+  // ExtraBold (CSS weight 700 resolves to ExtraBold) and Noto Sans CJK.
+  // A 42px caption has 0.82*1920 - 0.48*42 = 1554.24px of text budget.
+  const textBudgetPx = 1554.24;
+  const measured = (ch: string): number => {
+    if (ch === "1") return 0.521;
+    if (ch === "J") return 0.558;
+    if (ch === "~") return 0.662;
+    if (ch === "W") return 1.027;
+    if (ch === "%") return 0.992;
+    if (ch === " ") return 0.251;
+    return ch.charCodeAt(0) < 128 ? 0.7 : 0.92;
+  };
+  const assertFits = (label: string, wrapped: string) => {
+    const widest = Math.max(
+      ...wrapped.split("\n").map((line) => [...line].reduce((sum, ch) => sum + measured(ch), 0) * 42),
+    );
+    assert.ok(
+      widest <= textBudgetPx,
+      `${label} line is ${widest.toFixed(1)}px > ${textBudgetPx.toFixed(1)}px budget: ${JSON.stringify(wrapped)}`,
+    );
+  };
+
+  const digits = model.wrapCaptionText("1".repeat(120), 42);
+  assert.deepEqual(digits.split("\n").map((line) => line.length), [51, 51, 18]);
+  assertFits("digits", digits);
+
+  const jays = model.wrapCaptionText("J".repeat(80), 42);
+  assert.equal(jays.split("\n").length, 2, "J is not a narrow glyph");
+  assertFits("J", jays);
+
+  const tildes = model.wrapCaptionText("~".repeat(100), 42);
+  assert.equal(tildes.split("\n").length, 2);
+  assertFits("tilde", tildes);
+
+  const wide = model.wrapCaptionText("W".repeat(40), 42);
+  assert.deepEqual(wide.split("\n").map((line) => line.length), [34, 6]);
+  assertFits("W", wide);
+
+  const percent = model.wrapCaptionText("%".repeat(40), 42);
+  assert.equal(percent.split("\n").length, 2);
+  assertFits("percent", percent);
+
+  const koreanDigits = model.wrapCaptionText(`주문번호 ${"1".repeat(120)}`, 42);
+  assertFits("korean+digits", koreanDigits);
+});
+
 test("E3: overlay and multiply blends keep RGB operands aligned with CSS", () => {
   assert.ok(preview.includes('multiply: "multiply"'));
   assert.ok(preview.includes('overlay: "overlay"'));

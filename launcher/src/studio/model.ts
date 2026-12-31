@@ -243,8 +243,10 @@ export function blankClip(patch: Partial<StudioClip> = {}): StudioClip {
 /* Captions are pre-wrapped with the same deterministic widths in the preview
  * and the Rust/FFmpeg text file. Counting em-widths in thousandths keeps the
  * line breaks independent of whether the browser uses Pretendard or the
- * exporter falls back to Noto Sans CJK, so the two renderers cannot disagree
- * about where a long Korean or English caption wraps. */
+ * exporter falls back to Noto Sans CJK. Each bucket is measured against the
+ * widest advance across Pretendard Regular/SemiBold/ExtraBold (CSS weight 700
+ * resolves to ExtraBold) and Noto Sans CJK so every line stays inside the
+ * 82% * 1920 safe-area budget after 0.24em box padding. */
 export const CAPTION_MAX_WIDTH_RATIO = 0.82;
 export const CAPTION_HORIZONTAL_PADDING_MILLI = 480;
 const CAPTION_LINE_BUDGET_MILLI = 1_574_400; // 0.82 * 1920 * 1000
@@ -270,11 +272,16 @@ function captionCharWidthMilli(ch: string): number {
   if (isCjkOrEmoji(ch)) {
     return cp >= 0x2600 && cp <= 0x27bf || cp >= 0x1f000 && cp <= 0x1faff ? 1200 : 1040;
   }
-  if ("MWmw@#%&".includes(ch)) return 920;
-  if ("ilIJjtfr1|.,:;'!".includes(ch)) return 340;
-  if (ch >= "A" && ch <= "Z") return 720;
-  if (/[A-Za-z0-9]/.test(ch)) return 620;
-  if (cp < 128) return 480;
+  // Measured maxima: W 1.027em, % 0.992em, M/m/@/& <= 0.895em,
+  // A-Z <= 0.763em, a-z/0-9 <= 0.682em, narrow <= 0.403em, other ASCII
+  // <= 0.662em (Noto "1" is 0.521em and "J" 0.558em, so they belong to the
+  // digit/uppercase buckets rather than the narrow bucket).
+  if (ch === "W" || ch === "%") return 1060;
+  if ("Mmw@#&".includes(ch)) return 920;
+  if ("iIljtfr|.,:;'!".includes(ch)) return 440;
+  if (ch >= "A" && ch <= "Z") return 800;
+  if (/[a-z0-9]/.test(ch)) return 720;
+  if (cp < 128) return 700;
   return 920;
 }
 

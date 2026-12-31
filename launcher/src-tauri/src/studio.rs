@@ -2799,9 +2799,11 @@ fn graphic_color_grade_filters(preset: StudioColorPreset) -> Vec<String> {
 }
 
 /* Keep caption line breaks identical to `wrapCaptionText()` in the editor.
- * Widths are thousandths of an em and deliberately conservative so a line that
- * fits here also fits the browser (Pretendard) and the FFmpeg fallback (Noto
- * Sans CJK) without either renderer silently wrapping it a second time. */
+ * Widths are thousandths of an em and deliberately conservative: each bucket
+ * is at least the widest advance measured across the bundled Pretendard
+ * Regular/SemiBold/ExtraBold faces (CSS weight 700 resolves to ExtraBold) and
+ * Noto Sans CJK, so every wrapped line fits the 82% * 1920 safe-area budget
+ * after 0.24em box padding in both the preview and FFmpeg drawtext. */
 const CAPTION_LINE_BUDGET_MILLI: f64 = 1_574_400.0; // 0.82 * 1920 * 1000
 const CAPTION_HORIZONTAL_PADDING_MILLI: i32 = 480;
 
@@ -2831,12 +2833,13 @@ fn caption_char_width_milli(ch: char) -> i32 {
         };
     }
     match ch {
-        'M' | 'W' | 'm' | 'w' | '@' | '#' | '%' | '&' => 920,
-        'i' | 'l' | 'I' | 'J' | 'j' | 't' | 'f' | 'r' | '1' | '|' | '.' | ',' | ':' | ';'
-        | '\'' | '!' => 340,
-        'A'..='Z' => 720,
-        'a'..='z' | '0'..='9' => 620,
-        c if (c as u32) < 128 => 480,
+        'W' | '%' => 1060,
+        'M' | 'm' | 'w' | '@' | '#' | '&' => 920,
+        'i' | 'I' | 'l' | 'j' | 't' | 'f' | 'r' | '|' | '.' | ',' | ':' | ';' | '\''
+        | '!' => 440,
+        'A'..='Z' => 800,
+        'a'..='z' | '0'..='9' => 720,
+        c if (c as u32) < 128 => 700,
         _ => 920,
     }
 }
@@ -7647,6 +7650,68 @@ mod tests {
         let _ = std::fs::remove_dir_all(&job);
     }
 
+    #[test]
+    fn caption_width_model_keeps_measured_wide_glyphs_inside_the_line_budget() {
+        // Measured advances (em) across the bundled Pretendard weights
+        // (Regular/SemiBold/ExtraBold; CSS weight 700 resolves to ExtraBold)
+        // and the Noto Sans CJK export fallback. A 42px caption has
+        // 0.82*1920 - 0.48*42 = 1554.24px of text budget after box padding.
+        let text_budget_px = 1554.24_f64;
+        let measured = |ch: char| match ch {
+            '1' => 0.521_f64,
+            'J' => 0.558,
+            '~' => 0.662,
+            'W' => 1.027,
+            '%' => 0.992,
+            ' ' => 0.251,
+            ch if ch.is_ascii() => 0.700,
+            _ => 0.920,
+        };
+        let assert_fits = |label: &str, wrapped: &str| {
+            let widest = wrapped
+                .lines()
+                .map(|line| {
+                    line.chars().map(measured).sum::<f64>() * 42.0
+                })
+                .fold(0.0_f64, f64::max);
+            assert!(
+                widest <= text_budget_px,
+                "{label} line is {widest:.1}px > {text_budget_px:.1}px budget: {wrapped:?}"
+            );
+        };
+
+        let digits = wrap_caption_text(&"1".repeat(120), 42.0);
+        assert_eq!(
+            digits.lines().map(|line| line.chars().count()).collect::<Vec<_>>(),
+            vec![51, 51, 18],
+            "wide digits must wrap at the corrected budget"
+        );
+        assert_fits("digits", &digits);
+
+        let jays = wrap_caption_text(&"J".repeat(80), 42.0);
+        assert_eq!(jays.lines().count(), 2, "J must not be treated as a narrow glyph");
+        assert_fits("J", &jays);
+
+        let tildes = wrap_caption_text(&"~".repeat(100), 42.0);
+        assert_eq!(tildes.lines().count(), 2);
+        assert_fits("tilde", &tildes);
+
+        let wide = wrap_caption_text(&"W".repeat(40), 42.0);
+        assert_eq!(
+            wide.lines().map(|line| line.chars().count()).collect::<Vec<_>>(),
+            vec![34, 6],
+            "bold W needs the ExtraBold advance"
+        );
+        assert_fits("W", &wide);
+
+        let percent = wrap_caption_text(&"%".repeat(40), 42.0);
+        assert_eq!(percent.lines().count(), 2);
+        assert_fits("percent", &percent);
+
+        let korean_digits = wrap_caption_text(&format!("주문번호 {}", "1".repeat(120)), 42.0);
+        assert_fits("korean+digits", &korean_digits);
+    }
+
     // ── real FFmpeg evidence harness ─────────────────────────
 
     fn ensure_fixtures(dir: &Path) {
@@ -10019,6 +10084,122 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "runs a real FFmpeg caption safe-area render and writes evidence"]
+    async fn caption_safe_area_render_evidence() {
+        let evidence = evidence_dir();
+        let outputs = evidence.join("outputs");
+        std::fs::create_dir_all(&outputs).unwrap();
+        let root = evidence.join("caption-safe-area-root");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let input = format!("주문번호 {}", "1".repeat(120));
+        let wrapped = wrap_caption_text(&input, 42.0);
+        let mut caption = text_clip("caption", 0.0, 2.0);
+        caption.pos_y = 0.0;
+        caption.text.as_mut().unwrap().content = input.clone();
+        caption.text.as_mut().unwrap().font_size = 42.0;
+        caption.text.as_mut().unwrap().bold = true;
+        let mut project = base_project("caption-safe-area", 1920, 1080, 30);
+        project.tracks = vec![StudioTrack {
+            id: "t-text".into(),
+            kind: StudioTrackKind::Text,
+            name: "Captions".into(),
+            clips: vec![caption],
+            ..StudioTrack::default()
+        }];
+        normalize_project(&mut project);
+
+        let destination = outputs.join("caption-safe-area.mp4");
+        let _ = std::fs::remove_file(&destination);
+        let req = StudioRenderRequest {
+            project,
+            preset: "local".into(),
+            codec: StudioCodec::H264,
+            width: 1920,
+            height: 1080,
+            fps: 30,
+            cap_mb: None,
+            bitrate_kbps: 6000,
+            destination: Some(destination.to_string_lossy().into_owned()),
+        };
+        let mut log = Vec::new();
+        let result = run_evidence_render(&root, &outputs, "caption-safe-area", &req, &mut log).await;
+
+        // The render job must contain the exact pre-wrapped caption.
+        let mut text_job = None;
+        for job in std::fs::read_dir(renders_dir(&root)).unwrap().flatten() {
+            for file in std::fs::read_dir(job.path()).unwrap().flatten() {
+                if file.file_name().to_string_lossy().starts_with("text")
+                    && file.file_name().to_string_lossy().ends_with(".txt")
+                {
+                    text_job = Some((file.path(), std::fs::read_to_string(file.path()).unwrap()));
+                }
+            }
+        }
+        let (text_path, textfile) = text_job.expect("real caption job did not write a textfile");
+        assert_eq!(textfile, wrapped, "render textfile must match shared wrapping");
+
+        let (white, bbox, bands) = white_bbox_from_mp4(&destination, "0.5", 1920, 1080);
+        let bbox = bbox.expect("caption bbox missing");
+        // The preview draws a 5% safe-area guide; exported captions must stay
+        // inside it with extra room for their background padding.
+        let safe_margin_x = 96u32;
+        let safe_margin_y = 54u32;
+        let edges_touched = bbox[0] == 0 || bbox[1] == 0 || bbox[2] == 1919 || bbox[3] == 1079;
+        let inside_safe_area = bbox[0] >= safe_margin_x
+            && bbox[2] < 1920 - safe_margin_x
+            && bbox[1] >= safe_margin_y
+            && bbox[3] < 1080 - safe_margin_y;
+        let pass = white > 100 && bands.len() >= 3 && inside_safe_area && !edges_touched;
+        let summary = serde_json::json!({
+            "input": input,
+            "fontSize": 42,
+            "bold": true,
+            "wrapped": wrapped,
+            "wrappedLines": wrapped.lines().count(),
+            "textfilePath": text_path,
+            "textfileMatches": true,
+            "width": 1920,
+            "height": 1080,
+            "safeAreaInsetPx": { "x": safe_margin_x, "y": safe_margin_y },
+            "whitePixels": white,
+            "bbox": bbox,
+            "bboxNormalized": {
+                "left": f64::from(bbox[0]) / 1920.0,
+                "right": f64::from(bbox[2] + 1) / 1920.0,
+                "top": f64::from(bbox[1]) / 1080.0,
+                "bottom": f64::from(bbox[3] + 1) / 1080.0,
+            },
+            "lineBands": bands,
+            "edgesTouched": edges_touched,
+            "insideFivePercentSafeArea": inside_safe_area,
+            "pass": pass,
+            "sizeBytes": result.size_bytes,
+            "filterGraphPath": result.filter_graph_path,
+            "renderLog": log,
+        });
+        std::fs::write(
+            outputs.join("caption-safe-area-summary.json"),
+            serde_json::to_vec_pretty(&summary).unwrap(),
+        )
+        .unwrap();
+        assert!(white > 100, "caption pixels missing from real render: {white}");
+        assert!(
+            bands.len() >= 3,
+            "wrapped caption should render at least three lines: {bands:?} ({wrapped:?})"
+        );
+        assert!(
+            !edges_touched,
+            "caption was clipped at the frame edge: bbox={bbox:?} ({wrapped:?})"
+        );
+        assert!(
+            inside_safe_area,
+            "caption escaped the 5% safe area: bbox={bbox:?} ({wrapped:?})"
+        );
     }
 
     #[tokio::test]
