@@ -24,6 +24,7 @@ import {
   MIN_CLIP_SEC,
   clamp,
   formatStudioTime,
+  maxMediaClipDuration,
   snapTime,
   timelineLength,
 } from "../studio/model.ts";
@@ -73,6 +74,7 @@ interface ClipDragState {
   mode: DragMode;
   originStart: number;
   originDuration: number;
+  maxDuration: number;
   desiredStart: number;
   desiredDuration: number;
   targetTrackId: string;
@@ -681,6 +683,10 @@ export function StudioTimeline(props: StudioTimelineProps) {
         mode,
         originStart: clip.start,
         originDuration: clip.duration,
+        maxDuration:
+          clip.kind === "media" || clip.kind === "audio"
+            ? maxMediaClipDuration(clip)
+            : clip.duration + 3600,
         desiredStart: clip.start,
         desiredDuration: clip.duration,
         targetTrackId: track.id,
@@ -736,23 +742,32 @@ export function StudioTimeline(props: StudioTimelineProps) {
           next.desiredDuration = originEnd - candidate;
           next.guide = snapped.snapped ? snapped.guide : null;
         } else {
-          let candidateEnd = Math.max(current.originStart + MIN_CLIP_SEC, current.originStart + current.originDuration + delta);
+          let candidateEnd = Math.max(
+            current.originStart + MIN_CLIP_SEC,
+            current.originStart + Math.min(current.originDuration + delta, current.maxDuration),
+          );
           const snapped = snapAt(candidateEnd, current.clipId);
-          if (snapped.snapped) candidateEnd = Math.max(current.originStart + MIN_CLIP_SEC, snapped.time);
+          if (snapped.snapped) {
+            candidateEnd = clamp(
+              snapped.time,
+              current.originStart + MIN_CLIP_SEC,
+              current.originStart + current.maxDuration,
+            );
+          }
           next.desiredDuration = candidateEnd - current.originStart;
           next.guide = snapped.snapped ? snapped.guide : null;
         }
         setDrag(next);
         dragRef.current = next;
       };
-      const onUp = () => {
+      const finishDrag = (commit: boolean) => {
         window.removeEventListener("pointermove", onMove);
         window.removeEventListener("pointerup", onUp);
-        window.removeEventListener("pointercancel", onUp);
+        window.removeEventListener("pointercancel", onCancel);
         const final = dragRef.current;
         setDrag(null);
         dragRef.current = null;
-        if (!final) return;
+        if (!commit || !final) return;
         const callbacks = liveRef.current.props;
         if (final.mode === "move") {
           callbacks.onMoveClip(
@@ -766,9 +781,11 @@ export function StudioTimeline(props: StudioTimelineProps) {
           callbacks.onTrimClip(final.clipId, "end", final.desiredStart + final.desiredDuration);
         }
       };
+      const onUp = () => finishDrag(true);
+      const onCancel = () => finishDrag(false);
       window.addEventListener("pointermove", onMove);
       window.addEventListener("pointerup", onUp);
-      window.addEventListener("pointercancel", onUp);
+      window.addEventListener("pointercancel", onCancel);
     },
     [compatible, snapAt],
   );

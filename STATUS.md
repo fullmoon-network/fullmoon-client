@@ -1468,3 +1468,16 @@
 - BattlEye 비침투: 변경 파일은 OS X11 화면 캡처(ffmpeg x11grab)·Wayland 캡처와 HUD 픽셀 분석만 다루는 `launcher/src-tauri/src/pubg_events.rs` 한 파일이다. PUBG 프로세스 메모리 읽기·DLL 인젝션·후킹·패킷 변조 없음. 정적 스캔에서 Rust 41(incl. build.rs) + web 43 파일 프로덕션 매치 0건, 변경 파일 전체(테스트 포함) 매치 0건(`invasive-scan.txt`). `scripts/battleye-boundary.test.ts` 4건을 포함한 `npm test` 65건이 통과했다.
 - 실측 재현: 1920×1080 합성 월드 6프레임으로 조용한 베이스라인을 학습한 뒤, 첫 번째 일반 킬피드 행을 넣어 `Kill`을 확인하고 333 ms 뒤 시프트된 두 번째 행(시안색 기절 마커 포함)을 투입했다. 수정 전 `pre-fix-feed-pending.log` **0 passed / 1 failed**: `rapid second feed row was dropped after the spacing cleared: []`. 수정 후 같은 테스트 `post-fix-feed-pending.log` **1 passed / 0 failed**로 +666 ms 샘플에서 `Knock`이 한 번 방출되고, 같은 행을 더 유지해도 재방출되지 않으며 `non_gameplay`가 false임을 확인했다.
 - 검증/한계: `CARGO_TARGET_DIR=/mnt/ssd120/build/fullmoon-pubg/cargo-target cargo test --offline -j 2 -- --test-threads=1` **206 passed / 0 failed / 54 ignored**(`cargo-test.log`, `pubg_events::tests` 40 passed / 0 failed / 20 ignored). `PATH=/opt/node22/bin:$PATH npm test` **65 passed / 0 failed**(`npm-test.log`), `npx tsc --noEmit` exit 0(`tsc.log`, 0 B), 최종 게이트 load1=1.56·io some avg10=7.42·MemAvailable 14348912 kB(`gate.txt`). 증거 `/mnt/ssd120/evidence/fullmoon-pubg/pubg-feed-pending/`. 한계: 합성 1920×1080 프레임만 단위 검증했고 실기 PUBG의 실제 행 삽입 애니메이션·유지 시간은 미검증이다. 650 ms 창 안에 서로 다른 행이 여러 개 들어오면 보류 상태가 하나뿐이라 한 번의 지연 방출로 합쳐지며, 같은 종류의 `Kill`이 1400 ms 안에 연속되면 기존 `Tracker` cooldown 계약이 계속 중복을 억제한다. 함께 관찰된 야간 저대비 금색 헤드샷 아이콘 누락은 기존 문서화된 별도 한계로 남겼다.
+
+## 후속: Fullmoon Studio 자동 크로스페이드 시간축 정합 (2026-12-31)
+- 3초 겹침 자막에서 프리뷰는 2초, FFmpeg 재정규화는 3초 페이드를 적용하던 불일치를 TS/Rust 공용 `MAX_AUTO_CROSSFADE=2` 상한으로 수정. 실제 FFmpeg 640×1000@30 렌더의 t=2.0/2.5/3.0 자막 alpha 최대 오차 **0.337→0.008**. 상세: `STUDIO_STATUS.md`, 증적: `/mnt/ssd120/evidence/fullmoon-studio/auto-crossfade-{before,after}.json`. 검증: `npm test` 166/166, `npx tsc --noEmit`, `npm run build`, `cargo test --offline -j 2 studio` 30 passed/14 ignored.
+
+## 후속: Fullmoon Studio 미디어 프리즈 상한·트림 길이 정합 (2026-12-31)
+- 10초 미디어 클립의 아웃포인트/Inspector duration을 25초로 늘리면 TS 프리즈는 10초로 잘리지만 duration은 25초로 남아, FFmpeg `tpad(10초)+trim(25초)` 레이어가 20초에서 끝나던 불일치를 수정했다. `MAX_FREEZE=10`·`maxMediaClipDuration()`을 단일 계약으로 두고 `trimClip`·Inspector duration/프리즈·타임라인 드래그·`normalizeProject`가 함께 클램프·동기화한다.
+- 실측: 10s@1x 아웃포인트 25s **duration 25→20초**, 불변식 오차 **5→0초**, 실제 FFmpeg 7.1.5 미디어 레이어 20초와 일치. 2x는 15초 상한, 오디오 동일, 텍스트 25초 유지. 상세: `STUDIO_STATUS.md`, 증적: `/mnt/ssd120/evidence/fullmoon-studio/freeze-cap-{before,after,ffmpeg}.json`.
+- 검증: `npm test` **167/167 pass**, `npx tsc --noEmit` 통과, `npm run build` 통과, `git diff --check` 통과. Rust 무변경.
+
+## 후속: Fullmoon Studio 키프레임 opacity export 1프레임 오프셋 수정 (2026-12-31)
+- FFmpeg `sendcmd`가 타임스탬프 <= 현재 프레임 PTS인 명령을 즉시 적용하는데 Rust `opacity_chain()`이 프레임 N 값을 `(N-1)/fps`에 써서 opacity 키프레임 내보내기가 프리뷰보다 1프레임 빨랐다. 명령 시각을 `(N-0.5)/fps`로 옮겨 프레임 N에 정확히 적용한다.
+- 실측: 640×360@30·0.5초 linear opacity 0→1 15프레임에서 8-bit 최대 채널 오차 **17→3**(YUV420 여유 ±4), 실제 FFmpeg 7.1.5 `build_render_plan` 렌더와 Rust 회귀 테스트로 확인. 상세: `STUDIO_STATUS.md`, 증적: `/mnt/ssd120/evidence/fullmoon-studio/opacity-keyframe-{before,after}.json`.
+- 검증: `npm test` **167/167 pass**, `npx tsc --noEmit`, `npm run build`, `cargo test --offline -j 2 studio` **31 passed / 15 ignored**, `git diff --check` 통과.

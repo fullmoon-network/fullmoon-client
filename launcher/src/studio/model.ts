@@ -28,11 +28,15 @@ import { normalizeChromaColor } from "./chroma.ts";
 export const MIN_CLIP_SEC = 0.1;
 export const MIN_SPEED = 0.25;
 export const MAX_SPEED = 4;
+/** Inspector and normalized-project contract: tail freeze holds never exceed this. */
+export const MAX_FREEZE = 10;
 export const HISTORY_LIMIT = 80;
 export const PROJECT_VERSION = 1 as const;
 /** Keyframes closer than 1 ms are the same edit point. Keeping two would make
  *  the preview pick one and the FFmpeg expression builder collapse the span. */
 export const KEYFRAME_TIME_EPSILON = 0.001;
+/** Shared with Rust `MAX_AUTO_CROSSFADE`: overlap crossfades never exceed this. */
+export const MAX_AUTO_CROSSFADE = 2;
 
 export const TRACK_KINDS: StudioTrackKind[] = [
   "video",
@@ -239,8 +243,10 @@ export function blankClip(patch: Partial<StudioClip> = {}): StudioClip {
 /* Captions are pre-wrapped with the same deterministic widths in the preview
  * and the Rust/FFmpeg text file. Counting em-widths in thousandths keeps the
  * line breaks independent of whether the browser uses Pretendard or the
- * exporter falls back to Noto Sans CJK, so the two renderers cannot disagree
- * about where a long Korean or English caption wraps. */
+ * exporter falls back to Noto Sans CJK. Each bucket is measured against the
+ * widest advance across Pretendard Regular/SemiBold/ExtraBold (CSS weight 700
+ * resolves to ExtraBold) and Noto Sans CJK so every line stays inside the
+ * 82% * 1920 safe-area budget after 0.24em box padding. */
 export const CAPTION_MAX_WIDTH_RATIO = 0.82;
 export const CAPTION_HORIZONTAL_PADDING_MILLI = 480;
 const CAPTION_LINE_BUDGET_MILLI = 1_574_400; // 0.82 * 1920 * 1000
@@ -266,11 +272,16 @@ function captionCharWidthMilli(ch: string): number {
   if (isCjkOrEmoji(ch)) {
     return cp >= 0x2600 && cp <= 0x27bf || cp >= 0x1f000 && cp <= 0x1faff ? 1200 : 1040;
   }
-  if ("MWmw@#%&".includes(ch)) return 920;
-  if ("ilIJjtfr1|.,:;'!".includes(ch)) return 340;
-  if (ch >= "A" && ch <= "Z") return 720;
-  if (/[A-Za-z0-9]/.test(ch)) return 620;
-  if (cp < 128) return 480;
+  // Measured maxima: W 1.027em, % 0.992em, M/m/@/& <= 0.895em,
+  // A-Z <= 0.763em, a-z/0-9 <= 0.682em, narrow <= 0.403em, other ASCII
+  // <= 0.662em (Noto "1" is 0.521em and "J" 0.558em, so they belong to the
+  // digit/uppercase buckets rather than the narrow bucket).
+  if (ch === "W" || ch === "%") return 1060;
+  if ("Mmw@#&".includes(ch)) return 920;
+  if ("iIljtfr|.,:;'!".includes(ch)) return 440;
+  if (ch >= "A" && ch <= "Z") return 800;
+  if (/[a-z0-9]/.test(ch)) return 720;
+  if (cp < 128) return 700;
   return 920;
 }
 
@@ -918,16 +929,25 @@ export function rippleDeleteClip(project: StudioProject, clipId: string): Studio
   return normalizeProject(next);
 }
 
+/** Longest timeline length a media/audio clip can reach without exceeding
+ *  the shared tail-freeze cap. */
+export function maxMediaClipDuration(clip: StudioClip): number {
+  return clip.sourceSpan / clamp(clip.speed, MIN_SPEED, MAX_SPEED) + MAX_FREEZE;
+}
+
 /** Keep a media/audio clip's source span and freeze hold consistent with its
  *  timeline length: shortening through the source consumes the tail, while
- *  anything past the source becomes a freeze hold. Shared by out-point trims
- *  and inspector duration edits. */
+ *  anything past the source becomes a freeze hold. Shared by out-point trims,
+ *  inspector duration edits and persisted-project normalization. */
 function syncClipSpanToDuration(clip: StudioClip): void {
   if (clip.kind !== "media" && clip.kind !== "audio") return;
   const speed = clamp(clip.speed, MIN_SPEED, MAX_SPEED);
   const base = clip.sourceSpan / speed;
   if (clip.duration >= base) {
-    clip.freeze = clip.duration - base;
+    // A duration past the source is a tail freeze. Clamp it together with the
+    // duration so the timeline length equals sourceSpan/speed + freeze.
+    clip.freeze = Math.min(MAX_FREEZE, clip.duration - base);
+    clip.duration = base + clip.freeze;
   } else {
     clip.sourceSpan = clip.duration * speed;
     clip.freeze = 0;
@@ -972,7 +992,11 @@ export function splitClipAt(
   right.start = at;
   right.duration = clip.duration - local;
   right.crossfade = 0;
-  right.fadeOut = Math.min(right.fadeOut, right.duration / 2);
+  // Fades are anchored to the clip's outer edges: fade-in belongs to the
+  // original start (left) and fade-out/one-click transition belong to the
+  // original end (right). Copying fade-in or a clamped fade-out onto the new
+  // seam introduced a dip to zero opacity/gain at every split.
+  right.fadeIn = 0;
   right.keyframes = clip.keyframes
     .filter((k) => k.at > local + eps)
     .map((k) => ({ ...k, id: uid("kf"), at: clamp(k.at - local, 0, right.duration) }));
@@ -981,7 +1005,8 @@ export function splitClipAt(
 
   clip.duration = local;
   clip.crossfade = 0;
-  clip.fadeOut = Math.min(clip.fadeOut, local / 2);
+  clip.fadeOut = 0;
+  clip.transition = "none";
   clip.keyframes = clip.keyframes
     .filter((k) => k.at < local - eps)
     .map((k) => ({ ...k, at: clamp(k.at, 0, local) }));
@@ -1048,7 +1073,11 @@ export function trimClip(
     clip.start = start;
     clip.duration = nextDuration;
   } else {
-    const nextEnd = clamp(time, clip.start + MIN_CLIP_SEC, clip.start + clip.duration + 3600);
+    const maxDuration =
+      clip.kind === "media" || clip.kind === "audio"
+        ? maxMediaClipDuration(clip)
+        : clip.duration + 3600;
+    const nextEnd = clamp(time, clip.start + MIN_CLIP_SEC, clip.start + maxDuration);
     clip.duration = nextEnd - clip.start;
     // Trimming the out-point inside the tail freeze shortens the hold without
     // discarding source frames; shortening through the source removes the
@@ -1087,7 +1116,7 @@ export function setClipFreeze(project: StudioProject, clipId: string, freeze: nu
   const { clip } = found;
   if (clip.kind !== "media" && clip.kind !== "audio") return project;
   if (!Number.isFinite(freeze)) return project;
-  const nextFreeze = clamp(freeze, 0, 10);
+  const nextFreeze = clamp(freeze, 0, MAX_FREEZE);
   if (nextFreeze === clip.freeze) return project;
   clip.freeze = nextFreeze;
   const base = clip.sourceSpan / clamp(clip.speed, MIN_SPEED, MAX_SPEED);
@@ -1268,13 +1297,18 @@ export function normalizeProject(project: StudioProject): StudioProject {
       clip.start = Math.max(0, Number.isFinite(clip.start) ? clip.start : 0);
       clip.duration = Math.max(MIN_CLIP_SEC, Number.isFinite(clip.duration) ? clip.duration : MIN_CLIP_SEC);
       clip.speed = clamp(Number.isFinite(clip.speed) ? clip.speed : 1, MIN_SPEED, MAX_SPEED);
-      clip.freeze = clamp(Number.isFinite(clip.freeze) ? clip.freeze : 0, 0, 10);
+      clip.freeze = clamp(Number.isFinite(clip.freeze) ? clip.freeze : 0, 0, MAX_FREEZE);
       const sourceFallback =
         clip.kind === "media" || clip.kind === "audio"
           ? Math.max(0, clip.duration - clip.freeze) * clip.speed
           : 0;
       clip.sourceStart = Math.max(0, Number.isFinite(clip.sourceStart) ? clip.sourceStart : 0);
       clip.sourceSpan = Math.max(0, Number.isFinite(clip.sourceSpan) ? clip.sourceSpan : sourceFallback);
+      // Persisted/imported durations can outlive sourceSpan + freeze. Reconcile
+      // both sides here so FFmpeg's tpad hold and the timeline length agree.
+      if (clip.kind === "media" || clip.kind === "audio") {
+        syncClipSpanToDuration(clip);
+      }
       clip.volume = clamp(Number.isFinite(clip.volume) ? clip.volume : 1, 0, 2);
       clip.opacity = clamp(Number.isFinite(clip.opacity) ? clip.opacity : 1, 0, 1);
       clip.scale = clamp(Number.isFinite(clip.scale) ? clip.scale : 1, 0.05, 4);
@@ -1368,7 +1402,7 @@ export function normalizeProject(project: StudioProject): StudioProject {
       const b = track.clips[i + 1];
       const overlap = Math.max(0, a.start + a.duration - b.start);
       a.crossfade = next.autoCrossfade
-        ? Math.min(overlap, a.duration, b.duration, 2)
+        ? Math.min(overlap, a.duration, b.duration, MAX_AUTO_CROSSFADE)
         : 0;
     }
   }
@@ -1441,7 +1475,8 @@ export function easingValue(t: number, easing: StudioEasing): number {
   return easing === "ease-in-out" ? x * x * (3 - 2 * x) : x;
 }
 
-/** Symmetric alpha ramp for explicit fades, auto-crossfades and one-click transitions. */
+/** Clip-local fade envelope for explicit fades, auto-crossfades and one-click
+ *  transitions. Drives visual opacity and audio gain identically. */
 export function transitionAlpha(clip: StudioClip, siblings: StudioClip[], localTime: number): number {
   const overlapPrev = siblings.reduce((best, other) => {
     if (other.id === clip.id || other.crossfade <= 0) return best;
@@ -1722,12 +1757,12 @@ export function clipAudioGain(
   localTime: number,
   hasVoice: boolean,
   assetPeak = 0,
+  siblings: StudioClip[] = [],
 ): number {
-  let g = clip.volume;
-  const fadeIn = Math.min(clip.duration, clip.fadeIn);
-  const fadeOut = Math.min(clip.duration, clip.fadeOut);
-  if (fadeIn > 0) g *= clamp(localTime / fadeIn, 0, 1);
-  if (fadeOut > 0) g *= clamp((clip.duration - localTime) / fadeOut, 0, 1);
+  // Share the visual fade envelope with Rust `clip_fades()` so explicit
+  // fades, one-click transitions and overlap-derived auto-crossfades ramp
+  // the preview audio and the FFmpeg audio chain identically.
+  let g = clip.volume * transitionAlpha(clip, siblings, localTime);
   if (clip.ducking && hasVoice) g *= STUDIO_DUCKING_GAIN;
   return g * (clip.normalize ? normalizeGainForPeak(assetPeak) : 1);
 }
@@ -1757,6 +1792,7 @@ export function audioMixAt(
       item.localTime,
       hasVoice,
       item.clip.assetId ? assetPeaks[item.clip.assetId] ?? 0 : 0,
+      item.siblings,
     ),
   }));
 }
@@ -1794,8 +1830,11 @@ export function audioMeterLevel(gain: number, playing: boolean): StudioAudioMete
 }
 
 /** Audio-mix fingerprint used to cache the preview's AAC delivery-trim probe.
- *  Visual edits (captions, transitions, effects) keep the fingerprint stable
- *  so the preview does not re-run the FFmpeg probe for an unchanged mix. */
+ *  Visual edits (captions, colors, effects) keep the fingerprint stable so the
+ *  preview does not re-run the FFmpeg probe for an unchanged mix. Any field
+ *  that changes `clipAudioGain()` must be present: explicit fades, one-click
+ *  transitions and overlap auto-crossfades all feed the same normalized /
+ *  ducked audio envelope probed by `core.studio_preview_trim`. */
 export function previewAudioSignature(project: StudioProject, capped: boolean): string {
   const tracks = project.tracks.map((track) => [
     track.kind,
@@ -1813,11 +1852,14 @@ export function previewAudioSignature(project: StudioProject, capped: boolean): 
       clip.volume.toFixed(4),
       clip.fadeIn.toFixed(4),
       clip.fadeOut.toFixed(4),
+      clip.transition,
+      clip.transitionDuration.toFixed(4),
+      clip.crossfade.toFixed(4),
       clip.normalize ? 1 : 0,
       clip.ducking ? 1 : 0,
     ]),
   ]);
-  return JSON.stringify([capped ? 1 : 0, tracks]);
+  return JSON.stringify([capped ? 1 : 0, project.autoCrossfade ? 1 : 0, tracks]);
 }
 
 /** True when at least one audible clip can contribute to the preview mix. */

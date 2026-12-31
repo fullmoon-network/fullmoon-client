@@ -19,7 +19,7 @@ import * as model from "../src/studio/model.ts";
 import * as projectFile from "../src/studio/projectFile.ts";
 import { createRecoveryQueue } from "../src/studio/recoveryQueue.ts";
 import { mediaElementHasAudio, webAudioRouteKeepsMediaClock } from "../src/studio/mediaProbe.ts";
-import type { StudioAsset } from "../src/studio/types.ts";
+import type { StudioAsset, StudioClip } from "../src/studio/types.ts";
 import * as chroma from "../src/studio/chroma.ts";
 import * as cache from "../src/studio/cache.ts";
 import { createPlayheadClock } from "../src/studio/playhead.ts";
@@ -2042,6 +2042,70 @@ test("E3: split accepts halves exactly at MIN_CLIP_SEC and rejects non-finite cu
   }
 });
 
+test("E3: split keeps fades on the original clip edges and preserves the seam envelope", () => {
+  let project = model.createBlankProject("split-fades");
+  project.width = 320;
+  project.height = 180;
+  project.fps = 30;
+  project.autoCrossfade = false;
+  const trackId = project.tracks.find((track) => track.kind === "video")!.id;
+  project = model.addClip(
+    project,
+    trackId,
+    model.blankClip({
+      id: "fade-split",
+      start: 0,
+      duration: 5,
+      fadeIn: 1,
+      fadeOut: 0.5,
+      transition: "fade",
+      transitionDuration: 1,
+    }),
+  );
+  // A non-overlapping sibling keeps the one-click transition active both
+  // before and after the split (transitionAlpha requires >= 2 track clips).
+  project = model.addClip(project, trackId, model.blankClip({ id: "fade-tail", start: 6, duration: 1 }));
+  const before = model.locateClip(project, "fade-split")!.clip;
+  const beforeClips = project.tracks.find((track) => track.id === trackId)!.clips;
+  const times = [0, 0.5, 1, 1.5, 2.4, 2.5, 2.6, 3.5, 4, 4.5, 4.9];
+  const beforeAlpha = times.map((time) => model.transitionAlpha(before, beforeClips, time));
+
+  const { project: split, rightId } = model.splitClipAt(project, "fade-split", 2.5);
+  assert.ok(rightId, "split did not produce a right half");
+  const left = model.locateClip(split, "fade-split")!.clip;
+  const right = model.locateClip(split, rightId!)!.clip;
+  const splitClips = split.tracks.find((track) => track.id === trackId)!.clips;
+
+  // Splitting is a pure cut: the preview/export envelope before and after the
+  // edit must agree at every sample, including the cut itself. Copying fadeIn
+  // onto the right half or keeping fadeOut/transition on the left created a
+  // spurious dip to zero opacity/gain at the seam.
+  for (let i = 0; i < times.length; i++) {
+    const time = times[i];
+    const afterAlpha =
+      time < 2.5
+        ? model.transitionAlpha(left, splitClips, time)
+        : model.transitionAlpha(right, splitClips, time - 2.5);
+    assert.ok(
+      Math.abs(afterAlpha - beforeAlpha[i]) < 1e-9,
+      `split changed the fade envelope at ${time}s: ${beforeAlpha[i]} -> ${afterAlpha}`,
+    );
+  }
+  // Fade-in is anchored to the original start edge (left); fade-out and the
+  // one-click out transition are anchored to the original end edge (right).
+  assert.equal(left.fadeIn, 1);
+  assert.equal(left.fadeOut, 0);
+  assert.equal(left.transition, "none");
+  assert.equal(right.fadeIn, 0);
+  assert.equal(right.fadeOut, 0.5);
+  assert.equal(right.transition, "fade");
+  assert.equal(right.transitionDuration, 1);
+  // Audio consumes the same envelope; the seam must stay at full gain.
+  const beforeSeamGain = model.clipAudioGain(before, 2.5, false, 0, beforeClips);
+  const afterSeamGain = model.clipAudioGain(right, 0, false, 0, splitClips);
+  assert.ok(Math.abs(afterSeamGain - beforeSeamGain) < 1e-9, "split introduced an audio gain dip at the cut");
+});
+
 test("E1: marker times are sanitized at the non-finite/negative boundary", () => {
   let project = model.createBlankProject("markers");
   project = model.addClip(project, project.tracks[0].id, model.blankClip({ id: "m1", start: 0, duration: 4 }));
@@ -2317,6 +2381,102 @@ test("E3: inspector duration edits keep source span and freeze consistent", () =
   assert.equal(cleared.duration, 3);
 });
 
+test("E3: media duration edits cannot outlive the capped tail freeze", () => {
+  const videoAsset = {
+    id: "cap-video",
+    name: "cap.mp4",
+    kind: "video" as const,
+    path: "/cap.mp4",
+    durationSec: 10,
+    width: 1920,
+    height: 1080,
+    fps: 30,
+    hasAudio: true,
+    sizeBytes: 10,
+  };
+  let project = model.createBlankProject("freeze-cap");
+  project.assets = [videoAsset];
+  const videoTrack = project.tracks.find((track) => track.kind === "video")!;
+  project = model.addClip(
+    project,
+    videoTrack.id,
+    model.mediaClipFromAsset(videoAsset, "video", 0, "cap"),
+  );
+
+  const consistent = (candidate: StudioClip) => {
+    const base = candidate.sourceSpan / candidate.speed;
+    assert.ok(Math.abs(candidate.duration - (base + candidate.freeze)) < 1e-6);
+    assert.ok(candidate.freeze <= model.MAX_FREEZE + 1e-9);
+  };
+
+  // Dragging the out-point far past the source caps at source + 10 s freeze,
+  // instead of leaving duration 25 s with freeze clamped to 10 s.
+  project = model.trimClip(project, "cap", "end", 25);
+  let clip = model.locateClip(project, "cap")!.clip;
+  assert.deepEqual([clip.duration, clip.sourceSpan, clip.freeze], [20, 10, 10]);
+  consistent(clip);
+
+  // The inspector duration field goes through the same cap.
+  clip = model.locateClip(model.updateClip(project, "cap", { duration: 25 }), "cap")!.clip;
+  assert.deepEqual([clip.duration, clip.sourceSpan, clip.freeze], [20, 10, 10]);
+  consistent(clip);
+
+  // Speed keeps the cap tied to the real playable span (10 s / 2x + 10 s).
+  let fast = model.changeClipSpeed(project, "cap", 2);
+  fast = model.trimClip(fast, "cap", "end", 25);
+  clip = model.locateClip(fast, "cap")!.clip;
+  assert.deepEqual([clip.duration, clip.sourceSpan, clip.freeze], [15, 10, 10]);
+  consistent(clip);
+
+  // A stale persisted row is repaired and stays idempotent on the next load.
+  const raw = model.cloneProject(project);
+  const rawClip = model.locateClip(raw, "cap")!.clip;
+  rawClip.duration = 25;
+  rawClip.sourceSpan = 10;
+  rawClip.freeze = 20;
+  const repaired = model.normalizeProject(raw);
+  clip = model.locateClip(repaired, "cap")!.clip;
+  assert.deepEqual([clip.duration, clip.sourceSpan, clip.freeze], [20, 10, 10]);
+  assert.equal(
+    JSON.stringify(model.normalizeProject(model.cloneProject(repaired))),
+    JSON.stringify(repaired),
+  );
+
+  // Audio shares the invariant; text clips are intentionally not capped by a
+  // media freeze hold.
+  const audioAsset: StudioAsset = {
+    ...videoAsset,
+    id: "cap-audio",
+    name: "cap.wav",
+    kind: "audio",
+    path: "/cap.wav",
+    width: 0,
+    height: 0,
+    fps: 0,
+  };
+  const audioTrack = project.tracks.find((track) => track.kind === "audio")!;
+  let audioProject = model.addClip(
+    project,
+    audioTrack.id,
+    model.mediaClipFromAsset(audioAsset, "audio", 0, "acap"),
+  );
+  audioProject = model.trimClip(audioProject, "acap", "end", 25);
+  clip = model.locateClip(audioProject, "acap")!.clip;
+  assert.deepEqual([clip.duration, clip.sourceSpan, clip.freeze], [20, 10, 10]);
+
+  let textProject = model.createBlankProject("freeze-text");
+  textProject = model.addTrack(textProject, "text");
+  const textTrack = textProject.tracks.find((track) => track.kind === "text")!;
+  const textClip = model.makeTextClip(0, "caption");
+  textProject = model.addClip(textProject, textTrack.id, textClip);
+  textProject = model.trimClip(textProject, textClip.id, "end", 25);
+  assert.equal(model.locateClip(textProject, textClip.id)!.clip.duration, 25);
+
+  assert.ok(inspector.includes("max={MAX_FREEZE}"));
+  assert.ok(inspector.includes("max={durationMax}"));
+  assert.ok(timeline.includes("current.maxDuration"));
+});
+
 test("E3: a click without dragging leaves no undo step or dirty mutation", () => {
   let project = model.createBlankProject("noop-drag");
   const trackId = project.tracks[0].id;
@@ -2348,6 +2508,47 @@ test("E3: a click without dragging leaves no undo step or dirty mutation", () =>
   assert.ok(clipStudio.includes("const next = moveClip(current, clipId, start, toTrackId);"));
   assert.ok(clipStudio.includes("const next = trimClip(current, clipId, edge, time);"));
   assert.equal(clipStudio.split("if (next === current) return;").length - 1, 2);
+});
+
+test("E3: pointercancel aborts a clip drag/trim instead of committing transient geometry", () => {
+  const beginDrag = timeline.slice(
+    timeline.indexOf("const beginDrag = useCallback("),
+    timeline.indexOf("const handleDropAsset"),
+  );
+  assert.ok(beginDrag.length > 0, "beginDrag source slice missing");
+  const finishDrag = beginDrag.slice(
+    beginDrag.indexOf("const finishDrag = (commit: boolean) => {"),
+    beginDrag.indexOf("const onUp = () => finishDrag(true);"),
+  );
+  assert.ok(finishDrag.length > 0, "drag completion must take an explicit commit flag");
+
+  // Cancellation still removes every window listener and clears the transient
+  // drag state so a stray move cannot resume the gesture.
+  assert.match(finishDrag, /window\.removeEventListener\("pointermove", onMove\);/);
+  assert.match(finishDrag, /window\.removeEventListener\("pointerup", onUp\);/);
+  assert.match(finishDrag, /window\.removeEventListener\("pointercancel", onCancel\);/);
+  assert.match(finishDrag, /setDrag\(null\);/);
+  assert.match(finishDrag, /dragRef\.current = null;/);
+
+  // Only pointerup commits. The commit gate precedes every onMoveClip/onTrimClip
+  // call, so pointercancel cannot dirty history with the last transient frame.
+  const commitGate = finishDrag.indexOf("if (!commit || !final) return;");
+  assert.ok(commitGate > 0, "finishDrag must gate mutations on commit");
+  assert.ok(finishDrag.indexOf("setDrag(null);") < commitGate);
+  assert.ok(finishDrag.indexOf("dragRef.current = null;") < commitGate);
+  const moveCommit = finishDrag.indexOf("callbacks.onMoveClip(");
+  const trimStartCommit = finishDrag.indexOf('callbacks.onTrimClip(final.clipId, "start"');
+  const trimEndCommit = finishDrag.indexOf('callbacks.onTrimClip(final.clipId, "end"');
+  assert.ok(
+    moveCommit > commitGate && trimStartCommit > commitGate && trimEndCommit > commitGate,
+    "clip mutations must only run after the commit gate",
+  );
+
+  assert.match(beginDrag, /const onUp = \(\) => finishDrag\(true\);/);
+  assert.match(beginDrag, /const onCancel = \(\) => finishDrag\(false\);/);
+  assert.ok(beginDrag.includes('window.addEventListener("pointerup", onUp);'));
+  assert.ok(beginDrag.includes('window.addEventListener("pointercancel", onCancel);'));
+  assert.ok(!beginDrag.includes('window.addEventListener("pointercancel", onUp);'));
 });
 
 test("E3: inspector track selector keeps a locked current track instead of going blank", () => {
@@ -2827,8 +3028,52 @@ test("E3: preview audio mounts active clips with fades, ducking and shuttle rate
   assert.ok(clipStudio.includes("onPresetChange={setExportPresetId}"));
 });
 
+test("E3: overlapping audio clips ramp the preview gain like the FFmpeg audio crossfade", () => {
+  let project = model.createBlankProject("audio-crossfade-preview");
+  project = { ...project, autoCrossfade: true };
+  const audioTrack = project.tracks.find((track) => track.kind === "audio")!;
+  project = model.addClip(project, audioTrack.id, {
+    ...model.blankClip({ id: "audio-a", start: 0, duration: 4 }),
+    kind: "audio",
+    assetId: "asset-a",
+    sourceSpan: 4,
+    volume: 1,
+  });
+  project = model.addClip(project, audioTrack.id, {
+    ...model.blankClip({ id: "audio-b", start: 2, duration: 4 }),
+    kind: "audio",
+    assetId: "asset-b",
+    sourceSpan: 4,
+    volume: 1,
+  });
+  const clips = project.tracks.find((track) => track.id === audioTrack.id)!.clips;
+  assert.equal(clips[0].crossfade, 2, "audio overlap must compute the same 2s crossfade as video");
+  assert.equal(clips[1].crossfade, 0);
+  const gainAt = (time: number) =>
+    Object.fromEntries(model.audioMixAt(project, time).map((item) => [item.clip.id, item.gain]));
+  const start = gainAt(2.5);
+  assert.ok(Math.abs(start["audio-a"] - 0.75) < 1e-6, "fading-out audio clip should be at 75%");
+  assert.ok(Math.abs(start["audio-b"] - 0.25) < 1e-6, "fading-in audio clip should be at 25%");
+  const middle = gainAt(3);
+  assert.ok(Math.abs(middle["audio-a"] - 0.5) < 1e-6);
+  assert.ok(Math.abs(middle["audio-b"] - 0.5) < 1e-6);
+  const end = gainAt(3.5);
+  assert.ok(Math.abs(end["audio-a"] - 0.25) < 1e-6);
+  assert.ok(Math.abs(end["audio-b"] - 0.75) < 1e-6);
+  assert.ok(Math.abs(gainAt(1.5)["audio-a"] - 1) < 1e-6, "no fade before the overlap begins");
+  assert.ok(Math.abs(gainAt(4.5)["audio-b"] - 1) < 1e-6, "no fade after the overlap ends");
+  const buildAudioStart = studioRs.indexOf("fn build_audio_node(");
+  const buildAudioEnd = studioRs.indexOf("fn overlay_layer(", buildAudioStart);
+  assert.ok(buildAudioStart >= 0 && buildAudioEnd > buildAudioStart);
+  assert.ok(
+    studioRs.slice(buildAudioStart, buildAudioEnd).includes("clip_fades(clip, siblings)"),
+    "Rust build_audio_node must consume the same clip_fades() envelope as preview audioMixAt()",
+  );
+});
+
 test("E3: preview ducking ignores muted and audio-less clips like the Rust mixer", () => {
   let project = model.createBlankProject("audio-duck-filter");
+  project = { ...project, autoCrossfade: false };
   const audioTrack = project.tracks.find((track) => track.kind === "audio")!;
   const videoTrack = project.tracks.find((track) => track.kind === "video")!;
   const asset = (id: string, hasAudio: boolean, kind: StudioAsset["kind"] = "audio"): StudioAsset => ({
@@ -3032,6 +3277,7 @@ test("E3: audio mix parity contract is shared by the preview and the Rust render
   assert.ok(studioRs.includes("fn audio_duck_enable("));
 
   let project = model.createBlankProject("audio-contract-parity");
+  project = { ...project, autoCrossfade: false };
   const audioTrack = project.tracks.find((track) => track.kind === "audio")!;
   project = model.addClip(project, audioTrack.id, {
     ...model.blankClip({ id: "bed", start: 0, duration: 4 }),
@@ -3122,6 +3368,67 @@ test("E3: preview AAC trim probe is keyed by the audio mix and delivery tier", (
     tracks: project.tracks.map((track) => (track.id === audioTrack.id ? { ...track, muted: true } : track)),
   };
   assert.equal(model.projectHasAudio(muted, assets), false, "muted audio tracks must not trigger a probe");
+});
+
+test("E3: normalized/ducked AAC trim cache invalidates on fade-envelope edits", () => {
+  let project = model.createBlankProject("trim-envelope-signature");
+  project.autoCrossfade = false;
+  const audioTrack = project.tracks.find((track) => track.kind === "audio")!;
+  // A normalized ducking bed under a normalized voice clip. Rust
+  // `clip_fades()` / preview `transitionAlpha()` feed all four envelope fields
+  // below into the same graph that `preview_trim_core` probes through FFmpeg.
+  project = model.addClip(project, audioTrack.id, {
+    ...model.blankClip({ id: "bed", start: 0, duration: 4 }),
+    kind: "audio",
+    assetId: "asset-a",
+    sourceSpan: 4,
+    volume: 1,
+    normalize: true,
+    ducking: true,
+  });
+  project = model.addClip(project, audioTrack.id, {
+    ...model.blankClip({ id: "voice", start: 2, duration: 4 }),
+    kind: "audio",
+    assetId: "asset-b",
+    sourceSpan: 4,
+    volume: 1,
+    normalize: true,
+    ducking: false,
+  });
+  const base = model.previewAudioSignature(project, false);
+  const fade = model.updateClip(
+    model.updateClip(project, "bed", { transition: "fade", transitionDuration: 2 }),
+    "voice",
+    { transition: "fade", transitionDuration: 2 },
+  );
+  const fadeShort = model.updateClip(
+    model.updateClip(project, "bed", { transition: "fade", transitionDuration: 0.75 }),
+    "voice",
+    { transition: "fade", transitionDuration: 0.75 },
+  );
+  assert.notEqual(
+    model.previewAudioSignature(fade, false),
+    base,
+    "one-click transition must invalidate the normalized/ducking AAC trim probe",
+  );
+  assert.notEqual(
+    model.previewAudioSignature(fadeShort, false),
+    model.previewAudioSignature(fade, false),
+    "transitionDuration must invalidate the normalized/ducking AAC trim probe",
+  );
+  const autoCrossfade = model.normalizeProject({
+    ...model.cloneProject(project),
+    autoCrossfade: true,
+  });
+  assert.ok(
+    autoCrossfade.tracks.find((track) => track.id === audioTrack.id)!.clips.some((clip) => clip.crossfade > 0),
+    "the regression fixture must derive a real overlap crossfade",
+  );
+  assert.notEqual(
+    model.previewAudioSignature(autoCrossfade, false),
+    base,
+    "auto-crossfade/crossfade must invalidate the normalized/ducking AAC trim probe",
+  );
 });
 
 test("E3: paused frame stepping seeks the preview video immediately", () => {
@@ -3224,6 +3531,7 @@ test("E3: one-click effects cover speed/freeze/PiP/chroma/blend/blur/color/audio
 
   // ducking: isolate music (ducking) + voice (not ducking) so the gain math is exact.
   let mix = model.createBlankProject("duck");
+  mix = { ...mix, autoCrossfade: false };
   const musicTrack = mix.tracks[1].id;
   mix = model.addClip(mix, musicTrack, {
     ...model.blankClip({ id: "bed", start: 0, duration: 5 }),
@@ -3292,6 +3600,42 @@ test("E3: caption and sticker clips render their actual graphics in preview", ()
   assert.ok(studioCss.includes("white-space: pre;"));
   assert.ok(studioCss.includes(".studio-caption {"));
   assert.ok(studioCss.includes(".studio-sticker {"));
+});
+
+test("E3: overlapping captions use the same 2s auto-crossfade cap as FFmpeg", () => {
+  let project = model.createBlankProject("crossfade-cap");
+  project = model.addTrack(project, "text");
+  const textTrack = project.tracks.find((track) => track.kind === "text")!;
+  project = model.addClip(project, textTrack.id, {
+    ...model.makeTextClip(0, "A"),
+    id: "caption-a",
+    duration: 4,
+  });
+  project = model.addClip(project, textTrack.id, {
+    ...model.makeTextClip(1, "B"),
+    id: "caption-b",
+    duration: 4,
+  });
+  const clips = project.tracks.find((track) => track.id === textTrack.id)!.clips;
+  assert.equal(clips[0].crossfade, 2, "the 3s overlap must still cap the preview crossfade at 2s");
+  assert.equal(clips[1].crossfade, 0);
+  const a = clips.find((clip) => clip.id === "caption-a")!;
+  const b = clips.find((clip) => clip.id === "caption-b")!;
+  assert.equal(model.transitionAlpha(a, clips, 2.0), 1);
+  assert.equal(model.transitionAlpha(b, clips, 1.0), 0.5);
+  assert.ok(Math.abs(model.transitionAlpha(a, clips, 2.5) - 0.75) < 1e-9);
+  assert.ok(Math.abs(model.transitionAlpha(b, clips, 1.5) - 0.75) < 1e-9);
+  assert.equal(model.transitionAlpha(a, clips, 3.0), 0.5);
+  assert.equal(model.transitionAlpha(b, clips, 2.0), 1);
+
+  const modelSource = source("src/studio/model.ts");
+  assert.ok(modelSource.includes("MAX_AUTO_CROSSFADE = 2"), "preview must expose the shared cap");
+  assert.ok(studioRs.includes("const MAX_AUTO_CROSSFADE: f64 = 2.0;"));
+  const normalizeStart = studioRs.indexOf("fn normalize_project(");
+  const normalizeEnd = studioRs.indexOf("fn project_summary(", normalizeStart);
+  assert.ok(normalizeStart >= 0 && normalizeEnd > normalizeStart);
+  const normalizeBlock = studioRs.slice(normalizeStart, normalizeEnd);
+  assert.ok(normalizeBlock.includes(".min(MAX_AUTO_CROSSFADE)"));
 });
 
 test("E3: caption and sticker color presets apply in preview and FFmpeg text layers", () => {
@@ -3387,6 +3731,54 @@ test("E3: long Korean and English captions wrap identically in preview and FFmpe
   assert.ok(textLayer.includes("display_text.as_bytes()"));
   assert.ok(textLayer.includes("line_spacing={line_spacing}"));
   assert.ok(textLayer.includes("y_align=font"));
+});
+
+test("E3: wide digit, symbol and bold caption lines stay inside the 82% safe-area budget", () => {
+  // Measured advances (em) across bundled Pretendard Regular/SemiBold/
+  // ExtraBold (CSS weight 700 resolves to ExtraBold) and Noto Sans CJK.
+  // A 42px caption has 0.82*1920 - 0.48*42 = 1554.24px of text budget.
+  const textBudgetPx = 1554.24;
+  const measured = (ch: string): number => {
+    if (ch === "1") return 0.521;
+    if (ch === "J") return 0.558;
+    if (ch === "~") return 0.662;
+    if (ch === "W") return 1.027;
+    if (ch === "%") return 0.992;
+    if (ch === " ") return 0.251;
+    return ch.charCodeAt(0) < 128 ? 0.7 : 0.92;
+  };
+  const assertFits = (label: string, wrapped: string) => {
+    const widest = Math.max(
+      ...wrapped.split("\n").map((line) => [...line].reduce((sum, ch) => sum + measured(ch), 0) * 42),
+    );
+    assert.ok(
+      widest <= textBudgetPx,
+      `${label} line is ${widest.toFixed(1)}px > ${textBudgetPx.toFixed(1)}px budget: ${JSON.stringify(wrapped)}`,
+    );
+  };
+
+  const digits = model.wrapCaptionText("1".repeat(120), 42);
+  assert.deepEqual(digits.split("\n").map((line) => line.length), [51, 51, 18]);
+  assertFits("digits", digits);
+
+  const jays = model.wrapCaptionText("J".repeat(80), 42);
+  assert.equal(jays.split("\n").length, 2, "J is not a narrow glyph");
+  assertFits("J", jays);
+
+  const tildes = model.wrapCaptionText("~".repeat(100), 42);
+  assert.equal(tildes.split("\n").length, 2);
+  assertFits("tilde", tildes);
+
+  const wide = model.wrapCaptionText("W".repeat(40), 42);
+  assert.deepEqual(wide.split("\n").map((line) => line.length), [34, 6]);
+  assertFits("W", wide);
+
+  const percent = model.wrapCaptionText("%".repeat(40), 42);
+  assert.equal(percent.split("\n").length, 2);
+  assertFits("percent", percent);
+
+  const koreanDigits = model.wrapCaptionText(`주문번호 ${"1".repeat(120)}`, 42);
+  assertFits("korean+digits", koreanDigits);
 });
 
 test("E3: overlay and multiply blends keep RGB operands aligned with CSS", () => {
