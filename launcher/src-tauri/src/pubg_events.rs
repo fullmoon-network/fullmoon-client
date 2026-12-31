@@ -27,6 +27,13 @@ use tokio::io::AsyncReadExt;
 pub const SAMPLE_HZ: u32 = 3;
 pub const POST_ROLL: Duration = Duration::from_secs(3);
 const AUTO_SAVE_COOLDOWN: Duration = Duration::from_secs(10);
+/// Minimum gap between two distinct rows of the same kill-feed kind. Vision
+/// already holds a new row for 650 ms, which becomes 666 ms at the 3 Hz
+/// sample cadence; this shorter tracker guard preserves that distinct second
+/// kill/headshot while still merging same-frame or adjacent duplicate cues.
+const KILLFEED_EVENT_COOLDOWN: Duration = Duration::from_millis(600);
+/// Detection.roi value used for top-right kill-feed classifications.
+const KILLFEED_SOURCE: &str = "killfeed";
 const FRAME_W: usize = 640;
 const FRAME_H: usize = 360;
 const FRAME_BYTES: usize = FRAME_W * FRAME_H * 3;
@@ -35,6 +42,31 @@ const CANON_H: usize = 180;
 /// Canonical height of one HUD text line at the default 16:9 1.0 HUD scale.
 /// A smaller in-game HUD scale shrinks the measured band proportionally.
 const HUD_TEXT_ROWS: f32 = 7.0;
+/// Maximum fraction of foreground cells whose four cardinal neighbours are
+/// also foreground for a ROI to count as HUD text. Glyph strokes are thin and
+/// stay well below this; a grey smoke bank can match white-text brightness and
+/// edge fractions while having a solid interior above it.
+const HUD_SOLID_MAX: f32 = 0.65;
+/// Minimum fraction of cells in the topmost kill-feed text band whose
+/// foreground occupancy must change for a frame to count as a new row rather
+/// than the same row fading/brightening in place.
+const FEED_SHAPE_CHANGE_MIN: f32 = 0.02;
+/// Maximum drop in the top band's peak foreground luma relative to the
+/// previous frame before it is treated as a fade of the existing row.
+const FEED_FADE_PEAK_RATIO: f32 = 0.90;
+/// Most kill-feed rows that can queue behind the 650 ms spacing guard. A
+/// four-player squad wipe scrolls only a handful of rows in one burst; the
+/// cap just keeps an anomalous runaway flow from growing the queue forever.
+const FEED_PENDING_MAX: usize = 8;
+/// Minimum luma separation above the kill-feed ROI's dark background for a
+/// low-contrast glyph to count as foreground. Night maps and fading feed rows
+/// can render neutral text around luma 120-140, below the fixed 145 floor
+/// calibrated for bright daytime HUD text.
+const HUD_DIM_FG_CONTRAST: u16 = 45;
+/// Absolute lower bound for a dim kill-feed glyph candidate, so an almost
+/// black scene cannot promote its own faint texture just because the ROI is
+/// uniformly dark.
+const HUD_DIM_FG_MIN: u8 = 105;
 /// Frames re-learned after a mid-session ROI re-anchor before emitting again.
 const RESEAT_WARMUP_FRAMES: u8 = 2;
 /// Kill-attribution hold once the death overlay is seen. Killcam and
@@ -137,9 +169,23 @@ struct Features {
     red: f32,
     cyan: f32,
     edge: f32,
+    /// Fraction of foreground cells whose four cardinal neighbours are all
+    /// foreground. Thin HUD glyphs are low; opaque/translucent smoke banks
+    /// have solid interiors and are high.
+    solid: f32,
     span_x: f32,
     bands: u8,
     changed: f32,
+    /// Fraction of cells in the topmost text band whose foreground occupancy
+    /// differs from the previous frame. A new/shifted row changes glyph
+    /// shapes; an alpha fade leaves the mask intact until brightness collapse.
+    top_shape_changed: f32,
+    /// True when the top band is a different row from the previous top band
+    /// (not merely the same row shifting down or fading in place).
+    top_band_replaced: bool,
+    /// True when the top band's peak foreground luma fell relative to the
+    /// previous frame for the same row, as happens while it fades out.
+    top_fading: bool,
     /// Fraction of the ROI's samples that stayed inside the captured frame.
     /// It drops below 1.0 when only part of a Wayland window is on-screen.
     coverage: f32,
@@ -165,6 +211,23 @@ pub struct Vision {
     feed_active: bool,
     feed_quiet: u8,
     feed_last_emit: Option<Instant>,
+    /// Feed rows that arrived while the 650 ms spacing guard was closed,
+    /// classified when they first became the top band and kept in arrival
+    /// order. A squad wipe scrolls several rows in faster than the guard
+    /// opens; a single pending flag lost the already-held row as soon as the
+    /// next row scrolled in. Emit one entry each time the guard opens.
+    feed_pending: VecDeque<(EventKind, f32)>,
+    /// Binary foreground occupancy of the previous frame's topmost kill-feed
+    /// text band in FEED_ROI-local coordinates. A new or shifted row changes
+    /// the glyph mask; a fade keeps it and only lowers its brightness.
+    feed_prev_mask: Vec<u8>,
+    /// Row span of the previous frame's topmost kill-feed band. Comparing
+    /// bands relative to this span distinguishes a moved older row from a new
+    /// row inserted above it, even when the new row is still fading in.
+    feed_prev_band: Option<(usize, usize)>,
+    /// Peak foreground luma in the previous frame's topmost kill-feed band,
+    /// used to recognise an in-place fade rather than a new row.
+    feed_prev_peak: Option<u8>,
     center_state: Option<EventKind>,
     center_quiet: u8,
     /// Kill attribution is held after the death overlay (killcam / spectator
@@ -367,6 +430,118 @@ fn map_roi(roi: Rect, content: ContentMap) -> Option<Rect> {
     })
 }
 
+/// Per-cell ROI mask flags. The low bits hold the 2x2 sub-sample foreground
+/// count; `PROTECTED` keeps saturated red/gold HUD accents from being
+/// mistaken for a bright scene background, and `BACKGROUND` marks the broad
+/// border-connected scene region excluded from glyph statistics.
+const CELL_FG_MASK: u8 = 0x07;
+const CELL_PROTECTED: u8 = 0x20;
+const CELL_BACKGROUND: u8 = 0x80;
+
+/// Foreground cells connected to an ROI border are scene background rather
+/// than HUD glyphs. On a bright snowfield or sky the background itself exceeds
+/// the absolute foreground luminance floor; excluding the border-connected
+/// region prevents it from inflating `fg`/`solid` and masking thin glyphs
+/// inside the dark kill-feed pill or banner box. Enclosed smoke banks do not
+/// touch the ROI border and stay in the mask, so the solidity gate still
+/// rejects them.
+fn mask_boundary_background(mask: &mut [u8], width: usize, height: usize, bit: u8) {
+    if width == 0 || height == 0 {
+        return;
+    }
+    let visited = bit >> 1;
+    let foreground = |value: u8| value & CELL_FG_MASK != 0;
+    let mut stack = Vec::new();
+    let mut component = Vec::new();
+    let mut seeds = Vec::with_capacity((width + height) * 2);
+    for x in 0..width {
+        seeds.push((x, 0));
+        seeds.push((x, height - 1));
+    }
+    for y in 1..height.saturating_sub(1) {
+        seeds.push((0, y));
+        seeds.push((width - 1, y));
+    }
+    for (sx, sy) in seeds {
+        let start = sy * width + sx;
+        if !foreground(mask[start]) || mask[start] & visited != 0 {
+            continue;
+        }
+        stack.clear();
+        component.clear();
+        mask[start] |= visited;
+        stack.push((sx, sy));
+        let mut broad = false;
+        while let Some((x, y)) = stack.pop() {
+            let idx = y * width + x;
+            component.push(idx);
+            let left = x > 0 && foreground(mask[idx - 1]);
+            let right = x + 1 < width && foreground(mask[idx + 1]);
+            let up = y > 0 && foreground(mask[idx - width]);
+            let down = y + 1 < height && foreground(mask[idx + width]);
+            // Only a broad scene region is background. A one-cell glyph
+            // stroke can have a four-neighbour junction, and a thin HUD
+            // accent bar can reach the ROI border, but neither contains a
+            // solid 3x3 block; those must remain part of the banner.
+            if left
+                && right
+                && up
+                && down
+                && x > 0
+                && x + 1 < width
+                && y > 0
+                && y + 1 < height
+                && foreground(mask[idx - width - 1])
+                && foreground(mask[idx - width + 1])
+                && foreground(mask[idx + width - 1])
+                && foreground(mask[idx + width + 1])
+            {
+                broad = true;
+            }
+            if left && mask[idx - 1] & visited == 0 {
+                mask[idx - 1] |= visited;
+                stack.push((x - 1, y));
+            }
+            if right && mask[idx + 1] & visited == 0 {
+                mask[idx + 1] |= visited;
+                stack.push((x + 1, y));
+            }
+            if up && mask[idx - width] & visited == 0 {
+                mask[idx - width] |= visited;
+                stack.push((x, y - 1));
+            }
+            if down && mask[idx + width] & visited == 0 {
+                mask[idx + width] |= visited;
+                stack.push((x, y + 1));
+            }
+        }
+        if broad {
+            let protected = component
+                .iter()
+                .filter(|&&idx| mask[idx] & CELL_PROTECTED != 0)
+                .count();
+            if protected * 2 >= component.len() {
+                // A broad saturated sky/sunset is background as a whole.
+                for idx in component.drain(..) {
+                    mask[idx] |= bit;
+                }
+            } else {
+                // A neutral bright scene can enclose a thin coloured HUD
+                // glyph (for example red death text during snow-map
+                // darkening). Drop the scene cells but keep that glyph.
+                for idx in component.drain(..) {
+                    if mask[idx] & CELL_PROTECTED == 0 {
+                        mask[idx] |= bit;
+                    }
+                }
+            }
+        }
+    }
+    for value in mask.iter_mut() {
+        *value &= !visited;
+    }
+}
+
 /// Convert the buffer-oriented window fraction (see
 /// `wayland_capture::buffer_fraction`) into the detector's canonical 320x180
 /// frame. Keep the unclipped window geometry so ROI sampling follows the
@@ -432,17 +607,70 @@ fn luma(r: u8, g: u8, b: u8) -> u8 {
     ((77u32 * r as u32 + 150u32 * g as u32 + 29u32 * b as u32) >> 8) as u8
 }
 
-fn classify(r: u8, g: u8, b: u8) -> (bool, bool, bool, bool, bool) {
+fn classify(r: u8, g: u8, b: u8, fg_floor: u8) -> (bool, bool, bool, bool, bool) {
     let mx = r.max(g).max(b);
     let mn = r.min(g).min(b);
     let ch = mx.saturating_sub(mn);
     let y = luma(r, g, b);
-    let fg = mx >= 145 || (y >= 95 && ch >= 65);
+    let fg = mx >= 145 || (y >= fg_floor && ch <= 55) || (y >= 95 && ch >= 65);
     let white = y >= 160 && ch <= 55;
     let gold = r >= 160 && g >= 105 && b <= 115 && r.saturating_sub(b) >= 45 && g.saturating_sub(b) >= 20;
     let red = r >= 130 && r.saturating_sub(g) >= 45 && r.saturating_sub(b) >= 45 && g <= 135;
     let cyan = b >= 125 && g >= 95 && b.saturating_sub(r) >= 35 && g.saturating_sub(r) >= 15;
     (fg, white, gold, red, cyan)
+}
+
+/// Compare two kill-feed text bands by their content, ignoring where each
+/// band sits inside FEED_ROI. PUBG shifts older rows down when it inserts a
+/// new row; an unchanged older row must therefore compare equal after the
+/// vertical shift rather than looking like a brand-new row.
+///
+/// Returns `(shape_change, previous_subset_current, current_subset_previous)`
+/// where the fractions are measured over the taller band's rows. Pixel values
+/// may be either full ROI mask cells or the binary `feed_prev_mask` cells.
+fn band_relative_shape_change(
+    current: &[u8],
+    current_band: (usize, usize),
+    previous: &[u8],
+    previous_band: (usize, usize),
+    width: usize,
+) -> (f32, bool, bool) {
+    let occupied = |value: u8| value & CELL_FG_MASK != 0 && value & CELL_BACKGROUND == 0;
+    let cur_h = current_band.1.saturating_sub(current_band.0);
+    let prev_h = previous_band.1.saturating_sub(previous_band.0);
+    let rows = cur_h.max(prev_h);
+    let mut changed = 0usize;
+    let mut cells = 0usize;
+    let mut only_current = 0usize;
+    let mut only_previous = 0usize;
+    for row in 0..rows {
+        for x in 0..width {
+            let cur = row < cur_h
+                && current
+                    .get((current_band.0 + row) * width + x)
+                    .is_some_and(|&value| occupied(value));
+            let prev = row < prev_h
+                && previous
+                    .get((previous_band.0 + row) * width + x)
+                    .is_some_and(|&value| occupied(value));
+            cells += 1;
+            if cur != prev {
+                changed += 1;
+            }
+            if cur && !prev {
+                only_current += 1;
+            }
+            if prev && !cur {
+                only_previous += 1;
+            }
+        }
+    }
+    let shape = if cells > 0 {
+        changed as f32 / cells as f32
+    } else {
+        0.0
+    };
+    (shape, only_previous == 0, only_current == 0)
 }
 
 impl Vision {
@@ -459,6 +687,10 @@ impl Vision {
             feed_active: false,
             feed_quiet: 0,
             feed_last_emit: None,
+            feed_pending: VecDeque::new(),
+            feed_prev_mask: vec![0; FEED_ROI.w * FEED_ROI.h],
+            feed_prev_band: None,
+            feed_prev_peak: None,
             center_state: None,
             center_quiet: 0,
             dead_until: None,
@@ -500,6 +732,12 @@ impl Vision {
         }
     }
 
+    fn clear_feed_tracking(&mut self) {
+        self.feed_prev_mask.fill(0);
+        self.feed_prev_band = None;
+        self.feed_prev_peak = None;
+    }
+
     /// Drop in-flight HUD state when a different screen takes over (menu,
     /// loading screen, map change). A geometric ROI re-seat deliberately
     /// keeps this state; a scene replacement must not.
@@ -507,6 +745,8 @@ impl Vision {
         self.feed_active = false;
         self.feed_quiet = 0;
         self.feed_last_emit = None;
+        self.feed_pending.clear();
+        self.clear_feed_tracking();
         self.center_state = None;
         self.center_quiet = 0;
         self.static_frames = 0;
@@ -645,16 +885,71 @@ impl Vision {
         }
     }
 
+    /// Luma floor for kill-feed glyphs, relative to the ROI's dark background.
+    /// The feed pill dominates the ROI while thin low-contrast glyphs sit above
+    /// it, so the 20th percentile estimates that pill/background even when the
+    /// surrounding night map is almost black. Other ROIs keep the bright-HUD
+    /// floor so menu, smoke and centre-banner gates are not widened.
+    fn feed_fg_floor(&self, roi: Rect, content: Option<ContentMap>) -> u8 {
+        let mut hist = [0u32; 256];
+        let mut count = 0usize;
+        for yy in 0..roi.h {
+            for xx in 0..roi.w {
+                let u = (roi.x + xx) as f64 + 0.5;
+                let v = (roi.y + yy) as f64 + 0.5;
+                let (cx, cy) = match content {
+                    Some(content) => {
+                        let (x, y) = content.point(u, v);
+                        if x < 0.0
+                            || y < 0.0
+                            || x >= CANON_W as f64
+                            || y >= CANON_H as f64
+                        {
+                            continue;
+                        }
+                        (x.floor() as usize, y.floor() as usize)
+                    }
+                    None => (u.floor() as usize, v.floor() as usize),
+                };
+                hist[self.luma[cy * CANON_W + cx] as usize] += 1;
+                count += 1;
+            }
+        }
+        if count == 0 {
+            return 145;
+        }
+        let target = count / 5;
+        let mut seen = 0usize;
+        let mut background = 0u8;
+        for (value, &n) in hist.iter().enumerate() {
+            seen += n as usize;
+            if seen > target {
+                background = value as u8;
+                break;
+            }
+        }
+        (u16::from(background) + HUD_DIM_FG_CONTRAST)
+            .clamp(u16::from(HUD_DIM_FG_MIN), 145) as u8
+    }
+
     fn feature(
-        &self,
+        &mut self,
         frame: &Frame,
         roi: Rect,
         content: Option<ContentMap>,
         previous_same: bool,
     ) -> Features {
         if content.is_some_and(|content| map_roi(roi, content).is_none()) {
+            if roi == FEED_ROI {
+                self.clear_feed_tracking();
+            }
             return Features::default();
         }
+        let fg_floor = if roi == FEED_ROI {
+            self.feed_fg_floor(roi, content)
+        } else {
+            145
+        };
         // Every canonical cell is sampled on a 2x2 sub-grid. A single sample
         // per cell aliases thin HUD glyph strokes whenever the capture scale
         // is not an integer multiple of the canonical grid (21:9/32:9 windows
@@ -662,6 +957,7 @@ impl Vision {
         // than a cell is hit or missed depending on its phase.
         const SUB: usize = 2;
         const SUB_SQ: usize = SUB * SUB;
+        const BACKGROUND: u8 = CELL_BACKGROUND;
         let mut sampled = 0usize;
         let mut min_col = roi.w;
         let mut max_col = 0usize;
@@ -675,69 +971,77 @@ impl Vision {
         let mut min_x = roi.w;
         let mut max_x = 0usize;
         let mut rows = [0u16; CANON_H];
+        let mut gold_rows = [0u16; CANON_H];
+        let mut cyan_rows = [0u16; CANON_H];
         // `roi` is the canonical HUD anchor and every (xx, yy) below is a
         // canonical window pixel that `ContentMap::point` maps into the
         // captured frame, so mask/rows/span_x stay in the window's upright
         // canonical axes for 90/180/270-degree and flipped outputs.
         let mut mask = [0u8; CANON_W * CANON_H];
+
+        let sample_pixel =
+            |xx: usize, yy: usize, sub_x: usize, sub_y: usize| -> Option<(u8, u8, u8, usize)> {
+                let u = (roi.x + xx) as f64 + (sub_x as f64 + 0.5) / SUB as f64;
+                let v = (roi.y + yy) as f64 + (sub_y as f64 + 0.5) / SUB as f64;
+                let (sx, sy, ci) = match content {
+                    Some(content) => {
+                        let (x, y) = content.point(u, v);
+                        if x < 0.0
+                            || y < 0.0
+                            || x >= CANON_W as f64
+                            || y >= CANON_H as f64
+                        {
+                            return None;
+                        }
+                        let sx = (x * frame.width as f64 / CANON_W as f64).floor() as usize;
+                        let sy = (y * frame.height as f64 / CANON_H as f64).floor() as usize;
+                        if sx >= frame.width || sy >= frame.height {
+                            return None;
+                        }
+                        let cx = x.floor() as usize;
+                        let cy = y.floor() as usize;
+                        (sx, sy, cy * CANON_W + cx)
+                    }
+                    None => {
+                        let sx = (u * frame.width as f64 / CANON_W as f64).floor() as usize;
+                        let sy = (v * frame.height as f64 / CANON_H as f64).floor() as usize;
+                        if sx >= frame.width || sy >= frame.height {
+                            return None;
+                        }
+                        let cx = u.floor() as usize;
+                        let cy = v.floor() as usize;
+                        (sx, sy, cy * CANON_W + cx)
+                    }
+                };
+                let src = (sy * frame.width + sx) * 3;
+                Some((
+                    frame.rgb[src],
+                    frame.rgb[src + 1],
+                    frame.rgb[src + 2],
+                    ci,
+                ))
+            };
+
+        // First pass: build the foreground cell mask. A qualifying bright
+        // snow/sky region is hard to tell from glyph foreground from luma
+        // alone, so connectivity to the ROI border is resolved before the
+        // colour and stroke statistics are accumulated.
         for yy in 0..roi.h {
             for xx in 0..roi.w {
                 let mut cell_samples = 0usize;
                 let mut cell_fg = 0usize;
-                let mut cell_white = 0usize;
-                let mut cell_gold = 0usize;
-                let mut cell_red = 0usize;
-                let mut cell_cyan = 0usize;
-                let mut cell_changed = 0usize;
+                let mut cell_protected = false;
                 for sub_y in 0..SUB {
                     for sub_x in 0..SUB {
-                        let u = (roi.x + xx) as f64 + (sub_x as f64 + 0.5) / SUB as f64;
-                        let v = (roi.y + yy) as f64 + (sub_y as f64 + 0.5) / SUB as f64;
-                        let (sx, sy, ci) = match content {
-                            Some(content) => {
-                                let (x, y) = content.point(u, v);
-                                if x < 0.0
-                                    || y < 0.0
-                                    || x >= CANON_W as f64
-                                    || y >= CANON_H as f64
-                                {
-                                    continue;
-                                }
-                                let sx =
-                                    (x * frame.width as f64 / CANON_W as f64).floor() as usize;
-                                let sy =
-                                    (y * frame.height as f64 / CANON_H as f64).floor() as usize;
-                                if sx >= frame.width || sy >= frame.height {
-                                    continue;
-                                }
-                                let cx = x.floor() as usize;
-                                let cy = y.floor() as usize;
-                                (sx, sy, cy * CANON_W + cx)
-                            }
-                            None => {
-                                let sx =
-                                    (u * frame.width as f64 / CANON_W as f64).floor() as usize;
-                                let sy =
-                                    (v * frame.height as f64 / CANON_H as f64).floor() as usize;
-                                if sx >= frame.width || sy >= frame.height {
-                                    continue;
-                                }
-                                let cx = u.floor() as usize;
-                                let cy = v.floor() as usize;
-                                (sx, sy, cy * CANON_W + cx)
-                            }
+                        let Some((r, g, b, ci)) = sample_pixel(xx, yy, sub_x, sub_y) else {
+                            continue;
                         };
                         cell_samples += 1;
-                        let src = (sy * frame.width + sx) * 3;
-                        let (r, g, b) = (frame.rgb[src], frame.rgb[src + 1], frame.rgb[src + 2]);
-                        let (f, w, go, re, cya) = classify(r, g, b);
-                        cell_fg += f as usize;
-                        cell_white += w as usize;
-                        cell_gold += go as usize;
-                        cell_red += re as usize;
-                        cell_cyan += cya as usize;
+                        let (is_fg, _, is_gold, is_red, _) = classify(r, g, b, fg_floor);
+                        cell_fg += is_fg as usize;
+                        cell_protected |= is_gold || is_red;
                         if previous_same && self.luma[ci].abs_diff(self.previous[ci]) >= 18 {
-                            cell_changed += 1;
+                            changed += 1;
                         }
                     }
                 }
@@ -747,43 +1051,119 @@ impl Vision {
                 sampled += cell_samples;
                 min_col = min_col.min(xx);
                 max_col = max_col.max(xx);
-                let idx = yy * roi.w + xx;
-                mask[idx] = cell_fg as u8;
-                if cell_fg > 0 {
-                    fg += cell_fg;
-                    min_x = min_x.min(xx);
-                    max_x = max_x.max(xx);
-                    rows[yy] = rows[yy].saturating_add(cell_fg as u16);
+                let mut cell = cell_fg as u8;
+                if cell_protected {
+                    cell |= CELL_PROTECTED;
                 }
-                white += cell_white;
-                gold += cell_gold;
-                red += cell_red;
-                cyan += cell_cyan;
-                changed += cell_changed;
+                mask[yy * roi.w + xx] = cell;
             }
         }
         if sampled == 0 {
+            if roi == FEED_ROI {
+                self.clear_feed_tracking();
+            }
             return Features::default();
         }
+        mask_boundary_background(&mut mask[..roi.w * roi.h], roi.w, roi.h, BACKGROUND);
+
+        // Second pass: accumulate glyph colour and extent only from
+        // foreground not belonging to the border-connected scene background.
+        // Pixel change stays scene-wide so a darkened death overlay or a
+        // shifted feed row still registers even when its dark backing is not
+        // foreground.
+        let mut row_peak = [0u8; CANON_H];
+        for yy in 0..roi.h {
+            for xx in 0..roi.w {
+                let idx = yy * roi.w + xx;
+                let cell = mask[idx];
+                let cell_fg = cell & CELL_FG_MASK;
+                if cell_fg == 0 || cell & BACKGROUND != 0 {
+                    continue;
+                }
+                let cell_fg = cell_fg as usize;
+                fg += cell_fg;
+                min_x = min_x.min(xx);
+                max_x = max_x.max(xx);
+                rows[yy] = rows[yy].saturating_add(cell_fg as u16);
+                let mut cell_gold = 0u16;
+                let mut cell_cyan = 0u16;
+                let mut cell_peak = 0u8;
+                for sub_y in 0..SUB {
+                    for sub_x in 0..SUB {
+                        let Some((r, g, b, _)) = sample_pixel(xx, yy, sub_x, sub_y) else {
+                            continue;
+                        };
+                        let (_, w, go, re, cya) = classify(r, g, b, fg_floor);
+                        white += w as usize;
+                        red += re as usize;
+                        cell_gold = cell_gold.saturating_add(go as u16);
+                        cell_cyan = cell_cyan.saturating_add(cya as u16);
+                        if roi == FEED_ROI {
+                            cell_peak = cell_peak.max(luma(r, g, b));
+                        }
+                    }
+                }
+                gold += cell_gold as usize;
+                cyan += cell_cyan as usize;
+                gold_rows[yy] = gold_rows[yy].saturating_add(cell_gold);
+                cyan_rows[yy] = cyan_rows[yy].saturating_add(cell_cyan);
+                if roi == FEED_ROI {
+                    row_peak[yy] = row_peak[yy].max(cell_peak);
+                }
+            }
+        }
+
         // A window that spills past the output only exposes part of the ROI.
         // Normalise by the sampled (visible) pixels so the off-screen rest
         // does not dilute fg/edge/red or shrink the text span.
         let count = sampled as f32;
         let visible_w = max_col.saturating_sub(min_col) + 1;
+        let retained = |nx: usize, ny: usize| -> u8 {
+            let value = mask[ny * roi.w + nx];
+            if value & BACKGROUND == 0 {
+                value & CELL_FG_MASK
+            } else {
+                0
+            }
+        };
+        let mut fg_cells = 0usize;
+        let mut solid_cells = 0usize;
         for yy in 0..roi.h {
             for xx in 0..roi.w {
                 let idx = yy * roi.w + xx;
-                if mask[idx] == 0 {
+                let cell = mask[idx] & CELL_FG_MASK;
+                if cell == 0 || mask[idx] & BACKGROUND != 0 {
                     continue;
                 }
-                if xx + 1 < roi.w && mask[idx + 1] > 0 {
-                    edges += mask[idx].min(mask[idx + 1]) as usize;
+                fg_cells += 1;
+                let left = if xx > 0 { retained(xx - 1, yy) } else { 0 };
+                let right = if xx + 1 < roi.w {
+                    retained(xx + 1, yy)
+                } else {
+                    0
+                };
+                let up = if yy > 0 { retained(xx, yy - 1) } else { 0 };
+                let down = if yy + 1 < roi.h {
+                    retained(xx, yy + 1)
+                } else {
+                    0
+                };
+                if left > 0 && right > 0 && up > 0 && down > 0 {
+                    solid_cells += 1;
                 }
-                if yy + 1 < roi.h && mask[idx + roi.w] > 0 {
-                    edges += mask[idx].min(mask[idx + roi.w]) as usize;
+                if right > 0 {
+                    edges += cell.min(right) as usize;
+                }
+                if down > 0 {
+                    edges += cell.min(down) as usize;
                 }
             }
         }
+        let solid = if fg_cells == 0 {
+            0.0
+        } else {
+            solid_cells as f32 / fg_cells as f32
+        };
         // Text creates both bright pixels and transitions. Counting occupied
         // rows gives a cheap horizontal-band check without OCR.
         let row_min = ((visible_w / 32).max(2) * SUB_SQ) as u16;
@@ -791,22 +1171,133 @@ impl Vision {
         let mut in_band = false;
         let mut band_len = 0u8;
         let mut tallest_band = 0u8;
+        let mut band_start = 0usize;
+        let mut top_band = None;
         for yy in 0..roi.h {
             let on = rows[yy] >= row_min;
             if on {
                 if !in_band {
+                    band_start = yy;
                     bands = bands.saturating_add(1);
                 }
                 band_len = band_len.saturating_add(1);
             } else if in_band {
                 tallest_band = tallest_band.max(band_len);
+                if top_band.is_none() {
+                    top_band = Some((band_start, yy));
+                }
                 band_len = 0;
             }
             in_band = on;
         }
         if in_band {
             tallest_band = tallest_band.max(band_len);
+            if top_band.is_none() {
+                top_band = Some((band_start, roi.h));
+            }
         }
+        // PUBG's kill feed inserts each new row at the top and shifts older
+        // rows down. The cyan knock / gold headshot marker of an older row
+        // stays inside FEED_ROI after the shift, so counting these accents
+        // over the whole ROI misattributes the old marker to the new finish
+        // kill row. Use only the topmost text band for the feed's marker
+        // classification; centre banners and other ROIs keep full-ROI counts.
+        let (top_gold, top_cyan) = top_band.map_or((0usize, 0usize), |(start, end)| {
+            (
+                gold_rows[start..end]
+                    .iter()
+                    .map(|&value| value as usize)
+                    .sum(),
+                cyan_rows[start..end]
+                    .iter()
+                    .map(|&value| value as usize)
+                    .sum(),
+            )
+        });
+        let (top_shape_changed, top_band_replaced, top_fading) = if roi == FEED_ROI {
+            if let Some((start, end)) = top_band {
+                let peak = row_peak[start..end].iter().copied().max().unwrap_or(0);
+                let mut shape = 0.0f32;
+                let mut same_band = false;
+                let mut replaced = false;
+                if previous_same {
+                    if let Some(previous_band) = self.feed_prev_band {
+                        // A band that appeared well above the previous top
+                        // band is a new row. Otherwise compare the band's
+                        // content relative to its own top edge: a row that
+                        // merely shifted down keeps the same glyph mask and
+                        // must not look like a fresh event.
+                        if start + 2 < previous_band.0 {
+                            shape = 1.0;
+                            replaced = true;
+                        } else {
+                            let (aligned, previous_subset_current, current_subset_previous) =
+                                band_relative_shape_change(
+                                    &mask[..roi.w * roi.h],
+                                    (start, end),
+                                    &self.feed_prev_mask,
+                                    previous_band,
+                                    roi.w,
+                                );
+                            let same_position = start.abs_diff(previous_band.0) <= 2;
+                            same_band = aligned <= FEED_SHAPE_CHANGE_MIN
+                                || current_subset_previous
+                                || (previous_subset_current && same_position);
+                            shape = if same_band { 0.0 } else { aligned };
+                            replaced =
+                                !same_band && !previous_subset_current && !current_subset_previous;
+                        }
+                    } else {
+                        // No previous band (for example after feed tracking
+                        // was cleared) keeps the original absolute comparison,
+                        // where the cleared mask makes the current band look
+                        // new.
+                        let mut changed_cells = 0usize;
+                        let mut cells = 0usize;
+                        for yy in start..end {
+                            for xx in 0..roi.w {
+                                let idx = yy * roi.w + xx;
+                                let current = (mask[idx] & CELL_FG_MASK) != 0
+                                    && (mask[idx] & BACKGROUND) == 0;
+                                let previous =
+                                    self.feed_prev_mask.get(idx).copied().unwrap_or(0) != 0;
+                                if current != previous {
+                                    changed_cells += 1;
+                                }
+                                cells += 1;
+                            }
+                        }
+                        shape = if cells > 0 {
+                            changed_cells as f32 / cells as f32
+                        } else {
+                            0.0
+                        };
+                    }
+                }
+                let fading = previous_same
+                    && same_band
+                    && self.feed_prev_peak.is_some_and(|previous| {
+                        previous > 0 && (peak as f32) < (previous as f32) * FEED_FADE_PEAK_RATIO
+                    });
+                self.feed_prev_mask.fill(0);
+                for yy in start..end {
+                    for xx in 0..roi.w {
+                        let idx = yy * roi.w + xx;
+                        if (mask[idx] & CELL_FG_MASK) != 0 && (mask[idx] & BACKGROUND) == 0 {
+                            self.feed_prev_mask[idx] = 1;
+                        }
+                    }
+                }
+                self.feed_prev_band = Some((start, end));
+                self.feed_prev_peak = (peak > 0).then_some(peak);
+                (shape, replaced, fading)
+            } else {
+                self.clear_feed_tracking();
+                (0.0, false, false)
+            }
+        } else {
+            (0.0, false, false)
+        };
         let span_x = if fg > 0 {
             (max_x.saturating_sub(min_x) + 1) as f32 / visible_w as f32
         } else {
@@ -815,9 +1306,14 @@ impl Vision {
         // Ultrawide windows keep the 16:9 HUD height but squeeze the
         // horizontal extent; a smaller in-game HUD scale shrinks both axes.
         // The 16:9 thresholds assume the default 7-row text, so normalise
-        // area-like fractions by qx*qy and edge/span by qx, where qx is the
-        // aspect squeeze times the text scale estimated from the tallest text
-        // band. Quiet frames and 1-2 row decorative bars keep the 1.0 scale.
+        // area-like fractions (foreground, colour, change and adjacent
+        // foreground edge pairs) by qx*qy and the horizontal span by qx,
+        // where qx is the aspect squeeze times the text scale estimated from
+        // the tallest text band. Edge pairs count foreground pixels that have
+        // a foreground neighbour, so they shrink with glyph area at small HUD
+        // scales rather than with its linear extent; dividing them by qx left
+        // 60% HUD banners under-normalised and dropped at 1440p, 4K and 21:9.
+        // Quiet frames and 1-2 row decorative bars keep the 1.0 scale.
         let text_scale = if tallest_band < 3 {
             1.0
         } else {
@@ -827,16 +1323,25 @@ impl Vision {
         let area_scale = line_scale * text_scale;
         let normalise_area = |value: f32| (value / area_scale).min(1.0);
         let normalise_line = |value: f32| (value / line_scale).min(1.0);
+        let (feature_gold, feature_cyan) = if roi == FEED_ROI {
+            (top_gold, top_cyan)
+        } else {
+            (gold, cyan)
+        };
         Features {
             fg: normalise_area(fg as f32 / count),
             white: normalise_area(white as f32 / count),
-            gold: normalise_area(gold as f32 / count),
+            gold: normalise_area(feature_gold as f32 / count),
             red: normalise_area(red as f32 / count),
-            cyan: normalise_area(cyan as f32 / count),
-            edge: normalise_line(edges as f32 / count),
+            cyan: normalise_area(feature_cyan as f32 / count),
+            edge: normalise_area(edges as f32 / count),
+            solid,
             span_x: normalise_line(span_x),
             bands,
             changed: normalise_area(changed as f32 / count),
+            top_shape_changed,
+            top_band_replaced,
+            top_fading,
             coverage: (sampled as f32 / SUB_SQ as f32) / (roi.w * roi.h) as f32,
         }
     }
@@ -848,18 +1353,10 @@ impl Vision {
         let first = self.frames == 0;
         let reseating = self.reseat_warmup > 0;
         let previous_same = !first && !reseating;
-        let (feed, center, alive) = match self.content {
-            Some(content) => (
-                self.feature(frame, FEED_ROI, Some(content), previous_same),
-                self.feature(frame, CENTER_ROI, Some(content), previous_same),
-                self.feature(frame, ALIVE_ROI, Some(content), previous_same),
-            ),
-            None => (
-                self.feature(frame, FEED_ROI, None, previous_same),
-                self.feature(frame, CENTER_ROI, None, previous_same),
-                self.feature(frame, ALIVE_ROI, None, previous_same),
-            ),
-        };
+        let content = self.content;
+        let feed = self.feature(frame, FEED_ROI, content, previous_same);
+        let center = self.feature(frame, CENTER_ROI, content, previous_same);
+        let alive = self.feature(frame, ALIVE_ROI, content, previous_same);
         let cur_luma = self.visible_luma();
         if first {
             // Seed the quiet model from the first real frame so a lobby or
@@ -1048,6 +1545,7 @@ impl Vision {
         let center_present = baseline_ready
             && center.bands >= 1
             && center.bands <= 4
+            && center.solid < HUD_SOLID_MAX
             && (0.014..=0.55).contains(&center.fg)
             && center.edge >= 0.012
             && center.span_x >= 0.20
@@ -1140,18 +1638,35 @@ impl Vision {
         let feed_candidate = baseline_ready
             && feed.bands >= 1
             && feed.bands <= 6
+            && feed.solid < HUD_SOLID_MAX
             && (0.020..=0.55).contains(&feed.fg)
             && feed.edge >= 0.020
             && feed.span_x >= 0.24
             && ((feed_energy - feed_bg_energy) > 0.028 || feed.changed > 0.018);
         if feed_candidate {
             let quiet = self.feed_quiet;
-            let new_row = !self.feed_active || feed.changed > 0.075;
+            // A row fading through partial transparency changes most glyph
+            // pixels, so raw `changed` alone looks like a new row. Require a
+            // real change in the top band's glyph mask and reject a frame
+            // whose peak foreground brightness is falling.
+            let new_row = !self.feed_active
+                || (feed.top_shape_changed > FEED_SHAPE_CHANGE_MIN
+                    && !feed.top_fading
+                    && (feed.changed > 0.075 || feed.top_band_replaced));
             let spacing_ok = self
                 .feed_last_emit
                 .is_none_or(|last| now.duration_since(last) >= Duration::from_millis(650));
             // Rows shown while dead belong to the killer / spectated player.
-            if new_row && spacing_ok && !dead_hold && !self.non_gameplay && !menu_ui_active {
+            let eligible = !dead_hold && !self.non_gameplay && !menu_ui_active;
+            if !eligible {
+                self.feed_pending.clear();
+            }
+            if eligible && new_row {
+                // Classify the row when it first lands at the top of the
+                // feed, then queue it behind the 650 ms spacing guard. Keep
+                // the queue in arrival order: a squad wipe can scroll the
+                // next row in before the guard opens, and the held row must
+                // still be emitted instead of being forgotten.
                 let (kind, confidence) = if feed.gold > 0.0016 {
                     (EventKind::Headshot, (0.55 + feed.gold * 80.0).min(0.98))
                 } else if feed.cyan > 0.0016 {
@@ -1159,19 +1674,27 @@ impl Vision {
                 } else {
                     (EventKind::Kill, (0.48 + (feed_energy - feed_bg_energy) * 2.0).min(0.94))
                 };
-                detections.push(Detection {
-                    kind,
-                    confidence,
-                    roi: "killfeed",
-                });
-                if kind == EventKind::Headshot {
+                if self.feed_pending.len() >= FEED_PENDING_MAX {
+                    self.feed_pending.pop_front();
+                }
+                self.feed_pending.push_back((kind, confidence));
+            }
+            if eligible && spacing_ok {
+                if let Some((kind, confidence)) = self.feed_pending.pop_front() {
                     detections.push(Detection {
-                        kind: EventKind::Kill,
-                        confidence: (confidence * 0.9).min(0.9),
+                        kind,
+                        confidence,
                         roi: "killfeed",
                     });
+                    if kind == EventKind::Headshot {
+                        detections.push(Detection {
+                            kind: EventKind::Kill,
+                            confidence: (confidence * 0.9).min(0.9),
+                            roi: "killfeed",
+                        });
+                    }
+                    self.feed_last_emit = Some(now);
                 }
-                self.feed_last_emit = Some(now);
             }
             self.feed_active = true;
             self.feed_quiet = 0;
@@ -1180,6 +1703,7 @@ impl Vision {
             self.feed_quiet = self.feed_quiet.saturating_add(1);
             if self.feed_quiet >= 3 {
                 self.feed_active = false;
+                self.feed_pending.clear();
             }
         }
 
@@ -1237,10 +1761,16 @@ struct TimedEvent {
     kind: EventKind,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct LastDetection {
+    at: Instant,
+    source: &'static str,
+}
+
 #[derive(Default)]
 pub struct Tracker {
     events: VecDeque<TimedEvent>,
-    last_kind: HashMap<EventKind, Instant>,
+    last_kind: HashMap<EventKind, LastDetection>,
     due: Option<Instant>,
     first_due: Option<Instant>,
     last_save: Option<Instant>,
@@ -1253,31 +1783,65 @@ pub enum Push {
 }
 
 impl Tracker {
+    /// Compatibility wrapper for callers/tests that only know the event kind.
+    /// Production passes the detection ROI through `push_from` so rows from
+    /// the same kill feed keep their 650 ms cadence while a banner and its
+    /// matching feed row still collapse into one event.
     pub fn push(&mut self, now: Instant, kind: EventKind) -> Push {
-        if let Some(last) = self.last_kind.get(&kind) {
-            if now.duration_since(*last) < kind.cooldown() {
+        self.push_from(now, kind, "")
+    }
+
+    pub fn push_from(&mut self, now: Instant, kind: EventKind, source: &'static str) -> Push {
+        let same_source_cooldown = if source == KILLFEED_SOURCE
+            && matches!(kind, EventKind::Kill | EventKind::Knock | EventKind::Headshot)
+        {
+            KILLFEED_EVENT_COOLDOWN
+        } else {
+            kind.cooldown()
+        };
+        if let Some(last) = self.last_kind.get_mut(&kind) {
+            let elapsed = now.duration_since(last.at);
+            if last.source != source {
+                // The centre banner and its kill-feed row can classify the
+                // same kill from two ROIs one sample apart. Keep the longer
+                // cross-source duplicate guard, but remember the feed as the
+                // active observer so a genuinely distinct following feed row
+                // is not rejected as a cross-source duplicate.
+                if elapsed < kind.cooldown() {
+                    last.source = source;
+                    return Push::Duplicate;
+                }
+            } else if elapsed < same_source_cooldown {
                 return Push::Duplicate;
             }
         }
-        self.last_kind.insert(kind, now);
+        self.last_kind
+            .insert(kind, LastDetection { at: now, source });
         if self.events.len() >= 100 {
             self.events.pop_front();
         }
         self.events.push_back(TimedEvent { at: now, kind });
 
-        let cooling = self
+        // A consecutive highlight can arrive while the 10 s auto-save
+        // cooldown is still open. Keep its post-roll pending until the
+        // cooldown boundary instead of recording the marker with no due time
+        // and losing the clip forever. When the event lands late in the
+        // cooldown, its full post-roll still wins over the cooldown floor.
+        let cooldown_due = self
             .last_save
-            .is_some_and(|saved| now.duration_since(saved) < AUTO_SAVE_COOLDOWN);
-        if !cooling {
-            let candidate = now + POST_ROLL;
-            let first = self.first_due.get_or_insert(candidate);
-            // Extend a coalesced burst up to three seconds past its first
-            // event, so post-roll stays three seconds even when a chicken
-            // banner follows a kill.
-            let latest = *first + Duration::from_secs(6);
-            let next = candidate.min(latest);
-            self.due = Some(self.due.map_or(candidate, |old| old.max(next)));
+            .and_then(|saved| saved.checked_add(AUTO_SAVE_COOLDOWN))
+            .filter(|due| *due > now);
+        let mut candidate = now + POST_ROLL;
+        if let Some(cooldown_due) = cooldown_due {
+            candidate = candidate.max(cooldown_due);
         }
+        let first = self.first_due.get_or_insert(candidate);
+        // Extend a coalesced burst up to six seconds past its first
+        // post-roll deadline, so a chicken banner following a kill shares
+        // the same clip instead of starting another save immediately.
+        let latest = *first + Duration::from_secs(6);
+        let next = candidate.min(latest);
+        self.due = Some(self.due.map_or(candidate, |old| old.max(next)));
         Push::Added
     }
 
@@ -1369,7 +1933,10 @@ fn emit_event(kind: &str, confidence: f32) {
 }
 
 pub fn push_detection(now: Instant, detection: &Detection) -> Push {
-    let outcome = TRACK.lock().unwrap().push(now, detection.kind);
+    let outcome = TRACK
+        .lock()
+        .unwrap()
+        .push_from(now, detection.kind, detection.roi);
     if outcome == Push::Added {
         emit_event(detection.kind.as_str(), detection.confidence);
     }
@@ -2504,6 +3071,124 @@ mod tests {
         text(&mut f, w, 276 * s, 19 * s, s, part[3], [245, 245, 245]);
         text(&mut f, w, 222 * s, 33 * s, s, part[4], [245, 245, 245]);
         text(&mut f, w, 276 * s, 33 * s, s, part[5], [245, 245, 245]);
+        f
+    }
+
+    /// Blend an opaque synthetic HUD frame over the bare scene to model a
+    /// row fading through partial transparency.
+    fn fade_frame(base: &[u8], overlay: &[u8], alpha: f32) -> Vec<u8> {
+        base.iter()
+            .zip(overlay.iter())
+            .map(|(&bare, &hud)| {
+                (bare as f32 * (1.0 - alpha) + hud as f32 * alpha)
+                    .round()
+                    .clamp(0.0, 255.0) as u8
+            })
+            .collect()
+    }
+
+    /// Three-row kill feed where the newest row is at the top and older
+    /// rows have shifted down, matching PUBG's top-right feed layout. A marker
+    /// is drawn on the row that carried it; the newer row normally has none
+    /// unless the new entry itself is a headshot/knock.
+    fn world_feed_stack(
+        w: usize,
+        h: usize,
+        phase: u32,
+        top: (&str, &str),
+        beneath: (&str, &str),
+        third: (&str, &str),
+        top_marker: Option<[u8; 3]>,
+        beneath_marker: Option<[u8; 3]>,
+    ) -> Vec<u8> {
+        let mut f = world(w, h, phase);
+        let s = w / CANON_W;
+        fill(&mut f, w, 208 * s, 2 * s, 108 * s, 44 * s, [8, 12, 18]);
+        text(&mut f, w, 216 * s, 5 * s, s, top.0, [245, 245, 245]);
+        text(&mut f, w, 268 * s, 5 * s, s, top.1, [245, 245, 245]);
+        if let Some(color) = top_marker {
+            fill(&mut f, w, 252 * s, 4 * s, 5 * s, 8 * s, color);
+        }
+        text(&mut f, w, 216 * s, 19 * s, s, beneath.0, [245, 245, 245]);
+        text(&mut f, w, 268 * s, 19 * s, s, beneath.1, [245, 245, 245]);
+        if let Some(color) = beneath_marker {
+            fill(&mut f, w, 252 * s, 18 * s, 5 * s, 8 * s, color);
+        }
+        text(&mut f, w, 216 * s, 33 * s, s, third.0, [245, 245, 245]);
+        text(&mut f, w, 268 * s, 33 * s, s, third.1, [245, 245, 245]);
+        f
+    }
+
+    /// Bright sunlit snowfield / sky in-match frame. The white-blue background
+    /// exceeds the absolute HUD foreground floor, just like a Vikendi snow
+    /// field or bright sky, while the survival HUD keeps it in-match.
+    fn bright_world(w: usize, h: usize, phase: u32) -> Vec<u8> {
+        let mut f = vec![0u8; w * h * 3];
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y * w + x) * 3;
+                let wave = (((x / 24 + y / 30 + phase as usize) % 7) as u8) * 2;
+                f[i] = 178 + wave;
+                f[i + 1] = 190 + wave;
+                f[i + 2] = 204 + wave;
+            }
+        }
+        draw_alive_hud(&mut f, w);
+        f
+    }
+
+    /// One top-right kill-feed row. PUBG draws the dark pill only around the
+    /// rows that are present, so a single row leaves most of the canonical
+    /// FEED_ROI showing the bright world behind it.
+    fn bright_single_feed(w: usize, h: usize, phase: u32, headshot: bool) -> Vec<u8> {
+        let mut f = bright_world(w, h, phase);
+        let s = w / CANON_W;
+        fill(&mut f, w, 208 * s, 4 * s, 108 * s, 18 * s, [8, 12, 18]);
+        text(&mut f, w, 216 * s, 9 * s, s, "ALPHA", [245, 245, 245]);
+        text(&mut f, w, 268 * s, 9 * s, s, "BETA", [245, 245, 245]);
+        if headshot {
+            fill(&mut f, w, 252 * s, 8 * s, 5 * s, 8 * s, [255, 190, 55]);
+        }
+        f
+    }
+
+    /// Centred red kill banner over the same bright background.
+    fn bright_kill_banner(w: usize, h: usize, phase: u32) -> Vec<u8> {
+        let mut f = bright_world(w, h, phase);
+        let s = w / CANON_W;
+        let msg = "YOU KILLED ENEMY";
+        let tw = msg.chars().count() * 6 * s;
+        fill(&mut f, w, (w - 150 * s) / 2, 66 * s, 150 * s, 34 * s, [7, 10, 14]);
+        text(&mut f, w, (w - tw) / 2, 72 * s, s, msg, [240, 72, 62]);
+        f
+    }
+
+    /// Dark night-map in-match frame with the survival HUD. The world is
+    /// scaled down to night luminance while the health bar stays rendered.
+    fn night_world(w: usize, h: usize, phase: u32) -> Vec<u8> {
+        let mut f = backdrop(w, h, phase);
+        for i in (0..f.len()).step_by(3) {
+            f[i] /= 4;
+            f[i + 1] /= 4;
+            f[i + 2] /= 4;
+        }
+        draw_alive_hud(&mut f, w);
+        f
+    }
+
+    /// Night-map kill-feed row whose neutral glyphs are only luma ~140
+    /// (a fading/low-contrast HUD row), with an optional bright headshot icon.
+    fn night_feed(w: usize, h: usize, phase: u32, glyph: [u8; 3], headshot: bool) -> Vec<u8> {
+        let mut f = night_world(w, h, phase);
+        let s = w / CANON_W;
+        fill(&mut f, w, 208 * s, 4 * s, 108 * s, 42 * s, [8, 12, 18]);
+        text(&mut f, w, 216 * s, 9 * s, s, "ALPHA", glyph);
+        text(&mut f, w, 268 * s, 9 * s, s, "BETA", glyph);
+        if headshot {
+            fill(&mut f, w, 252 * s, 8 * s, 5 * s, 8 * s, [255, 190, 55]);
+        }
+        text(&mut f, w, 222 * s, 23 * s, s, "GAMMA", glyph);
+        text(&mut f, w, 276 * s, 23 * s, s, "DELTA", glyph);
         f
     }
 
@@ -3739,6 +4424,64 @@ mod tests {
     }
 
     #[test]
+    fn min_hud_scale_1440p_4k_ultrawide_banners_are_detected() {
+        // PUBG's HUD scale slider reaches 60%. At 1440p, 4K and 21:9 the
+        // captured centre banner shrinks on both axes; its foreground and
+        // adjacent-foreground edge pairs shrink with the glyph area, so the
+        // ROI scaling contract must normalise edge by the same area scale as
+        // foreground or the 60% kill/knock/death banners are dropped.
+        let cases: [(&str, (u32, u32), f32); 4] = [
+            ("1440p", (2560, 1440), 0.6),
+            ("4K", (3840, 2160), 0.6),
+            ("21:9 1440p", (3440, 1440), 0.6),
+            ("21:9 1080p", (2560, 1080), 0.6),
+        ];
+        let (fw, fh) = (640usize, 360usize);
+        let mut failures: Vec<String> = Vec::new();
+        for (label, (ww, wh), hud) in cases {
+            let qy = hud;
+            let qx = ((16.0 / 9.0) / (ww as f32 / wh as f32)) * hud;
+            let warm: Vec<Vec<u8>> = (0..4).map(|_| scene(fw, fh)).collect();
+            let probes: [(&str, Vec<u8>, EventKind); 3] = [
+                (
+                    "kill-banner",
+                    ui_banner(fw, fh, qx, qy, "YOU KILLED ENEMY", [240, 72, 62], 150.0),
+                    EventKind::Kill,
+                ),
+                (
+                    "knock-banner",
+                    ui_banner(fw, fh, qx, qy, "ENEMY KNOCKED OUT", [238, 242, 246], 160.0),
+                    EventKind::Knock,
+                ),
+                (
+                    "death-overlay",
+                    ui_death(fw, fh, qx, qy),
+                    EventKind::Death,
+                ),
+            ];
+            for (probe, frame, expected) in probes {
+                let got = analyze_window_frame((ww, wh), fw, fh, &warm, Some(&frame));
+                if !got.contains(&expected) {
+                    failures.push(format!(
+                        "{label} {ww}x{wh} {probe}: expected {expected:?}, got {got:?}"
+                    ));
+                }
+            }
+            let quiet = analyze_window_frame((ww, wh), fw, fh, &warm, None);
+            if !quiet.is_empty() {
+                failures.push(format!(
+                    "{label} {ww}x{wh} quiet: expected no events, got {quiet:?}"
+                ));
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "HUD 0.60 ROI scaling missed events: {}",
+            failures.join("; ")
+        );
+    }
+
+    #[test]
     fn vision_detects_32_9_hud_events_with_subcell_sampling() {
         // A 32:9 window halves the horizontal HUD extent. Squashed into the
         // 640x360 capture frame its glyph strokes are 1px wide, so a single
@@ -4419,6 +5162,723 @@ mod tests {
         );
     }
 
+    #[test]
+    fn rapid_consecutive_feed_rows_are_not_dropped_by_spacing() {
+        // Two kills can land inside one 3 Hz sample interval. The 650 ms feed
+        // spacing must hold back the immediate second frame, then emit the
+        // still-visible second row once the spacing has elapsed. Dropping that
+        // row forever because its pixels no longer change on later frames is a
+        // missed Knock/Kill/Headshot in exactly the multi-kill sequence the
+        // detector is meant to catch.
+        let (w, h) = (1920, 1080);
+        let start = Instant::now();
+        let at_ms = std::cell::Cell::new(0u64);
+        let mut vision = Vision::new();
+        let step = |vision: &mut Vision, bytes: &[u8]| -> Vec<EventKind> {
+            let now = at_ms.get() + 333;
+            at_ms.set(now);
+            vision
+                .analyze(
+                    &Frame {
+                        width: w,
+                        height: h,
+                        rgb: bytes,
+                    },
+                    start + Duration::from_millis(now),
+                )
+                .into_iter()
+                .map(|d| d.kind)
+                .collect()
+        };
+        for phase in 100..106 {
+            assert!(
+                step(&mut vision, &world(w, h, phase)).is_empty(),
+                "quiet pre-feed baseline must not emit"
+            );
+        }
+        let first = world_feed(w, h, 140, "ALPHA/BETA/GAMMA/DELTA", false, false);
+        let first_events = step(&mut vision, &first);
+        assert!(
+            first_events.contains(&EventKind::Kill),
+            "first kill-feed row was missed: {first_events:?}"
+        );
+
+        // The second row (a knock with its cyan marker) lands 333 ms later,
+        // inside the 650 ms feed spacing.
+        let second = world_feed_shifted(
+            w,
+            h,
+            140,
+            "OMEGA/SIGMA/THETA/PHI/CHI/PSI",
+            false,
+            true,
+        );
+        assert!(
+            step(&mut vision, &second).is_empty(),
+            "a row inside the 650 ms spacing must not emit immediately"
+        );
+
+        // The same row is still on screen on the following sample, now past
+        // the spacing guard. It must be emitted once instead of being lost.
+        let delayed = step(&mut vision, &second);
+        assert!(
+            delayed.contains(&EventKind::Knock),
+            "rapid second feed row was dropped after the spacing cleared: {delayed:?}"
+        );
+        assert!(
+            step(&mut vision, &second).is_empty(),
+            "a pending feed row was emitted more than once"
+        );
+        assert!(
+            !vision.non_gameplay,
+            "a changing kill-feed row was latched as a menu"
+        );
+    }
+
+    #[test]
+    fn rapid_multi_kill_rows_are_not_merged_by_tracker_cooldown() {
+        // Regression: the 650 ms feed spacing can hold a second distinct kill
+        // row for one sample and emit it 666 ms after the first. A 1.4 s
+        // per-kind Tracker cooldown then discarded the delayed row anyway, so
+        // a double-kill / double-headshot burst was merged into one marker and
+        // the second event never reached the timeline or auto-save.
+        let (w, h) = (1920, 1080);
+        let start = Instant::now();
+        let clock = std::cell::Cell::new(0u64);
+        let mut vision = Vision::new();
+        let mut tracker = Tracker::default();
+        let step = |vision: &mut Vision, tracker: &mut Tracker, bytes: &[u8]| -> Vec<EventKind> {
+            let ms = clock.get() + 333;
+            clock.set(ms);
+            let now = start + Duration::from_millis(ms);
+            let mut accepted = Vec::new();
+            for detection in vision.analyze(
+                &Frame {
+                    width: w,
+                    height: h,
+                    rgb: bytes,
+                },
+                now,
+            ) {
+                if tracker.push_from(now, detection.kind, detection.roi) == Push::Added {
+                    accepted.push(detection.kind);
+                }
+            }
+            accepted
+        };
+
+        for phase in 100..106 {
+            assert!(
+                step(&mut vision, &mut tracker, &world(w, h, phase)).is_empty(),
+                "quiet pre-feed baseline must not emit"
+            );
+        }
+
+        let first = world_feed(w, h, 140, "ALPHA/BETA/GAMMA/DELTA", false, false);
+        assert!(
+            step(&mut vision, &mut tracker, &first).contains(&EventKind::Kill),
+            "first kill-feed row was not tracked"
+        );
+
+        // A second distinct kill row lands inside the 650 ms feed spacing and
+        // is emitted once that spacing opens, 666 ms after the first kill.
+        let second = world_feed_shifted(
+            w,
+            h,
+            140,
+            "OMEGA/SIGMA/THETA/PHI/CHI/PSI",
+            false,
+            false,
+        );
+        assert!(
+            step(&mut vision, &mut tracker, &second).is_empty(),
+            "second row must still be held by the 650 ms feed spacing"
+        );
+        let second_added = step(&mut vision, &mut tracker, &second);
+        assert!(
+            second_added.contains(&EventKind::Kill),
+            "rapid second kill was merged by the tracker cooldown: {second_added:?}"
+        );
+
+        // Two headshot rows at the same 3 Hz cadence exercise the shorter
+        // Headshot cooldown too: each gold marker carries Headshot + Kill.
+        let third = world_feed_shifted(
+            w,
+            h,
+            140,
+            "KILO/LIMA/MIKE/NOVEMBER/OSCAR/PAPA",
+            true,
+            false,
+        );
+        assert!(step(&mut vision, &mut tracker, &third).is_empty());
+        let third_added = step(&mut vision, &mut tracker, &third);
+        assert!(
+            third_added.contains(&EventKind::Headshot)
+                && third_added.contains(&EventKind::Kill),
+            "first rapid headshot kill was not tracked: {third_added:?}"
+        );
+
+        let fourth = world_feed_shifted(
+            w,
+            h,
+            140,
+            "QUEBEC/ROMEO/SIERRA/TANGO/UNIFORM/VICTOR",
+            true,
+            false,
+        );
+        assert!(step(&mut vision, &mut tracker, &fourth).is_empty());
+        let fourth_added = step(&mut vision, &mut tracker, &fourth);
+        assert!(
+            fourth_added.contains(&EventKind::Headshot)
+                && fourth_added.contains(&EventKind::Kill),
+            "second headshot kill in the burst was merged: {fourth_added:?}"
+        );
+        let last_at = start + Duration::from_millis(clock.get());
+        let markers = tracker.markers(last_at, 30.0);
+        assert!(
+            markers.iter().filter(|m| m.kind == "kill").count() == 4
+                && markers.iter().filter(|m| m.kind == "headshot").count() == 2,
+            "rapid multi-kill burst lost markers: {markers:?}"
+        );
+        assert_eq!(
+            tracker.pending_due(),
+            Some(last_at + POST_ROLL),
+            "the post-roll did not follow the last kill in the burst"
+        );
+        assert!(
+            !vision.non_gameplay,
+            "a rapid multi-kill feed burst was latched as a menu"
+        );
+    }
+
+    #[test]
+    fn knock_then_finish_kill_is_not_reclassified_by_lingering_knock_marker() {
+        // Regression: the feed ROI shows a stack of recent rows. After a
+        // knock/headshot, that row's cyan/gold marker shifts down but remains
+        // in the ROI when the next plain kill row arrives at the top. Summing
+        // accents over the whole ROI attributed the old marker to the new
+        // finish kill, so the finish was emitted as another Knock/Headshot
+        // instead of Kill.
+        let (w, h) = (1920, 1080);
+        let run_case = |label: &str, marker: [u8; 3], initial_kind: EventKind| {
+            let start = Instant::now();
+            let clock = std::cell::Cell::new(0u64);
+            let mut vision = Vision::new();
+            let mut tracker = Tracker::default();
+            let step =
+                |vision: &mut Vision, tracker: &mut Tracker, bytes: &[u8]| -> Vec<EventKind> {
+                    let ms = clock.get() + 333;
+                    clock.set(ms);
+                    let now = start + Duration::from_millis(ms);
+                    let mut added = Vec::new();
+                    for detection in vision.analyze(
+                        &Frame {
+                            width: w,
+                            height: h,
+                            rgb: bytes,
+                        },
+                        now,
+                    ) {
+                        if tracker.push_from(now, detection.kind, detection.roi) == Push::Added {
+                            added.push(detection.kind);
+                        }
+                    }
+                    added
+                };
+
+            for phase in 100..106 {
+                assert!(
+                    step(&mut vision, &mut tracker, &world(w, h, phase)).is_empty(),
+                    "{label}: quiet pre-feed baseline must not emit"
+                );
+            }
+
+            let marked = world_feed_stack(
+                w,
+                h,
+                140,
+                ("ALPHA", "BETA"),
+                ("GAMMA", "DELTA"),
+                ("ECHO", "FOXTROT"),
+                Some(marker),
+                None,
+            );
+            let initial = step(&mut vision, &mut tracker, &marked);
+            assert!(
+                initial.contains(&initial_kind),
+                "{label}: initial marked row was not detected: {initial:?}"
+            );
+
+            // The marked row remains on screen and its marker is now in the
+            // older second row while a plain kill row arrives at the top.
+            let finished = world_feed_stack(
+                w,
+                h,
+                140,
+                ("OMEGA", "SIGMA"),
+                ("ALPHA", "BETA"),
+                ("GAMMA", "DELTA"),
+                None,
+                Some(marker),
+            );
+            assert!(
+                step(&mut vision, &mut tracker, &finished).is_empty(),
+                "{label}: next row must be held by the 650 ms feed spacing"
+            );
+            let finish_added = step(&mut vision, &mut tracker, &finished);
+            assert!(
+                finish_added.contains(&EventKind::Kill),
+                "{label}: finish kill was misclassified or lost: {finish_added:?}"
+            );
+            assert!(
+                !finish_added.contains(&initial_kind)
+                    && !finish_added.contains(&EventKind::Knock)
+                    && !finish_added.contains(&EventKind::Headshot),
+                "{label}: lingering marker was attributed to the new row: {finish_added:?}"
+            );
+        };
+
+        run_case("knock", [75, 195, 255], EventKind::Knock);
+        run_case("headshot", [255, 190, 55], EventKind::Headshot);
+    }
+
+    #[test]
+    fn fading_in_finish_row_does_not_reemit_stale_knock() {
+        // PUBG inserts the finish-kill feed row at the top while the old
+        // knocked row (with its cyan marker) shifts down. If the new row
+        // fades in, it can be too faint to form the topmost text band for a
+        // frame. Comparing the band at its absolute ROI row then sees the
+        // shifted knock row as a brand-new row and re-emits a duplicate
+        // Knock. Once the finish row is visible, the real Kill must still be
+        // emitted exactly once while the stale Knock marker stays silent.
+        let (w, h) = (1920, 1080);
+        let s = w / CANON_W;
+        let cyan = [75, 195, 255];
+        let start = Instant::now();
+        let clock = std::cell::Cell::new(0u64);
+        let mut vision = Vision::new();
+        let mut tracker = Tracker::default();
+        let mut step = |bytes: &[u8]| -> Vec<EventKind> {
+            let ms = clock.get() + 333;
+            clock.set(ms);
+            let now = start + Duration::from_millis(ms);
+            let mut added = Vec::new();
+            for detection in vision.analyze(
+                &Frame {
+                    width: w,
+                    height: h,
+                    rgb: bytes,
+                },
+                now,
+            ) {
+                if tracker.push_from(now, detection.kind, detection.roi) == Push::Added {
+                    added.push(detection.kind);
+                }
+            }
+            added
+        };
+
+        for phase in 100..106 {
+            assert!(
+                step(&world(w, h, phase)).is_empty(),
+                "quiet in-match baseline must not emit"
+            );
+        }
+
+        let marked = world_feed_stack(
+            w,
+            h,
+            140,
+            ("ALPHA", "BETA"),
+            ("GAMMA", "DELTA"),
+            ("ECHO", "FOXTROT"),
+            Some(cyan),
+            None,
+        );
+        let initial = step(&marked);
+        assert_eq!(
+            initial,
+            vec![EventKind::Knock],
+            "initial knock row was not classified as one Knock"
+        );
+        assert!(step(&marked).is_empty(), "held knock row must not repeat");
+
+        let finished = world_feed_stack(
+            w,
+            h,
+            140,
+            ("OMEGA", "SIGMA"),
+            ("ALPHA", "BETA"),
+            ("GAMMA", "DELTA"),
+            None,
+            Some(cyan),
+        );
+        let base = world(w, h, 140);
+        let fade_top_row = |alpha: f32| -> Vec<u8> {
+            let mut frame = finished.clone();
+            // Only the new top row fades in; the shifted knock row below is
+            // already opaque and carries the stale cyan marker.
+            let top_end = 18 * s * w * 3;
+            for i in 0..top_end {
+                frame[i] = (base[i] as f32 * (1.0 - alpha) + finished[i] as f32 * alpha)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+            }
+            frame
+        };
+
+        let faint = step(&fade_top_row(0.15));
+        assert!(
+            faint.is_empty(),
+            "faint finish row must not re-emit the shifted knock row: {faint:?}"
+        );
+
+        let mut finish_events = Vec::new();
+        for alpha in [0.35f32, 1.0] {
+            finish_events.extend(step(&fade_top_row(alpha)));
+        }
+        assert_eq!(
+            finish_events,
+            vec![EventKind::Kill],
+            "the finish row must emit exactly one Kill: {finish_events:?}"
+        );
+
+        let knock_markers = tracker
+            .events
+            .iter()
+            .filter(|event| event.kind == EventKind::Knock)
+            .count();
+        let kill_markers = tracker
+            .events
+            .iter()
+            .filter(|event| event.kind == EventKind::Kill)
+            .count();
+        assert_eq!(knock_markers, 1, "stale knock marker was duplicated");
+        assert_eq!(kill_markers, 1, "finish kill marker was lost or duplicated");
+        println!(
+            "PUBG_FADEIN_FINISH_MEASURE {{\"faint_alpha\":0.15,\"faint_events\":{faint:?},\"finish_events\":{finish_events:?},\"knock_markers\":{knock_markers},\"kill_markers\":{kill_markers}}}"
+        );
+    }
+
+    #[test]
+    fn fading_killfeed_row_does_not_reemit_duplicate_events() {
+        // A kill-feed row fades out over several 3 Hz samples. The fade
+        // changes nearly every glyph pixel in FEED_ROI, so the raw frame
+        // `changed` fraction can cross the new-row threshold and re-emit the
+        // same row as another Kill after the 650 ms spacing guard opens. The
+        // top-band structure did not change, only its opacity.
+        let (w, h) = (1920, 1080);
+        let start = Instant::now();
+        let clock = std::cell::Cell::new(0u64);
+        let mut vision = Vision::new();
+        let mut tracker = Tracker::default();
+        let mut step = |bytes: &[u8]| -> Vec<EventKind> {
+            let ms = clock.get() + 333;
+            clock.set(ms);
+            let now = start + Duration::from_millis(ms);
+            let mut added = Vec::new();
+            for detection in vision.analyze(
+                &Frame {
+                    width: w,
+                    height: h,
+                    rgb: bytes,
+                },
+                now,
+            ) {
+                if tracker.push_from(now, detection.kind, detection.roi) == Push::Added {
+                    added.push(detection.kind);
+                }
+            }
+            added
+        };
+
+        for phase in 100..106 {
+            assert!(
+                step(&world(w, h, phase)).is_empty(),
+                "quiet in-match baseline must not emit"
+            );
+        }
+
+        let base = world(w, h, 140);
+        let opaque = world_feed_stack(
+            w,
+            h,
+            140,
+            ("OMEGA", "SIGMA"),
+            ("ALPHA", "BETA"),
+            ("GAMMA", "DELTA"),
+            None,
+            None,
+        );
+        let first = step(&opaque);
+        assert_eq!(
+            first
+                .iter()
+                .filter(|&&kind| kind == EventKind::Kill)
+                .count(),
+            1,
+            "opaque feed row must emit one Kill: {first:?}"
+        );
+        assert!(
+            !first.contains(&EventKind::Knock) && !first.contains(&EventKind::Headshot),
+            "plain feed row was misclassified: {first:?}"
+        );
+
+        // Model PUBG's row fade-out as alpha blending against the same world.
+        for tenth in 1..=5 {
+            let alpha = 1.0 - tenth as f32 * 0.1;
+            let faded = fade_frame(&base, &opaque, alpha);
+            let added = step(&faded);
+            assert!(
+                added.is_empty(),
+                "fading killfeed row at alpha {alpha:.1} re-emitted: {added:?}"
+            );
+        }
+
+        // The new-row path must stay alive after a fade: a fresh opaque row
+        // with different names still emits exactly one Kill.
+        let next = world_feed_stack(
+            w,
+            h,
+            141,
+            ("QUEBEC", "ROMEO"),
+            ("OMEGA", "SIGMA"),
+            ("ALPHA", "BETA"),
+            None,
+            None,
+        );
+        let later = step(&next);
+        assert!(
+            later.contains(&EventKind::Kill),
+            "a genuine new row after the fade was lost: {later:?}"
+        );
+        assert!(
+            !later.contains(&EventKind::Knock) && !later.contains(&EventKind::Headshot),
+            "the new row after the fade was misclassified: {later:?}"
+        );
+    }
+
+    #[test]
+    fn bright_snow_background_does_not_mask_single_feed_or_kill_banner() {
+        // Regression: on a sunlit Vikendi snowfield or bright sky the world
+        // behind the HUD already exceeds the absolute foreground luminance
+        // floor. Treating that connected bright scene as a HUD glyph inflated
+        // `fg`/`solid` and rejected both a single-row kill feed and a red kill
+        // banner before they could be classified.
+        let (w, h) = (1920, 1080);
+        let start = Instant::now();
+        let detect = |event: &[u8]| -> Vec<EventKind> {
+            let clock = std::cell::Cell::new(0u64);
+            let mut vision = Vision::new();
+            for phase in 100..106 {
+                let quiet = sample_vision(
+                    &mut vision,
+                    &clock,
+                    start,
+                    w,
+                    h,
+                    &bright_world(w, h, phase),
+                );
+                assert!(
+                    quiet.is_empty(),
+                    "quiet bright background emitted a false event: {quiet:?}"
+                );
+            }
+            let mut events = Vec::new();
+            for _ in 0..3 {
+                events.extend(sample_vision(&mut vision, &clock, start, w, h, event));
+            }
+            events
+        };
+
+        let feed_events = detect(&bright_single_feed(w, h, 140, true));
+        let banner_events = detect(&bright_kill_banner(w, h, 140));
+        let feed_ok =
+            feed_events.contains(&EventKind::Headshot) && feed_events.contains(&EventKind::Kill);
+        let banner_ok =
+            banner_events.contains(&EventKind::Kill) && !banner_events.contains(&EventKind::Death);
+        assert!(
+            feed_ok && banner_ok,
+            "bright snow/sky background masked HUD events: feed={feed_events:?}, banner={banner_events:?}"
+        );
+    }
+
+    /// Draw a deterministic translucent grey smoke puff in canonical HUD
+    /// coordinates. A cloud is a broad region of light grey pixels: it can
+    /// satisfy the brightness/edge/span tests for white HUD text even though
+    /// it has no glyph strokes.
+    fn draw_smoke_cloud(
+        frame: &mut [u8],
+        w: usize,
+        cx: f32,
+        cy: f32,
+        rx: f32,
+        ry: f32,
+        alpha: f32,
+    ) {
+        let s = (w / CANON_W).max(1);
+        let h = frame.len() / (w * 3);
+        for y in 0..h {
+            let v = (y as f32 + 0.5) / s as f32;
+            for x in 0..w {
+                let u = (x as f32 + 0.5) / s as f32;
+                let dx = (u - cx) / rx;
+                let dy = (v - cy) / ry;
+                if dx * dx + dy * dy > 1.0 {
+                    continue;
+                }
+                let noise = (((x * 13 + y * 29) % 19) as i16 - 9) as f32;
+                let grey = 205.0 + noise * 0.5;
+                let i = (y * w + x) * 3;
+                for c in 0..3 {
+                    frame[i + c] = (frame[i + c] as f32 * (1.0 - alpha) + grey * alpha)
+                        .round()
+                        .clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn smoke_clouds_do_not_emit_hud_banners() {
+        let (w, h) = (1920, 1080);
+        let start = Instant::now();
+
+        let centre_smoke = {
+            let clock = std::cell::Cell::new(0u64);
+            let mut vision = Vision::new();
+            for phase in 100..106 {
+                let frame = world(w, h, phase);
+                assert!(sample_vision(&mut vision, &clock, start, w, h, &frame).is_empty());
+            }
+            assert!(vision.frames >= 2, "quiet baseline was not learned");
+            let mut frame = world(w, h, 140);
+            draw_smoke_cloud(&mut frame, w, 160.0, 78.0, 55.0, 13.0, 0.85);
+            let mut events = Vec::new();
+            for _ in 0..3 {
+                events.extend(sample_vision(&mut vision, &clock, start, w, h, &frame));
+            }
+            assert!(
+                !vision.non_gameplay,
+                "centre smoke was latched as a lobby/loading screen"
+            );
+            events
+        };
+
+        let feed_smoke = {
+            let clock = std::cell::Cell::new(0u64);
+            let mut vision = Vision::new();
+            for phase in 100..106 {
+                let frame = world(w, h, phase);
+                assert!(sample_vision(&mut vision, &clock, start, w, h, &frame).is_empty());
+            }
+            assert!(vision.frames >= 2, "quiet baseline was not learned");
+            let mut frame = world(w, h, 140);
+            draw_smoke_cloud(&mut frame, w, 240.0, 24.0, 20.0, 12.0, 0.85);
+            let mut events = Vec::new();
+            for _ in 0..3 {
+                events.extend(sample_vision(&mut vision, &clock, start, w, h, &frame));
+            }
+            assert!(
+                !vision.non_gameplay,
+                "kill-feed smoke was latched as a lobby/loading screen"
+            );
+            events
+        };
+
+        assert!(
+            centre_smoke.is_empty() && feed_smoke.is_empty(),
+            "smoke clouds emitted false HUD banners: centre={centre_smoke:?}, feed={feed_smoke:?}"
+        );
+
+        // The solidity gate must not suppress genuine white kill/knock HUD.
+        let mut banner_vision = Vision::new();
+        let banner_clock = std::cell::Cell::new(0u64);
+        for phase in 100..104 {
+            let frame = world(w, h, phase);
+            assert!(sample_vision(&mut banner_vision, &banner_clock, start, w, h, &frame).is_empty());
+        }
+        let banner = world_banner(w, h, 140, "ENEMY KNOCKED OUT", [238, 242, 246], 160);
+        let mut banner_events = Vec::new();
+        for _ in 0..3 {
+            banner_events.extend(sample_vision(
+                &mut banner_vision,
+                &banner_clock,
+                start,
+                w,
+                h,
+                &banner,
+            ));
+        }
+        assert!(
+            banner_events.contains(&EventKind::Knock),
+            "a real white knock banner was suppressed: {banner_events:?}"
+        );
+
+        let mut feed_vision = Vision::new();
+        let feed_clock = std::cell::Cell::new(0u64);
+        for phase in 100..104 {
+            let frame = world(w, h, phase);
+            assert!(sample_vision(&mut feed_vision, &feed_clock, start, w, h, &frame).is_empty());
+        }
+        let feed = world_feed(w, h, 140, "ALPHA/BETA/GAMMA/DELTA", true, false);
+        let mut feed_events = Vec::new();
+        for _ in 0..3 {
+            feed_events.extend(sample_vision(
+                &mut feed_vision,
+                &feed_clock,
+                start,
+                w,
+                h,
+                &feed,
+            ));
+        }
+        assert!(
+            feed_events.contains(&EventKind::Headshot)
+                && feed_events.contains(&EventKind::Kill),
+            "a real kill-feed row was suppressed: {feed_events:?}"
+        );
+    }
+
+    #[test]
+    fn dim_night_killfeed_is_detected_without_quiet_false_positives() {
+        // On night maps the kill-feed glyphs can be rendered at low luma
+        // (around 140) over the dark feed pill, below the fixed foreground
+        // floor calibrated for bright daytime HUD text. Those rows must still
+        // enter the feed candidate, while an empty dark moving scene stays
+        // quiet and a bright headshot accent still yields Headshot+Kill.
+        let (w, h) = (1920, 1080);
+        let start = Instant::now();
+        let clock = std::cell::Cell::new(0u64);
+        let mut vision = Vision::new();
+        for phase in 100..106 {
+            let frame = night_world(w, h, phase);
+            assert!(
+                sample_vision(&mut vision, &clock, start, w, h, &frame).is_empty(),
+                "quiet night scene emitted HUD events"
+            );
+        }
+        assert!(!vision.non_gameplay, "quiet night scene was latched as a menu");
+
+        let feed = night_feed(w, h, 140, [140, 140, 140], true);
+        let mut found = Vec::new();
+        for _ in 0..3 {
+            found.extend(sample_vision(
+                &mut vision,
+                &clock,
+                start,
+                w,
+                h,
+                &feed,
+            ));
+        }
+        assert!(
+            found.contains(&EventKind::Headshot) && found.contains(&EventKind::Kill),
+            "dim night kill-feed row was missed: {found:?}"
+        );
+        assert!(!vision.non_gameplay, "night kill-feed row latched as a menu");
+    }
+
     /// PUBG scales HUD elements with the window height (UE4 ShortestSide
     /// DPI): a 21:9 window keeps the 16:9 text height but squeezes the
     /// horizontal HUD extent, while a 4:3 window widens it, all in the
@@ -4967,9 +6427,216 @@ mod tests {
         assert!(m.iter().any(|e| e.kind == "kill"));
         assert!(m.iter().any(|e| e.kind == "headshot"));
         assert!(m.iter().any(|e| e.kind == "knock"));
-        // A save cools down auto-saving, but still records the marker.
-        assert_eq!(t.push(start + Duration::from_secs(8), EventKind::Kill), Push::Added);
-        assert!(t.pending_due().is_none());
+        // A save still records a marker arriving inside the cooldown, and
+        // now keeps it queued for the cooldown boundary instead of dropping
+        // the next auto-save forever.
+        assert_eq!(
+            t.push(start + Duration::from_secs(8), EventKind::Kill),
+            Push::Added
+        );
+        assert_eq!(
+            t.pending_due(),
+            Some(start + Duration::from_secs(7) + AUTO_SAVE_COOLDOWN)
+        );
+    }
+
+    #[test]
+    fn tracker_queues_consecutive_bursts_during_auto_save_cooldown() {
+        let start = Instant::now();
+        let mut t = Tracker::default();
+        assert_eq!(
+            t.push_from(start, EventKind::Kill, KILLFEED_SOURCE),
+            Push::Added
+        );
+        let first_save = start + POST_ROLL;
+        assert!(t.take_due(first_save));
+
+        // A second fight 5 s after the first auto-save falls inside the 10 s
+        // cooldown. Its marker is recorded, but the save must remain pending
+        // and mature when the cooldown opens instead of being forgotten.
+        let during = first_save + Duration::from_secs(5);
+        assert_eq!(
+            t.push_from(during, EventKind::Kill, KILLFEED_SOURCE),
+            Push::Added
+        );
+        let cooldown_due = first_save + AUTO_SAVE_COOLDOWN;
+        assert_eq!(t.pending_due(), Some(cooldown_due));
+        assert!(!t.take_due(cooldown_due - Duration::from_millis(1)));
+        assert!(t.take_due(cooldown_due));
+        assert_eq!(
+            t.markers(cooldown_due, 30.0)
+                .iter()
+                .filter(|marker| marker.kind == "kill")
+                .count(),
+            2,
+            "the post-cooldown clip must retain both highlight markers"
+        );
+
+        // An event late in the cooldown keeps a full post-roll after itself;
+        // the cooldown floor must not shorten that post-roll.
+        let mut late = Tracker::default();
+        assert_eq!(
+            late.push_from(start, EventKind::Knock, KILLFEED_SOURCE),
+            Push::Added
+        );
+        assert!(late.take_due(first_save));
+        let second = first_save + Duration::from_secs(9);
+        assert_eq!(
+            late.push_from(second, EventKind::Knock, KILLFEED_SOURCE),
+            Push::Added
+        );
+        assert_eq!(late.pending_due(), Some(second + POST_ROLL));
+    }
+
+    #[test]
+    fn synthetic_frame_burst_during_auto_save_cooldown_is_not_dropped() {
+        let (w, h) = (1920, 1080);
+        let start = Instant::now();
+        let clock = std::cell::Cell::new(0u64);
+        let mut vision = Vision::new();
+        let mut tracker = Tracker::default();
+        let step =
+            |vision: &mut Vision, tracker: &mut Tracker, bytes: &[u8]| -> (u64, Vec<EventKind>) {
+                let ms = clock.get() + 333;
+                clock.set(ms);
+                let now = start + Duration::from_millis(ms);
+                let mut added = Vec::new();
+                for detection in vision.analyze(
+                    &Frame {
+                        width: w,
+                        height: h,
+                        rgb: bytes,
+                    },
+                    now,
+                ) {
+                    if tracker.push_from(now, detection.kind, detection.roi) == Push::Added {
+                        added.push(detection.kind);
+                    }
+                }
+                (ms, added)
+            };
+
+        for phase in 100..106 {
+            let (_, added) = step(&mut vision, &mut tracker, &world(w, h, phase));
+            assert!(added.is_empty(), "quiet baseline must not emit: {added:?}");
+        }
+        let first = world_feed(w, h, 140, "ALPHA/BETA/GAMMA/DELTA", false, false);
+        let (first_ms, first_added) = step(&mut vision, &mut tracker, &first);
+        assert!(
+            first_added.contains(&EventKind::Kill),
+            "first killfeed row was missed: {first_added:?}"
+        );
+        let first_save = start + Duration::from_millis(first_ms) + POST_ROLL;
+        assert!(tracker.take_due(first_save), "first auto-save due missing");
+
+        // Three quiet samples clear Vision's in-flight row so the next fight
+        // is classified as a fresh row rather than the same lingering feed.
+        for phase in 141..144 {
+            let (_, added) = step(&mut vision, &mut tracker, &world(w, h, phase));
+            assert!(added.is_empty(), "quiet gap must not emit: {added:?}");
+        }
+
+        // Jump to five seconds after the first save, inside the auto-save
+        // cooldown, and show a genuinely distinct killfeed row.
+        let second_ms = first_ms + POST_ROLL.as_millis() as u64 + 5000;
+        clock.set(second_ms - 333);
+        let second = world_feed_shifted(w, h, 145, "OMEGA/SIGMA/THETA/PHI/CHI/PSI", false, false);
+        let (second_ms, second_added) = step(&mut vision, &mut tracker, &second);
+        assert!(
+            second_added.contains(&EventKind::Kill),
+            "second killfeed row was missed: {second_added:?}"
+        );
+        let due = tracker
+            .pending_due()
+            .expect("a cooldown burst must keep a pending auto-save");
+        let expected_due = first_save + AUTO_SAVE_COOLDOWN;
+        assert_eq!(due, expected_due, "cooldown boundary due mismatch");
+        assert!(tracker.take_due(due), "queued auto-save did not mature");
+        assert_eq!(
+            tracker
+                .markers(due, 30.0)
+                .iter()
+                .filter(|marker| marker.kind == "kill")
+                .count(),
+            2,
+            "the clip saved at the cooldown boundary lost a kill marker"
+        );
+        eprintln!(
+            "PUBG_COOLDOWN_MEASURE {}",
+            serde_json::json!({
+                "resolution": format!("{w}x{h}"),
+                "first_event_ms": first_ms,
+                "first_save_ms": (first_save - start).as_millis() as u64,
+                "second_event_ms": second_ms,
+                "cooldown_due_ms": (due - start).as_millis() as u64,
+                "cooldown_ms": AUTO_SAVE_COOLDOWN.as_millis() as u64,
+                "post_roll_ms": POST_ROLL.as_millis() as u64,
+            })
+        );
+    }
+
+    #[test]
+    fn tracker_keeps_rapid_feed_rows_but_merges_cross_roi_duplicates() {
+        let start = Instant::now();
+        let mut t = Tracker::default();
+        // Two distinct kill-feed rows exactly one held 3 Hz sample apart.
+        assert_eq!(
+            t.push_from(start, EventKind::Kill, KILLFEED_SOURCE),
+            Push::Added
+        );
+        assert_eq!(
+            t.push_from(
+                start + Duration::from_millis(666),
+                EventKind::Kill,
+                KILLFEED_SOURCE
+            ),
+            Push::Added
+        );
+        // A banner and its matching feed row within one sample are one event.
+        let mut cross = Tracker::default();
+        assert_eq!(
+            cross.push_from(start, EventKind::Kill, "banner"),
+            Push::Added
+        );
+        assert_eq!(
+            cross.push_from(
+                start + Duration::from_millis(333),
+                EventKind::Kill,
+                KILLFEED_SOURCE
+            ),
+            Push::Duplicate
+        );
+        // The promoted feed observer still accepts the next distinct row.
+        assert_eq!(
+            cross.push_from(
+                start + Duration::from_millis(666),
+                EventKind::Kill,
+                KILLFEED_SOURCE
+            ),
+            Push::Added
+        );
+        // Non-feed duplicate protection stays at the longer per-kind window.
+        let mut banner = Tracker::default();
+        assert_eq!(
+            banner.push_from(start, EventKind::Knock, "banner"),
+            Push::Added
+        );
+        assert_eq!(
+            banner.push_from(
+                start + Duration::from_millis(1000),
+                EventKind::Knock,
+                "banner"
+            ),
+            Push::Duplicate
+        );
+        assert_eq!(
+            banner.push_from(
+                start + Duration::from_millis(1400),
+                EventKind::Knock,
+                "banner"
+            ),
+            Push::Added
+        );
     }
 
     #[test]
@@ -7430,4 +9097,161 @@ mod tests {
         );
     }
 
+    /// Kill feed with `rows` stacked entries (newest at the top), using the
+    /// same 14-row cadence as `world_feed_shifted`. An optional marker is
+    /// drawn on the newest row's icon slot.
+    fn world_feed_rows(
+        w: usize,
+        h: usize,
+        phase: u32,
+        rows: &[(&str, &str)],
+        marker: Option<[u8; 3]>,
+    ) -> Vec<u8> {
+        let mut f = world(w, h, phase);
+        let s = w / CANON_W;
+        let pill_h = (rows.len() * 14 + 2) * s;
+        fill(&mut f, w, 208 * s, 2 * s, 108 * s, pill_h, [8, 12, 18]);
+        for (i, (a, b)) in rows.iter().enumerate() {
+            let y = (5 + i * 14) * s;
+            text(&mut f, w, 216 * s, y, s, a, [245, 245, 245]);
+            text(&mut f, w, 268 * s, y, s, b, [245, 245, 245]);
+        }
+        if let Some(color) = marker {
+            fill(&mut f, w, 252 * s, 4 * s, 5 * s, 8 * s, color);
+        }
+        f
+    }
+
+    #[test]
+    fn squad_four_kill_feed_scroll_reports_every_row() {
+        // A 4-player squad wipe scrolls four kill-feed rows in at the 3 Hz
+        // capture cadence. Row 4 lands at the bottom scroll boundary of
+        // FEED_ROI (its last glyph rows fall past y=52) while row 3 is still
+        // held by the 650 ms spacing guard. The held row must survive the
+        // next scroll-in row; a single pending flag forgot it and the middle
+        // kill vanished from the timeline and auto-save triggers.
+        let (w, h) = (1920, 1080);
+        let start = Instant::now();
+        let clock = std::cell::Cell::new(0u64);
+        let mut vision = Vision::new();
+        let mut tracker = Tracker::default();
+        let step = |vision: &mut Vision, tracker: &mut Tracker, bytes: &[u8]| -> Vec<EventKind> {
+            let ms = clock.get() + 333;
+            clock.set(ms);
+            let now = start + Duration::from_millis(ms);
+            let mut added = Vec::new();
+            for detection in vision.analyze(
+                &Frame {
+                    width: w,
+                    height: h,
+                    rgb: bytes,
+                },
+                now,
+            ) {
+                if tracker.push_from(now, detection.kind, detection.roi) == Push::Added {
+                    added.push(detection.kind);
+                }
+            }
+            added
+        };
+        for phase in 100..106 {
+            assert!(
+                step(&mut vision, &mut tracker, &world(w, h, phase)).is_empty(),
+                "quiet in-match baseline must not emit"
+            );
+        }
+
+        let cyan = [75, 195, 255];
+        let gold = [255, 190, 55];
+        let row1: &[(&str, &str)] = &[("ALPHA", "BETA")];
+        let row2: &[(&str, &str)] = &[("GAMMA", "DELTA"), ("ALPHA", "BETA")];
+        let row3: &[(&str, &str)] = &[
+            ("ECHO", "FOXTROT"),
+            ("GAMMA", "DELTA"),
+            ("ALPHA", "BETA"),
+        ];
+        let row4: &[(&str, &str)] = &[
+            ("GOLF", "HOTEL"),
+            ("ECHO", "FOXTROT"),
+            ("GAMMA", "DELTA"),
+            ("ALPHA", "BETA"),
+        ];
+
+        let mut emitted = Vec::new();
+        emitted.extend(step(
+            &mut vision,
+            &mut tracker,
+            &world_feed_rows(w, h, 140, row1, None),
+        ));
+        // Row 2 is a knock (cyan marker) and lands inside the spacing guard.
+        emitted.extend(step(
+            &mut vision,
+            &mut tracker,
+            &world_feed_rows(w, h, 140, row2, Some(cyan)),
+        ));
+        emitted.extend(step(
+            &mut vision,
+            &mut tracker,
+            &world_feed_rows(w, h, 140, row2, Some(cyan)),
+        ));
+        // Row 3 still lands inside the spacing guard and is held.
+        emitted.extend(step(
+            &mut vision,
+            &mut tracker,
+            &world_feed_rows(w, h, 140, row3, None),
+        ));
+        // Row 4 (a gold headshot) scrolls in on the next sample, filling the
+        // feed to its 4-row scroll boundary.
+        emitted.extend(step(
+            &mut vision,
+            &mut tracker,
+            &world_feed_rows(w, h, 140, row4, Some(gold)),
+        ));
+        // The feed is static while the spacing guard opens: every held row
+        // must still be emitted, in arrival order.
+        for _ in 0..3 {
+            emitted.extend(step(
+                &mut vision,
+                &mut tracker,
+                &world_feed_rows(w, h, 140, row4, Some(gold)),
+            ));
+        }
+
+        let kill = emitted.iter().filter(|k| **k == EventKind::Kill).count();
+        let knock = emitted.iter().filter(|k| **k == EventKind::Knock).count();
+        let headshot = emitted
+            .iter()
+            .filter(|k| **k == EventKind::Headshot)
+            .count();
+        println!(
+            "PUBG_SQUAD_SCROLL_MEASURE {{\"rows\":4,\"emitted\":{emitted:?},\"kills\":{kill},\"knocks\":{knock},\"headshots\":{headshot}}}"
+        );
+        assert_eq!(
+            emitted,
+            vec![
+                EventKind::Kill,
+                EventKind::Knock,
+                EventKind::Kill,
+                EventKind::Headshot,
+                EventKind::Kill,
+            ],
+            "four scrolled squad kill-feed rows must each report exactly once, in order"
+        );
+        let markers = tracker.markers(start + Duration::from_millis(clock.get()), 30.0);
+        assert_eq!(
+            markers.iter().filter(|m| m.kind == "kill").count(),
+            3,
+            "kill markers were lost or duplicated: {markers:?}"
+        );
+        assert_eq!(
+            markers.iter().filter(|m| m.kind == "knock").count(),
+            1,
+            "knock marker was lost or duplicated: {markers:?}"
+        );
+        assert_eq!(
+            markers.iter().filter(|m| m.kind == "headshot").count(),
+            1,
+            "headshot marker was lost or duplicated: {markers:?}"
+        );
+    }
 }
