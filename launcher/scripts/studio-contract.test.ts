@@ -2159,11 +2159,89 @@ test("E3: head trimming a keyframed clip keeps the animation anchored at the cut
   assert.deepEqual(extended.keyframes.map((k) => k.at), [1, 3]);
   assert.ok(Math.abs(model.transformAt(extended, 1).scale - 0.9) < 1e-9, "timeline 2 keeps the 0.9 keyframe");
 
-  // End trims still anchor keyframes to the clip start (no shift).
-  const endTrimmed = model.trimClip(project, "kf-cut", "end", 3);
-  const endClip = model.locateClip(endTrimmed, "kf-cut")!.clip;
-  assert.deepEqual(endClip.keyframes.map((k) => k.at), [0, 2, 3]);
-  assert.ok(Math.abs(model.transformAt(endClip, 2).scale - 0.9) < 1e-9);
+});
+
+test("E3: end trimming a keyframed clip preserves the curve and cut-frame value", () => {
+  let project = model.createBlankProject("kf-end-cut");
+  const trackId = project.tracks[0].id;
+  const base = model.blankClip({ id: "kf-end", start: 0, duration: 4 });
+  base.keyframes = [
+    { ...model.makeKeyframe(0, { scale: 0.3, posX: -0.2 }), id: "k0", easing: "linear" },
+    { ...model.makeKeyframe(2, { scale: 0.9, posX: 0.3 }), id: "k1", easing: "linear" },
+    { ...model.makeKeyframe(4, { scale: 0.3, posX: 0.0 }), id: "k2", easing: "linear" },
+  ];
+  project = model.addClip(project, trackId, base);
+
+  // Cutting the end between keyframes must sample the transform that was on
+  // screen at the new out-point and keep the exact same curve before it. The
+  // old trim left at=4 on a 3s clip, so normalizeProject clamped it to 3 and
+  // compressed 2..4 into 2..3, changing every frame from 2.0 through 3.0.
+  const trimmed = model.trimClip(project, "kf-end", "end", 3);
+  const clip = model.locateClip(trimmed, "kf-end")!.clip;
+  assert.deepEqual(clip.keyframes.map((k) => k.at), [0, 2, 3]);
+  assert.deepEqual(clip.keyframes.map((k) => k.scale), [0.3, 0.9, 0.6]);
+  assert.deepEqual(clip.keyframes.map((k) => k.id), ["k0", "k1", clip.keyframes[2].id]);
+  assert.equal(clip.keyframes[2].easing, "linear", "the cut keeps the segment's outgoing easing");
+  for (const t of [0, 0.5, 1, 1.5, 2, 2.1, 2.2, 2.5, 2.8, 2.9, 3]) {
+    const before = model.transformAt(base, t);
+    const after = model.transformAt(clip, t);
+    assert.ok(Math.abs(before.scale - after.scale) < 1e-9, `scale drifted at ${t}s`);
+    assert.ok(Math.abs(before.posX - after.posX) < 1e-9, `posX drifted at ${t}s`);
+  }
+
+  // Landing exactly on an existing keyframe keeps that keyframe's value and id
+  // on the new boundary instead of sampling the outgoing segment.
+  const exact = model.trimClip(project, "kf-end", "end", 2);
+  const exactClip = model.locateClip(exact, "kf-end")!.clip;
+  assert.deepEqual(exactClip.keyframes.map((k) => k.at), [0, 2]);
+  assert.deepEqual(exactClip.keyframes.map((k) => k.scale), [0.3, 0.9]);
+  assert.equal(exactClip.keyframes[1].id, "k1");
+  assert.equal(model.transformAt(exactClip, 2).scale, 0.9);
+
+  // Ease-in-out segments sample the exact cut-frame value (0.6 at the 2s..4s
+  // midpoint) instead of jumping to the future 0.3 endpoint, and keep the
+  // outgoing easing on the new boundary keyframe. A partial smoothstep is not
+  // representable by one keyframe pair, so the surviving span only matches the
+  // pre-trim curve at its two endpoints.
+  let easedProject = model.createBlankProject("kf-end-eased");
+  const easedBase = model.blankClip({ id: "kf-eased", start: 0, duration: 4 });
+  easedBase.keyframes = [
+    { ...model.makeKeyframe(0, { scale: 0.3 }), id: "e0", easing: "ease-in-out" },
+    { ...model.makeKeyframe(2, { scale: 0.9 }), id: "e1", easing: "ease-in-out" },
+    { ...model.makeKeyframe(4, { scale: 0.3 }), id: "e2", easing: "ease-in-out" },
+  ];
+  easedProject = model.addClip(easedProject, easedProject.tracks[0].id, easedBase);
+  const easedTrimmed = model.trimClip(easedProject, "kf-eased", "end", 3);
+  const easedClip = model.locateClip(easedTrimmed, "kf-eased")!.clip;
+  assert.ok(Math.abs(easedClip.keyframes[2].scale - 0.6) < 1e-9, "eased cut value must be sampled");
+  assert.equal(easedClip.keyframes[2].easing, "ease-in-out");
+  assert.ok(Math.abs(model.transformAt(easedClip, 2).scale - 0.9) < 1e-9);
+  assert.ok(Math.abs(model.transformAt(easedClip, 3).scale - model.transformAt(easedBase, 3).scale) < 1e-9);
+  assert.ok(
+    Math.abs(
+      model.transformAt(easedClip, 2.25).scale
+        - (0.9 + (0.6 - 0.9) * model.easingValue(0.25, "ease-in-out")),
+    ) < 1e-9,
+    "the sampled tail keeps the segment's ease-in-out shape",
+  );
+
+  // The inspector duration box is the same non-destructive out-point edit.
+  const inspector = model.updateClip(project, "kf-end", { duration: 3 });
+  const inspectorClip = model.locateClip(inspector, "kf-end")!.clip;
+  assert.deepEqual(inspectorClip.keyframes.map((k) => k.at), [0, 2, 3]);
+  assert.ok(Math.abs(inspectorClip.keyframes[2].scale - 0.6) < 1e-9);
+  assert.equal(
+    model.updateClip(trimmed, "kf-end", { duration: 3 }),
+    trimmed,
+    "re-applying the same duration must not bake a second boundary keyframe",
+  );
+
+  // Stretching the end back out does not pull a removed keyframe back from the
+  // dead: the visible curve is the trimmed one, and no keyframe is clamped.
+  const stretched = model.trimClip(trimmed, "kf-end", "end", 5);
+  const stretchedClip = model.locateClip(stretched, "kf-end")!.clip;
+  assert.deepEqual(stretchedClip.keyframes.map((k) => k.at), [0, 2, 3]);
+  assert.ok(Math.abs(model.transformAt(stretchedClip, 4).scale - 0.6) < 1e-9);
 });
 
 test("E3: adding a keyframe at an existing time reuses it instead of creating a duplicate", () => {

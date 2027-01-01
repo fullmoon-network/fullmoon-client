@@ -835,17 +835,28 @@ export function updateClip(
   const found = locateClip(next, clipId);
   if (!found || found.track.locked) return project;
   const delta = typeof patch === "function" ? patch(found.clip) : patch;
+  const previousDuration = found.clip.duration;
+  const previousKeyframes = found.clip.keyframes;
   Object.assign(found.clip, delta);
   // The inspector edits `duration` directly. Apply the same source-span/freeze
   // reconciliation as an out-point trim so shortening a clip cannot leave a
   // longer source span behind (and clearing freeze cannot jump its duration
   // back out to that stale span).
   if (delta && typeof delta === "object" && Object.prototype.hasOwnProperty.call(delta, "duration")) {
+    const keyframesPatched = Object.prototype.hasOwnProperty.call(delta, "keyframes");
     found.clip.duration = Math.max(
       MIN_CLIP_SEC,
       Number.isFinite(found.clip.duration) ? found.clip.duration : MIN_CLIP_SEC,
     );
     syncClipSpanToDuration(found.clip);
+    // The inspector duration box is the same non-destructive out-point edit as
+    // trimClip(). Patch callers that also replace keyframes explicitly keep
+    // ownership of the new list; otherwise preserve the cut curve. A patch
+    // that leaves the effective duration unchanged (including a sync clamp)
+    // must not rewrite the curve.
+    if (!keyframesPatched && Math.abs(found.clip.duration - previousDuration) > 1e-12) {
+      found.clip.keyframes = remapEndKeyframes(previousKeyframes, found.clip.duration);
+    }
   }
   next.updatedAt = nowIso();
   const normalized = normalizeProject(next);
@@ -1104,6 +1115,36 @@ function remapHeadKeyframes(
   return remapped.sort((a, b) => a.at - b.at);
 }
 
+/** Re-anchor clip-local keyframes after an out-point trim. Everything up to
+ *  the new end keeps its exact timestamps and ids. A cut between keyframes
+ *  samples the curve at the new end (preserving that segment's outgoing
+ *  easing) and drops the future keyframes; without the sampled boundary
+ *  normalizeProject clamped the old tail onto the new end, compressing the
+ *  surviving span and changing every frame before the cut. Widening the clip
+ *  leaves the curve untouched instead of resurrecting keyframes that were
+ *  already discarded. */
+function remapEndKeyframes(keyframes: StudioKeyframe[], duration: number): StudioKeyframe[] {
+  if (keyframes.length === 0) return keyframes;
+  const boundary = findKeyframeAt(keyframes, duration);
+  if (boundary) {
+    const kept = keyframes
+      .filter((keyframe) => keyframe.at < duration - KEYFRAME_TIME_EPSILON)
+      .map((keyframe) => ({ ...keyframe, at: clamp(keyframe.at, 0, duration) }));
+    kept.push({ ...boundary, at: duration });
+    return kept.sort((a, b) => a.at - b.at);
+  }
+  const lastAt = keyframes.reduce((latest, keyframe) => Math.max(latest, keyframe.at), 0);
+  // Widening an out-point reveals no hidden keyframes: the curve already holds
+  // its last value, so leave the list alone instead of appending a dead key.
+  if (duration >= lastAt) return keyframes;
+  const sample = sampleKeyframeAt(keyframes, duration);
+  const kept = keyframes
+    .filter((keyframe) => keyframe.at < duration - KEYFRAME_TIME_EPSILON)
+    .map((keyframe) => ({ ...keyframe, at: clamp(keyframe.at, 0, duration) }));
+  if (sample) kept.push({ id: uid("kf"), at: duration, ...sample });
+  return kept.sort((a, b) => a.at - b.at);
+}
+
 export function splitClipAt(
   project: StudioProject,
   clipId: string,
@@ -1246,6 +1287,9 @@ export function trimClip(
     // discarding source frames; shortening through the source removes the
     // tail freeze entirely.
     syncClipSpanToDuration(clip);
+    // Keyframes are clip-local too: sample the cut frame and drop the tail so
+    // normalizeProject() below cannot clamp future keyframes onto the end.
+    clip.keyframes = remapEndKeyframes(clip.keyframes, clip.duration);
   }
   next.updatedAt = nowIso();
   return normalizeProject(next);

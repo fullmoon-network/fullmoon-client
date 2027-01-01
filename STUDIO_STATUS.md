@@ -1662,3 +1662,34 @@ E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 �
   - 실측은 2초 합성 무음 H.264 + 440 Hz 스테레오 베드 1조건(640×360@30)이며 실제 OBS 리플레이 파일·5.1/7.1·HE-AAC·장시간 타임라인·다중 무음 보이스는 별도로 측정하지 않았다.
   - 오디오 믹스 일치 실측이며 픽셀 비교는 이번 수정의 대상이 아니다. 브라우저 UI에서 고급 편집 버튼을 눌러 미터를 읽는 E2E는 수행하지 않았고, 모델 계약 테스트와 `StudioPreview` 배선 단언, 실제 TS 빌드 요청을 사용한 Rust FFmpeg 렌더로 검증했다.
   - 수정은 추가 ffprobe 호출을 만들지 않고 기존 `studio_peaks` 응답을 재사용한다. 이 응답이 도착하기 전(또는 IPC가 실패한 경우)에는 보수적으로 선언된 `hasAudio:true`가 유지되므로 짧은 순간 기존 더킹이 보일 수 있다. MockCore/불완전 페이로드는 무음 판정을 하지 않는다.
+
+### 실결함 수정: 엔드 트림·인스펙터 길이 입력이 미래 키프레임을 절단점으로 clamp해 남은 애니메이션과 컷 프레임 값을 바꾸던 문제 (2027-01-01)
+
+- **원인**:
+  - `trimClip(project, clipId, "end", t)`와 인스펙터의 길이 입력(`updateClip(project, clipId, { duration })`)은 `clip.duration`만 줄이고 `clip.keyframes`를 절단점 기준으로 다시 만들지 않았다. 이어서 `normalizeProject()`가 모든 키프레임 `at`을 새 `duration`으로 clamp하고 같은 시각의 키프레임을 나중 값으로 덮어쓴다.
+  - 4초 클립(linear `0s=0.3 → 2s=0.9 → 4s=0.3`)을 3초로 엔드 트림하면 4초 키프레임이 3초로 clamp돼 `2s..4s` 구간이 `2s..3s`로 압축됐다. 트림 **전** 2.5초 프레임은 scale 0.75, 3.0초는 0.60이었는데 트림 **후**에는 0.60과 0.30이 돼 남아 있던 구간 전체의 애니메이션이 달라졌다. 프리뷰 `transformAt()`과 FFmpeg `keyframe_value_expr()`가 같은 키프레임 목록을 쓰므로 내보내기도 같은 왜곡 곡선을 렌더했다.
+  - 정확히 기존 키프레임 위(2초)를 자르면 더 심각했다. 4초 키프레임이 2초로 clamp되며 normalize의 동시각 dedupe가 **먼저 있던 0.9 키프레임(`k1`)을 나중 0.3 키프레임(`k2`)으로 덮어써** 컷 프레임 값이 0.9 → 0.3으로 바뀌고 id까지 바뀌었다.
+  - 직전 `kf-head-trim` 수정에서 "엔드 트림은 기존 normalizeProject()의 duration clamp 동작을 그대로 둔다"고 기록한 한계가 정확히 이 결함이다.
+- **수정(`launcher/src/studio/model.ts` + 계약 테스트 + Rust ignored 증거 테스트; Rust 프로덕션 코드 무변경)**:
+  - `remapEndKeyframes(keyframes, duration)`를 추가했다. 새 `duration`에 정확히 있는 키프레임(1 ms 허용오차)은 값·id·easing을 보존한 채 경계에 두고 그 뒤만 버린다. 키프레임 사이를 자르면 `findKeyframeAt()`/`sampleKeyframeAt()`으로 절단점 값을 샘플링하고 구간의 outgoing easing을 유지한 새 경계 키프레임을 `at = duration`에 만든다. 그래야 `normalizeProject()`의 clamp가 더 이상 곡선을 압축하지 않는다. 키프레임 없음·이미 duration 이내·엔드 **확장** 시에는 목록을 건드리지 않아, 삭제된 꼬리 키프레임이 확장으로 되살아나거나 불필요한 경계 키가 생기지 않는다.
+  - `trimClip(..., "end", ...)`는 `syncClipSpanToDuration()` 뒤에 `remapEndKeyframes()`를 호출한다. `updateClip()`의 duration 패치는 이전 duration과 키프레임 목록을 patch 적용 전에 캡처해, 키프레임을 명시적으로 교체하지 않았고 실제 duration이 바뀐 경우에만 같은 remap을 적용한다. 같은 duration을 다시 적용하는 no-op(그리고 `syncClipSpanToDuration()`이 duration을 되돌린 경우)은 곡선을 재작성하지 않는다.
+  - 계약 테스트 `E3: end trimming a keyframed clip preserves the curve and cut-frame value`를 추가하고, 기존 헤드 트림 테스트 끝의 낡은 엔드 트림 clamp 기대를 제거했다. 선형 구간 전 구간(0~3초)의 scale·posX 일치, 정확한 키프레임 경계(id·값 보존), ease-in-out 절단점 샘플(0.6)과 easing 유지, 인스펙터 `duration` 입력 동치, 동일 duration 재적용 no-op, 엔드 확장 시 키프레임 유지를 단언한다.
+  - 실제 FFmpeg 증거 테스트 `keyframe_end_trim_parity_evidence`(ignored)를 추가했다. TS 모델이 생성한 `reference.project.json`과 `trimmed.project.json`을 `render_core()`로 각각 H.264/libx264 렌더하고, 같은 타임라인 프레임(2.0/2.2/2.5/2.8/2.9667초)의 초록 사각형 bounding box와 컨테이너 길이를 비교한다. 공용 테스트 헬퍼 `rgb_frame_from_mp4()`의 디코드에도 `-threads 2 -filter_threads 1`을 지정해 저스레드 정책을 따랐다.
+- **재현·실측** (`/mnt/ssd120/evidence/fullmoon-studio/kf-end-trim/`, `comparison.json`·`SHA256SUMS` 포함):
+  - 픽스처: 320×320 단색 `#22C55E` PNG(`fixtures/keyframe-square.png`), 640×360@30·16:9·4초 이미지 클립 1개, linear 키프레임 `0s=0.3 / 2s=0.9 / 4s=0.3`, `youtube-1080p60` 프리셋 요청을 640×360@30·3,500 kbps로 스케일다운한 실제 `render_core()` 렌더.
+  - 모델 수정 전(`pre-fix/model.json`): 엔드 트림 키프레임 `[k0@0=0.3, k1@2=0.9, k2@3=0.3]`. 샘플 scale은 2.2초 **0.78**(참조 0.84), 2.5초 **0.60**(0.75), 2.8초 **0.42**(0.66), 3.0초 **0.30**(0.60)로 `maxTrimVsReferenceScaleDelta=0.3`. 2초 경계 트림은 `[k0@0=0.3, k2@2=0.3]`로 `k1`을 잃고 컷 값이 0.9 → 0.3. ease-in-out 절단점도 0.6 → 0.3. 인스펙터 `updateClip({duration:3})`도 동일하게 왜곡됐다.
+  - 모델 수정 후(`post-fix/model.json`): 엔드 트림 키프레임 `[k0@0=0.3, k1@2=0.9, <신규>@3=0.6]`(경계 easing linear, id `k0`·`k1` 보존). 샘플 scale 2.0~3.0초 전부 참조와 동일(0.90/0.84/0.75/0.66/0.63/0.61/0.60), `maxTrimVsReferenceScaleDelta=0`·`trimmedMatchesInspector=true`. 2초 경계 트림은 `[k0@0=0.3, k1@2=0.9]`로 값·id 보존. ease-in-out 절단점 0.6 일치, 경계 easing `ease-in-out` 유지, 부분 구간 중간 최대 편차 0.0576(아래 한계 참조). 엔드 확장 시 키프레임 목록 불변.
+  - 계약 테스트 수정 전(`pre-fix/contract-test.log`): `node --experimental-strip-types --test --test-name-pattern='end trimming a keyframed clip' scripts/studio-contract.test.ts` → **0 passed / 1 failed**(기대 `[0.3,0.9,0.6]` vs 실제 `[0.3,0.9,0.3]`). 수정 후 같은 명령 → **1 passed / 0 failed**, 관련 인스펙터 duration 테스트 포함 실행(`post-fix/contract-test.log`) → **2 passed / 0 failed**.
+  - 실제 FFmpeg 수정 전(`pre-fix/ffmpeg.json`, `kf-end-trim-pre-fix.mp4`, `kf-end-trim-reference.mp4`): 초록 박스 폭이 참조 **323 / 302 / 268 / 237 / 220 px**(2.0/2.2/2.5/2.8/2.9667초)인데 엔드 트림은 **323 / 280 / 216 / 150 / 114 px**로 가속 수축했다. `maxWidthDeltaPx=106`, `maxHeightDeltaPx=103`, `referenceWidthSpanPx=103` vs `trimmedWidthSpanPx=209`, `pass=true`(불일치 재현). 두 출력 길이는 참조 4.0초·트림 3.0초, 640×360@30·`libx264`·gpu=false·ffprobe `h264` 1스트림, 크기 26,257 / 21,082 bytes다.
+  - 실제 FFmpeg 수정 후(`post-fix/ffmpeg.json`, `kf-end-trim-post-fix.mp4`, `kf-end-trim-reference.mp4`): 참조·트림 모두 **323 / 302 / 268 / 237 / 220 px**로 프레임별 완전 일치(`maxWidthDeltaPx=0`, `maxHeightDeltaPx=0`, `referenceWidthSpanPx=103`, `trimmedWidthSpanPx=103`, `pass=true`). 길이 4.0초/3.0초, 크기 26,257 / 20,636 bytes.
+  - Rust 증거 테스트는 `FULLMOON_KF_END_TRIM_PHASE=pre-fix|post-fix cargo test --offline -j 2 keyframe_end_trim_parity_evidence -- --ignored`로 각각 **1 passed / 0 failed**(`pre-fix/ffmpeg-evidence.log`, `post-fix/ffmpeg-evidence.log`). pre-fix는 "같은 타임라인 프레임의 참조 vs 트림 106 px 불일치"를 재현하고, post-fix는 5프레임 전부 0 px 일치를 확인한다.
+- **검증** (Haswell 4 logical cores Intel i5-4460, FFmpeg 7.1.5, Node v22.23.5, Rust/Cargo 1.100.0; `verification/environment.txt`):
+  - `npm test` → **180 passed / 0 failed**(`verification/npm-test.log`, 직전 179건 + 신규 계약 테스트 1건).
+  - `npx tsc --noEmit` → 통과, 출력 0바이트(`verification/tsc.log`).
+  - `npm run build` → 통과(`index-R3UfwwgH.js` **500.62 kB / gzip 158.76 kB**, `verification/npm-build.log`).
+  - `cargo test --offline -j 2 studio` → **46 passed / 0 failed / 29 ignored**(`verification/cargo-test-studio.log`; 신규 FFmpeg 증거 테스트 1건은 ignored, 직전 28 ignored + 신규 1건).
+  - `git diff --check` 통과. 테스트용 Vite/Chromium은 기동하지 않았고 Cargo·rustc·FFmpeg·ffprobe 잔여 프로세스 0개, scratch 디렉터리 정리 확인. `release/client-1231-rc`·메인 저장소·타 레인·push·프로덕션 무접촉. 로컬 커밋 1건 후 clean 유지.
+- **한계(정직)**:
+  - linear 구간은 절단 후에도 전 구간 수학적으로 동일하다. 반면 ease-in-out 구간 중간을 자르면 부분 smoothstep을 키프레임 두 개(easing은 `linear`/`ease-in-out`만 존재)로 정확히 표현할 수 없어, 새 경계 키프레임에 절단점 값과 같은 easing 종류를 넣되 중간 곡선은 원래 부분 곡선과 약간 달라진다(본 실측 최대 0.0576, 이전 clamp는 0.3264). 절단점·양 끝값은 정확하다. 스키마에 추가 easing을 도입하지 않는 한 해결되지 않는다.
+  - 실제 FFmpeg 픽셀 실측은 `scale` 키프레임 축(정사각 이미지 bounding box)과 linear 곡선, 2.0~2.9667초 5프레임이다. `posX/posY/rotation/opacity`와 ease-in-out 곡선은 같은 `remapEndKeyframes()`/`sampleKeyframeAt()` 경로를 쓰지만 각 축·easing을 개별 FFmpeg 렌더로 실측하지는 않았고 TS 모델 계약 테스트로 검증했다.
+  - UI에서 트림 핸들을 마우스로 드래그하거나 인스펙터 숫자 입력을 타이핑하는 E2E가 아니라 실제 TS `trimClip()`·`updateClip()` 함수 호출과 그 결과 프로젝트의 실제 FFmpeg 렌더다. 미디어 클립의 sourceSpan/freeze 결합 엔드 트림은 기존 `inspector duration edits keep source span and freeze consistent` 계약 테스트로 함께 확인했다.

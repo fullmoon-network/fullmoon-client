@@ -12366,7 +12366,16 @@ mod tests {
     ) -> Vec<u8> {
         let filter = format!("select=eq(n\\,{frame_index})");
         let output = std::process::Command::new("ffmpeg")
-            .args(["-hide_banner", "-loglevel", "error", "-i"])
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-threads",
+                "2",
+                "-filter_threads",
+                "1",
+                "-i",
+            ])
             .arg(path)
             .args([
                 "-vf",
@@ -15072,6 +15081,223 @@ mod tests {
         assert!(
             pass,
             "head-trim keyframe parity failed for phase {phase}: maxWidthDelta={max_width_delta}px, maxHeightDelta={max_height_delta}px, referenceWidthSpan={reference_width_span}, trimmedWidthSpan={trimmed_span}\n{}",
+            serde_json::to_string_pretty(&rows).unwrap()
+        );
+    }
+
+    /// Real FFmpeg evidence for the end-trim keyframe clamp: `trimClip(...,
+    /// "end", t)` must leave every surviving frame's animation unchanged and
+    /// pin the value that was on screen at the new out-point. The pre-fix model
+    /// left the future keyframe in the list and `normalize_project()` clamped
+    /// it onto the new duration, so the surviving [2s..3s] span was rebuilt
+    /// from the 4s endpoint: frames after 2s drifted and the last frame showed
+    /// 0.3 instead of 0.6. Renders the TS reference project and the TS
+    /// end-trimmed project through `render_core()` and compares the
+    /// green-square bounding box on the same timeline frames.
+    #[tokio::test]
+    #[ignore = "runs real FFmpeg renders of a keyframed clip before/after an end trim"]
+    async fn keyframe_end_trim_parity_evidence() {
+        let phase =
+            std::env::var("FULLMOON_KF_END_TRIM_PHASE").unwrap_or_else(|_| "post-fix".into());
+        assert!(
+            phase == "pre-fix" || phase == "post-fix",
+            "FULLMOON_KF_END_TRIM_PHASE must be pre-fix or post-fix, got {phase}"
+        );
+        let evidence = evidence_dir().join("kf-end-trim");
+        let fixture_dir = evidence.join("fixtures");
+        let fixture = fixture_dir.join("keyframe-square.png");
+        assert!(fixture.is_file(), "missing fixture {}", fixture.display());
+        let read_project = |path: &Path| -> StudioProject {
+            let text = std::fs::read_to_string(path)
+                .unwrap_or_else(|error| panic!("could not read {}: {error}", path.display()));
+            serde_json::from_str(&text)
+                .unwrap_or_else(|error| panic!("could not parse {}: {error}", path.display()))
+        };
+        let reference = read_project(&evidence.join("reference.project.json"));
+        let trimmed = read_project(&evidence.join(&phase).join("trimmed.project.json"));
+        let out_dir = evidence.join(&phase);
+
+        let root = scratch_dir("kf-end-trim-evidence");
+        let assets = imported_assets(&root, &fixture_dir, &["keyframe-square.png"]).await;
+        let imported_id = assets[0].id.clone();
+        let prepare = |source: &StudioProject| -> StudioProject {
+            let mut project = source.clone();
+            project.assets = assets.clone();
+            for track in &mut project.tracks {
+                for clip in &mut track.clips {
+                    if clip.asset_id.is_some() {
+                        clip.asset_id = Some(imported_id.clone());
+                    }
+                }
+            }
+            project
+        };
+        let reference = prepare(&reference);
+        let trimmed = prepare(&trimmed);
+
+        let mut log = Vec::new();
+        let reference_mp4 = out_dir.join("kf-end-trim-reference.mp4");
+        let _ = std::fs::remove_file(&reference_mp4);
+        let reference_req = StudioRenderRequest {
+            project: reference.clone(),
+            preset: "youtube-1080p60".into(),
+            codec: StudioCodec::H264,
+            width: 640,
+            height: 360,
+            fps: 30,
+            cap_mb: None,
+            bitrate_kbps: 3_500,
+            destination: Some(reference_mp4.to_string_lossy().into_owned()),
+        };
+        let reference_result = run_evidence_render(
+            &root,
+            &out_dir,
+            "kf-end-trim-reference",
+            &reference_req,
+            &mut log,
+        )
+        .await;
+        assert_eq!((reference_result.width, reference_result.height), (640, 360));
+
+        let trimmed_name = format!("kf-end-trim-{phase}");
+        let trimmed_mp4 = out_dir.join(format!("{trimmed_name}.mp4"));
+        let _ = std::fs::remove_file(&trimmed_mp4);
+        let trimmed_req = StudioRenderRequest {
+            project: trimmed.clone(),
+            preset: "youtube-1080p60".into(),
+            codec: StudioCodec::H264,
+            width: 640,
+            height: 360,
+            fps: 30,
+            cap_mb: None,
+            bitrate_kbps: 3_500,
+            destination: Some(trimmed_mp4.to_string_lossy().into_owned()),
+        };
+        let trimmed_result = run_evidence_render(
+            &root,
+            &out_dir,
+            &trimmed_name,
+            &trimmed_req,
+            &mut log,
+        )
+        .await;
+        assert_eq!((trimmed_result.width, trimmed_result.height), (640, 360));
+
+        // Timeline frames inside both clips. The 2.0s anchor is the interior
+        // keyframe; 2.2..2.9667s are the span that the pre-fix clamp rebuilt.
+        let frames = [
+            (60u32, 2.0_f64),
+            (66, 2.2),
+            (75, 2.5),
+            (84, 2.8),
+            (89, 2.9666667),
+        ];
+        let mut rows = Vec::new();
+        let mut max_width_delta = 0i64;
+        let mut max_height_delta = 0i64;
+        let mut min_trimmed_width = u32::MAX;
+        let mut max_trimmed_width = 0u32;
+        for (frame_index, time) in frames {
+            let reference_frame = rgb_frame_from_mp4(&reference_mp4, frame_index, 640, 360);
+            let trimmed_frame = rgb_frame_from_mp4(&trimmed_mp4, frame_index, 640, 360);
+            let reference_box = green_bbox(&reference_frame, 640, 360)
+                .unwrap_or_else(|| panic!("reference frame {frame_index} lost the green clip"));
+            let trimmed_box = green_bbox(&trimmed_frame, 640, 360)
+                .unwrap_or_else(|| panic!("trimmed frame {frame_index} lost the green clip"));
+            let width = |b: (u32, u32, u32, u32)| (b.2 - b.0 + 1) as i64;
+            let height = |b: (u32, u32, u32, u32)| (b.3 - b.1 + 1) as i64;
+            let width_delta = (width(trimmed_box) - width(reference_box)).abs();
+            let height_delta = (height(trimmed_box) - height(reference_box)).abs();
+            max_width_delta = max_width_delta.max(width_delta);
+            max_height_delta = max_height_delta.max(height_delta);
+            min_trimmed_width = min_trimmed_width.min(width(trimmed_box) as u32);
+            max_trimmed_width = max_trimmed_width.max(width(trimmed_box) as u32);
+            rows.push(serde_json::json!({
+                "time": time,
+                "frame": frame_index,
+                "referenceBbox": [reference_box.0, reference_box.1, reference_box.2, reference_box.3],
+                "referenceWidth": width(reference_box),
+                "trimmedBbox": [trimmed_box.0, trimmed_box.1, trimmed_box.2, trimmed_box.3],
+                "trimmedWidth": width(trimmed_box),
+                "widthDelta": width_delta,
+                "heightDelta": height_delta,
+            }));
+        }
+        let first_ref = rows[0]["referenceWidth"].as_i64().unwrap();
+        let last_ref = rows[rows.len() - 1]["referenceWidth"].as_i64().unwrap();
+        let reference_width_span = first_ref - last_ref;
+        let trimmed_span = i64::from(max_trimmed_width) - i64::from(min_trimmed_width);
+
+        let reference_probe = ffprobe_info(&reference_mp4);
+        let trimmed_probe = ffprobe_info(&trimmed_mp4);
+        let reference_duration = ffprobe_video_stream(&reference_probe)["duration"]
+            .as_str()
+            .and_then(|raw| raw.parse::<f64>().ok())
+            .unwrap_or(0.0);
+        let trimmed_duration = ffprobe_video_stream(&trimmed_probe)["duration"]
+            .as_str()
+            .and_then(|raw| raw.parse::<f64>().ok())
+            .unwrap_or(0.0);
+        let durations_match = (reference_duration - 4.0).abs() <= 0.05
+            && (trimmed_duration - 3.0).abs() <= 0.05;
+
+        // Pre-fix the 4s endpoint was clamped to 3s, so the tail span was
+        // compressed and drifted up to ~100px from the reference. Post-fix the
+        // trimmed render follows the reference curve within a frame.
+        let pass = if phase == "pre-fix" {
+            max_width_delta >= 40
+                && trimmed_span >= reference_width_span + 40
+                && reference_width_span >= 40
+                && durations_match
+        } else {
+            max_width_delta <= 6
+                && max_height_delta <= 6
+                && (trimmed_span - reference_width_span).abs() <= 6
+                && durations_match
+        };
+
+        let summary = serde_json::json!({
+            "at": now_iso(),
+            "phase": phase,
+            "purpose": "end trim preserves the keyframe curve and holds the value that was on screen at the new out-point instead of clamping the future keyframe onto the cut",
+            "fixture": fixture.to_string_lossy(),
+            "canvas": [640, 360],
+            "fps": 30,
+            "referenceProject": evidence.join("reference.project.json").to_string_lossy(),
+            "trimmedProject": evidence.join(&phase).join("trimmed.project.json").to_string_lossy(),
+            "outputs": {
+                "reference": reference_mp4.to_string_lossy(),
+                "trimmed": trimmed_mp4.to_string_lossy(),
+                "referenceSizeBytes": reference_result.size_bytes,
+                "trimmedSizeBytes": trimmed_result.size_bytes,
+                "referenceDurationSec": reference_duration,
+                "trimmedDurationSec": trimmed_duration,
+            },
+            "measurement": {
+                "frames": rows,
+                "maxWidthDeltaPx": max_width_delta,
+                "maxHeightDeltaPx": max_height_delta,
+                "referenceWidthSpanPx": reference_width_span,
+                "trimmedWidthSpanPx": trimmed_span,
+            },
+            "tolerances": {
+                "postFixMaxWidthDeltaPx": 6,
+                "postFixMaxHeightDeltaPx": 6,
+                "preFixExpectedMinWidthDeltaPx": 40,
+                "durationToleranceSec": 0.05,
+            },
+            "renderLog": log,
+            "pass": pass,
+        });
+        std::fs::write(
+            out_dir.join("ffmpeg.json"),
+            serde_json::to_vec_pretty(&summary).unwrap(),
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(
+            pass,
+            "end-trim keyframe parity failed for phase {phase}: maxWidthDelta={max_width_delta}px, maxHeightDelta={max_height_delta}px, referenceWidthSpan={reference_width_span}, trimmedWidthSpan={trimmed_span}, durations=({reference_duration:.3},{trimmed_duration:.3})\n{}",
             serde_json::to_string_pretty(&rows).unwrap()
         );
     }
