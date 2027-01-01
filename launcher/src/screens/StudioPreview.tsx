@@ -22,7 +22,6 @@ import {
   formatStudioTime,
   peakFromBuckets,
   previewAudioSignature,
-  previewClipSourceStart,
   previewMediaRate,
   previewSeekTime,
   previewSourceTarget,
@@ -491,8 +490,8 @@ function PreviewAudio({
   url: string;
   playing: boolean;
   playbackRate: number;
-  /** asset metadata for the video-frame-grid in-point snap (Rust parity) */
-  asset?: Pick<StudioAsset, "kind" | "fps">;
+  /** asset metadata for the shared frame-grid in-point / EOF preview target */
+  asset?: Pick<StudioAsset, "kind" | "durationSec" | "fps">;
 }) {
   const audio = useRef<HTMLAudioElement>(null);
   const graph = useRef<PreviewAudioGraph | null>(null);
@@ -501,11 +500,10 @@ function PreviewAudio({
   gainRef.current = gain;
   const base = baseDuration(clip);
   const frozen = clip.freeze > 0 && localTime >= base;
-  const sourceAt = Math.min(
-    Math.max(0, clip.sourceSpan - 0.04),
-    Math.max(0, Math.min(localTime, base) * clip.speed),
-  );
-  const target = previewClipSourceStart(clip, asset) + sourceAt;
+  // Share previewSourceTarget() with the <video> layer so embedded clip audio
+  // also plays through the final 40 ms instead of freezing early while the
+  // FFmpeg export continues to `source_span`.
+  const target = previewSourceTarget(clip, localTime, asset);
   const mediaRate = previewMediaRate(clip.speed, playbackRate);
   const reverse = playing && playbackRate < 0;
   const signedMediaRate = reverse ? -mediaRate : mediaRate;

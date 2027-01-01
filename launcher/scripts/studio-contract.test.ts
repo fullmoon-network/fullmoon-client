@@ -2873,6 +2873,94 @@ test("E3: off-grid trim in-point aligns preview video/audio with the FFmpeg expo
   assert.ok(Math.abs(model.alignSourceStartToFrame(10, 29.97) - 300 / 29.97) < 1e-6);
 });
 
+test("E3: preview keeps the exporter's final 40 ms instead of clamping at sourceSpan - 0.04", () => {
+  const asset = {
+    id: "a-tail-clamp",
+    name: "tail-frame-60.mp4",
+    kind: "video" as const,
+    path: "/tail-frame-60.mp4",
+    durationSec: 2,
+    width: 480,
+    height: 270,
+    fps: 60,
+    hasAudio: true,
+    channels: 1,
+    sizeBytes: 10,
+  };
+  let project = model.createBlankProject("tail-source-clamp");
+  project.assets = [asset];
+  project.fps = 60;
+  const trackId = project.tracks[0].id;
+  project = model.addClip(project, trackId, model.mediaClipFromAsset(asset, "video", 0, "tail"));
+  const clip = model.locateClip(project, "tail")!.clip;
+  assert.equal(clip.sourceStart, 0);
+  assert.equal(clip.sourceSpan, 2);
+  assert.equal(clip.speed, 1);
+
+  // Rust/FFmpeg trims `start=0:duration=source_span`, so the export keeps the
+  // final 40 ms. The preview used to clamp source time at sourceSpan - 0.04
+  // (1.96 s), freezing picture and embedded audio two 60 fps frames early:
+  // frames 118 (1.9667 s) and 119 (1.9833 s) never showed in the preview.
+  assert.equal(typeof model.PREVIEW_SOURCE_END_EPSILON, "number");
+  assert.equal(model.PREVIEW_SOURCE_END_EPSILON, 0.0001);
+  const lastFrameTime = 119 / 60;
+  const tailTarget = model.previewSourceTarget(clip, lastFrameTime, asset);
+  assert.ok(
+    Math.abs(tailTarget - lastFrameTime) < 1e-9,
+    `preview must follow the full source span, got ${tailTarget}`,
+  );
+  assert.ok(tailTarget > 1.96, "preview must not clamp at the old 40 ms tail guard");
+  assert.equal(
+    Math.floor(model.previewSeekTime(tailTarget) * 60 + 1e-9),
+    119,
+    "preview seek must present the exporter's final 60 fps frame",
+  );
+  assert.ok(
+    Math.abs(model.previewSourceTarget(clip, 1.97, asset) - 1.97) < 1e-9,
+    "playback inside the final 40 ms must track the timeline",
+  );
+
+  // At the exact clip end only the sub-frame EOF guard remains: the target
+  // stops 0.1 ms short of EOF (never seeking at/past the media duration) and
+  // still lands inside frame 119.
+  const endTarget = model.previewSourceTarget(clip, clip.duration, asset);
+  assert.ok(
+    Math.abs(endTarget - (clip.sourceSpan - model.PREVIEW_SOURCE_END_EPSILON)) < 1e-9,
+    `clip-end preview target should be sourceSpan - epsilon, got ${endTarget}`,
+  );
+  assert.equal(
+    Math.floor(model.previewSeekTime(endTarget) * 60 + 1e-9),
+    119,
+    "clip-end preview must still present the last exported frame",
+  );
+
+  // The explicit freeze-only EOF clamp is preserved.
+  const freezeOnly = { ...clip, sourceStart: 2, sourceSpan: 0, freeze: 1, duration: 1 };
+  assert.ok(
+    Math.abs(model.previewSourceTarget(freezeOnly, 0.5, asset) - model.lastFrameTimestamp(2, 60)) < 1e-9,
+    "freeze-only clip at the source end must hold the last decodable frame",
+  );
+
+  // The embedded-audio layer must share previewSourceTarget() with the video
+  // layer instead of re-implementing its own 0.04 s tail clamp.
+  const audioStart = preview.indexOf("function PreviewAudio");
+  const audioEnd = preview.indexOf("function ActiveClipsBadge", audioStart);
+  assert.ok(audioStart > 0 && audioEnd > audioStart, "PreviewAudio component missing");
+  const audioPreview = preview.slice(audioStart, audioEnd);
+  assert.ok(
+    audioPreview.includes("const target = previewSourceTarget(clip, localTime, asset);"),
+    "PreviewAudio must seek through the shared previewSourceTarget() helper",
+  );
+  assert.ok(
+    !audioPreview.includes("clip.sourceSpan - 0.04"),
+    "PreviewAudio must not re-introduce the 40 ms tail clamp",
+  );
+  assert.ok(
+    audioPreview.includes('asset?: Pick<StudioAsset, "kind" | "durationSec" | "fps">'),
+    "PreviewAudio needs durationSec for the freeze-only EOF clamp",
+  );
+});
+
 test("E3: inspector duration edits keep source span and freeze consistent", () => {
   const asset = {
     id: "dur-asset",

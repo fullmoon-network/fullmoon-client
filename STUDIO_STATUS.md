@@ -1719,3 +1719,30 @@ E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 �
 - **한계(정직)**:
   - 이 결함은 **키프레임 추가** 시 이미 존재하는 클립 페이드/전환을 키프레임 값에 baking하던 문제다. 키프레임을 먼저 만든 뒤 클립 fade를 켜는 정상 동작은 `transitionAlpha()`가 렌더 시 별도로 곱해지며 변경하지 않았다.
   - 실제 FFmpeg 픽셀 증거는 opacity 축(초록 채널 평균), `fadeIn/fadeOut`, flat keyframe 추가 시나리오 1종·4프레임이다. `posX/posY/scale/rotation`은 같은 `baseTransform` 경로를 사용하고 기존 키프레임 곡선·linear easing 보존·transition/auto-crossfade는 TS 계약 테스트로 검증했다. ease-in-out 구간 중간에 키를 추가하면 기존 스키마(`linear`/`ease-in-out`만 존재)에서 정확한 부분 곡선을 표현할 수 없어 새 키가 같은 easing 종류를 이어받되 중간 곡선은 원래 부분 smoothstep과 미세하게 달라질 수 있다(이번 수정의 초점인 fade baking과 별개).
+
+### 실결함 수정: 프리뷰 미디어가 클립 끝 40 ms를 먼저 얼려 최종 2프레임·테일 오디오가 FFmpeg 내보내기와 어긋나던 문제 (2027-01-02)
+
+- **원인**:
+  - Rust/FFmpeg 내보내기는 미디어 클립을 `source_span` 전체로 트림한다(`trim=start=0:duration=source_span`, `atrim=start=0:duration=source_span`). 2.0초 클립이면 1.9833~2.0초의 마지막 60fps 프레임 2장(118·119)과 마지막 40ms 오디오까지 출력한다.
+  - 반대로 TS 프리뷰의 `previewSourceTarget()`은 `Math.max(0, clip.sourceSpan - 0.04)`로 소스 시간을 40ms 먼저 clamp했고, `StudioPreview.tsx`의 `PreviewAudio`도 `clip.sourceSpan - 0.04`를 별도로 다시 구현해 `<video>`와 임베디드 `<audio>`가 함께 1.96초에 멈췄다. 60fps 2초 클립에서 1.9667초(프레임 118)와 1.9833초(프레임 119)는 프리뷰에서 재생되지 않았고, 타임라인 1.9833초에 멈춰도 프리뷰는 프레임 117을 보여줬다.
+- **수정(TS/UI 프로덕션만 변경, Rust 프로덕션 무변경 + ignored FFmpeg 증거 테스트 추가)**:
+  - `launcher/src/studio/model.ts`에 `PREVIEW_SOURCE_END_EPSILON = 0.0001`을 추가하고 `previewSourceTarget()`의 상한을 `sourceSpan - 0.04` → `sourceSpan - PREVIEW_SOURCE_END_EPSILON`으로 바꿨다. 정확히 EOF로 시크하지 않기 위한 0.1ms 가드만 남기고(60fps 프레임의 0.6%로 마지막 프레임 안쪽), `sourceSpan <= 0.0001 && freeze > 0.002`인 프리즈 전용 EOF clamp는 기존대로 `lastFrameTimestamp()`로 유지한다.
+  - `launcher/src/screens/StudioPreview.tsx`의 `PreviewAudio`가 자체 0.04초 clamp를 버리고 `<video>`와 같은 `previewSourceTarget(clip, localTime, asset)`를 쓰도록 바꿨다(asset prop 타입에 `durationSec` 추가, 미사용 `previewClipSourceStart` import 제거). 이제 프리뷰 영상과 임베디드 오디오가 같은 목표 시간을 공유한다.
+  - 계약 테스트 `E3: preview keeps the exporter's final 40 ms instead of clamping at sourceSpan - 0.04`와 Rust ignored 증거 테스트 `preview_tail_source_clamp_ffmpeg_evidence`(`FULLMOON_PREVIEW_TAIL_PHASE=pre-fix|post-fix`)를 추가했다.
+- **재현·실측** (`/mnt/ssd120/evidence/fullmoon-studio/preview-tail-source-clamp/`, `comparison.json`·`SHA256SUMS` 포함):
+  - 픽스처: 480×270@60·2초 H.264 CRF0+AAC. 프레임 0~117 초록, **프레임 118·119 빨강**, 880Hz 톤은 소스 1.98초부터 2.0초까지만. 프로젝트는 640×360@60 16:9, 클립 1개(`sourceStart=0`, `sourceSpan=2`, `speed=1`, `freeze=0`).
+  - 수정 전(`pre-fix/model.json`, `pre-fix/browser.json`, `pre-fix/ffmpeg.json`): 타임라인 1.9833초(프레임 119)에서 TS `previewSourceTarget=1.96`, `previewClampsSource=0.0233333초(23.33ms)`, 모델 표시 프레임 117. 실제 headless Chromium 160.0.8195.19(실 Vite mock-core Studio UI, 119회 다음 프레임 스텝)에서 `<video>.currentTime=1.960001`·중앙 픽셀 RGB `[0,255,2]` **초록**, `<audio>.currentTime=1.96`, 오류 0. 같은 프로젝트를 Rust `render_core()` + FFmpeg 7.1.5로 렌더하면 필터 그래프는 `trim=start=0:duration=2.0000`·`atrim=start=0:duration=2.0000`, 출력 프레임 117 초록/118 빨강/119 빨강, 테일 톤 구간(1.982~1.998초) 피크 0.4505로 **프리뷰는 초록, 내보내기는 빨강**(`previewAgreesWithExport=false`; `pass=true`는 불일치 재현 확인).
+  - 수정 후(`post-fix/model.json`, `post-fix/browser.json`, `post-fix/ffmpeg.json`): 같은 지점에서 TS `previewSourceTarget=1.9833333`, `previewClampsSource=0`, `previewSeekTime=1.9833348` → 모델 표시 프레임 **119**. 실제 브라우저 `<video>.currentTime=1.983334`·RGB `[254,0,0]` **빨강**, `<audio>.currentTime=1.983333`, 오류 0. 클립 끝 정확히 2.0초에서도 목표는 `1.9999`(0.1ms EOF 가드)로 마지막 프레임 119 안쪽이다. FFmpeg 출력은 수정 전과 동일(640×360@60 libx264 9,536 bytes, 118·119 빨강, 테일 톤 피크 0.4505)이며 이제 **프리뷰=내보내기**(`previewAgreesWithExport=true`).
+  - 계약 테스트는 수정 전 소스(base `985c88c`)에 새 테스트만 얹어 `node --experimental-strip-types --test --test-name-pattern='preview keeps the exporter' scripts/studio-contract.test.ts` → **0 pass / 1 fail**(`PREVIEW_SOURCE_END_EPSILON` undefined), 수정 후 같은 명령 → **1 pass / 0 fail**(`pre-fix/contract-test.log`, `post-fix/contract-test.log`).
+  - Rust 증거 테스트는 `FULLMOON_PREVIEW_TAIL_PHASE=pre-fix|post-fix CARGO_TARGET_DIR=... cargo test --offline -j 2 preview_tail_source_clamp_ffmpeg_evidence -- --ignored`로 각각 실제 FFmpeg 렌더 후 **1 passed / 0 failed**(`pre-fix/ffmpeg-evidence.log`, `post-fix/ffmpeg-evidence.log`).
+- **검증** (Haswell 4 logical cores Intel i5-4460, FFmpeg 7.1.5, Node v22.23.5, Rust/Cargo 1.100.0; `verification/environment.txt`):
+  - `npm test` → **182 passed / 0 failed**(`verification/npm-test.log`, 직전 181건 + 신규 계약 테스트 1건).
+  - `npx tsc --noEmit` → 통과, 출력 0바이트(`verification/tsc.log`).
+  - `npm run build` → 통과(`index-DaCVZjq6.js` **500.52 kB / gzip 158.76 kB**, `verification/npm-build.log`).
+  - `cargo test --offline -j 2 studio` → **46 passed / 0 failed / 31 ignored**(`verification/cargo-test-studio.log`; 신규 FFmpeg 증거 테스트 1건은 ignored, 직전 30 ignored + 1).
+  - `SHA256SUMS` **42/42 OK**. `git diff --check` 통과. 테스트용 Vite는 lane 전용 포트 5961에서 실행 후 스크립트 트랩으로 종료, headless Chromium도 즉시 종료되어 잔여 Vite/Chromium/FFmpeg/Cargo 프로세스 0개·포트 닫힘 확인. `release/client-1231-rc`·메인 저장소·타 레인·push·프로덕션 무접촉. 로컬 커밋 1건 후 clean 유지.
+- **한계(정직)**:
+  - 실제 실측은 640×360@60 단일 클립의 **정지 프레임 스텝(프레임 119) 1조건**이며, headless Chromium 160(Vite mock-core)과 FFmpeg 7.1.5에 한정된다. 네이티브 WebKitGTK 창은 실행하지 않았다.
+  - mock-core 미디어 import는 픽스처의 실제 60fps와 달리 `fps: 30`으로 보고했다(`ui-project.json`). 이번 클립은 `sourceStart=0`이라 프레임 그리드 정렬 영향이 없고, 표시 픽셀(초록→빨강)을 직접 읽어 검증했다. 실제 네이티브 import의 60fps 메타데이터 경로는 이 증거의 범위 밖이다.
+  - 0.1ms EOF 가드는 의도적으로 남긴 값이다(60fps 프레임의 0.6%, 마지막 프레임 안쪽). `previewSeekTime()`의 1.5µs 마이크로초 보정 때문에 `<video>.currentTime(1.983334)`과 `<audio>.currentTime(1.983333)`은 약 1.5µs 다르다.
+  - 재생 중 연속 시크·속도 변경·역재생·다중 트랙 믹스와 23.976/29.97 실제 렌더는 이 clamp 수정에 대해 재실측하지 않았다.

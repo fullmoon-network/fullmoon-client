@@ -1000,6 +1000,12 @@ export function previewSeekTime(target: number): number {
   return Math.max(0, target) + PREVIEW_SEEK_AIM_EPSILON;
 }
 
+/** Guard against seeking a media element at exact EOF. 0.1 ms is far below
+ *  one video frame at every supported rate and inaudible at 48 kHz, so it
+ *  keeps the preview on the exporter's final frame/samples without shortening
+ *  the clip by a visible amount. Mirrors Rust's 0.1 ms accurate-seek guard. */
+export const PREVIEW_SOURCE_END_EPSILON = 0.0001;
+
 /** Source seek target for preview media elements. A freeze-only clip whose
  *  in-point was trimmed through the source end must stay on the last decodable
  *  frame instead of seeking at/past EOF, matching Rust `clip_source_timing()`.
@@ -1011,8 +1017,14 @@ export function previewSourceTarget(
   asset?: Pick<StudioAsset, "kind" | "durationSec" | "fps">,
 ): number {
   const base = baseDuration(clip);
+  // Preview follows the exporter's full source span. The old 40 ms tail
+  // guard froze preview picture AND audio at sourceSpan - 0.04 even though
+  // Rust/FFmpeg trims `start=0:duration=source_span`, so the final 40 ms
+  // visibly diverged (e.g. a 60 fps clip's last two frames never previewed).
+  // Keep only a sub-frame EOF guard; `previewSeekTime()` lands inside the
+  // last frame and the freeze-only EOF case is handled explicitly below.
   const sourceAt = Math.min(
-    Math.max(0, clip.sourceSpan - 0.04),
+    Math.max(0, clip.sourceSpan - PREVIEW_SOURCE_END_EPSILON),
     Math.max(0, Math.min(localTime, base) * clip.speed),
   );
   let start = previewClipSourceStart(clip, asset);

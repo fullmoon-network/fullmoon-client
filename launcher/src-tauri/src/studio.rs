@@ -16603,6 +16603,259 @@ mod tests {
         );
     }
 
+    /// Real FFmpeg evidence for the preview tail source-clamp defect.
+    /// The exporter trims media to the full `source_span`
+    /// (`trim=start=0:duration=source_span` / `atrim=start=0:duration=...`),
+    /// but the pre-fix preview clamped both <video> and embedded <audio> at
+    /// `sourceSpan - 0.04`. On a 60 fps clip that froze the last two frames
+    /// (118 at 1.9667 s and 119 at 1.9833 s) and the final 40 ms of audio
+    /// while FFmpeg exported them. This test renders the exact TS project
+    /// through `render_core()`, measures the exported final frames/audio, and
+    /// compares them against the phase's model + headless-Chromium evidence.
+    #[tokio::test]
+    #[ignore = "runs a real FFmpeg tail render and compares exported frames/audio with browser preview evidence"]
+    async fn preview_tail_source_clamp_ffmpeg_evidence() {
+        let phase = std::env::var("FULLMOON_PREVIEW_TAIL_PHASE").unwrap_or_else(|_| "post-fix".into());
+        assert!(
+            phase == "pre-fix" || phase == "post-fix",
+            "FULLMOON_PREVIEW_TAIL_PHASE must be pre-fix or post-fix, got {phase}"
+        );
+        let evidence = evidence_dir().join("preview-tail-source-clamp");
+        let fixture_dir = evidence.join("fixtures");
+        let fixture = fixture_dir.join("tail-frame-60.mp4");
+        assert!(fixture.is_file(), "missing fixture {}", fixture.display());
+        let out_dir = evidence.join(&phase);
+        let read_json = |path: &Path| -> serde_json::Value {
+            let text = std::fs::read_to_string(path)
+                .unwrap_or_else(|error| panic!("could not read {}: {error}", path.display()));
+            serde_json::from_str(&text)
+                .unwrap_or_else(|error| panic!("could not parse {}: {error}", path.display()))
+        };
+        let model = read_json(&out_dir.join("model.json"));
+        let browser = read_json(&out_dir.join("browser.json"));
+        let project: StudioProject =
+            serde_json::from_str(&std::fs::read_to_string(evidence.join("project.json")).unwrap())
+                .expect("project.json must parse as StudioProject");
+        assert_eq!((project.width, project.height, project.fps), (640, 360, 60));
+
+        let root = scratch_dir("preview-tail-source-clamp-evidence");
+        let assets = imported_assets(&root, &fixture_dir, &["tail-frame-60.mp4"]).await;
+        let imported = asset_by_name(&assets, "tail-frame-60.mp4");
+        let mut imported_project = project.clone();
+        imported_project.assets = assets.clone();
+        for track in &mut imported_project.tracks {
+            for clip in &mut track.clips {
+                if clip.asset_id.is_some() {
+                    clip.asset_id = Some(imported.id.clone());
+                }
+            }
+        }
+        let (clip_source_start, clip_source_span, clip_duration, clip_speed) = {
+            let clip = imported_project
+                .tracks
+                .iter()
+                .flat_map(|track| track.clips.iter())
+                .find(|clip| clip.id == "tail-clip")
+                .expect("tail clip");
+            (clip.source_start, clip.source_span, clip.duration, clip.speed)
+        };
+        assert_eq!((clip_source_start, clip_source_span, clip_duration, clip_speed), (0.0, 2.0, 2.0, 1.0));
+
+        let name = format!("preview-tail-source-clamp-{phase}");
+        let destination = out_dir.join(format!("{name}.mp4"));
+        let _ = std::fs::remove_file(&destination);
+        let req = StudioRenderRequest {
+            project: imported_project,
+            preset: "youtube-1080p60".into(),
+            codec: StudioCodec::H264,
+            width: 640,
+            height: 360,
+            fps: 60,
+            cap_mb: None,
+            bitrate_kbps: 4_000,
+            destination: Some(destination.to_string_lossy().into_owned()),
+        };
+        let mut log = Vec::new();
+        let result = run_evidence_render(&root, &out_dir, &name, &req, &mut log).await;
+        let graph_path = out_dir.join(format!("{name}.filter.txt"));
+        let graph = std::fs::read_to_string(&graph_path).unwrap_or_default();
+
+        // The exporter must keep the full source span for both picture and sound.
+        let video_trim = "trim=start=0:duration=2.0000";
+        let audio_trim = "atrim=start=0:duration=2.0000";
+        assert!(
+            graph.contains(video_trim) && graph.contains(audio_trim),
+            "export graph lost the full 2 s trim:\n{graph}"
+        );
+
+        // The fixture is green through frame 117 and red on frames 118/119.
+        // `rgb_frame_from_mp4` indexes output frames directly (60 fps output).
+        let dominant = |frame: &[u8]| -> &'static str {
+            let rgb = mean_rgb_in_region(frame, 640, 360, 0.35, 0.65, 0.35, 0.65);
+            if rgb[0] > rgb[1] + 60.0 {
+                "red"
+            } else if rgb[1] > rgb[0] + 60.0 {
+                "green"
+            } else {
+                "other"
+            }
+        };
+        let frame_117 = dominant(&rgb_frame_from_mp4(&destination, 117, 640, 360));
+        let frame_118 = dominant(&rgb_frame_from_mp4(&destination, 118, 640, 360));
+        let frame_119 = dominant(&rgb_frame_from_mp4(&destination, 119, 640, 360));
+        // Fixture audio is silent before source t = 1.98 s, then an 880 Hz tone
+        // through 2.0 s. In the exported 2 s clip that is output 1.98..2.0 s.
+        let samples = ffmpeg_decode_stereo_f32(&destination);
+        let export_tail_peak = stereo_window_peak(&samples, 1.99, 0.008);
+        let export_early_peak = stereo_window_peak(&samples, 1.5, 0.02);
+        let export_audio_tail_audible = export_tail_peak > 0.15;
+        let export_audio_early_silent = export_early_peak < 0.01;
+
+        let browser_preview = &browser["preview"];
+        let displayed_color = browser_preview["displayedColor"].as_str().unwrap_or("unknown");
+        let displayed_rgb = browser_preview["videoRgb"].as_array();
+        let displayed_green = displayed_rgb
+            .map(|rgb| {
+                rgb[1].as_f64().unwrap_or(0.0) > 180.0 && rgb[0].as_f64().unwrap_or(255.0) < 80.0
+            })
+            .unwrap_or(false);
+        let displayed_red = displayed_rgb
+            .map(|rgb| {
+                rgb[0].as_f64().unwrap_or(0.0) > 180.0 && rgb[1].as_f64().unwrap_or(255.0) < 80.0
+            })
+            .unwrap_or(false);
+        let video_current_time = browser_preview["videoCurrentTime"].as_f64().unwrap_or(f64::NAN);
+        let audio_current_time = browser_preview["audioCurrentTime"].as_f64().unwrap_or(f64::NAN);
+        let preview_errors = browser["errors"].as_array().map(|errors| errors.len()).unwrap_or(0);
+        let model_tail_sample = model["samples"]
+            .as_array()
+            .and_then(|samples| {
+                samples
+                    .iter()
+                    .find(|sample| (sample["timelineTime"].as_f64().unwrap_or(-1.0) - 119.0 / 60.0).abs() < 1e-6)
+            })
+            .expect("model.json must include the 119/60 s tail sample");
+        let model_preview_target = model_tail_sample["previewTarget"]
+            .as_f64()
+            .unwrap_or(f64::NAN);
+        let model_tail_clamp = model_tail_sample["previewClampsSource"]
+            .as_f64()
+            .unwrap_or(f64::NAN);
+        let model_end_target = model["samples"]
+            .as_array()
+            .and_then(|samples| {
+                samples
+                    .iter()
+                    .find(|sample| (sample["timelineTime"].as_f64().unwrap_or(-1.0) - 2.0).abs() < 1e-9)
+            })
+            .and_then(|sample| sample["previewTarget"].as_f64())
+            .unwrap_or(f64::NAN);
+
+        let export_keeps_tail = frame_117 == "green"
+            && frame_118 == "red"
+            && frame_119 == "red"
+            && export_audio_tail_audible
+            && export_audio_early_silent;
+
+        let phase_behavior_reproduced = if phase == "pre-fix" {
+            // Pre-fix: both preview layers stop at 1.96 s (frame 117, green)
+            // while FFmpeg exports the red frames 118/119 and the 1.98 s tone.
+            (model_tail_clamp - 0.0233333333).abs() < 1e-6
+                && (model_preview_target - 1.96).abs() < 1e-6
+                && (video_current_time - 1.96).abs() < 1e-4
+                && (audio_current_time - 1.96).abs() < 1e-4
+                && displayed_color == "green"
+                && displayed_green
+                && export_keeps_tail
+        } else {
+            // Post-fix: preview follows the full span, lands on frame 119 (red)
+            // and audio reaches 1.9833 s; the model keeps only the 0.1 ms EOF guard.
+            model_tail_clamp <= 0.000100001
+                && (model_preview_target - 119.0 / 60.0).abs() < 1e-6
+                && (video_current_time - model_preview_target).abs() <= 0.0001
+                && video_current_time >= 119.0 / 60.0 - 1e-6
+                && (audio_current_time - model_preview_target).abs() <= 0.0002
+                && displayed_color == "red"
+                && displayed_red
+                && export_keeps_tail
+                && (model_end_target - 1.9999).abs() < 1e-6
+        };
+        // Honest cross-phase measure: does the preview show the exported red
+        // tail frame? Pre-fix this is false (green frame 117 vs red 118/119).
+        let preview_agrees_with_export = export_keeps_tail
+            && displayed_color == "red"
+            && displayed_red
+            && video_current_time >= 119.0 / 60.0 - 1e-4;
+        let pass = preview_errors == 0 && phase_behavior_reproduced;
+
+        let summary = serde_json::json!({
+            "at": now_iso(),
+            "phase": phase,
+            "purpose": "preview tail source clamp: preview must follow the exporter's full source_span instead of freezing 40 ms early",
+            "fixture": fixture.to_string_lossy(),
+            "canvas": [640, 360],
+            "fps": 60,
+            "clip": {
+                "sourceStart": clip_source_start,
+                "sourceSpan": clip_source_span,
+                "duration": clip_duration,
+                "speed": clip_speed,
+            },
+            "filterGraph": graph_path.to_string_lossy(),
+            "output": {
+                "path": destination.to_string_lossy(),
+                "sizeBytes": result.size_bytes,
+                "encoder": result.encoder,
+                "videoWidth": result.width,
+                "videoHeight": result.height,
+                "fps": result.fps,
+                "durationSec": result.duration_sec,
+            },
+            "export": {
+                "videoTrim": video_trim,
+                "audioTrim": audio_trim,
+                "frame117": frame_117,
+                "frame118": frame_118,
+                "frame119": frame_119,
+                "tailWindowPeak": export_tail_peak,
+                "earlyWindowPeak": export_early_peak,
+                "tailAudioAudible": export_audio_tail_audible,
+                "earlyAudioSilent": export_audio_early_silent,
+                "keepsTail": export_keeps_tail,
+            },
+            "preview": {
+                "displayedColor": displayed_color,
+                "videoRgb": displayed_rgb,
+                "videoCurrentTime": video_current_time,
+                "audioCurrentTime": audio_current_time,
+                "modelPreviewTarget": model_preview_target,
+                "modelTailClampAt119": model_tail_clamp,
+                "modelEndTargetAt2s": model_end_target,
+                "errors": preview_errors,
+            },
+            "comparison": {
+                "timelineTimeSec": 119.0 / 60.0,
+                "exportTailFrame": "red (frames 118, 119)",
+                "previewDisplayedColor": displayed_color,
+                "previewAgreesWithExport": preview_agrees_with_export,
+                "phaseBehaviorReproduced": phase_behavior_reproduced,
+            },
+            "renderLog": log,
+            "pass": pass,
+        });
+        std::fs::write(
+            out_dir.join("ffmpeg.json"),
+            serde_json::to_vec_pretty(&summary).unwrap(),
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(
+            pass,
+            "preview tail source-clamp evidence failed for phase {phase}: {}",
+            serde_json::to_string_pretty(&summary).unwrap()
+        );
+    }
+
     /// The `local` export preset promises the live project settings. A 9:16
     /// 30 fps project must not silently render as 16:9 60 fps. The TS model
     /// writes its real `StudioRenderRequest`; this test deserializes that exact
