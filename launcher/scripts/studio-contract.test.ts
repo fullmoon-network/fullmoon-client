@@ -2266,6 +2266,100 @@ test("E3: adding a keyframe at an existing time reuses it instead of creating a 
   );
 });
 
+test("E3: adding a keyframe does not bake clip fades or transitions into its opacity", () => {
+  // Pre-fix addKeyframeAt() sampled transformAt(), which multiplies the
+  // clip's fade/transition envelope into opacity. The new keyframe therefore
+  // stored the faded value and transformAt() multiplied the same fade a
+  // second time, collapsing the whole opacity curve.
+  let project = model.createBlankProject("kf-add-fade");
+  const trackId = project.tracks[0].id;
+  const clip = model.blankClip({
+    id: "c1",
+    start: 0,
+    duration: 4,
+    opacity: 1,
+    fadeIn: 1,
+    fadeOut: 1,
+    transition: "none",
+    keyframes: [],
+  });
+  project = model.addClip(project, trackId, clip);
+  const times = [0, 0.25, 0.5, 0.75, 1, 2, 3, 3.5, 4];
+  const before = model.locateClip(project, "c1")!.clip;
+  const beforeAlpha = times.map((t) => model.transformAt(before, t).opacity);
+  const added = model.addKeyframeAt(project, "c1", 0.5);
+  assert.ok(added.keyframeId, "middle keyframe must be created");
+  const after = model.locateClip(added.project, "c1")!.clip;
+  assert.deepEqual(after.keyframes.map((k) => k.at), [0, 0.5, 4]);
+  assert.ok(
+    after.keyframes.every((k) => Math.abs(k.opacity - 1) < 1e-9),
+    "new keyframes must store the clip/keyframe opacity without the fade envelope",
+  );
+  for (const [index, t] of times.entries()) {
+    assert.ok(
+      Math.abs(model.transformAt(after, t).opacity - beforeAlpha[index]) < 1e-9,
+      `adding a keyframe changed the fade-in/out opacity at ${t}s`,
+    );
+  }
+
+  // Existing keyframe curve: the sampled middle keyframe must be fade-free and
+  // inherit the segment's outgoing easing so adding a key does not linearize
+  // or ease a segment that was linear.
+  let curved = model.createBlankProject("kf-add-fade-existing");
+  curved = model.addClip(curved, curved.tracks[0].id, model.blankClip({
+    id: "c1",
+    start: 0,
+    duration: 4,
+    opacity: 0.8,
+    fadeIn: 1,
+    fadeOut: 1,
+    transition: "none",
+    keyframes: [
+      { ...model.makeKeyframe(0, { opacity: 0.4 }), easing: "linear" },
+      { ...model.makeKeyframe(4, { opacity: 1 }), easing: "linear" },
+    ],
+  }));
+  const curvedBefore = model.locateClip(curved, "c1")!.clip;
+  const curvedBeforeAlpha = times.map((t) => model.transformAt(curvedBefore, t).opacity);
+  const curvedAdded = model.addKeyframeAt(curved, "c1", 0.5);
+  const curvedAfter = model.locateClip(curvedAdded.project, "c1")!.clip;
+  const middle = curvedAfter.keyframes.find((k) => Math.abs(k.at - 0.5) <= 1e-9)!;
+  assert.ok(middle, "existing-keyframe path must append the middle keyframe");
+  assert.ok(
+    Math.abs(middle.opacity - (0.4 + (1 - 0.4) * 0.125)) < 1e-9,
+    `middle keyframe opacity must follow the unfaded curve, got ${middle.opacity}`,
+  );
+  assert.equal(middle.easing, "linear", "new keyframe must keep the segment easing");
+  for (const [index, t] of times.entries()) {
+    assert.ok(
+      Math.abs(model.transformAt(curvedAfter, t).opacity - curvedBeforeAlpha[index]) < 1e-9,
+      `adding a keyframe changed the existing keyframe+fade opacity at ${t}s`,
+    );
+  }
+
+  // Transition/auto-crossfade fade: transitionAlpha() must never be baked in.
+  let mixed = model.createBlankProject("kf-add-fade-transition");
+  const videoTrack = mixed.tracks.find((track) => track.kind === "video")!.id;
+  mixed = model.addClip(mixed, videoTrack, model.blankClip({ id: "c1", start: 0, duration: 4, opacity: 0.8, fadeIn: 1, fadeOut: 0.5, crossfade: 1, transition: "fade", transitionDuration: 1.5 }));
+  mixed = model.addClip(mixed, videoTrack, model.blankClip({ id: "next", start: 3, duration: 2 }));
+  const mixedBefore = model.locateClip(mixed, "c1")!.clip;
+  const mixedSiblings = model.locateClip(mixed, "c1")!.track.clips;
+  const mixedBeforeAlpha = times.map((t) => model.transformAt(mixedBefore, t, mixedSiblings).opacity);
+  const mixedAdded = model.addKeyframeAt(mixed, "c1", 0.5);
+  const mixedAfter = model.locateClip(mixedAdded.project, "c1")!.clip;
+  const mixedSiblingsAfter = model.locateClip(mixedAdded.project, "c1")!.track.clips;
+  assert.ok(
+    mixedAfter.keyframes.every((k) => Math.abs(k.opacity - 0.8) < 1e-9),
+    "transition/envelope opacity must not be baked into new keyframes",
+  );
+  for (const [index, t] of times.entries()) {
+    assert.ok(
+      Math.abs(model.transformAt(mixedAfter, t, mixedSiblingsAfter).opacity - mixedBeforeAlpha[index]) < 1e-9,
+      `adding a keyframe changed the transition opacity at ${t}s`,
+    );
+  }
+});
+
 test("E3: persisted duplicate keyframe times are canonicalized before preview evaluation", () => {
   let project = model.createBlankProject("dup-keyframes-normalize");
   const trackId = project.tracks[0].id;

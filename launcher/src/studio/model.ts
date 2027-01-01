@@ -2172,26 +2172,33 @@ export function addKeyframeAt(
     // the same time made the preview and FFmpeg graph evaluate different spans.
     return { project, keyframeId: existing.id };
   }
+  // Sample the transform without the clip-level fade/transition envelope.
+  // `transformAt()` multiplies `transitionAlpha()` into opacity, so storing
+  // its value here baked the fade into the keyframe and then multiplied it a
+  // second time during preview/evaluation (and in FFmpeg export). The
+  // keyframe curve itself is sampled by `sampleKeyframeAt()`, which also
+  // carries the outgoing segment easing so inserting a key in a linear span
+  // keeps that span linear.
+  const baseTransform: StudioTransform = {
+    posX: clip.posX,
+    posY: clip.posY,
+    scale: clip.scale,
+    rotation: clip.rotation,
+    opacity: clip.opacity,
+  };
   if (clip.keyframes.length === 0) {
-    const first = makeKeyframe(0, {
-      posX: clip.posX,
-      posY: clip.posY,
-      scale: clip.scale,
-      rotation: clip.rotation,
-      opacity: clip.opacity,
-    });
+    const first = makeKeyframe(0, baseTransform);
     first.easing = "ease-in-out";
-    const last = makeKeyframe(clip.duration, {
-      posX: clip.posX,
-      posY: clip.posY,
-      scale: clip.scale,
-      rotation: clip.rotation,
-      opacity: clip.opacity,
-    });
+    const last = makeKeyframe(clip.duration, baseTransform);
     last.easing = "ease-in-out";
-    clip.keyframes = local > 0.05 && local < clip.duration - 0.05 ? [first, makeKeyframe(local, { ...transformAt(clip, local) }), last] : [first, last];
+    clip.keyframes = local > 0.05 && local < clip.duration - 0.05
+      ? [first, makeKeyframe(local, baseTransform), last]
+      : [first, last];
   } else {
-    clip.keyframes.push(makeKeyframe(local, { ...transformAt(clip, local) }));
+    const sample = sampleKeyframeAt(clip.keyframes, local);
+    const keyframe = makeKeyframe(local, sample ?? baseTransform);
+    if (sample) keyframe.easing = sample.easing;
+    clip.keyframes.push(keyframe);
     clip.keyframes.sort((a, b) => a.at - b.at);
   }
   const match = clip.keyframes.reduce((best, k) =>

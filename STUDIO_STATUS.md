@@ -1693,3 +1693,29 @@ E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 �
   - linear 구간은 절단 후에도 전 구간 수학적으로 동일하다. 반면 ease-in-out 구간 중간을 자르면 부분 smoothstep을 키프레임 두 개(easing은 `linear`/`ease-in-out`만 존재)로 정확히 표현할 수 없어, 새 경계 키프레임에 절단점 값과 같은 easing 종류를 넣되 중간 곡선은 원래 부분 곡선과 약간 달라진다(본 실측 최대 0.0576, 이전 clamp는 0.3264). 절단점·양 끝값은 정확하다. 스키마에 추가 easing을 도입하지 않는 한 해결되지 않는다.
   - 실제 FFmpeg 픽셀 실측은 `scale` 키프레임 축(정사각 이미지 bounding box)과 linear 곡선, 2.0~2.9667초 5프레임이다. `posX/posY/rotation/opacity`와 ease-in-out 곡선은 같은 `remapEndKeyframes()`/`sampleKeyframeAt()` 경로를 쓰지만 각 축·easing을 개별 FFmpeg 렌더로 실측하지는 않았고 TS 모델 계약 테스트로 검증했다.
   - UI에서 트림 핸들을 마우스로 드래그하거나 인스펙터 숫자 입력을 타이핑하는 E2E가 아니라 실제 TS `trimClip()`·`updateClip()` 함수 호출과 그 결과 프로젝트의 실제 FFmpeg 렌더다. 미디어 클립의 sourceSpan/freeze 결합 엔드 트림은 기존 `inspector duration edits keep source span and freeze consistent` 계약 테스트로 함께 확인했다.
+
+### 실결함 수정: 키프레임 추가가 클립 페이드/전환 opacity를 키프레임에 baking하던 문제 (2027-01-01)
+
+- **원인**:
+  - `addKeyframeAt(project, clipId, at)`가 새 키프레임 값을 `transformAt(clip, local)`에서 샘플링했다. `transformAt()`은 키프레임 곡선 opacity에 clip-level `transitionAlpha()`(명시적 `fadeIn`/`fadeOut`, overlap auto-crossfade, one-click `transitionDuration`)를 곱해 반환한다. 따라서 빈 키프레임 배열에서 0.5초에 키를 추가하면 4초 클립(`opacity=1`, `fadeIn=1`, `fadeOut=1`)의 중간 키프레임 opacity가 **0.5**로 저장됐고, 이후 `transformAt()`과 Rust FFmpeg `clip_fades()`가 같은 페이드를 다시 곱해 1초 프레임 opacity가 0.5가 아니라 0.25가 됐다.
+  - 기존 키프레임 곡선이 있을 때도 `addKeyframeAt()`이 `transformAt()`을 재사용해 같은 페이드를 baking했고, `makeKeyframe()` 기본 `ease-in-out`이 구간의 `linear` easing을 덮어써 키를 추가하기만 해도 곡선 모양이 바뀌었다. 빈 배열 경로의 중간 키도 `transformAt()`을 사용했다.
+- **수정(TS 프로덕션 코드만 변경, Rust 프로덕션 무변경 + 계약/증거 테스트 추가)**:
+  - `launcher/src/studio/model.ts`의 `addKeyframeAt()`이 클립 기본 transform(`posX/posY/scale/rotation/opacity`)을 직접 사용하고, 기존 키프레임이 있으면 이미 fade/transition을 제외한 `sampleKeyframeAt()` 결과를 사용하도록 바꿨다. `sampleKeyframeAt()`의 outgoing easing을 새 키프레임에 복사해 선형 구간 중간에 키를 넣어도 구간이 ease-in-out으로 바뀌지 않는다. 중복 시각 no-op·잠금·비유한 시각 거부 계약은 유지했다.
+  - `launcher/scripts/studio-contract.test.ts`에 `E3: adding a keyframe does not bake clip fades or transitions into its opacity`를 추가했다. 빈 키프레임 + fadeIn/fadeOut, 기존 선형 키프레임 곡선 + fade, transition/auto-crossfade 조합에서 키 추가 전후 `transformAt()` opacity 곡선이 일치하고 새 키프레임 opacity가 fade-free인지 검증한다.
+  - `launcher/src-tauri/src/studio.rs`에 ignored 실제 FFmpeg 증거 테스트 `keyframe_add_fade_parity_evidence`와 `mean_green_in_rect()`를 추가했다. TS 모델이 만든 no-keyframe 참조 프로젝트와 `addKeyframeAt(..., 0.5)` 적용 프로젝트를 `render_core()`로 640×360@30 H.264 렌더한 뒤 0.5/1.0/2.0/3.5초 프레임의 초록 채널 평균을 비교한다.
+- **재현·실측** (`/mnt/ssd120/evidence/fullmoon-studio/kf-add-fade/`, `comparison.json`·`SHA256SUMS` 포함):
+  - 픽스처: 320×320 단색 `#22C55E` PNG 1개. 프로젝트는 640×360@30, 4초 이미지 클립 1개, `opacity=1`, `fadeIn=1`, `fadeOut=1`, 키프레임 없음. `addKeyframeAt(..., 0.5)` 결과를 실제 TS `transformAt()`과 Rust `render_core()` FFmpeg 렌더로 실측했다.
+  - 모델 수정 전(`pre-fix/model.json`): `addKeyframeAt(..., 0.5)` 후 키프레임 `[{at:0,opacity:1},{at:0.5,opacity:0.5},{at:4,opacity:1}]`. opacity 곡선은 0.25초 **0.1875**(참조 0.25), 0.5초 **0.25**(0.5), 0.75초 **0.380466**(0.75), 1초 **0.527697**(1), 2초 **0.696793**(1), 3초 **0.900875**(1)로 이중 적용됐다(`maxOpacityDelta=0.472303`). 기존 키프레임 곡선 경우 새 키 opacity가 **0.2375**(fade-free 0.475)로 저장되고 `easing`이 `linear`→`ease-in-out`으로 바뀌었으며 `maxOpacityDelta=0.270262`. transition/auto-crossfade 경우 `maxOpacityDelta=0.377843`.
+  - 계약 테스트 수정 전(`pre-fix/contract-test.log`): `node --experimental-strip-types --test --test-name-pattern='adding a keyframe does not bake clip fades' scripts/studio-contract.test.ts` → **0 passed / 1 failed** (`new keyframes must store the clip/keyframe opacity without the fade envelope`). 수정 후 같은 명령(`post-fix/contract-test.log`) → **1 passed / 0 failed**.
+  - 실제 FFmpeg 수정 전(`pre-fix/ffmpeg.json`, `kf-add-fade-pre-fix.mp4`, `kf-add-fade-reference.mp4`): 0.5/1.0/2.0/3.5초 초록 채널 평균이 참조 **102/196/196/102**인데 added는 **57/107/140/100**으로 `maxGreenDelta=89.0`(0.5초 45, 1초 89, 2초 56). 두 출력 모두 4.0초, 640×360@30, `h264`, 크기 참조 20,152 bytes / added 26,565 bytes, `pass=true`(불일치 재현).
+  - 실제 FFmpeg 수정 후(`post-fix/ffmpeg.json`, `kf-add-fade-post-fix.mp4`, `kf-add-fade-reference.mp4`): 참조·added 모두 **102/196/196/102**로 `maxGreenDelta=0.0`, `referenceGreenSpan=94.0`, `addedGreenSpan=94.0`, `pass=true`. 키프레임 추가 후 필터 그래프는 flat keyframe(`aa=1.0000`)과 동일 페이드 `fade=t=in:st=0:.../fade=t=out:st=3:...`만 남아 픽셀 일치한다.
+  - Rust 증거 테스트는 `FULLMOON_KF_ADD_FADE_PHASE=pre-fix|post-fix cargo test --offline -j 2 keyframe_add_fade_parity_evidence -- --ignored`로 각각 **1 passed / 0 failed**(`pre-fix/ffmpeg-evidence.log`, `post-fix/ffmpeg-evidence.log`).
+- **검증** (Haswell 4 logical cores Intel i5-4460, FFmpeg 7.1.5, Node v22.16.0, Rust/Cargo 1.100.0; `verification/environment.txt`):
+  - `npm test` → **181 passed / 0 failed**(`verification/npm-test.log`, 직전 180건 + 신규 계약 테스트 1건).
+  - `npx tsc --noEmit` → 통과, 출력 0바이트(`verification/tsc.log`).
+  - `npm run build` → 통과(`index-BOvA-f11.js` **500.58 kB / gzip 158.78 kB**, `verification/npm-build.log`).
+  - `cargo test --offline -j 2 studio` → **46 passed / 0 failed / 30 ignored**(`verification/cargo-test-studio.log`; 신규 FFmpeg 증거 테스트 1건은 ignored, 직전 29 ignored + 신규 1건).
+  - `git diff --check` 통과. 테스트용 Vite/Chromium은 기동하지 않았고 Cargo·rustc·FFmpeg·ffprobe 잔여 프로세스 0개 확인. `release/client-1231-rc`·메인 저장소·타 레인·push·프로덕션 무접촉. 로컬 커밋 1건 후 clean 유지.
+- **한계(정직)**:
+  - 이 결함은 **키프레임 추가** 시 이미 존재하는 클립 페이드/전환을 키프레임 값에 baking하던 문제다. 키프레임을 먼저 만든 뒤 클립 fade를 켜는 정상 동작은 `transitionAlpha()`가 렌더 시 별도로 곱해지며 변경하지 않았다.
+  - 실제 FFmpeg 픽셀 증거는 opacity 축(초록 채널 평균), `fadeIn/fadeOut`, flat keyframe 추가 시나리오 1종·4프레임이다. `posX/posY/scale/rotation`은 같은 `baseTransform` 경로를 사용하고 기존 키프레임 곡선·linear easing 보존·transition/auto-crossfade는 TS 계약 테스트로 검증했다. ease-in-out 구간 중간에 키를 추가하면 기존 스키마(`linear`/`ease-in-out`만 존재)에서 정확한 부분 곡선을 표현할 수 없어 새 키가 같은 easing 종류를 이어받되 중간 곡선은 원래 부분 smoothstep과 미세하게 달라질 수 있다(이번 수정의 초점인 fade baking과 별개).

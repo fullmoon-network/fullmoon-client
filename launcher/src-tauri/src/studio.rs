@@ -12425,6 +12425,26 @@ mod tests {
         sum / count.max(1) as f64
     }
 
+    fn mean_green_in_rect(
+        data: &[u8],
+        width: usize,
+        x0: usize,
+        y0: usize,
+        x1: usize,
+        y1: usize,
+    ) -> f64 {
+        let mut sum = 0.0_f64;
+        let mut count = 0usize;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let i = (y * width + x) * 3;
+                sum += f64::from(data[i + 1]);
+                count += 1;
+            }
+        }
+        sum / count.max(1) as f64
+    }
+
     /// Measures the alpha of the top caption, reference caption, and bottom
     /// caption from solid white caption boxes. The reference clip is alone on
     /// its track, so it remains at full opacity and calibrates H.264 output.
@@ -15298,6 +15318,197 @@ mod tests {
         assert!(
             pass,
             "end-trim keyframe parity failed for phase {phase}: maxWidthDelta={max_width_delta}px, maxHeightDelta={max_height_delta}px, referenceWidthSpan={reference_width_span}, trimmedWidthSpan={trimmed_span}, durations=({reference_duration:.3},{trimmed_duration:.3})\n{}",
+            serde_json::to_string_pretty(&rows).unwrap()
+        );
+    }
+
+    /// Real FFmpeg evidence for addKeyframeAt() fade baking: the TS model's
+    /// addKeyframeAt() samples transformAt(), which multiplies explicit fades,
+    /// transitions and overlap alpha into opacity. Adding a middle keyframe to
+    /// a 4s clip with 1s fade-in/out therefore stored opacity 0.5 at 0.5s and
+    /// transformAt() / FFmpeg multiplied that same 0.5 fade again. Renders the
+    /// TS no-keyframe reference and TS added-keyframe project through
+    /// `render_core()` and compares the green channel in the fixture center on
+    /// identical timeline frames.
+    #[tokio::test]
+    #[ignore = "runs real FFmpeg renders of a fade clip before/after adding a keyframe"]
+    async fn keyframe_add_fade_parity_evidence() {
+        let phase = std::env::var("FULLMOON_KF_ADD_FADE_PHASE")
+            .unwrap_or_else(|_| "post-fix".into());
+        assert!(
+            phase == "pre-fix" || phase == "post-fix",
+            "FULLMOON_KF_ADD_FADE_PHASE must be pre-fix or post-fix, got {phase}"
+        );
+        let evidence = evidence_dir().join("kf-add-fade");
+        let fixture_dir = evidence.join("fixtures");
+        let fixture = fixture_dir.join("keyframe-square.png");
+        assert!(fixture.is_file(), "missing fixture {}", fixture.display());
+        let read_project = |path: &Path| -> StudioProject {
+            let text = std::fs::read_to_string(path)
+                .unwrap_or_else(|error| panic!("could not read {}: {error}", path.display()));
+            serde_json::from_str(&text)
+                .unwrap_or_else(|error| panic!("could not parse {}: {error}", path.display()))
+        };
+        let reference = read_project(&evidence.join("reference.project.json"));
+        let added = read_project(&evidence.join(&phase).join("added.project.json"));
+        let out_dir = evidence.join(&phase);
+
+        let root = scratch_dir("kf-add-fade-evidence");
+        let assets = imported_assets(&root, &fixture_dir, &["keyframe-square.png"]).await;
+        let imported_id = assets[0].id.clone();
+        let prepare = |source: &StudioProject| -> StudioProject {
+            let mut project = source.clone();
+            project.assets = assets.clone();
+            for track in &mut project.tracks {
+                for clip in &mut track.clips {
+                    if clip.asset_id.is_some() {
+                        clip.asset_id = Some(imported_id.clone());
+                    }
+                }
+            }
+            project
+        };
+        let reference = prepare(&reference);
+        let added = prepare(&added);
+
+        let mut log = Vec::new();
+        let reference_mp4 = out_dir.join("kf-add-fade-reference.mp4");
+        let _ = std::fs::remove_file(&reference_mp4);
+        let reference_req = StudioRenderRequest {
+            project: reference.clone(),
+            preset: "youtube-1080p60".into(),
+            codec: StudioCodec::H264,
+            width: 640,
+            height: 360,
+            fps: 30,
+            cap_mb: None,
+            bitrate_kbps: 3_500,
+            destination: Some(reference_mp4.to_string_lossy().into_owned()),
+        };
+        let reference_result = run_evidence_render(
+            &root,
+            &out_dir,
+            "kf-add-fade-reference",
+            &reference_req,
+            &mut log,
+        )
+        .await;
+        assert_eq!((reference_result.width, reference_result.height), (640, 360));
+
+        let added_name = format!("kf-add-fade-{phase}");
+        let added_mp4 = out_dir.join(format!("{added_name}.mp4"));
+        let _ = std::fs::remove_file(&added_mp4);
+        let added_req = StudioRenderRequest {
+            project: added.clone(),
+            preset: "youtube-1080p60".into(),
+            codec: StudioCodec::H264,
+            width: 640,
+            height: 360,
+            fps: 30,
+            cap_mb: None,
+            bitrate_kbps: 3_500,
+            destination: Some(added_mp4.to_string_lossy().into_owned()),
+        };
+        let added_result = run_evidence_render(
+            &root,
+            &out_dir,
+            &added_name,
+            &added_req,
+            &mut log,
+        )
+        .await;
+        assert_eq!((added_result.width, added_result.height), (640, 360));
+
+        // Fixture is 320x320 #22C55E contained at 360x360 centered x=140..500.
+        // x=200..440/y=80..280 stays well inside the square through fades.
+        let frames = [(15u32, 0.5_f64), (30, 1.0), (60, 2.0), (105, 3.5)];
+        let mut rows = Vec::new();
+        let mut max_green_delta = 0.0_f64;
+        let mut min_reference_green = f64::INFINITY;
+        let mut max_reference_green = 0.0_f64;
+        let mut min_added_green = f64::INFINITY;
+        let mut max_added_green = 0.0_f64;
+        for (frame_index, time) in frames {
+            let reference_frame = rgb_frame_from_mp4(&reference_mp4, frame_index, 640, 360);
+            let added_frame = rgb_frame_from_mp4(&added_mp4, frame_index, 640, 360);
+            let reference_green = mean_green_in_rect(&reference_frame, 640, 200, 80, 440, 280);
+            let added_green = mean_green_in_rect(&added_frame, 640, 200, 80, 440, 280);
+            let delta = (added_green - reference_green).abs();
+            max_green_delta = max_green_delta.max(delta);
+            min_reference_green = min_reference_green.min(reference_green);
+            max_reference_green = max_reference_green.max(reference_green);
+            min_added_green = min_added_green.min(added_green);
+            max_added_green = max_added_green.max(added_green);
+            rows.push(serde_json::json!({
+                "time": time,
+                "frame": frame_index,
+                "referenceGreen": reference_green,
+                "addedGreen": added_green,
+                "greenDelta": delta,
+            }));
+        }
+
+        let reference_probe = ffprobe_info(&reference_mp4);
+        let added_probe = ffprobe_info(&added_mp4);
+        let reference_duration = ffprobe_video_stream(&reference_probe)["duration"]
+            .as_str()
+            .and_then(|raw| raw.parse::<f64>().ok())
+            .unwrap_or(0.0);
+        let added_duration = ffprobe_video_stream(&added_probe)["duration"]
+            .as_str()
+            .and_then(|raw| raw.parse::<f64>().ok())
+            .unwrap_or(0.0);
+        let durations_match = (reference_duration - 4.0).abs() <= 0.05
+            && (added_duration - 4.0).abs() <= 0.05;
+
+        // Pre-fix the baked fade double-applies (max ~120 green levels at 1s);
+        // post-fix flat keyframes leave the FFmpeg graph equivalent.
+        let pass = if phase == "pre-fix" {
+            max_green_delta >= 40.0 && durations_match
+        } else {
+            max_green_delta <= 8.0 && durations_match
+        };
+
+        let summary = serde_json::json!({
+            "at": now_iso(),
+            "phase": phase,
+            "purpose": "adding an interior keyframe must preserve the fade/transition opacity curve instead of baking the clip fade into the stored keyframe opacity",
+            "fixture": fixture.to_string_lossy(),
+            "canvas": [640, 360],
+            "fps": 30,
+            "referenceProject": evidence.join("reference.project.json").to_string_lossy(),
+            "addedProject": evidence.join(&phase).join("added.project.json").to_string_lossy(),
+            "outputs": {
+                "reference": reference_mp4.to_string_lossy(),
+                "added": added_mp4.to_string_lossy(),
+                "referenceSizeBytes": reference_result.size_bytes,
+                "addedSizeBytes": added_result.size_bytes,
+                "referenceDurationSec": reference_duration,
+                "addedDurationSec": added_duration,
+            },
+            "measurement": {
+                "frames": rows,
+                "maxGreenDelta": max_green_delta,
+                "referenceGreenSpan": max_reference_green - min_reference_green,
+                "addedGreenSpan": max_added_green - min_added_green,
+            },
+            "tolerances": {
+                "postFixMaxGreenDelta": 8.0,
+                "preFixExpectedMinGreenDelta": 40.0,
+                "durationToleranceSec": 0.05,
+            },
+            "renderLog": log,
+            "pass": pass,
+        });
+        std::fs::write(
+            out_dir.join("ffmpeg.json"),
+            serde_json::to_vec_pretty(&summary).unwrap(),
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(
+            pass,
+            "add-keyframe fade parity failed for phase {phase}: maxGreenDelta={max_green_delta:.2}, durations=({reference_duration:.3},{added_duration:.3})\n{}",
             serde_json::to_string_pretty(&rows).unwrap()
         );
     }
