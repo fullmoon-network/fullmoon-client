@@ -15897,4 +15897,272 @@ mod tests {
             serde_json::to_string_pretty(&summary).unwrap()
         );
     }
+
+    /// Real-FFmpeg evidence for the non-frame-aligned trim in-point preview
+    /// mismatch. The TS project trims a 30 fps clip to `sourceStart = 0.05`
+    /// (the Inspector step is 0.05, and an off-grid split produces the same
+    /// shape). FFmpeg's accurate `-ss` seek keeps the first video frame whose
+    /// PTS is at or after the requested time, and Rust
+    /// `align_source_start_to_frame()` snaps the input seek to that ceil frame
+    /// grid (frame 2 = 0.066667 s) for the video layer and its paired audio.
+    /// The pre-fix TS preview sought the raw 0.05 s: Chromium presents the
+    /// last frame at or before currentTime (frame 1) and the preview `<audio>`
+    /// started one frame before the export. Renders the exact TS project
+    /// through `render_core()` over the luma-numbered fixture, measures the
+    /// exported first frames and tone onset, and compares them with the
+    /// headless-Chromium probe and the TS model targets.
+    #[tokio::test]
+    #[ignore = "runs a real FFmpeg trim-frame render and compares exported frames/audio with the browser preview evidence"]
+    async fn trim_frame_align_ffmpeg_evidence() {
+        let phase = std::env::var("FULLMOON_TRIM_FRAME_PHASE").unwrap_or_else(|_| "post-fix".into());
+        assert!(
+            phase == "pre-fix" || phase == "post-fix",
+            "FULLMOON_TRIM_FRAME_PHASE must be pre-fix or post-fix, got {phase}"
+        );
+        let evidence = evidence_dir().join("trim-frame-align");
+        let fixture_dir = evidence.join("fixtures");
+        let fixture = fixture_dir.join("numbered-30.mp4");
+        assert!(fixture.is_file(), "missing fixture {}", fixture.display());
+        let out_dir = evidence.join(&phase);
+        let read_json = |path: &Path| -> serde_json::Value {
+            let text = std::fs::read_to_string(path)
+                .unwrap_or_else(|error| panic!("could not read {}: {error}", path.display()));
+            serde_json::from_str(&text)
+                .unwrap_or_else(|error| panic!("could not parse {}: {error}", path.display()))
+        };
+        let model = read_json(&out_dir.join("model.json"));
+        let browser = read_json(&out_dir.join("browser.json"));
+        let project: StudioProject =
+            serde_json::from_str(&std::fs::read_to_string(evidence.join("project.json")).unwrap())
+                .expect("project.json must parse as StudioProject");
+        assert_eq!((project.width, project.height, project.fps), (640, 360, 30));
+
+        let root = scratch_dir("trim-frame-align-evidence");
+        let assets = imported_assets(&root, &fixture_dir, &["numbered-30.mp4"]).await;
+        let imported = asset_by_name(&assets, "numbered-30.mp4");
+        let mut imported_project = project.clone();
+        imported_project.assets = assets.clone();
+        for track in &mut imported_project.tracks {
+            for clip in &mut track.clips {
+                if clip.asset_id.is_some() {
+                    clip.asset_id = Some(imported.id.clone());
+                }
+            }
+        }
+        let (clip_source_start, clip_source_span, clip_duration) = {
+            let clip = imported_project
+                .tracks
+                .iter()
+                .flat_map(|track| track.clips.iter())
+                .find(|clip| clip.id == "offgrid")
+                .expect("offgrid clip");
+            (clip.source_start, clip.source_span, clip.duration)
+        };
+        // Rust snaps the input seek to frame 2 (2/30 s) minus the 0.1 ms
+        // accurate-seek guard; the preview aims inside frame 2 instead.
+        let aligned_start = align_source_start_to_frame(clip_source_start, imported.fps);
+        let frame_time = 2.0 / 30.0;
+        assert!(
+            (aligned_start - (frame_time - 0.0001)).abs() < 1e-9,
+            "30 fps ceil grid for 0.05 s must be frame 2 minus the -ss guard, got {aligned_start}"
+        );
+
+        // The planned input seek is the real `-ss` value FFmpeg receives.
+        let settings = clips::load_settings().await;
+        let resolved = resolve_project_media(&root, &imported_project, &settings)
+            .await
+            .expect("numbered fixture must resolve");
+        let plan_dir = root.join("plan");
+        std::fs::create_dir_all(&plan_dir).unwrap();
+        let planned = build_render_plan(&imported_project, &resolved, &plan_dir, 640, 360, 30, 1.0)
+            .expect("trim-frame plan");
+        let planned_input_seek = planned
+            .inputs
+            .first()
+            .and_then(|input| input.start_sec)
+            .expect("video input must carry an -ss seek");
+        assert!(
+            (planned_input_seek - aligned_start).abs() < 1e-6,
+            "planned -ss {} != aligned input seek {}",
+            planned_input_seek,
+            aligned_start
+        );
+
+        let name = format!("trim-frame-align-{phase}");
+        let destination = out_dir.join(format!("{name}.mp4"));
+        let _ = std::fs::remove_file(&destination);
+        let req = StudioRenderRequest {
+            project: imported_project,
+            preset: "youtube-1080p60".into(),
+            codec: StudioCodec::H264,
+            width: 640,
+            height: 360,
+            fps: 30,
+            cap_mb: None,
+            bitrate_kbps: 3_000,
+            destination: Some(destination.to_string_lossy().into_owned()),
+        };
+        let mut log = Vec::new();
+        let result = run_evidence_render(&root, &out_dir, &name, &req, &mut log).await;
+        let graph_path = out_dir.join(format!("{name}.filter.txt"));
+        let graph = std::fs::read_to_string(&graph_path).unwrap_or_default();
+        assert!(
+            graph.contains("trim=start=0:duration=1.0000") && graph.contains("fps=30"),
+            "unexpected trim/fps chain:\n{graph}"
+        );
+
+        // Frame index from the luma-coded fixture (Y = 16 + 3*N). Every pixel
+        // of a frame is identical, so the first Y byte carries the index.
+        let frame_index = |index: u32| -> i32 {
+            let filter = format!("select=eq(n\\,{index})");
+            let output = std::process::Command::new("ffmpeg")
+                .args(["-hide_banner", "-loglevel", "error", "-i"])
+                .arg(&destination)
+                .args(["-vf", &filter, "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "yuv420p", "-"])
+                .output()
+                .expect("ffmpeg frame sample failed to start");
+            assert!(output.status.success(), "ffmpeg frame sample failed at {index}");
+            assert_eq!(
+                output.stdout.len(),
+                640usize * 360usize * 3 / 2,
+                "unexpected decoded frame size at frame {index}"
+            );
+            let y = f64::from(output.stdout[(360 / 2) * 640 + 320]);
+            ((y - 16.0) / 3.0).round() as i32
+        };
+        let exported_frames: Vec<i32> = (0..4).map(frame_index).collect();
+        assert_eq!(
+            exported_frames,
+            vec![2, 3, 4, 5],
+            "export must start on the ceil source frame 2 and advance one frame per output frame"
+        );
+
+        // Tone onset: the fixture's 1 kHz burst starts at source t = 0.5 s, so
+        // a clip seeked to the aligned in-point delivers it at ~0.4333 s.
+        let audio = std::process::Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-i"])
+            .arg(&destination)
+            .args(["-f", "s16le", "-ac", "1", "-ar", "48000", "-"])
+            .output()
+            .expect("ffmpeg audio decode failed to start");
+        assert!(audio.status.success(), "ffmpeg audio decode failed");
+        let samples: Vec<i16> = audio
+            .stdout
+            .chunks_exact(2)
+            .map(|chunk| i16::from_le_bytes([chunk[0], chunk[1]]))
+            .collect();
+        let tone_idx = samples
+            .iter()
+            .position(|sample| sample.unsigned_abs() > 1500)
+            .expect("exported audio lost the 1 kHz tone burst");
+        let export_tone_sec = tone_idx as f64 / 48_000.0;
+        let expected_tone_sec = 0.5 - aligned_start;
+        assert!(
+            (export_tone_sec - expected_tone_sec).abs() < 0.005,
+            "export tone onset {export_tone_sec:.5} s is not at source 0.5 s minus aligned start ({expected_tone_sec:.5} s)"
+        );
+
+        let browser_preview = &browser["preview"];
+        let displayed_frame = browser_preview["displayedFrame"].as_i64().unwrap_or(-999);
+        let video_current_time = browser_preview["videoCurrentTime"].as_f64().unwrap_or(f64::NAN);
+        let audio_current_time = browser_preview["audioCurrentTime"].as_f64().unwrap_or(f64::NAN);
+        let preview_errors = browser["errors"].as_array().map(|errors| errors.len()).unwrap_or(0);
+        let model_preview_target = model["preview"]["videoTarget"].as_f64().unwrap_or(f64::NAN);
+        let model_audio_target = model["preview"]["audioTarget"].as_f64().unwrap_or(f64::NAN);
+        let model_aligned = model["preview"]["alignedFrameTime"].as_f64();
+        let frame_delta = displayed_frame - i64::from(exported_frames[0]);
+        let preview_tone_sec = 0.5 - model_audio_target;
+        let audio_phase_delta = preview_tone_sec - export_tone_sec;
+        let model_aligned_with_export =
+            model_aligned.map(|aligned| (model_preview_target - aligned).abs() < 1e-9).unwrap_or(false);
+
+        let pass = preview_errors == 0
+            && displayed_frame > 0
+            && (planned_input_seek - aligned_start).abs() < 1e-6
+            && exported_frames == vec![2, 3, 4, 5]
+            && (export_tone_sec - expected_tone_sec).abs() < 0.005
+            && if phase == "pre-fix" {
+                displayed_frame == 1
+                    && (video_current_time - 0.05).abs() < 1e-6
+                    && (audio_current_time - 0.05).abs() < 1e-6
+                    && (model_preview_target - 0.05).abs() < 1e-9
+                    && !model_aligned_with_export
+                    && frame_delta == -1
+                    && audio_phase_delta >= 0.01
+            } else {
+                displayed_frame == 2
+                    && video_current_time >= 2.0 / 30.0
+                    && video_current_time <= 2.0 / 30.0 + 1e-4
+                    && (video_current_time - model_preview_target).abs() < 1e-4
+                    && (audio_current_time - 2.0 / 30.0).abs() < 1e-6
+                    && (model_preview_target - 2.0 / 30.0).abs() < 1e-9
+                    && model_aligned_with_export
+                    && frame_delta == 0
+                    && audio_phase_delta.abs() <= 0.003
+            };
+
+        let summary = serde_json::json!({
+            "at": now_iso(),
+            "phase": phase,
+            "purpose": "non-frame-aligned trim in-point: preview video/audio must start on the same ceil frame grid as the FFmpeg export",
+            "fixture": fixture.to_string_lossy(),
+            "canvas": [640, 360],
+            "fps": 30,
+            "clip": {
+                "sourceStart": clip_source_start,
+                "sourceSpan": clip_source_span,
+                "duration": clip_duration,
+            },
+            "filterGraph": graph_path.to_string_lossy(),
+            "output": {
+                "path": destination.to_string_lossy(),
+                "sizeBytes": result.size_bytes,
+                "encoder": result.encoder,
+                "videoWidth": result.width,
+                "videoHeight": result.height,
+            },
+            "export": {
+                "plannedInputSeekSec": planned_input_seek,
+                "firstFrames": exported_frames,
+                "firstFrameIndex": exported_frames[0],
+                "toneOnsetSec": export_tone_sec,
+                "expectedToneOnsetSec": expected_tone_sec,
+            },
+            "preview": {
+                "displayedFrame": displayed_frame,
+                "videoCurrentTime": video_current_time,
+                "audioCurrentTime": audio_current_time,
+                "modelVideoTarget": model_preview_target,
+                "modelAudioTarget": model_audio_target,
+                "modelAlignedFrameTime": model_aligned,
+                "modelAlignedWithExport": model_aligned_with_export,
+                "errors": preview_errors,
+            },
+            "delta": {
+                "previewVsExportFrame": frame_delta,
+                "previewToneOutputSec": preview_tone_sec,
+                "previewVsExportTonePhaseSec": audio_phase_delta,
+            },
+            "tolerances": {
+                "inputSeekSec": 0.000001,
+                "exportToneOnsetSec": 0.005,
+                "postFixVideoCurrentTimeInsideFrameSec": 0.0001,
+                "postFixAudioPhaseSec": 0.003,
+                "preFixMinAudioPhaseSec": 0.01,
+            },
+            "renderLog": log,
+            "pass": pass,
+        });
+        std::fs::write(
+            out_dir.join("ffmpeg.json"),
+            serde_json::to_vec_pretty(&summary).unwrap(),
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(
+            pass,
+            "trim-frame alignment evidence failed for phase {phase}: {}",
+            serde_json::to_string_pretty(&summary).unwrap()
+        );
+    }
 }

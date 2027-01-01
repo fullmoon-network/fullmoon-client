@@ -946,24 +946,68 @@ export function lastFrameTimestamp(durationSec: number, fps: number): number {
   return Math.max(0, durationSec - 0.1);
 }
 
+/** Mirror of Rust `align_source_start_to_frame()` without its 0.1 ms FFmpeg
+ *  `-ss` guard: FFmpeg's accurate input seek keeps the first video frame whose
+ *  PTS is at or after the requested time, so Rust snaps a video media clip's
+ *  in-point up to the next frame boundary before export. A non-frame-aligned
+ *  `sourceStart` (an Inspector "원본 시작" step of 0.05 s, or a split on an
+ *  off-grid playhead) therefore exports from that ceil frame, while the
+ *  preview `<video>` shows the last frame at or before `currentTime` and the
+ *  paired `<audio>` started at the raw in-point. Snap the preview to the same
+ *  grid so both renderers start on the same frame and audio instant. */
+export function alignSourceStartToFrame(start: number, fps: number): number {
+  if (!Number.isFinite(start) || start <= 0 || !Number.isFinite(fps) || fps <= 0) {
+    return Number.isFinite(start) ? Math.max(0, start) : 0;
+  }
+  return Math.max(0, Math.ceil(start * fps - 1e-6)) / fps;
+}
+
+/** Preview in-point for a clip: the same video-frame-grid snap Rust applies
+ *  to media clips backed by a video stream with a known frame rate. Audio
+ *  clips, image clips and non-video assets keep their exact sourceStart. */
+export function previewClipSourceStart(
+  clip: StudioClip,
+  asset?: Pick<StudioAsset, "kind" | "fps">,
+): number {
+  const start = Math.max(0, Number.isFinite(clip.sourceStart) ? clip.sourceStart : 0);
+  if (clip.kind === "media" && asset?.kind === "video" && Number.isFinite(asset.fps) && asset.fps > 0) {
+    return alignSourceStartToFrame(start, asset.fps);
+  }
+  return start;
+}
+
+/** Chromium truncates a media element's `currentTime` to whole microseconds
+ *  and presents the last video frame whose PTS is at or before it. Seeking to
+ *  an exact frame timestamp (2/30 s = 66666.67 us) therefore lands on 66666 us
+ *  and shows frame 1. Aim a hair inside the requested frame so paused scrubs
+ *  and frame steps present the frame the timeline time names; 1.5 us is four
+ *  orders of magnitude below one frame at 60 fps. */
+export const PREVIEW_SEEK_AIM_EPSILON = 1.5e-6;
+export function previewSeekTime(target: number): number {
+  if (!Number.isFinite(target)) return 0;
+  return Math.max(0, target) + PREVIEW_SEEK_AIM_EPSILON;
+}
+
 /** Source seek target for preview media elements. A freeze-only clip whose
  *  in-point was trimmed through the source end must stay on the last decodable
- *  frame instead of seeking at/past EOF, matching Rust `clip_source_timing()`. */
+ *  frame instead of seeking at/past EOF, matching Rust `clip_source_timing()`.
+ *  Media clips backed by a timed video stream start on the same ceil frame
+ *  grid the exporter uses (`previewClipSourceStart`). */
 export function previewSourceTarget(
   clip: StudioClip,
   localTime: number,
-  asset?: Pick<StudioAsset, "durationSec" | "fps">,
+  asset?: Pick<StudioAsset, "kind" | "durationSec" | "fps">,
 ): number {
   const base = baseDuration(clip);
   const sourceAt = Math.min(
     Math.max(0, clip.sourceSpan - 0.04),
     Math.max(0, Math.min(localTime, base) * clip.speed),
   );
-  const target = clip.sourceStart + sourceAt;
+  let start = previewClipSourceStart(clip, asset);
   if (clip.sourceSpan <= 0.0001 && clip.freeze > 0.002 && asset && asset.durationSec > 0) {
-    return Math.min(target, lastFrameTimestamp(asset.durationSec, asset.fps));
+    start = Math.min(start, lastFrameTimestamp(asset.durationSec, asset.fps));
   }
-  return target;
+  return start + sourceAt;
 }
 
 type KeyframeSample = StudioTransform & { easing: StudioEasing };
@@ -1395,7 +1439,9 @@ export function normalizeProject(project: StudioProject): StudioProject {
         durationSec: clamp(Number.isFinite(asset.durationSec) ? asset.durationSec : 0, 0, 86_400),
         width: Math.max(0, Math.round(Number.isFinite(asset.width) ? asset.width : 0)),
         height: Math.max(0, Math.round(Number.isFinite(asset.height) ? asset.height : 0)),
-        fps: Math.max(0, Math.round(Number.isFinite(asset.fps) ? asset.fps : 0)),
+        // Keep fractional frame rates (29.97/23.976) so the preview frame
+        // grid mirrors the probe fps Rust `clip_source_timing()` aligns to.
+        fps: Math.max(0, Number.isFinite(asset.fps) ? asset.fps : 0),
         hasAudio: asset.hasAudio === true,
         sizeBytes: Math.max(0, Math.round(Number.isFinite(asset.sizeBytes) ? asset.sizeBytes : 0)),
       };

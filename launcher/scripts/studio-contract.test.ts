@@ -2629,6 +2629,78 @@ test("E3: preview source target clamps freeze-only holds to the last source fram
   assert.equal(model.previewSourceTarget(normal, 1.0, asset), 1.0);
 });
 
+test("E3: off-grid trim in-point aligns preview video/audio with the FFmpeg export frame grid", () => {
+  const asset = {
+    id: "a-offgrid",
+    name: "offgrid.mp4",
+    kind: "video" as const,
+    path: "/offgrid.mp4",
+    durationSec: 2,
+    width: 480,
+    height: 270,
+    fps: 30,
+    hasAudio: true,
+    channels: 2,
+    sizeBytes: 10,
+  };
+  let project = model.createBlankProject("offgrid-trim");
+  project.assets = [asset];
+  project.fps = 30;
+  const trackId = project.tracks[0].id;
+  project = model.addClip(project, trackId, model.mediaClipFromAsset(asset, "video", 0, "offgrid"));
+  // Inspector "원본 시작" step 0.05, or a split on an off-grid playhead:
+  // 0.05 s at 30 fps is not a frame boundary.
+  project = model.updateClip(project, "offgrid", { sourceStart: 0.05, duration: 1 });
+  const clip = model.locateClip(project, "offgrid")!.clip;
+  assert.equal(clip.sourceStart, 0.05);
+
+  assert.equal(
+    typeof model.alignSourceStartToFrame,
+    "function",
+    "preview must mirror the Rust align_source_start_to_frame() ceil grid",
+  );
+  assert.equal(typeof model.previewClipSourceStart, "function", "preview clip in-point helper missing");
+  assert.equal(typeof model.previewSeekTime, "function", "preview media seek aim helper missing");
+
+  // FFmpeg's accurate `-ss` keeps the first video frame whose PTS is at or
+  // after the requested time: frame 2 = 0.066667 s at 30 fps. Rust
+  // `align_source_start_to_frame()` snaps the input seek to that ceil grid.
+  const aligned = 2 / 30;
+  assert.ok(Math.abs(model.alignSourceStartToFrame(0.05, 30) - aligned) < 1e-9);
+  assert.ok(
+    Math.abs(model.previewClipSourceStart(clip, asset) - aligned) < 1e-9,
+    "paired preview audio must start on the exported frame grid too",
+  );
+  assert.ok(
+    Math.abs(model.previewSourceTarget(clip, 0, asset) - aligned) < 1e-9,
+    `paused preview at clip start must target the exported first frame, got ${model.previewSourceTarget(clip, 0, asset)}`,
+  );
+
+  // Chromium truncates currentTime to whole microseconds and presents the
+  // last video frame at or before it; 2/30 s = 66666.67 us would land on
+  // 66666 us (frame 1). The preview seek aim must land inside frame 2.
+  const seekTime = model.previewSeekTime(aligned);
+  assert.ok(seekTime > aligned, "seek aim must aim past the truncated microsecond");
+  assert.ok(seekTime < aligned + 1 / 30, "seek aim must stay inside the same frame");
+  assert.ok(Math.trunc(seekTime * 1e6) >= Math.round(aligned * 1e6));
+
+  // Frame-aligned in-points and normal playback keep their exact targets.
+  assert.equal(model.previewSourceTarget({ ...clip, sourceStart: 0.1 }, 0, asset), 0.1);
+  assert.equal(model.previewSourceTarget({ ...clip, sourceStart: 0 }, 0.5, asset), 0.5);
+  // Audio clips and images never snap to a video frame grid.
+  assert.equal(model.previewClipSourceStart({ ...clip, kind: "audio" as const }, asset), 0.05);
+  assert.equal(
+    model.previewClipSourceStart(clip, { kind: "image" as const, fps: 0 }),
+    0.05,
+  );
+
+  // NTSC rates must survive persistence normalization: rounding 29.97 to 30
+  // would move the ceil grid off the exported frame (10.0 s vs 300/29.97 s).
+  const ntsc = model.normalizeProject({ ...project, assets: [{ ...asset, fps: 29.97 }] });
+  assert.equal(ntsc.assets[0].fps, 29.97);
+  assert.ok(Math.abs(model.alignSourceStartToFrame(10, 29.97) - 300 / 29.97) < 1e-6);
+});
+
 test("E3: inspector duration edits keep source span and freeze consistent", () => {
   const asset = {
     id: "dur-asset",

@@ -1578,3 +1578,31 @@ E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 �
   - FFmpeg 실측은 640×360 고체 `#C0FFC0` 이미지 1클립(1초)의 중앙 내부 픽셀 1개 조건이다. 텍스처·경계·3×3 이웃 평균·키 색상별 민감도와 4K 캔버스는 별도 실측하지 않았다.
   - 프리뷰 예측은 실제 Chromium 렌더 픽셀이 아니라 `chromaKeyMatrix()`/`CHROMA_SQUARE_TABLE`/`chromaKeyRamp()`를 고체 픽셀에 적용한 TS 수식 값이며, 실제 FFmpeg H.264 디코드 프레임의 알파와 비교했다. UI 조작 E2E는 이번 범위가 아니다.
   - 수정은 누락/NaN 크로마 필드의 기본값 정합성에 한정된다. 사용자가 명시적으로 저장한 0.28/0.08 등 유효 값은 의도대로 유지한다.
+
+
+### 실결함 수정: 프레임 경계 밖 트림 인점이 프리뷰(영상 1프레임·오디오 위상)와 FFmpeg 내보내기에서 어긋나던 문제 (2027-01-01)
+
+- **원인**:
+  - Rust `align_source_start_to_frame()`는 비디오 에셋을 쓰는 미디어 클립의 인점을 30fps 기준 ceil 프레임 경계로 올린 뒤 `-ss`용 0.1ms 가드만 뺀 값을 사용한다. FFmpeg 정확 탐색은 요청 시각 이상의 첫 프레임(PTS ≥ 요청)에서 시작하므로, `sourceStart=0.05`인 30fps 클립은 프레임 2(0.066667s, `-ss 0.0665667`)부터 내보낸다.
+  - 반면 수정 전 TS `previewSourceTarget()`과 `PreviewAudio`는 원본 `clip.sourceStart=0.05`를 그대로 썼다. Chromium `<video>`는 `currentTime` 이하의 마지막 프레임을 보여줘 프레임 1(0.033333s)에 멈췄고, `<audio>`는 0.05s에서 시작했다. Inspector의 `원본 시작` 0.05초 스텝이나 프레임 경계 밖 플레이헤드에서 분할하면 프리뷰와 내보내기가 영상 1프레임·오디오 약 16.5ms 어긋났다.
+  - `normalizeProject()`가 에셋 `fps`를 정수로 반올림해 29.97/23.976 같은 NTSC 프레임레이트를 30/24로 바꾸는 문제도 있었다. 그러면 TS 프리뷰의 ceil 그리드가 Rust/FFmpeg의 실제 fps 그리드와 달라진다.
+- **수정(TS/UI 프로덕션 코드만 변경, Rust 프로덕션 무변경 + 계약/증거 테스트 추가)**:
+  - `launcher/src/studio/model.ts`에 Rust와 같은 ceil 그리드의 `alignSourceStartToFrame()`과 비디오 미디어 클립에만 적용하는 `previewClipSourceStart()`를 추가했다. `previewSourceTarget()`은 이 정렬된 인점에서 시작하고 기존 프리즈 전용 마지막 프레임 clamp는 유지한다. 오디오·이미지 클립은 원래 `sourceStart`를 보존한다.
+  - Chromium은 미디어 `currentTime`을 마이크로초 단위로 자르고 그 이하 마지막 프레임을 표시하므로, 정확히 `2/30=66666.67µs`로 시크하면 66666µs가 되어 프레임 1이 보인다. `previewSeekTime()`은 목표 프레임 안쪽으로 1.5µs만 더해(`previewSeekTime(2/30)=0.066668`) 프레임 2를 표시하게 한다.
+  - `launcher/src/screens/StudioPreview.tsx`의 영상 시크는 `previewSeekTime(decision.syncTarget)`을, `PreviewAudio`는 `previewClipSourceStart(clip, asset) + sourceAt`을 사용하도록 바꾸고 `asset` 메타데이터를 전달한다.
+  - `normalizeProject()`는 에셋 `fps`의 소수 값을 보존해 29.97/23.976에서도 Rust 그리드와 일치시킨다. 계약 테스트 `E3: off-grid trim in-point aligns preview video/audio with the FFmpeg export frame grid`와 Rust ignored 증거 테스트 `trim_frame_align_ffmpeg_evidence`를 추가했다.
+- **재현·실측** (`/mnt/ssd120/evidence/fullmoon-studio/trim-frame-align/`, `comparison.json`·`SHA256SUMS` 포함):
+  - 픽스처: 480×270@30·2초 H.264 lossless 영상. 각 프레임 luma를 `Y=16+3*N`으로 번호화했고(프레임 1 RGB `[3,3,3]`, 프레임 2 `[7,7,7]`), 원본 0.5초에 1kHz 톤 버스트를 넣었다. 프로젝트는 640×360@30, 클립 1개 `sourceStart=0.05`, duration 1초이며 headless Chromium 160.0.8195.19로 실제 Vite Studio UI를 조작해 `<video>`/`<audio>` 상태를 읽었다.
+  - 수정 전(`pre-fix/browser.json`, `pre-fix/ffmpeg.json`): 브라우저 `<video>` `currentTime=0.05`·RGB `[3,3,3]` → **프레임 1 표시**, `<audio>` `currentTime=0.05`. 실제 FFmpeg `render_core()` 렌더는 `plannedInputSeekSec=0.0665667`, 첫 프레임 `[2,3,4,5]`, 톤 시작 `0.43354s`였고 프리뷰 예상 톤 `0.45s`와 비교해 **프레임 델타 −1**, **오디오 위상 +0.01646s**였다(`ffmpeg.json pass=true`는 불일치 재현 확인).
+  - 수정 후(`post-fix/browser.json`, `post-fix/ffmpeg.json`): 브라우저 `<video>` `currentTime=0.066668`·RGB `[7,7,7]` → **프레임 2 표시**, `<audio>` `currentTime=0.066666`, 오류 0. FFmpeg도 첫 프레임 `[2,3,4,5]`, 톤 `0.43354s`로 동일했고 TS 모델 예상 톤 `0.43333s`와 **프레임 델타 0**, **오디오 위상 −0.000208s**, `modelAlignedWithExport=true`, `pass=true`였다.
+  - 계약 테스트는 수정 전 `node --experimental-strip-types --test --test-name-pattern='off-grid trim in-point' scripts/studio-contract.test.ts` → **0 pass / 1 fail**(`alignSourceStartToFrame` 미존재), 수정 후 같은 명령 → **1 pass / 0 fail**. Rust 증거 테스트는 `FULLMOON_TRIM_FRAME_PHASE=pre-fix|post-fix`로 각각 실제 FFmpeg 렌더 후 **1 passed / 0 failed**.
+- **검증** (Haswell 4 logical cores Intel i5-4460, FFmpeg 7.1.5, Node v22.23.5, Rust/Cargo 1.100.0, Chromium 160.0.8195.19; `verification/environment.txt`):
+  - `npm test` → **177 passed / 0 failed**(`verification/npm-test.log`).
+  - `npx tsc --noEmit` → 통과, 출력 0바이트(`verification/tsc.log`).
+  - `npm run build` → 통과(`index-Dm2WuabF.js` 499.39 kB / gzip 158.35 kB, `verification/npm-build.log`).
+  - `cargo test --offline -j 2 studio` → **46 passed / 0 failed / 26 ignored**(`verification/cargo-test-studio.log`; 신규 FFmpeg 증거 테스트 1건은 ignored). 별도로 `FULLMOON_TRIM_FRAME_PHASE=pre-fix|post-fix cargo test --offline -j 2 trim_frame_align_ffmpeg_evidence -- --ignored` → 각각 **1 passed / 0 failed**(`pre-fix/ffmpeg-evidence.log`, `post-fix/ffmpeg-evidence.log`).
+  - `git diff --check` 통과. 테스트용 Vite는 lane 전용 포트 5957에서 실행 후 스크립트 트랩으로 종료했고 headless Chromium도 즉시 종료되어 잔여 프로세스 0개·포트 닫힘을 확인했다. 실행한 Cargo·rustc·FFmpeg·ffprobe 잔여 프로세스도 0개이며 scratch 디렉터리는 테스트 종료 시 정리됐다. `release/client-1231-rc`·메인 저장소·타 레인·Opus·push·프로덕션 무접촉. 로컬 커밋 1건 후 clean 유지.
+- **한계(정직)**:
+  - 실제 실측은 640×360@30 단일 클립의 정지 스크럽 1조건이며 Chromium 160과 FFmpeg 7.1.5에 한정된다. 재생 중 연속 시크·속도 변경·역재생·다중 트랙 조합과 23.976/29.97의 실제 FFmpeg 렌더는 별도 실측하지 않았다(소수 fps 보존은 계약 테스트로 검증).
+  - 프리뷰 오디오는 같은 ceil 그리드에서 시작하지만 컨테이너/시크 양자화로 실측 톤 위상차가 −0.208ms 남는다(허용치 3ms). 샘플 단위 완전 일치는 아니다.
+  - 프로젝트 출력 fps 그리드나 타임라인 썸네일 생성 방식은 바꾸지 않았다. 수정 범위는 클립 인점의 프리뷰 정렬, Chromium 마이크로초 시크 보정, 에셋 소수 fps 보존이다.

@@ -20,7 +20,9 @@ import {
   formatStudioTime,
   peakFromBuckets,
   previewAudioSignature,
+  previewClipSourceStart,
   previewMediaRate,
+  previewSeekTime,
   previewSourceTarget,
   projectHasAudio,
   STUDIO_LIMITER_OVERSAMPLE,
@@ -234,7 +236,10 @@ const PreviewMedia = memo(function PreviewMedia({
     });
     if (decision.seek) {
       try {
-        el.currentTime = decision.syncTarget;
+        // Aim just inside the frame: Chromium truncates currentTime to whole
+        // microseconds and shows the last frame at/before it, so an exact
+        // frame timestamp would present the previous frame.
+        el.currentTime = previewSeekTime(decision.syncTarget);
         lastVideoSeekAt.current.set(el, now);
       } catch {
         /* metadata still loading */
@@ -469,6 +474,7 @@ function PreviewAudio({
   url,
   playing,
   playbackRate,
+  asset,
 }: {
   clip: StudioClip;
   localTime: number;
@@ -479,6 +485,8 @@ function PreviewAudio({
   url: string;
   playing: boolean;
   playbackRate: number;
+  /** asset metadata for the video-frame-grid in-point snap (Rust parity) */
+  asset?: Pick<StudioAsset, "kind" | "fps">;
 }) {
   const audio = useRef<HTMLAudioElement>(null);
   const graph = useRef<PreviewAudioGraph | null>(null);
@@ -491,7 +499,7 @@ function PreviewAudio({
     Math.max(0, clip.sourceSpan - 0.04),
     Math.max(0, Math.min(localTime, base) * clip.speed),
   );
-  const target = clip.sourceStart + sourceAt;
+  const target = previewClipSourceStart(clip, asset) + sourceAt;
   const mediaRate = previewMediaRate(clip.speed, playbackRate);
   const reverse = playing && playbackRate < 0;
   const signedMediaRate = reverse ? -mediaRate : mediaRate;
@@ -792,6 +800,7 @@ function PreviewStage({
               localTime={localTime}
               gain={gain}
               trim={trim}
+              asset={asset}
               channels={asset?.channels || assetChannels[clip.assetId ?? ""] || 0}
               url={url}
               playing={playing}
