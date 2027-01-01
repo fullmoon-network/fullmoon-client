@@ -1774,3 +1774,28 @@ E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 �
   - 상한 규칙은 clamp·sort·dedupe 후 **시간순 앞 256개 유지**다. 이미 257개 이상이 들어 있는 기존 저장 프로젝트를 열면 257번째 이후는 로드 시 잘린다. 수정 전 Rust는 정렬 전에 앞 256개를 잘라 시간순 뒤쪽의 정상 키프레임이 먼저 선택될 수 있었고, 이번 수정으로 그 불일치도 없앴다.
   - 상한 상태에서도 이미 있는 타임스탬프를 재선택하면 기존 키프레임 id를 반환한다(새 편집이 아님). 키프레임을 하나 삭제하면 다시 추가할 수 있으며, 클립 분할은 양쪽 절반에 각각 최대 256개 상한을 독립 적용한다.
   - 이번 변경은 키프레임 상한 경로만 실측했고 PiP 크롭/블렌드·오디오 더킹/노멀라이즈·다중 트랙 프리뷰/내보내기·프로젝트 저장/복구·범용 내보내기 프리셋의 다른 경로는 재감사하지 않았다.
+
+### 실결함 수정: 프리뷰 스테이지 레터박스 배경이 테마별 검정으로 남고 FFmpeg 내보내기 캔버스는 남색(#070B1A)이던 문제 (2027-01-02)
+
+- **원인**:
+  - Rust `RenderGraph::new()`는 영상 그래프의 캔버스를 항상 `color=c=0x070B1A`(RGB 7,11,26)로 만들고, contain-fit 클립은 그 위에 `force_original_aspect_ratio=decrease`로 축소 합성한다. 정사각/세로 클립의 필러박스나 투명 여백은 내보내기에서 `#070B1A` 남색으로 채워진다.
+  - 그런데 `.studio-shell` 프리뷰 스테이지 배경 토큰 `--studio-stage-void`는 라이트 테마 `#07080A`(RGB 7,8,10), 다크 테마 `#050608`(RGB 5,6,8)로 테마마다 다른 검정이었고, `.studio-stage`가 이 토큰을 `background: var(--studio-stage-void)`로 사용한다. 그래서 같은 16:9 프로젝트의 contain 클립 레터박스가 프리뷰와 내보내기에서 다른 색으로 보였다. 100×100 초록 PNG 1개(1초)를 16:9 스테이지에 contain으로 올리면 양쪽 바가 라이트 `[7,8,10]`, 다크 `[5,6,8]`로 보이지만 실제 FFmpeg 출력 바는 H.264/YUV 변환 후 `[6,10,25]`였다.
+  - 이 색은 `fadc60a`의 NLE UI 리디자인 때 `.studio-stage { background: #070B1A }`를 테마 토큰으로 바꾸면서 도입됐다. `--studio-stage-bg`(스테이지 바깥 모니터 서라운드)는 의도적으로 라이트/다크가 다르므로 건드리지 않고, 스테이지 내부(캔버스와 같은 면)의 void 색만 내보내기와 맞춰야 했다.
+- **수정(fix-first; `launcher/src/styles/studio.css` + 계약 테스트 + Rust ignored 증거 테스트)**:
+  - `.studio-shell`(라이트)과 `[data-theme="dark"] .studio-shell`의 `--studio-stage-void`를 모두 `#070B1A`로 통일하고, Rust `0x070B1A` 캔버스와 맞춰야 한다는 주석을 추가했다. `.studio-stage-scroll`의 `--studio-stage-bg`와 다른 테마 토큰·레이아웃은 변경하지 않았다. 영상 그래프·코덱·프리셋 동작은 바꾸지 않는다.
+  - 계약 테스트 `E3: preview stage void matches the exporter canvas color in both themes`를 추가했다. Rust 그래프의 `color=c=0x......` 캔버스 값을 실제로 읽어, `.studio-stage`가 `var(--studio-stage-void)`를 배경으로 쓰는지와 라이트·다크 토큰이 그 값과 같은지 단언한다. 하드코딩된 CSS 값이 아니라 Rust 캔버스와의 패리티를 잠근다.
+  - 실제 FFmpeg 증거 테스트 `stage_background_parity_ffmpeg_evidence`(ignored)를 추가했다. TS `project.json`(640×360@30·16:9·100×100 `#00FF00` PNG·contain·`backgroundBlur=false`)을 `render_core()`로 실제 H.264 렌더한 뒤, 헤드리스 Chromium이 측정한 라이트/다크 스테이지 PNG의 좌우 바 픽셀과 FFmpeg 프레임 0 픽셀을 비교한다. `FULLMOON_STAGE_BG_PHASE=pre-fix|post-fix`로 단계를 선택한다.
+- **재현·실측** (`/mnt/ssd120/evidence/fullmoon-studio/stage-background-parity/`, `comparison.json`·`SHA256SUMS` 포함):
+  - 픽스처: `fixtures/green-square-100.png` 100×100 `#00FF00` 불투명 PNG(355 bytes, `make-fixture.sh`로 생성, sha256 `5a471553…b4b683`). 프로젝트는 640×360@30 16:9·이미지 클립 1개(1초)·`fit=contain`·`backgroundBlur=false`.
+  - 수정 전(`pre-fix/browser.json`, `pre-fix/light-stage.png`, `pre-fix/dark-stage.png`, `pre-fix/ffmpeg.json`): 실제 headless Chromium(Vite mock-core, 새 빈 프로젝트에 파일 업로드·타임라인 추가, 프로젝트 대화상자 경유, 오류 0)에서 스테이지 760×428·이미지 `objectFit=contain`·초록 이미지 경계 `x=167..592, y=2..425`. 좌우 바 평균 RGB는 라이트 `[7,8,10]`, 다크 `[5,6,8]`이고 중앙 초록은 `[0,254,0]`였다. 화면의 computed background도 각각 `rgb(7, 8, 10)`/`rgb(5, 6, 8)`. 같은 프로젝트의 FFmpeg 출력(640×360@30 libx264 1.000초, 4,404 bytes) 좌우 바는 `[6,10,25]`(내보내기 캔버스 `#070B1A`의 YUV/H.264 오차)로, 프리뷰-내보내기 최대 채널 차이 **17**(라이트 15, 다크 17)였다(`previewAgreesWithExport=false`; `pass=true`는 불일치 재현 확인). 계약 테스트는 수정 전 소스에 새 테스트만 얹어 **0 pass / 1 fail**(`light stage void must match #070b1a: actual #07080a`).
+  - 수정 후(`post-fix/browser.json`, `post-fix/light-stage.png`, `post-fix/dark-stage.png`, `post-fix/ffmpeg.json`): 같은 UI 경로에서 computed stage background와 좌우 바 평균이 라이트·다크 모두 `rgb(7, 11, 26)`/`[7,11,26]`으로 정확히 `#070B1A`가 됐다. 중앙 초록 `[0,254,0]`, 이미지 경계·스테이지 크기·스크롤 서라운드(라이트 `[26,27,31]`, 다크 `[13,14,17]`)는 그대로다. FFmpeg 그래프는 `color=c=0x070B1A:s=640x360:r=30:d=1.000`·`force_original_aspect_ratio=decrease`를 유지하고 출력 바는 `[6,10,25]`로 동일하다. 프리뷰-내보내기 최대 채널 차이 **1.0**(코덱/픽셀 범위 오차), 스테이지 바 RGB vs `#070B1A` 토큰 차이 **0**으로 `previewAgreesWithExport=true`. 계약 테스트 수정 후 **1 pass / 0 fail**(`post-fix/contract-test.log`), Rust 증거 테스트 pre/post 각각 **1 passed / 0 failed**(`pre-fix/ffmpeg-evidence.log`, `post-fix/ffmpeg-evidence.log`).
+- **검증** (Haswell 4 logical cores Intel i5-4460, FFmpeg 7.1.5, Node v22.16.0, Rust/Cargo 1.100.0; `verification/environment.txt`):
+  - `npm test` → **184 passed / 0 failed**(`verification/npm-test.log`, 직전 183건 + 신규 계약 테스트 1건).
+  - `npx tsc --noEmit` → 통과, 출력 0바이트(`verification/tsc.log`).
+  - `npm run build` → 통과(`dist/assets/index-CXvD2ZEv.js` **501.06 kB / gzip 158.93 kB**, `dist/assets/index-BdzJB_3w.css` 148.44 kB, `verification/npm-build.log`).
+  - `cargo test --offline -j 2 studio` → **47 passed / 0 failed / 33 ignored**(`verification/cargo-test-studio.log`; 신규 FFmpeg 증거 테스트 1건은 ignored).
+  - `git diff --check` 통과. 테스트용 Vite는 lane 전용 포트 5963에서 실행 후 스크립트 트랩으로 종료, headless Chromium도 즉시 종료되어 잔여 Vite/Chromium/FFmpeg/Cargo 프로세스 0개·포트 닫힘 확인. `release/client-1231-rc`(`d5495a1`)·메인 저장소·타 레인·push·프로덕션 무접촉. 로컬 커밋 1건 후 clean 유지.
+- **한계(정직)**:
+  - 실제 실측은 640×360@30 16:9·100×100 불투명 초록 PNG 1클립·정지 프레임 0(1초 클립) 조건이며, FFmpeg 7.1.5와 headless Chromium 1259(Vite mock-core) 1세션에 한정된다. 브라우저 UI는 새 빈 프로젝트 기본값(1920×1080@60)에서 업로드했고, Rust 렌더는 `project.json`의 640×360@30으로 수행했다. 스테이지 void 색은 해상도·fps와 무관한 토큰이라 색 패리티 비교에는 영향이 없지만 동일 해상도에서의 픽셀 비교는 아니다. 네이티브 WebKitGTK 창·4K·장시간 타임라인·다른 코덱은 재실측하지 않았다.
+  - H.264/YUV 4:2:0 변환 때문에 FFmpeg 바 `[6,10,25]`와 UI 토큰 `[7,11,26]` 사이에는 채널당 1의 오차가 남는다. 이번 수정은 캔버스 배경색 패리티만 다루며, 투명 PNG/알파 WebM·MOV의 알파 합성 경로, 다중 트랙 레터박스, PiP 크롭/블렌드·오디오 더킹/노멀라이즈는 재감사하지 않았다.
+  - `--studio-stage-void`는 이제 라이트/다크 동일값이다. 스테이지 바깥 서라운드(`--studio-stage-bg`)는 테마별로 유지되므로 테마 전환 시 UI 크롬은 바뀌지만 스테이지 내부 캔버스 면은 내보내기와 같은 색으로 고정된다.

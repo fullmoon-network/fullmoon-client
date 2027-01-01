@@ -5306,6 +5306,25 @@ test("theme: studio.css carries explicit dark and light token sets", () => {
   assert.match(studioCss, /\.studio-lane/);
 });
 
+test("E3: preview stage void matches the exporter canvas color in both themes", () => {
+  // FFmpeg letterboxes contain-fit clips onto a fixed #070B1A canvas. The
+  // stage behind the preview layer is the same letterbox surface, so its CSS
+  // token must resolve to the Rust graph's canvas colour in both themes.
+  const canvas = studioRs.match(/color=c=0x([0-9a-fA-F]{6}):s=\{\}x\{\}/);
+  assert.ok(canvas, "FFmpeg render graph must declare its canvas colour");
+  const expected = `#${canvas[1].toLowerCase()}`;
+  const stageRule = studioCss.match(/\.studio-stage\s*\{([\s\S]*?)\}/);
+  assert.ok(stageRule, ".studio-stage rule missing");
+  assert.match(stageRule[1], /background:\s*var\(--studio-stage-void\)/);
+  const darkStart = studioCss.indexOf('[data-theme="dark"] .studio-shell');
+  assert.ok(darkStart > 0, "dark studio token block missing");
+  const lightBlock = studioCss.slice(studioCss.indexOf(".studio-shell {"), darkStart);
+  const darkBlock = studioCss.slice(darkStart);
+  const token = (block: string) => block.match(/--studio-stage-void:\s*(#[0-9a-fA-F]{6})\s*;/)?.[1]?.toLowerCase();
+  assert.equal(token(lightBlock), expected, `light stage void must match ${expected}`);
+  assert.equal(token(darkBlock), expected, `dark stage void must match ${expected}`);
+});
+
 test("E3: WebKitGTK preview audio stays on the native element clock", () => {
   // WebKitGTK 2.54.3 (Tauri Linux webview) jumps currentTime ~1.3 s ahead and
   // then stalls at 2.042 s once the element is routed through

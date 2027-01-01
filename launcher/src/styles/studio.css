@@ -25,7 +25,9 @@
   --studio-splitter: #DFE1E6;
   --studio-hover: rgb(15 23 42 / 0.045);
   --studio-stage-bg: #1A1B1F;       /* dark preview surround, even in light mode */
-  --studio-stage-void: #07080A;
+  /* Must match the FFmpeg canvas colour in studio.rs so contain-fit
+     letterboxes look identical in the editor and the exported file. */
+  --studio-stage-void: #070B1A;
   --studio-grid-line: rgb(15 23 42 / 0.055);
 
   --line: rgb(15 23 42 / 0.08);
@@ -122,7 +124,7 @@
   --studio-splitter: #0E0F12;
   --studio-hover: rgb(255 255 255 / 0.06);
   --studio-stage-bg: #0D0E11;
-  --studio-stage-void: #050608;
+  --studio-stage-void: #070B1A;
   --studio-grid-line: rgb(255 255 255 / 0.045);
 
   --line: rgb(255 255 255 / 0.07);

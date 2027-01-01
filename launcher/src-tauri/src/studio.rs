@@ -15763,6 +15763,198 @@ mod tests {
         );
     }
 
+    /// Real FFmpeg evidence for the preview stage / export canvas background
+    /// parity. Both the TS CSS probe and the Rust render use the same 100x100
+    /// contain-fitted green image on a 640x360 canvas; the pillarbox bars must
+    /// be the same #070B1A in both. Pre-fix the preview used theme-specific
+    /// near-black voids (#07080A light, #050608 dark) while the exporter used
+    /// #070B1A, so contain clips changed background colour on export.
+    #[tokio::test]
+    #[ignore = "runs a real FFmpeg render and compares it with the Chromium stage PNG"]
+    async fn stage_background_parity_ffmpeg_evidence() {
+        let phase = std::env::var("FULLMOON_STAGE_BG_PHASE")
+            .unwrap_or_else(|_| "post-fix".into());
+        assert!(
+            phase == "pre-fix" || phase == "post-fix",
+            "FULLMOON_STAGE_BG_PHASE must be pre-fix or post-fix, got {phase}"
+        );
+        let evidence = evidence_dir().join("stage-background-parity");
+        let fixture_dir = evidence.join("fixtures");
+        let fixture = fixture_dir.join("green-square-100.png");
+        assert!(fixture.is_file(), "missing fixture {}", fixture.display());
+        let project_path = evidence.join("project.json");
+        let project_text = std::fs::read_to_string(&project_path)
+            .unwrap_or_else(|error| panic!("could not read {}: {error}", project_path.display()));
+        let project: StudioProject =
+            serde_json::from_str(&project_text).expect("project.json must parse as StudioProject");
+        assert_eq!((project.width, project.height, project.fps), (640, 360, 30));
+        let clip = project
+            .tracks
+            .iter()
+            .flat_map(|track| track.clips.iter())
+            .find(|clip| clip.id == "green-square-clip")
+            .expect("green-square-clip missing");
+        assert_eq!(clip.fit, StudioFit::Contain);
+        assert!(!clip.background_blur);
+
+        let out_dir = evidence.join(&phase);
+        let browser_path = out_dir.join("browser.json");
+        let browser_text = std::fs::read_to_string(&browser_path)
+            .unwrap_or_else(|error| panic!("could not read {}: {error}", browser_path.display()));
+        let browser: serde_json::Value =
+            serde_json::from_str(&browser_text).expect("browser.json must parse");
+        let browser_errors = browser["errors"].as_array().map(Vec::len).unwrap_or(0);
+        assert_eq!(browser_errors, 0, "browser probe reported errors");
+        let browser_rgb = |theme: &str, region: &str| -> [f64; 3] {
+            let rgb = &browser["themes"][theme]["screenshot"][region]["rgb"];
+            [
+                rgb[0].as_f64().expect("browser rgb channel 0"),
+                rgb[1].as_f64().expect("browser rgb channel 1"),
+                rgb[2].as_f64().expect("browser rgb channel 2"),
+            ]
+        };
+        let preview_light_left = browser_rgb("light", "leftBar");
+        let preview_light_right = browser_rgb("light", "rightBar");
+        let preview_dark_left = browser_rgb("dark", "leftBar");
+        let preview_dark_right = browser_rgb("dark", "rightBar");
+        let preview_light_center = browser_rgb("light", "center");
+        let preview_dark_center = browser_rgb("dark", "center");
+
+        let root = scratch_dir("stage-background-evidence");
+        let assets = imported_assets(&root, &fixture_dir, &["green-square-100.png"]).await;
+        let imported_id = assets[0].id.clone();
+        let mut imported = project.clone();
+        imported.assets = assets;
+        for track in &mut imported.tracks {
+            for clip in &mut track.clips {
+                if clip.asset_id.is_some() {
+                    clip.asset_id = Some(imported_id.clone());
+                }
+            }
+        }
+        let name = format!("stage-background-{phase}");
+        let destination = out_dir.join(format!("{name}.mp4"));
+        let _ = std::fs::remove_file(&destination);
+        let req = StudioRenderRequest {
+            project: imported,
+            preset: "youtube-1080p60".into(),
+            codec: StudioCodec::H264,
+            width: 640,
+            height: 360,
+            fps: 30,
+            cap_mb: None,
+            bitrate_kbps: 3_500,
+            destination: Some(destination.to_string_lossy().into_owned()),
+        };
+        let mut log = Vec::new();
+        let result = run_evidence_render(&root, &out_dir, &name, &req, &mut log).await;
+        assert_eq!((result.width, result.height, result.fps), (640, 360, 30));
+        let graph_path = out_dir.join(format!("{name}.filter.txt"));
+        let graph = std::fs::read_to_string(&graph_path).unwrap_or_default();
+        assert!(
+            graph.contains("color=c=0x070B1A:s=640x360:r=30:d=1.000,format=gbrap[canvas0]"),
+            "export graph changed its canvas background:\n{graph}"
+        );
+        assert!(
+            graph.contains("force_original_aspect_ratio=decrease"),
+            "contain-fit image no longer letterboxes:\n{graph}"
+        );
+
+        let frame = rgb_frame_from_mp4(&destination, 0, 640, 360);
+        let ff_left = mean_rgb_in_region(&frame, 640, 360, 0.02, 0.20, 0.40, 0.60);
+        let ff_right = mean_rgb_in_region(&frame, 640, 360, 0.82, 0.98, 0.40, 0.60);
+        let ff_center = mean_rgb_in_region(&frame, 640, 360, 0.45, 0.55, 0.40, 0.60);
+        let export_canvas = [7.0, 11.0, 26.0];
+
+        let light_left_delta = max_channel_delta(ff_left, preview_light_left);
+        let light_right_delta = max_channel_delta(ff_right, preview_light_right);
+        let dark_left_delta = max_channel_delta(ff_left, preview_dark_left);
+        let dark_right_delta = max_channel_delta(ff_right, preview_dark_right);
+        let max_preview_export_delta = light_left_delta
+            .max(light_right_delta)
+            .max(dark_left_delta)
+            .max(dark_right_delta);
+        let export_left_is_canvas = max_channel_delta(ff_left, export_canvas) <= 4.0;
+        let export_right_is_canvas = max_channel_delta(ff_right, export_canvas) <= 4.0;
+        let green_center_ok = mean_rgb_in_region(&frame, 640, 360, 0.45, 0.55, 0.40, 0.60)[1] >= 245.0
+            && preview_light_center[1] >= 245.0
+            && preview_dark_center[1] >= 245.0;
+        let preview_agrees_with_export = max_preview_export_delta <= 3.0;
+        let phase_reproduced = if phase == "pre-fix" {
+            max_preview_export_delta >= 10.0
+        } else {
+            preview_agrees_with_export
+        };
+        let pass = export_left_is_canvas
+            && export_right_is_canvas
+            && green_center_ok
+            && phase_reproduced;
+
+        let summary = serde_json::json!({
+            "phase": phase,
+            "fixture": fixture.to_string_lossy(),
+            "project": project_path.to_string_lossy(),
+            "expectedCanvas": { "hex": "#070B1A", "rgb": export_canvas },
+            "filterGraph": graph_path.to_string_lossy(),
+            "output": {
+                "path": destination.to_string_lossy(),
+                "sizeBytes": result.size_bytes,
+                "encoder": result.encoder,
+                "durationSec": result.duration_sec,
+                "videoWidth": result.width,
+                "videoHeight": result.height,
+                "fps": result.fps,
+            },
+            "ffmpeg": {
+                "leftBarRgb": ff_left,
+                "rightBarRgb": ff_right,
+                "centerRgb": ff_center,
+                "leftBarMatchesCanvas": export_left_is_canvas,
+                "rightBarMatchesCanvas": export_right_is_canvas,
+            },
+            "preview": {
+                "light": {
+                    "leftBarRgb": preview_light_left,
+                    "rightBarRgb": preview_light_right,
+                    "centerRgb": preview_light_center,
+                },
+                "dark": {
+                    "leftBarRgb": preview_dark_left,
+                    "rightBarRgb": preview_dark_right,
+                    "centerRgb": preview_dark_center,
+                },
+            },
+            "comparison": {
+                "lightLeftBarDelta": light_left_delta,
+                "lightRightBarDelta": light_right_delta,
+                "darkLeftBarDelta": dark_left_delta,
+                "darkRightBarDelta": dark_right_delta,
+                "maxPreviewVsExportDelta": max_preview_export_delta,
+                "previewAgreesWithExport": preview_agrees_with_export,
+                "phaseBehaviorReproduced": phase_reproduced,
+                "greenCenterMatchesPreview": green_center_ok,
+            },
+            "tolerances": {
+                "postFixMaxPreviewVsExportDelta": 3.0,
+                "preFixExpectedMinPreviewVsExportDelta": 10.0,
+                "exportCanvasTolerance": 4.0,
+            },
+            "renderLog": log,
+            "pass": pass,
+        });
+        std::fs::write(
+            out_dir.join("ffmpeg.json"),
+            serde_json::to_vec_pretty(&summary).unwrap(),
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(
+            pass,
+            "stage background parity failed for phase {phase}: previewLight={preview_light_left:?}, previewDark={preview_dark_left:?}, exportLeft={ff_left:?}, exportRight={ff_right:?}, maxDelta={max_preview_export_delta:.2}, exportCanvasOk={}/{} , greenCenterOk={green_center_ok}\n{graph}",
+            export_left_is_canvas, export_right_is_canvas
+        );
+    }
+
     /// Real FFmpeg 7.1.5 evidence for the preview AAC delivery-trim cache key.
     /// `transitionAlpha()` and Rust `clip_fades()` apply explicit fades,
     /// one-click transitionDuration and auto-crossfade to the normalized /
