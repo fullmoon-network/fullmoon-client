@@ -14,9 +14,11 @@ import { useT } from "../i18n";
 import { studioPeakCache } from "../studio/cache.ts";
 import {
   COLOR_PRESETS,
+  applySilentAssetAudio,
   audioGainAt,
   audioMeterLevel,
   audioMixAt,
+  audioProbeHasStream,
   formatStudioTime,
   peakFromBuckets,
   previewAudioSignature,
@@ -429,6 +431,10 @@ const previewPeakCache = new Map<string, number>();
  * studio_peaks reports it from the same probe/cache that produced the peak so
  * the preview still builds the explicit FFmpeg stereo downmix. */
 const previewChannelsCache = new Map<string, number>();
+/* Assets whose `studio_peaks` probe returned no audio stream (empty buckets,
+ * zero channels). Kept module-wide so a remounted preview that hits
+ * previewPeakCache(0) does not forget the silence verdict and duck again. */
+const previewSilenceCache = new Set<string>();
 const previewTrimCache = new Map<string, number>();
 let previewTrimInFlight = false;
 
@@ -863,9 +869,19 @@ export function StudioPreview(props: StudioPreviewProps) {
   const { t } = useT();
   const [assetPeaks, setAssetPeaks] = useState<Record<string, number>>({});
   const [assetChannels, setAssetChannels] = useState<Record<string, number>>({});
+  const [silentAssets, setSilentAssets] = useState<Record<string, boolean>>({});
   const [previewTrim, setPreviewTrim] = useState(1);
   const audioSignature = useMemo(() => previewAudioSignature(project, capped), [project, capped]);
-  const hasAudio = useMemo(() => projectHasAudio(project, assets), [project, assets]);
+  /* Clip-library assets arrive with `hasAudio: true` because the saved-clip
+   * index stores no stream metadata. `studio_peaks` re-probes the file and
+   * reports `buckets: [], channels: 0` when there is no audio stream; overlay
+   * that result so the preview mix, meter and `<audio>` mount match the
+   * exporter (which never ducks for a silent recording). */
+  const effectiveAssets = useMemo(
+    () => applySilentAssetAudio(assets, silentAssets),
+    [assets, silentAssets],
+  );
+  const hasAudio = useMemo(() => projectHasAudio(project, effectiveAssets), [project, effectiveAssets]);
   useEffect(() => {
     let live = true;
     const audioAssets = project.assets.filter((asset) => asset.hasAudio);
@@ -876,12 +892,18 @@ export function StudioPreview(props: StudioPreviewProps) {
     const load = async () => {
       const next: Record<string, number> = {};
       const nextChannels: Record<string, number> = {};
+      const nextSilent: Record<string, boolean> = {};
       let changed = false;
       let channelsChanged = false;
+      let silentChanged = false;
       for (const asset of audioAssets) {
         if ((asset.channels ?? 0) === 0 && previewChannelsCache.has(asset.id)) {
           nextChannels[asset.id] = previewChannelsCache.get(asset.id) ?? 0;
           channelsChanged = true;
+        }
+        if (previewSilenceCache.has(asset.id)) {
+          nextSilent[asset.id] = true;
+          silentChanged = true;
         }
         let peak = previewPeakCache.get(asset.id);
         if (peak === undefined) {
@@ -899,6 +921,11 @@ export function StudioPreview(props: StudioPreviewProps) {
                 channelsChanged = true;
               }
             }
+            if (audioProbeHasStream(result) === false) {
+              previewSilenceCache.add(asset.id);
+              nextSilent[asset.id] = true;
+              silentChanged = true;
+            }
           } catch {
             /* no peak cache yet: normalize stays at unity until it loads */
           }
@@ -910,6 +937,7 @@ export function StudioPreview(props: StudioPreviewProps) {
       }
       if (live && changed) setAssetPeaks((prev) => ({ ...prev, ...next }));
       if (live && channelsChanged) setAssetChannels((prev) => ({ ...prev, ...nextChannels }));
+      if (live && silentChanged) setSilentAssets((prev) => ({ ...prev, ...nextSilent }));
     };
     void load();
     return () => {
@@ -1002,7 +1030,7 @@ export function StudioPreview(props: StudioPreviewProps) {
 
       <PreviewStage
         project={project}
-        assets={assets}
+        assets={effectiveAssets}
         assetUrls={assetUrls}
         assetPeaks={assetPeaks}
         assetChannels={assetChannels}
@@ -1060,7 +1088,7 @@ export function StudioPreview(props: StudioPreviewProps) {
           </button>
         </div>
       </div>
-      <AudioMeter project={project} assets={assets} assetPeaks={assetPeaks} clock={playheadClock} playing={playing} />
+      <AudioMeter project={project} assets={effectiveAssets} assetPeaks={assetPeaks} clock={playheadClock} playing={playing} />
     </section>
   );
 }

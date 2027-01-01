@@ -5218,3 +5218,93 @@ test("E3: quad/5.1/7.1 stereo downmix matches FFmpeg before the shared limiter",
   assert.ok(mediaTs.includes("async function browserMediaChannels("));
   assert.ok(mediaTs.includes("channels = await browserMediaChannels(url)"));
 });
+
+test("E3: silent clip-library source does not duck the preview mix after studio_peaks", () => {
+  const project = model.createProjectFromClip({
+    id: "silent-clip",
+    path: "/media/silent-clip.mp4",
+    durationSec: 2,
+    sizeBytes: 1,
+  });
+  const source = project.assets[0];
+  // Clip has no stream metadata, so the initial project deliberately assumes
+  // audio until the native probe answers.
+  assert.equal(source.hasAudio, true);
+
+  const bedAsset: StudioAsset = {
+    id: "asset-tone-bed",
+    name: "tone-bed.wav",
+    kind: "audio",
+    path: "/media/tone-bed.wav",
+    durationSec: 2,
+    width: 0,
+    height: 0,
+    fps: 0,
+    hasAudio: true,
+    channels: 2,
+    sizeBytes: 1,
+  };
+  let edited = { ...project, assets: [...project.assets, bedAsset] };
+  const audioTrack = edited.tracks.find((track) => track.kind === "audio");
+  assert.ok(audioTrack);
+  let bed = model.mediaClipFromAsset(bedAsset, "audio", 0, "bed");
+  bed = { ...bed, duration: 2, sourceSpan: 2, volume: 1, normalize: false, ducking: true };
+  edited = model.addClip(edited, audioTrack.id, bed);
+  edited = model.updateClip(edited, "bed", { ducking: true, normalize: false });
+
+  const rawAssets = Object.fromEntries(edited.assets.map((asset) => [asset.id, asset])) as Record<string, StudioAsset>;
+  const rawMix = model.audioMixAt(edited, 0.5, rawAssets);
+  assert.equal(rawMix.find((item) => item.clip.id === "bed")?.gain, model.STUDIO_DUCKING_GAIN);
+  assert.ok(rawMix.some((item) => item.clip.assetId === source.id));
+
+  // Native `peaks_for()` returns `buckets: []` and `channels: 0` only when
+  // ffprobe found no audio stream. Placeholder/legacy payloads stay unknown.
+  assert.equal(model.audioProbeHasStream(null), null);
+  assert.equal(model.audioProbeHasStream(undefined), null);
+  assert.equal(model.audioProbeHasStream({ buckets: [], channels: 0 }), false);
+  assert.equal(model.audioProbeHasStream({ buckets: [0.2], channels: 0 }), null);
+  assert.equal(model.audioProbeHasStream({ buckets: [], channels: 2 }), true);
+  assert.equal(model.audioProbeHasStream({ buckets: [0.2], channels: 2 }), true);
+
+  const silent = { [source.id]: true };
+  const effective = model.applySilentAssetAudio(rawAssets, silent);
+  assert.equal(effective[source.id].hasAudio, false, "probe-confirmed silence removes the phantom voice");
+  assert.equal(effective[source.id].channels, 0);
+  assert.equal(effective[bedAsset.id].hasAudio, true, "other assets keep their declared audio");
+  assert.equal(rawAssets[source.id].hasAudio, true, "the saved project asset is not mutated by the preview overlay");
+
+  const effectiveMix = model.audioMixAt(edited, 0.5, effective);
+  assert.equal(effectiveMix.find((item) => item.clip.id === "bed")?.gain, 1, "silent source must not duck the bed");
+  assert.ok(!effectiveMix.some((item) => item.clip.assetId === source.id), "silent source is excluded like FFmpeg");
+
+  // A real audio stream keeps the declared ducking behaviour.
+  const audible = model.applySilentAssetAudio(rawAssets, {});
+  assert.equal(model.audioMixAt(edited, 0.5, audible).find((item) => item.clip.id === "bed")?.gain, 0.28);
+
+  // A project that only holds the silent source no longer triggers the audio
+  // trim probe once studio_peaks has answered.
+  const sourceOnly = Object.fromEntries(
+    project.assets.map((asset) => [asset.id, asset]),
+  ) as Record<string, StudioAsset>;
+  assert.equal(model.projectHasAudio(project, sourceOnly), true);
+  assert.equal(
+    model.projectHasAudio(project, model.applySilentAssetAudio(sourceOnly, { [source.id]: true })),
+    false,
+  );
+
+  // UI wiring: StudioPreview consumes the probe verdict for every audio path.
+  assert.ok(preview.includes("const [silentAssets, setSilentAssets]"));
+  assert.ok(preview.includes("applySilentAssetAudio(assets, silentAssets)"));
+  assert.ok(preview.includes("projectHasAudio(project, effectiveAssets)"));
+  assert.ok(preview.includes("if (audioProbeHasStream(result) === false)"));
+  assert.ok(preview.includes("previewSilenceCache.add(asset.id)"));
+  assert.ok(preview.includes("if (previewSilenceCache.has(asset.id))"));
+  assert.ok(preview.includes("setSilentAssets((prev) => ({ ...prev, ...nextSilent }))"));
+  assert.ok(preview.includes("assets={effectiveAssets}"));
+  assert.ok(preview.includes("<AudioMeter project={project} assets={effectiveAssets}"));
+
+  // Rust remains the probe source of truth: no audio stream returns empty
+  // buckets and zero channels, which the exporter excludes from its mix.
+  assert.ok(studioRs.includes("if !probe.has_audio {"));
+  assert.ok(studioRs.includes("buckets: vec![],\n            peak: Some(0.0),\n            channels: probe.channels,"));
+});

@@ -16,6 +16,7 @@ import type {
   StudioHistory,
   StudioKeyframe,
   StudioMarker,
+  StudioPeaks,
   StudioProject,
   StudioRenderRequest,
   StudioSticker,
@@ -1950,6 +1951,49 @@ export function clipAudioGain(
   let g = clip.volume * transitionAlpha(clip, siblings, localTime);
   if (clip.ducking && hasVoice) g *= STUDIO_DUCKING_GAIN;
   return g * (clip.normalize ? normalizeGainForPeak(assetPeak) : 1);
+}
+
+/** Result of the native `studio_peaks` probe for a file with no audio stream:
+ * `peaks_for()` returns `buckets: []` and `channels: 0` before writing either
+ * the waveform or the peak cache. A clip-library source asset is stamped
+ * `hasAudio: true` from `Clip` metadata (the library index does not store
+ * ffprobe streams), so without this check the preview treats a silent
+ * recording as a ducking voice while the exporter re-probes the file and
+ * never ducks. Unknown/incomplete hosts return null and keep the declared
+ * flag so MockCore placeholders and legacy peak caches stay conservative. */
+export function audioProbeHasStream(
+  result: Pick<StudioPeaks, "buckets" | "channels"> | null | undefined,
+): boolean | null {
+  if (!result) return null;
+  if (typeof result.channels === "number" && result.channels > 0) return true;
+  if (
+    result.channels === 0 &&
+    Array.isArray(result.buckets) &&
+    result.buckets.length === 0
+  ) {
+    return false;
+  }
+  return null;
+}
+
+/** Overlay `studio_peaks`-confirmed silence onto the preview asset map.
+ * `audioMixAt()`, `projectHasAudio()` and PreviewStage's `<audio>` mount all
+ * consume this map, so the preview agrees with `resolve_project_media()`'s
+ * re-probe without mutating the saved project (which may still be opened by
+ * an older build that learns audio from the same probe). */
+export function applySilentAssetAudio(
+  assets: Record<string, StudioAsset>,
+  silent: Record<string, boolean>,
+): Record<string, StudioAsset> {
+  let next: Record<string, StudioAsset> | null = null;
+  for (const [id, confirmedSilent] of Object.entries(silent)) {
+    if (!confirmedSilent) continue;
+    const asset = assets[id];
+    if (!asset || !asset.hasAudio) continue;
+    if (!next) next = { ...assets };
+    next[id] = { ...asset, hasAudio: false, channels: 0 };
+  }
+  return next ?? assets;
 }
 
 /** Active audible clips with the per-clip gain used by the preview elements.

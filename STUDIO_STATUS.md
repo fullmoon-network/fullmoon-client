@@ -1633,3 +1633,32 @@ E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 �
   - 실측은 1080×1920@30 9:16 프로젝트 1조건(1초 클립, H.264)이며 FFmpeg 7.1.5에 한정된다. 임의 해상도·fps(예: 29.97, 4:3, 1:1)나 4K/장시간 로컬 내보내기, HEVC/AV1 코덱의 로컬 프리셋 실렌더는 별도로 실측하지 않았다(고정 프리셋 회귀는 계약 테스트로만 확인).
   - 브라우저 UI에서 ExportDialog를 열어 해상도 표시를 읽는 E2E는 수행하지 않았고, 다이얼로그 표시값과 요청의 연결은 계약 테스트(`const preset = resolveExportPreset(project, presetId);` 포함)로 검증했다.
   - 프로젝트 파일이 수동 편집돼 `width/height`가 홀수이거나 320 미만·7680 초과, `fps`가 15~60 밖인 경우 `local` 프리셋은 프로젝트 값을 그대로 보내므로 Rust `render_core()`가 기존 검증 오류로 거부한다(값 보정은 이번 수정 범위 밖).
+
+### 실결함 수정: 무음 클립 라이브러리 소스가 프리뷰에서 음악 베드를 거짓 더킹하던 문제 (2027-01-01)
+
+- **원인**:
+  - 클립 라이브러리 인덱스의 `Clip`에는 오디오 스트림 메타데이터가 없다. 고급 편집 진입 시 `createProjectFromClip()`이 소스 자산을 `hasAudio: true`로 하드코딩하므로, 오디오가 전혀 없는 OBS/게임 클립도 프리뷰 믹스에서 "보이스"로 취급됐다. 같은 시각에 Auto ducking 음악 베드가 있으면 `audioMixAt()`이 베드 게인을 **0.28**로 떨어뜨리고 `PreviewStage`는 무음 비디오용 `<audio>`까지 마운트했다.
+  - 반대로 네이티브 내보내기 `resolve_project_media()`는 `probe_media()`로 파일을 다시 조사해 `has_audio=false`를 얻고, `build_audio_node()`/오디오 트랙 루프에서 그 입력을 아예 건너뛴다. 즉 프리뷰는 베드를 더킹하고 FFmpeg 출력은 더킹하지 않는 불일치가 발생했다.
+  - `StudioPreview`의 기존 `studio_peaks` 호출은 이미 같은 파일을 ffprobe하고, 무음이면 `{buckets: [], channels: 0, peak: 0}`을 돌려주지만, 그 결과를 `asset.hasAudio` 판정에 반영하지 않았다.
+- **수정(TS/UI 프로덕션만 변경, Rust 프로덕션 로직 무변경 + ignored FFmpeg 증거 테스트 추가)**:
+  - `launcher/src/studio/model.ts`: `audioProbeHasStream(result)`와 `applySilentAssetAudio(assets, silent)`를 추가했다. 전자는 `channels === 0 && buckets.length === 0`일 때만 `false`(스트림 없음), `channels > 0`일 때 `true`, 불완전/MockCore 페이로드에서는 `null`(선언값 보수 유지)을 돌려준다. 후자는 `hasAudio:false, channels:0` 오버레이 맵을 만들며 저장 프로젝트의 자산 객체는 변경하지 않는다.
+  - `launcher/src/screens/StudioPreview.tsx`: 기존 `studio_peaks` 응답을 `audioProbeHasStream()`으로 판정해 `silentAssets`와 `previewSilenceCache`(재마운트 시 `previewPeakCache` 히트로 무음 판정을 잃지 않도록)에 기록하고, `effectiveAssets`를 `audioMixAt()`, `projectHasAudio()`, `AudioMeter`, `PreviewStage`(`<audio>` 마운트 포함)에 전달한다. 추가 ffprobe 호출은 없다. 선택한 무음 자산은 프리뷰 믹스/미터에서 빠지고 더킹 판정에서도 제외된다.
+  - `launcher/scripts/studio-contract.test.ts`: `E3: silent clip-library source does not duck the preview mix after studio_peaks` 계약 테스트를 추가했다. 프로브 페이로드 판정, 원본 자산 비변형, 무음 소스 제외·베드 게인 0.28→1.0, 실제 오디오 스트림 유지, `StudioPreview` 배선 문자열을 검증한다.
+  - `launcher/src-tauri/src/studio.rs`: `clip_source_silent_ducking_ffmpeg_evidence`(ignored) 추가. TS가 실제 `createProjectFromClip()`+`presetToRenderRequest()`로 만든 요청을 Rust가 역직렬화하고, 실제 `probe_media()`/`peaks_for()`와 `render_core()` FFmpeg 렌더로 베드 구간 피크를 측정해 TS 프리뷰 계약과 대조한다.
+- **재현·실측** (`/mnt/ssd120/evidence/fullmoon-studio/clip-source-silent-ducking/`, `comparison.json`·`SHA256SUMS` 포함):
+  - 픽스처: `silent-clip.mp4`(320×320@30 2초 H.264, 오디오 스트림 0개, `-an`)와 `tone-bed.wav`(48 kHz stereo 2초 440 Hz, 피크 0.3). 프로젝트는 `createProjectFromClip("silent-clip")` 뒤 베드 자산+오디오 트랙 클립(`ducking:true, normalize:false, volume:1`), 캔버스는 4코어 부하를 줄이기 위해 640×360@30으로 낮췄다(오디오 라우팅과 무관).
+  - 수정 전 TS(`pre-fix/model.json`): 소스 자산 `hasAudio:true` → 프리뷰 믹스에 소스 게인 1과 베드 **0.28**이 함께 존재(`rawPhantomDuck=true`), 리컨사일 API 없음.
+  - 수정 전 계약 테스트(`pre-fix/contract-test.log`): `node --experimental-strip-types --test --test-name-pattern='silent clip-library source' scripts/studio-contract.test.ts` → **0 passed / 1 failed**(`model.audioProbeHasStream is not a function`). 수정 후 같은 명령 → **1 passed / 0 failed**(`post-fix/contract-test.log`).
+  - 실제 FFmpeg(`pre-fix/ffmpeg.json`, `post-fix/ffmpeg.json`): 두 phase 모두 `probe_media.hasAudio=false`, `peaks_for` = `buckets:[], channels:0, peak:0.0`, 필터그래프에 무음 입력 `[0:a]` **0회**, 베드 `[1:a]` **1회**, `volume=0.2800:enable='` 더킹 **0회**로 렌더됐다. 0.5초 구간 베드 피크는 **0.305403 (-10.30 dB)**로 unity(0.3)와 일치하며, 더킹됐다면 약 **0.084**였을 값과 명확히 구분된다. 렌더 출력은 640×360@30 H.264 2.0초·**199,170 bytes**(양 phase 동일).
+  - 수정 후 TS(`post-fix/model.json`): `audioProbeHasStream({buckets:[],channels:0})=false` → `applySilentAssetAudio`가 소스 자산을 `hasAudio:false, channels:0`으로 오버레이(저장 자산은 `hasAudio:true` 유지) → 프리뷰 베드 게인 **1.0**, 소스 믹스 항목 없음(`reconciledUnducks=true`, `reconciledRemovesVoice=true`), FFmpeg 출력과 일치한다.
+  - Rust 증거 테스트는 `FULLMOON_SILENT_DUCK_PHASE=pre-fix|post-fix cargo test --offline -j 2 clip_source_silent_ducking_ffmpeg_evidence -- --ignored`로 각각 **1 passed / 0 failed**(`pre-fix/ffmpeg-evidence.log`, `post-fix/ffmpeg-evidence.log`). pre-fix는 "프리뷰 0.28 더킹 vs FFmpeg unity" 불일치를 재현하고, post-fix는 "프리뷰 unity vs FFmpeg unity" 일치를 확인한다.
+- **검증** (Haswell 4 logical cores Intel i5-4460, FFmpeg 7.1.5, Node v22.23.5, Rust/Cargo 1.100.0; `verification/environment.txt`):
+  - `npm test` → **179 passed / 0 failed**(`verification/npm-test.log`).
+  - `npx tsc --noEmit` → 통과, 출력 0바이트(`verification/tsc.log`).
+  - `npm run build` → 통과(`index-DxSS0KMF.js` **500.02 kB / gzip 158.60 kB**, `verification/npm-build.log`).
+  - `cargo test --offline -j 2 studio` → **46 passed / 0 failed / 28 ignored**(`verification/cargo-test-studio.log`; 신규 FFmpeg 증거 테스트 1건은 ignored).
+  - `git diff --check` 통과. 테스트용 Vite/Chromium은 기동하지 않았고 Cargo·rustc·FFmpeg·ffprobe 잔여 프로세스도 0개다. `release/client-1231-rc`·메인 저장소·타 레인·Opus·push·프로덕션 무접촉. 로컬 커밋 1건 후 clean 유지.
+- **한계(정직)**:
+  - 실측은 2초 합성 무음 H.264 + 440 Hz 스테레오 베드 1조건(640×360@30)이며 실제 OBS 리플레이 파일·5.1/7.1·HE-AAC·장시간 타임라인·다중 무음 보이스는 별도로 측정하지 않았다.
+  - 오디오 믹스 일치 실측이며 픽셀 비교는 이번 수정의 대상이 아니다. 브라우저 UI에서 고급 편집 버튼을 눌러 미터를 읽는 E2E는 수행하지 않았고, 모델 계약 테스트와 `StudioPreview` 배선 단언, 실제 TS 빌드 요청을 사용한 Rust FFmpeg 렌더로 검증했다.
+  - 수정은 추가 ffprobe 호출을 만들지 않고 기존 `studio_peaks` 응답을 재사용한다. 이 응답이 도착하기 전(또는 IPC가 실패한 경우)에는 보수적으로 선언된 `hasAudio:true`가 유지되므로 짧은 순간 기존 더킹이 보일 수 있다. MockCore/불완전 페이로드는 무음 판정을 하지 않는다.

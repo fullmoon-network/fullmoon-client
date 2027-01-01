@@ -16352,4 +16352,266 @@ mod tests {
             serde_json::to_string_pretty(&summary).unwrap()
         );
     }
+
+    /// A clip-library entry carries no stream metadata, so the TS project is
+    /// created with `hasAudio: true`. The native exporter re-probes the file
+    /// and never ducks for a silent recording, while the preview must wait for
+    /// `studio_peaks` to answer `buckets: [], channels: 0` before it removes
+    /// the phantom voice. This test runs that exact TS-built project through
+    /// `probe_media()`, `peaks_for()` and a real FFmpeg render and compares
+    /// the measured music-bed gain with the TS preview contract.
+    #[tokio::test]
+    #[ignore = "runs a real FFmpeg render and writes evidence"]
+    async fn clip_source_silent_ducking_ffmpeg_evidence() {
+        let evidence = evidence_dir().join("clip-source-silent-ducking");
+        let phase = std::env::var("FULLMOON_SILENT_DUCK_PHASE").unwrap_or_else(|_| "post-fix".into());
+        assert!(
+            phase == "pre-fix" || phase == "post-fix",
+            "FULLMOON_SILENT_DUCK_PHASE must be pre-fix or post-fix, got {phase}"
+        );
+        let out_dir = evidence.join(&phase);
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let fixtures = evidence.join("fixtures");
+        std::fs::create_dir_all(&fixtures).unwrap();
+        let silent = fixtures.join("silent-clip.mp4");
+        let bed = fixtures.join("tone-bed.wav");
+        let make_fixture = |path: &Path, args: &[&str]| {
+            let output = std::process::Command::new("ffmpeg")
+                .args([
+                    "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+                    "-threads", "1", "-filter_threads", "1",
+                ])
+                .args(args)
+                .arg(path)
+                .output()
+                .expect("fixture ffmpeg failed to start");
+            assert!(
+                output.status.success(),
+                "fixture {} failed: {}",
+                path.display(),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        if !silent.is_file() {
+            make_fixture(
+                &silent,
+                &[
+                    "-f", "lavfi", "-i", "testsrc2=s=320x320:r=30:d=2",
+                    "-c:v", "libx264", "-preset", "ultrafast",
+                    "-pix_fmt", "yuv420p", "-an",
+                ],
+            );
+        }
+        if !bed.is_file() {
+            make_fixture(
+                &bed,
+                &[
+                    "-f", "lavfi",
+                    "-i", "aevalsrc=exprs='0.3*sin(2*PI*440*t)|0.3*sin(2*PI*440*t)':s=48000:d=2",
+                    "-c:a", "pcm_s16le", "-ar", "48000", "-ac", "2",
+                ],
+            );
+        }
+
+        let request_path = std::env::var("FULLMOON_SILENT_DUCK_REQUEST")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| out_dir.join("request.json"));
+        let raw = std::fs::read(&request_path).unwrap_or_else(|error| {
+            panic!(
+                "cannot read TS request {}: {error}; run make-evidence.mjs {phase} first",
+                request_path.display()
+            )
+        });
+        let mut req: StudioRenderRequest = serde_json::from_slice(&raw).unwrap_or_else(|error| {
+            panic!("invalid TS StudioRenderRequest {}: {error}", request_path.display())
+        });
+        let model_path = out_dir.join("model.json");
+        let model_json: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(&model_path).unwrap_or_else(|error| {
+                panic!(
+                    "cannot read {}: {error}; run make-evidence.mjs {phase} first",
+                    model_path.display()
+                )
+            }),
+        )
+        .expect("invalid model.json");
+        let declared_source_has_audio = model_json["project"]["sourceAsset"]["hasAudio"]
+            .as_bool()
+            .expect("project.sourceAsset.hasAudio");
+        let preview_raw_bed_gain = model_json["preview"]["rawBedGain"]
+            .as_f64()
+            .expect("preview.rawBedGain");
+        let preview_reconciled_bed_gain = model_json["preview"]["reconciledBedGain"].as_f64();
+        let reconciled_unducks = model_json["checks"]["reconciledUnducks"].as_bool();
+
+        let root = evidence.join(format!("render-root-{phase}"));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let assets = imported_assets(&root, &fixtures, &["silent-clip.mp4", "tone-bed.wav"]).await;
+        let silent_asset = asset_by_name(&assets, "silent-clip.mp4").clone();
+        let bed_asset = asset_by_name(&assets, "tone-bed.wav").clone();
+        assert!(
+            !silent_asset.has_audio,
+            "ffprobe must report the silent clip as audio-less"
+        );
+        assert!(bed_asset.has_audio, "the tone bed must keep its audio stream");
+
+        // Replace the hard-coded clip-project asset with the real registry
+        // entry, then restore the clip-creation contract the TS model shipped:
+        // a clip-library source looks audio-bearing until it is probed.
+        let source_asset_id = model_json["project"]["sourceAsset"]["id"]
+            .as_str()
+            .expect("project.sourceAsset.id")
+            .to_string();
+        let mut declared_silent = silent_asset.clone();
+        declared_silent.has_audio = declared_source_has_audio;
+        let mut registry_assets = assets.clone();
+        for asset in &mut registry_assets {
+            if asset.id == silent_asset.id {
+                asset.has_audio = declared_source_has_audio;
+            }
+        }
+        req.project.assets = registry_assets;
+        for track in &mut req.project.tracks {
+            for clip in &mut track.clips {
+                if clip.asset_id.as_deref() == Some(source_asset_id.as_str()) {
+                    clip.asset_id = Some(silent_asset.id.clone());
+                } else if clip.asset_id.as_deref() == Some("asset-tone-bed") {
+                    clip.asset_id = Some(bed_asset.id.clone());
+                }
+            }
+        }
+
+        // The preview probe shape the TS side receives from `studio_peaks`.
+        let settings = clips::load_settings().await;
+        let probe = probe_media(&settings, &silent, StudioAssetKind::Video).await.unwrap();
+        let peaks = peaks_for(&root, &declared_silent).await.unwrap();
+        let probe_has_audio = probe.has_audio;
+        let peaks_buckets_empty = peaks.buckets.is_empty();
+        let peaks_channels = peaks.channels;
+        let peaks_peak = peaks.peak.unwrap_or(-1.0);
+
+        let output_name = format!("clip-source-silent-{phase}");
+        let destination = out_dir.join(format!("{output_name}.mp4"));
+        let _ = std::fs::remove_file(&destination);
+        req.destination = Some(destination.to_string_lossy().into_owned());
+
+        let mut log = Vec::new();
+        let result = run_evidence_render(&root, &out_dir, &output_name, &req, &mut log).await;
+        let graph = std::fs::read_to_string(out_dir.join(format!("{output_name}.filter.txt"))).unwrap();
+        let samples = ffmpeg_decode_stereo_f32(&destination);
+        let export_peak = stereo_window_peak(&samples, 0.5, 0.05);
+        let probe_info = ffprobe_info(&destination);
+        let video = ffprobe_video_stream(&probe_info);
+        let video_duration = video["duration"]
+            .as_str()
+            .and_then(|raw| raw.parse::<f64>().ok())
+            .unwrap_or(0.0);
+        let silent_input_audio_refs = graph.matches("[0:a]").count();
+        let bed_input_audio_refs = graph.matches("[1:a]").count();
+        let duck_enables = graph
+            .matches(&format!("volume={AUDIO_DUCKING_GAIN:.4}:enable='"))
+            .count();
+
+        // The tone bed peaks at 0.3. At unity through the shared limiter the
+        // export lands near 0.3; a 0.28 duck would land near 0.084.
+        let export_unducked = (export_peak - 0.3).abs() <= 0.02;
+        let export_was_not_ducked = export_peak > 0.2;
+        let silent_input_skipped = silent_input_audio_refs == 0 && bed_input_audio_refs == 1;
+        let duck_graph_absent = duck_enables == 0;
+        let probe_reports_silence = !probe_has_audio
+            && peaks_buckets_empty
+            && peaks_channels == 0
+            && peaks_peak.abs() <= 1e-9;
+        // Pre-fix the TS preview ducks (0.28) while FFmpeg never does (0.3).
+        // Post-fix the probe-backed preview agrees with FFmpeg at unity.
+        let preview_agrees_with_export = match preview_reconciled_bed_gain {
+            Some(gain) => (gain - 1.0).abs() <= 1e-9 && preview_agrees_with_export_peak(export_peak),
+            None => (preview_raw_bed_gain - 0.28).abs() <= 1e-9,
+        };
+        let pass = if phase == "pre-fix" {
+            declared_source_has_audio
+                && (preview_raw_bed_gain - 0.28).abs() <= 1e-9
+                && reconciled_unducks.is_none()
+                && probe_reports_silence
+                && export_was_not_ducked
+                && silent_input_skipped
+                && duck_graph_absent
+                && preview_agrees_with_export
+        } else {
+            declared_source_has_audio
+                && reconciled_unducks == Some(true)
+                && probe_reports_silence
+                && export_unducked
+                && silent_input_skipped
+                && duck_graph_absent
+                && preview_reconciled_bed_gain.is_some_and(|gain| (gain - 1.0).abs() <= 1e-9)
+                && preview_agrees_with_export
+        };
+
+        let summary = serde_json::json!({
+            "at": now_iso(),
+            "phase": phase,
+            "purpose": "silent clip-library source must not duck the preview music bed when FFmpeg never ducks it",
+            "fixture": {
+                "silentClip": silent.to_string_lossy(),
+                "bed": bed.to_string_lossy(),
+            },
+            "probe": {
+                "hasAudio": probe_has_audio,
+                "peaksBucketsEmpty": peaks_buckets_empty,
+                "peaksChannels": peaks_channels,
+                "peaksPeak": peaks_peak,
+                "reportsSilence": probe_reports_silence,
+            },
+            "tsPreview": {
+                "declaredSourceHasAudio": declared_source_has_audio,
+                "rawBedGain": preview_raw_bed_gain,
+                "reconciledBedGain": preview_reconciled_bed_gain,
+            },
+            "export": {
+                "path": destination.to_string_lossy(),
+                "sizeBytes": result.size_bytes,
+                "encoder": result.encoder,
+                "durationSec": result.duration_sec,
+                "videoDurationSec": video_duration,
+                "bedWindowPeak": export_peak,
+                "bedWindowPeakDb": linear_to_db(export_peak),
+                "expectedUnduckedPeak": 0.3,
+                "expectedDuckedPeak": 0.084,
+                "unduckedMatch": export_unducked,
+                "silentInputAudioRefs": silent_input_audio_refs,
+                "bedInputAudioRefs": bed_input_audio_refs,
+                "duckEnableCount": duck_enables,
+                "filterGraph": graph,
+            },
+            "checks": {
+                "probeReportsSilence": probe_reports_silence,
+                "exportNotDucked": export_was_not_ducked,
+                "exportUnduckedMatch": export_unducked,
+                "silentInputSkipped": silent_input_skipped,
+                "duckGraphAbsent": duck_graph_absent,
+                "previewAgreesWithExport": preview_agrees_with_export,
+            },
+            "renderLog": log,
+            "pass": pass,
+        });
+        std::fs::write(
+            out_dir.join("ffmpeg.json"),
+            serde_json::to_vec_pretty(&summary).unwrap(),
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(
+            pass,
+            "clip source silent ducking evidence failed for phase {phase}: {}",
+            serde_json::to_string_pretty(&summary).unwrap()
+        );
+    }
+
+    fn preview_agrees_with_export_peak(export_peak: f64) -> bool {
+        // The preview plays the 0.3 tone bed at gain 1.0 (modulo the shared
+        // limiter, which does not engage below the 0.88 knee).
+        (export_peak - 0.3).abs() <= 0.02
+    }
 }
