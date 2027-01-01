@@ -1799,3 +1799,28 @@ E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 �
   - 실제 실측은 640×360@30 16:9·100×100 불투명 초록 PNG 1클립·정지 프레임 0(1초 클립) 조건이며, FFmpeg 7.1.5와 headless Chromium 1259(Vite mock-core) 1세션에 한정된다. 브라우저 UI는 새 빈 프로젝트 기본값(1920×1080@60)에서 업로드했고, Rust 렌더는 `project.json`의 640×360@30으로 수행했다. 스테이지 void 색은 해상도·fps와 무관한 토큰이라 색 패리티 비교에는 영향이 없지만 동일 해상도에서의 픽셀 비교는 아니다. 네이티브 WebKitGTK 창·4K·장시간 타임라인·다른 코덱은 재실측하지 않았다.
   - H.264/YUV 4:2:0 변환 때문에 FFmpeg 바 `[6,10,25]`와 UI 토큰 `[7,11,26]` 사이에는 채널당 1의 오차가 남는다. 이번 수정은 캔버스 배경색 패리티만 다루며, 투명 PNG/알파 WebM·MOV의 알파 합성 경로, 다중 트랙 레터박스, PiP 크롭/블렌드·오디오 더킹/노멀라이즈는 재감사하지 않았다.
   - `--studio-stage-void`는 이제 라이트/다크 동일값이다. 스테이지 바깥 서라운드(`--studio-stage-bg`)는 테마별로 유지되므로 테마 전환 시 UI 크롬은 바뀌지만 스테이지 내부 캔버스 면은 내보내기와 같은 색으로 고정된다.
+
+### 실결함 수정: 클립 속도 변경이 키프레임을 새 타임라인에 재매핑하지 않아 애니메이션이 평탄화되던 문제 (2027-01-02)
+
+- **원인**:
+  - 키프레임 `at`은 클립 시작 기준 타임라인 초 단위인데 `changeClipSpeed()`는 `clip.speed`와 `clip.duration = sourceSpan / speed + freeze`만 바꾸고 `clip.keyframes`를 그대로 두었다.
+  - 타임라인은 10초 1× 미디어 클립(키프레임 0초 scale 0.3 → 5초 0.9 → 10초 0.3, linear)을 2×로 바꾸면 duration 5초가 되지만 키프레임은 `[0,5,10]`로 남는다. 이어지는 `normalizeProject()`가 10초 키를 5초로 clamp하고 같은 시각 dedupe에서 나중 0.3이 내부 피크 0.9를 덮어써, **프리뷰와 FFmpeg 내보내기 모두 0.3s→0.9s→0.3s 곡선이 상수 0.3으로 평탄화**됐다. 0.5×로 바꾸면 duration 20초가 되지만 애니메이션은 5초에 끝나고 15초 동안 마지막 값 0.3이 유지됐다.
+- **수정(TS 모델만 변경, Rust 프로덕션/FFmpeg 그래프 무변경 + ignored FFmpeg 증거 테스트 추가)**:
+  - `launcher/src/studio/model.ts`에 `remapKeyframesForSpeed(keyframes, oldBase, newBase, newDuration)`를 추가했다. `base = sourceSpan / speed`(프리즈 앞 실제 재생 길이) 기준으로 소스 구간 안의 키프레임은 `at * newBase / oldBase`로 같은 소스 순간을 유지하고, 프리즈 홀드 구간(`at > oldBase`)의 키프레임은 `newBase + (at - oldBase)`로 소스 끝 기준 실시간 오프셋을 유지한다. 키프레임 id·값·easing은 보존하고 정렬 후 `normalizeProject()`가 기존 clamp/dedupe를 수행한다.
+  - `changeClipSpeed()`는 변경 전후 `oldBase/newBase`를 계산해 새 duration을 확정하기 전에 이 함수를 적용한다. speed 1×→2×의 10초 예시는 `[0, 2.5, 5]`, 2×→0.5×는 `[0, 10, 20]`이 되고, 10초 소스 + 2초 프리즈 클립을 2×로 바꾸면 `[0, 2.5, 5, 7]`(duration 7초)이 된다.
+  - 계약 테스트 `E3: changing clip speed remaps keyframes to the new clip timeline instead of flattening them`과 Rust ignored 증거 테스트 `speed_keyframe_remap_parity_evidence`(`FULLMOON_SPEED_KF_PHASE=pre-fix|post-fix`)를 추가했다.
+- **재현·실측** (`/mnt/ssd120/evidence/fullmoon-studio/speed-keyframe-remap/`, `comparison.json`·`SHA256SUMS` 포함):
+  - 픽스처: 640×360@30 10초 H.264, 중앙 100×100 `#00FF00` 사각형(8,593 bytes). 프로젝트는 640×360@30 16:9 미디어 클립 1개(sourceStart 0, sourceSpan 10, speed 1, freeze 0), linear 키프레임 `0s scale 0.3 / 5s 0.9 / 10s 0.3`.
+  - 수정 전(`pre-fix/model.json`, `pre-fix/ffmpeg.json`, `pre-fix/speed-kf-pre-fix.mp4`): 모델은 `duration=5`, 키프레임 `[k0@0=0.3, k2@5=0.3]`으로 내부 k1@2.5=0.9가 사라졌고 0~5초 샘플이 전부 0.3이었다. 실제 FFmpeg 렌더의 초록 박스 폭은 참조 10초 클립의 같은 소스 순간(1/3/5/7/9초)에서 **42 / 67 / 91 / 67 / 42 px**인데 2× 출력은 **30 / 30 / 30 / 30 / 30 px**로 완전히 평탄화됐다(`maxWidthDeltaPx=61`, `maxHeightDeltaPx=60`, `referenceWidthSpanPx=49` vs `speedWidthSpanPx=0`, 출력 길이 10.0초/5.0초, 크기 68,532/12,732 bytes, `pass=true`는 불일치 재현 확인).
+  - 수정 후(`post-fix/model.json`, `post-fix/ffmpeg.json`, `post-fix/speed-kf-post-fix.mp4`): 모델 키프레임은 `[k0@0=0.3, k1@2.5=0.9, k2@5=0.3]`, 0/1.25/2.5/3.75/5초 샘플은 `0.3 / 0.6 / 0.9 / 0.6 / 0.3`. 실제 FFmpeg 렌더의 초록 박스 폭도 참조와 프레임별 완전 일치(**42 / 67 / 91 / 67 / 42 px**, `maxWidthDeltaPx=0`, `maxHeightDeltaPx=0`, `speedWidthSpanPx=49`, 출력 640×360@30·`libx264`·gpu=false·길이 5.0초·38,619 bytes)로 곡선이 보존됐다.
+  - Rust 증거 테스트는 `FULLMOON_SPEED_KF_PHASE=pre-fix|post-fix cargo test --offline -j 2 speed_keyframe_remap_parity_evidence -- --ignored --nocapture`로 각각 **1 passed / 0 failed**(`pre-fix/ffmpeg-evidence.log`, `post-fix/ffmpeg-evidence.log`). 계약 테스트는 수정 전 `pre-fix/contract-test.log` **0 pass / 1 fail**(실제 `[k0@0=0.3, k2@5=0.3]` vs 기대 `[k0@0=0.3, k1@2.5=0.9, k2@5=0.3]`), 수정 후 `post-fix/contract-test.log` **1 pass / 0 failed**.
+- **검증** (Haswell 4 logical cores Intel i5-4460, FFmpeg 7.1.5, Node v22.23.5, Rust/Cargo 1.100.0; `verification/environment.txt`):
+  - `npm test` → **185 passed / 0 failed**(`verification/npm-test.log`, 직전 184건 + 신규 계약 테스트 1건).
+  - `npx tsc --noEmit` → 통과, 출력 0바이트(`verification/tsc.log`).
+  - `npm run build` → 통과(`dist/assets/index-DekG1hSO.js` **501.34 kB / gzip 159.01 kB**, `verification/npm-build.log`).
+  - `cargo test --offline -j 2 studio` → **47 passed / 0 failed / 34 ignored**(`verification/cargo-test-studio.log`; 신규 FFmpeg 증거 테스트 1건은 ignored).
+  - `git diff --check` 통과. 이번 변경은 모델·계약 테스트·ignored 증거 테스트뿐이며 UI/Vite/Chromium은 기동하지 않았다. 테스트용 FFmpeg/Cargo 잔여 프로세스 0개 확인. `release/client-1231-rc`·메인 저장소·타 레인·push·프로덕션 무접촉. 로컬 커밋 1건 후 clean 유지.
+- **한계(정직)**:
+  - 실제 FFmpeg 실측은 640×360@30 미디어 클립 1개, linear `scale` 키프레임 2개 구간, 1×→2× 속도 변경과 대응 소스 시점 5프레임이다. `posX/posY/rotation/opacity`, ease-in-out 곡선, 오디오 클립, 프리즈 홀드 구간은 같은 `remapKeyframesForSpeed()`와 모델 계약 테스트로 검증했고 각 축·easing·프리즈 조합을 개별 FFmpeg 렌더로 실측하지는 않았다.
+  - 연속 속도 변경(2×→4×, 1×→0.25×), 키프레임이 소스 구간과 프리즈 경계를 걸친 경우, 프로젝트 저장·복구 왕복은 같은 순수 함수 경로와 계약 테스트 일부로만 확인했다. UI Inspector 슬라이더/프리셋을 실제 포인터로 조작하거나 headless Chromium 픽셀을 측정하지는 않았다.
+  - 속도 변경은 키프레임 시각만 재매핑한다. 클립 길이 변경에 따라 auto-crossfade는 `normalizeProject()`의 기존 인접 클립 overlap 재계산을 따르며, 이번 실측에는 인접 클립·전환이 없는 단일 클립만 포함했다.

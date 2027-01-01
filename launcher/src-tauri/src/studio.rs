@@ -17741,6 +17741,225 @@ mod tests {
         );
     }
 
+    /// Real FFmpeg evidence for changeClipSpeed() keyframe remapping: changing
+    /// a 10s media clip from 1x to 2x halves its timeline duration to 5s, so
+    /// keyframes authored on the source timeline must land at 0/2.5/5s. The
+    /// pre-fix model left 0/5/10s in place, normalize_project() clamped 10s
+    /// onto 5s, and dedupe kept the endpoint 0.3 over the interior peak 0.9:
+    /// the exported animation flattened to a constant 0.3 instead of following
+    /// 0.3 -> 0.9 -> 0.3. Renders the TS reference project and the TS
+    /// speed-changed project through render_core() and compares the green
+    /// square bounding box at corresponding source moments.
+    #[tokio::test]
+    #[ignore = "runs real FFmpeg renders of a keyframed clip before/after a speed change"]
+    async fn speed_keyframe_remap_parity_evidence() {
+        let phase =
+            std::env::var("FULLMOON_SPEED_KF_PHASE").unwrap_or_else(|_| "post-fix".into());
+        assert!(
+            phase == "pre-fix" || phase == "post-fix",
+            "FULLMOON_SPEED_KF_PHASE must be pre-fix or post-fix, got {phase}"
+        );
+        let evidence = evidence_dir().join("speed-keyframe-remap");
+        let fixture_dir = evidence.join("fixtures");
+        let fixture = fixture_dir.join("green-square-10s.mp4");
+        assert!(fixture.is_file(), "missing fixture {}", fixture.display());
+        let read_project = |path: &Path| -> StudioProject {
+            let text = std::fs::read_to_string(path)
+                .unwrap_or_else(|error| panic!("could not read {}: {error}", path.display()));
+            serde_json::from_str(&text)
+                .unwrap_or_else(|error| panic!("could not parse {}: {error}", path.display()))
+        };
+        let reference = read_project(&evidence.join("reference.project.json"));
+        let sped = read_project(&evidence.join(&phase).join("speed.project.json"));
+        let out_dir = evidence.join(&phase);
+
+        let root = scratch_dir("speed-kf-evidence");
+        let assets = imported_assets(&root, &fixture_dir, &["green-square-10s.mp4"]).await;
+        let imported_id = assets[0].id.clone();
+        let prepare = |source: &StudioProject| -> StudioProject {
+            let mut project = source.clone();
+            project.assets = assets.clone();
+            for track in &mut project.tracks {
+                for clip in &mut track.clips {
+                    if clip.asset_id.is_some() {
+                        clip.asset_id = Some(imported_id.clone());
+                    }
+                }
+            }
+            project
+        };
+        let reference = prepare(&reference);
+        let sped = prepare(&sped);
+
+        let mut log = Vec::new();
+        let reference_mp4 = out_dir.join("speed-kf-reference.mp4");
+        let _ = std::fs::remove_file(&reference_mp4);
+        let reference_req = StudioRenderRequest {
+            project: reference.clone(),
+            preset: "youtube-1080p60".into(),
+            codec: StudioCodec::H264,
+            width: 640,
+            height: 360,
+            fps: 30,
+            cap_mb: None,
+            bitrate_kbps: 3_500,
+            destination: Some(reference_mp4.to_string_lossy().into_owned()),
+        };
+        let reference_result = run_evidence_render(
+            &root,
+            &out_dir,
+            "speed-kf-reference",
+            &reference_req,
+            &mut log,
+        )
+        .await;
+        assert_eq!((reference_result.width, reference_result.height), (640, 360));
+
+        let sped_name = format!("speed-kf-{phase}");
+        let sped_mp4 = out_dir.join(format!("{sped_name}.mp4"));
+        let _ = std::fs::remove_file(&sped_mp4);
+        let sped_req = StudioRenderRequest {
+            project: sped.clone(),
+            preset: "youtube-1080p60".into(),
+            codec: StudioCodec::H264,
+            width: 640,
+            height: 360,
+            fps: 30,
+            cap_mb: None,
+            bitrate_kbps: 3_500,
+            destination: Some(sped_mp4.to_string_lossy().into_owned()),
+        };
+        let sped_result = run_evidence_render(
+            &root,
+            &out_dir,
+            &sped_name,
+            &sped_req,
+            &mut log,
+        )
+        .await;
+        assert_eq!((sped_result.width, sped_result.height), (640, 360));
+
+        // (source time, reference frame, 2x-speed frame) at 30 fps. Source
+        // times 1/3/5/7/9s become 0.5/1.5/2.5/3.5/4.5s on the 2x timeline.
+        let frames = [
+            (1.0_f64, 30u32, 15u32),
+            (3.0, 90, 45),
+            (5.0, 150, 75),
+            (7.0, 210, 105),
+            (9.0, 270, 135),
+        ];
+        let mut rows = Vec::new();
+        let mut max_width_delta = 0i64;
+        let mut max_height_delta = 0i64;
+        let mut min_reference_width = u32::MAX;
+        let mut max_reference_width = 0u32;
+        let mut min_speed_width = u32::MAX;
+        let mut max_speed_width = 0u32;
+        for (source_time, reference_frame_index, speed_frame_index) in frames {
+            let reference_frame = rgb_frame_from_mp4(&reference_mp4, reference_frame_index, 640, 360);
+            let speed_frame = rgb_frame_from_mp4(&sped_mp4, speed_frame_index, 640, 360);
+            let reference_box = green_bbox(&reference_frame, 640, 360)
+                .unwrap_or_else(|| panic!("reference frame {reference_frame_index} lost the green clip"));
+            let speed_box = green_bbox(&speed_frame, 640, 360)
+                .unwrap_or_else(|| panic!("speed frame {speed_frame_index} lost the green clip"));
+            let width = |b: (u32, u32, u32, u32)| (b.2 - b.0 + 1) as i64;
+            let height = |b: (u32, u32, u32, u32)| (b.3 - b.1 + 1) as i64;
+            let width_delta = (width(speed_box) - width(reference_box)).abs();
+            let height_delta = (height(speed_box) - height(reference_box)).abs();
+            max_width_delta = max_width_delta.max(width_delta);
+            max_height_delta = max_height_delta.max(height_delta);
+            min_reference_width = min_reference_width.min(width(reference_box) as u32);
+            max_reference_width = max_reference_width.max(width(reference_box) as u32);
+            min_speed_width = min_speed_width.min(width(speed_box) as u32);
+            max_speed_width = max_speed_width.max(width(speed_box) as u32);
+            rows.push(serde_json::json!({
+                "sourceTime": source_time,
+                "referenceFrame": reference_frame_index,
+                "speedFrame": speed_frame_index,
+                "referenceBbox": [reference_box.0, reference_box.1, reference_box.2, reference_box.3],
+                "referenceWidth": width(reference_box),
+                "speedBbox": [speed_box.0, speed_box.1, speed_box.2, speed_box.3],
+                "speedWidth": width(speed_box),
+                "widthDelta": width_delta,
+                "heightDelta": height_delta,
+            }));
+        }
+        let reference_width_span =
+            i64::from(max_reference_width) - i64::from(min_reference_width);
+        let speed_span = i64::from(max_speed_width) - i64::from(min_speed_width);
+
+        let reference_probe = ffprobe_info(&reference_mp4);
+        let sped_probe = ffprobe_info(&sped_mp4);
+        let reference_duration = ffprobe_video_stream(&reference_probe)["duration"]
+            .as_str()
+            .and_then(|raw| raw.parse::<f64>().ok())
+            .unwrap_or(0.0);
+        let sped_duration = ffprobe_video_stream(&sped_probe)["duration"]
+            .as_str()
+            .and_then(|raw| raw.parse::<f64>().ok())
+            .unwrap_or(0.0);
+        let durations_match = (reference_duration - 10.0).abs() <= 0.05
+            && (sped_duration - 5.0).abs() <= 0.05;
+
+        let pass = if phase == "pre-fix" {
+            max_width_delta >= 40
+                && speed_span <= 6
+                && reference_width_span >= 35
+                && durations_match
+        } else {
+            max_width_delta <= 6
+                && max_height_delta <= 6
+                && (speed_span - reference_width_span).abs() <= 8
+                && durations_match
+        };
+
+        let summary = serde_json::json!({
+            "at": now_iso(),
+            "phase": phase,
+            "purpose": "changeClipSpeed() remaps keyframes onto the new source timeline instead of clamping future keys onto the shortened end and flattening the curve",
+            "fixture": fixture.to_string_lossy(),
+            "canvas": [640, 360],
+            "fps": 30,
+            "referenceProject": evidence.join("reference.project.json").to_string_lossy(),
+            "speedProject": evidence.join(&phase).join("speed.project.json").to_string_lossy(),
+            "outputs": {
+                "reference": reference_mp4.to_string_lossy(),
+                "speed": sped_mp4.to_string_lossy(),
+                "referenceSizeBytes": reference_result.size_bytes,
+                "speedSizeBytes": sped_result.size_bytes,
+                "referenceDurationSec": reference_duration,
+                "speedDurationSec": sped_duration,
+            },
+            "measurement": {
+                "frames": rows,
+                "maxWidthDeltaPx": max_width_delta,
+                "maxHeightDeltaPx": max_height_delta,
+                "referenceWidthSpanPx": reference_width_span,
+                "speedWidthSpanPx": speed_span,
+            },
+            "tolerances": {
+                "postFixMaxWidthDeltaPx": 6,
+                "postFixMaxHeightDeltaPx": 6,
+                "preFixExpectedMinWidthDeltaPx": 40,
+                "durationToleranceSec": 0.05,
+            },
+            "renderLog": log,
+            "pass": pass,
+        });
+        std::fs::write(
+            out_dir.join("ffmpeg.json"),
+            serde_json::to_vec_pretty(&summary).unwrap(),
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(
+            pass,
+            "speed keyframe parity failed for phase {phase}: maxWidthDelta={max_width_delta}px, maxHeightDelta={max_height_delta}px, referenceWidthSpan={reference_width_span}, speedWidthSpan={speed_span}, durations=({reference_duration:.3},{sped_duration:.3})\n{}",
+            serde_json::to_string_pretty(&rows).unwrap()
+        );
+    }
+
+
     fn preview_agrees_with_export_peak(export_peak: f64) -> bool {
         // The preview plays the 0.3 tone bed at gain 1.0 (modulo the shared
         // limiter, which does not engage below the 0.88 knee).

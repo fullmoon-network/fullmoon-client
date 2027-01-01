@@ -1311,6 +1311,38 @@ export function trimClip(
   return normalizeProject(next);
 }
 
+/** Re-anchor clip-local keyframes when playback speed changes. Keyframes
+ *  inside the source span keep the same source moment (`at * newBase / oldBase`)
+ *  and keyframes inside the freeze hold keep their offset from the source end,
+ *  because speed changes the source timeline while `freeze` stays real-time.
+ *  Without this, normalizeProject() clamped future keyframes onto the shorter
+ *  duration and dedupe let the endpoint overwrite the interior curve: 1x -> 2x
+ *  flattened a 10s 0.3/0.9/0.3 animation to a constant 0.3. */
+function remapKeyframesForSpeed(
+  keyframes: StudioKeyframe[],
+  oldBase: number,
+  newBase: number,
+  newDuration: number,
+): StudioKeyframe[] {
+  if (!keyframes.length) return keyframes;
+  if (!(oldBase > 1e-6) || !(newBase > 1e-6) || Math.abs(newBase - oldBase) <= 1e-12) {
+    return keyframes;
+  }
+  const ratio = newBase / oldBase;
+  return keyframes
+    .map((keyframe) => ({
+      ...keyframe,
+      at: clamp(
+        keyframe.at <= oldBase
+          ? keyframe.at * ratio
+          : newBase + (keyframe.at - oldBase),
+        0,
+        newDuration,
+      ),
+    }))
+    .sort((a, b) => a.at - b.at);
+}
+
 export function changeClipSpeed(project: StudioProject, clipId: string, speed: number): StudioProject {
   const next = cloneProject(project);
   const found = locateClip(next, clipId);
@@ -1322,12 +1354,15 @@ export function changeClipSpeed(project: StudioProject, clipId: string, speed: n
   // Re-selecting the active preset is not an edit: returning the same project
   // keeps a dead undo step (and the wiped Redo future) out of the history.
   if (nextSpeed === clip.speed) return project;
+  const oldBase = clip.sourceSpan / clamp(clip.speed, MIN_SPEED, MAX_SPEED);
   // Keep the same source range on screen: timeline length is
   // sourceSpan / speed + freeze (same base as setClipFreeze and
   // syncClipSpanToDuration). Dividing by the old and the new speed compounded
   // the change, so 2x -> 4x halved the clip twice and 4x -> 1x never came back.
   clip.speed = nextSpeed;
-  clip.duration = Math.max(MIN_CLIP_SEC, clip.sourceSpan / clip.speed + clip.freeze);
+  const newBase = clip.sourceSpan / clip.speed;
+  clip.duration = Math.max(MIN_CLIP_SEC, newBase + clip.freeze);
+  clip.keyframes = remapKeyframesForSpeed(clip.keyframes, oldBase, newBase, clip.duration);
   next.updatedAt = nowIso();
   return normalizeProject(next);
 }

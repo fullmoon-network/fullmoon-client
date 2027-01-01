@@ -5675,3 +5675,96 @@ test("E3: silent clip-library source does not duck the preview mix after studio_
   assert.ok(studioRs.includes("if !probe.has_audio {"));
   assert.ok(studioRs.includes("buckets: vec![],\n            peak: Some(0.0),\n            channels: probe.channels,"));
 });
+
+test("E3: changing clip speed remaps keyframes to the new clip timeline instead of flattening them", () => {
+  const asset: StudioAsset = {
+    id: "asset-speed-kf",
+    name: "speed-kf.mp4",
+    kind: "video",
+    path: "/speed-kf.mp4",
+    durationSec: 10,
+    width: 640,
+    height: 360,
+    fps: 30,
+    hasAudio: false,
+    sizeBytes: 10,
+  };
+  let project = model.createBlankProject("speed-keyframes");
+  project = model.addClip(
+    project,
+    project.tracks[0].id,
+    model.mediaClipFromAsset(asset, "video", 0, "speed-kf"),
+  );
+  let clip = model.locateClip(project, "speed-kf")!.clip;
+  clip.keyframes = [
+    { ...model.makeKeyframe(0, { scale: 0.3 }), id: "k0", easing: "linear" },
+    { ...model.makeKeyframe(5, { scale: 0.9 }), id: "k1", easing: "linear" },
+    { ...model.makeKeyframe(10, { scale: 0.3 }), id: "k2", easing: "linear" },
+  ];
+  project = model.normalizeProject(project);
+
+  // 1x -> 2x shortens the 10s source timeline to 5s. Keyframes must stay on
+  // the same source moments (0/2.5/5s); the old code left 5s/10s in place,
+  // normalizeProject() clamped 10s onto 5s, and dedupe kept the endpoint 0.3
+  // over the interior peak 0.9, flattening the animation to a constant 0.3.
+  const fast = model.changeClipSpeed(project, "speed-kf", 2);
+  clip = model.locateClip(fast, "speed-kf")!.clip;
+  assert.equal(clip.duration, 5);
+  assert.deepEqual(
+    clip.keyframes.map((keyframe) => [keyframe.id, keyframe.at, keyframe.scale, keyframe.easing]),
+    [
+      ["k0", 0, 0.3, "linear"],
+      ["k1", 2.5, 0.9, "linear"],
+      ["k2", 5, 0.3, "linear"],
+    ],
+  );
+  assert.deepEqual(
+    [0, 1.25, 2.5, 3.75, 5].map((time) => Number(model.transformAt(clip, time).scale.toFixed(6))),
+    [0.3, 0.6, 0.9, 0.6, 0.3],
+  );
+
+  // 2x -> 0.5x stretches the source timeline to 20s. Using the prior
+  // remapped curve, the same source anchors land at 0/10/20s instead of
+  // ending the animation at 5s and holding the last value for 15s.
+  const slow = model.changeClipSpeed(fast, "speed-kf", 0.5);
+  clip = model.locateClip(slow, "speed-kf")!.clip;
+  assert.equal(clip.duration, 20);
+  assert.deepEqual(
+    clip.keyframes.map((keyframe) => [keyframe.id, keyframe.at, keyframe.scale]),
+    [
+      ["k0", 0, 0.3],
+      ["k1", 10, 0.9],
+      ["k2", 20, 0.3],
+    ],
+  );
+  assert.deepEqual(
+    [0, 5, 10, 15, 20].map((time) => Number(model.transformAt(clip, time).scale.toFixed(6))),
+    [0.3, 0.6, 0.9, 0.6, 0.3],
+  );
+
+  // A freeze hold is real-time still footage, so source keyframes scale with
+  // sourceSpan/speed while keyframes inside the hold keep their offset from
+  // the source end (and the clip still ends at 5s + 2s = 7s).
+  let frozen = model.cloneProject(project);
+  frozen = model.setClipFreeze(frozen, "speed-kf", 2);
+  clip = model.locateClip(frozen, "speed-kf")!.clip;
+  clip.keyframes = [
+    { ...model.makeKeyframe(0, { scale: 0.3 }), id: "k0", easing: "linear" },
+    { ...model.makeKeyframe(5, { scale: 0.9 }), id: "k1", easing: "linear" },
+    { ...model.makeKeyframe(10, { scale: 0.3 }), id: "k2", easing: "linear" },
+    { ...model.makeKeyframe(12, { scale: 0.1 }), id: "k3", easing: "linear" },
+  ];
+  frozen = model.normalizeProject(frozen);
+  const frozenFast = model.changeClipSpeed(frozen, "speed-kf", 2);
+  clip = model.locateClip(frozenFast, "speed-kf")!.clip;
+  assert.equal(clip.duration, 7);
+  assert.deepEqual(
+    clip.keyframes.map((keyframe) => [keyframe.at, keyframe.scale]),
+    [
+      [0, 0.3],
+      [2.5, 0.9],
+      [5, 0.3],
+      [7, 0.1],
+    ],
+  );
+});
