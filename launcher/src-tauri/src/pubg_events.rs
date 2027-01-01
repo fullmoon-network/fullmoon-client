@@ -828,7 +828,7 @@ const ML_MODEL_BYTES: &[u8] = include_bytes!("../resources/pubg_vision_cnn.onnx"
 // tiny state head mistakes for gameplay cannot open the event gate.
 mod ml {
     use super::{
-        ContentMap, Detection, EventKind, Frame, ALIVE_ROI, BANNER_ROI, FEED_ROI, TOP_ROI,
+        ContentMap, Detection, EventKind, Frame, Rect, ALIVE_ROI, CENTER_ROI, FEED_ROI, TOP_ROI,
     };
     use std::io::Cursor;
     use std::sync::Arc;
@@ -837,14 +837,23 @@ mod ml {
 
     pub const FRAME_IN_W: usize = 160;
     pub const FRAME_IN_H: usize = 90;
-    pub const HUD_IN_W: usize = 128;
-    pub const HUD_IN_H: usize = 72;
-    const HUD_BANNER_H: usize = 24;
-    const HUD_FEED_H: usize = 24;
-    const HUD_TOP_H: usize = 12;
-    const HUD_ALIVE_H: usize = 12;
+    pub const HUD_IN_W: usize = 160;
+    pub const HUD_IN_H: usize = 200;
+    const HUD_BANNER_H: usize = 44;
+    const HUD_FEED_H: usize = 48;
+    const HUD_TOP_H: usize = 44;
+    const HUD_CENTER_H: usize = 48;
+    const HUD_ALIVE_H: usize = 16;
     const CANON_W: f32 = 320.0;
     const CANON_H: f32 = 180.0;
+    /// V2 banner band: a tighter bottom-centre banner ROI than the rule
+    /// engine's `BANNER_ROI` (which keeps the wider colour-blind area).
+    const ML_BANNER_ROI: Rect = Rect {
+        x: 110,
+        y: 114,
+        w: 105,
+        h: 24,
+    };
 
     pub const STATE_CLASSES: [&str; 4] =
         ["lobby_menu", "loading", "in_match_alive", "in_match_dead"];
@@ -854,16 +863,36 @@ mod ml {
     pub const STATE_DEAD: usize = 3;
 
     /// Minimum EMA state probability before the fail-closed gate opens.
-    pub const STATE_MIN: f32 = 0.55;
+    pub const STATE_MIN: f32 = 0.50;
     /// Minimum EMA / raw event probability for a confirmation.
     pub const EVENT_MIN: f32 = 0.50;
     /// Consecutive raw-argmax frames required before an event fires.
     pub const EVENT_CONFIRM: u8 = 2;
     /// EMA probability under which a fired event class re-arms.
-    pub const REARM: f32 = 0.30;
+    pub const REARM: f32 = 0.45;
     const STATE_ALPHA: f32 = 0.55;
-    const EVENT_ALPHA: f32 = 0.65;
+    const EVENT_ALPHA: f32 = 0.60;
     const RAW_MIN: f32 = 0.35;
+    /// Raw chicken-dinner probability that opens the gate on its own: the
+    /// WINNER overlay replaces the survival health bar, so the chicken class
+    /// itself is the health cue. Still requires an `in_match_alive` state.
+    const CHICKEN_RAW_MIN: f32 = 0.50;
+
+    /// Lens-local refractory periods (mirror of `scripts/v2_stream.py`
+    /// `cooldown_ms`). Deliberately shorter than the rule engine's
+    /// `EventKind::cooldown()`: a 3 Hz lens needs a 2..4 frame floor so that a
+    /// burst of kills inside one result banner can still fire twice, while a
+    /// single banner (its EMA stays above `REARM` for the whole glow) still
+    /// emits exactly once because it never re-arms.
+    fn ml_cooldown(kind: EventKind) -> std::time::Duration {
+        match kind {
+            EventKind::Headshot => std::time::Duration::from_millis(666),
+            EventKind::Kill => std::time::Duration::from_millis(1332),
+            EventKind::Knock => std::time::Duration::from_millis(666),
+            EventKind::Death => std::time::Duration::from_millis(4995),
+            EventKind::ChickenDinner => std::time::Duration::from_millis(9990),
+        }
+    }
 
     /// Fail-closed survival-HUD gate for `in_match_alive`. PUBG draws the
     /// player's health bar as a bright, low-saturation horizontal strip in the
@@ -942,7 +971,7 @@ mod ml {
 
         fn load(bytes: &[u8]) -> TractResult<Plan> {
             let fact_f = InferenceFact::dt_shape(f32::datum_type(), tvec!(1, 3, 90, 160));
-            let fact_h = InferenceFact::dt_shape(f32::datum_type(), tvec!(1, 3, 72, 128));
+            let fact_h = InferenceFact::dt_shape(f32::datum_type(), tvec!(1, 3, 200, 160));
             let plan = tract_onnx::onnx()
                 .model_for_read(&mut Cursor::new(bytes))?
                 .with_input_fact(0, fact_f)?
@@ -979,7 +1008,7 @@ mod ml {
                 return None;
             }
             let tf = Tensor::from_shape(&[1, 3, 90, 160], &self.frame_buf).ok()?;
-            let th = Tensor::from_shape(&[1, 3, 72, 128], &self.hud_buf).ok()?;
+            let th = Tensor::from_shape(&[1, 3, 200, 160], &self.hud_buf).ok()?;
             let out = ready.plan.run(tvec!(tf.into(), th.into())).ok()?;
             let state_logits = out.first()?.to_plain_array_view::<f32>().ok()?;
             let event_logits = out.get(1)?.to_plain_array_view::<f32>().ok()?;
@@ -1021,12 +1050,20 @@ mod ml {
 
             let state = argmax4(&ready.state_ema);
             let state_prob = ready.state_ema[state];
+            let raw_event = argmax6(&e);
             // Fail closed: an `in_match_alive` verdict must be backed by the
             // survival health HUD. `in_match_dead` keeps its own class (the
             // health bar is gone on the death screen) but cannot emit kill
-            // events, only the local player's own death.
+            // events, only the local player's own death. The WINNER overlay
+            // removes the survival bar, so a confident chicken_dinner raw
+            // verdict on an alive state opens the gate on its own.
+            let chicken_gate = state == STATE_ALIVE
+                && raw_event == 5
+                && e[5] >= CHICKEN_RAW_MIN;
             let gate_open = state_prob >= STATE_MIN
-                && (state == STATE_DEAD || (state == STATE_ALIVE && health_hud_recent));
+                && (state == STATE_DEAD
+                    || (state == STATE_ALIVE && health_hud_recent)
+                    || chicken_gate);
             // The in-match death state keeps attribution off other players'
             // banners: only the local player's own death can fire.
             let allowed_events = if state == STATE_ALIVE {
@@ -1037,7 +1074,6 @@ mod ml {
                 [false; 6]
             };
 
-            let raw_event = argmax6(&e);
             for c in 0..6 {
                 if gate_open && allowed_events[c] && raw_event == c && e[c] >= RAW_MIN {
                     ready.event_run[c] = ready.event_run[c].saturating_add(1);
@@ -1059,7 +1095,7 @@ mod ml {
                 && ready.event_run[event] >= EVENT_CONFIRM
             {
                 let cooldown = match event_kind(event) {
-                    Some(kind) => kind.cooldown(),
+                    Some(kind) => ml_cooldown(kind),
                     None => std::time::Duration::from_secs(1),
                 };
                 let cool_ok = ready.last_emit[event]
@@ -1096,7 +1132,8 @@ mod ml {
             return false;
         }
         let plane = HUD_IN_H * HUD_IN_W;
-        let first_row = HUD_BANNER_H + HUD_FEED_H + HUD_TOP_H + HUD_ALIVE_H - ALIVE_HUD_ROWS;
+        let first_row = HUD_BANNER_H + HUD_FEED_H + HUD_TOP_H + HUD_CENTER_H + HUD_ALIVE_H
+            - ALIVE_HUD_ROWS;
         let mut white_cols = 0usize;
         let mut white_cells = 0usize;
         for x in 0..HUD_IN_W {
@@ -1270,9 +1307,9 @@ mod ml {
         }
     }
 
-    /// Reproduce `common.prepare_inputs`: canonical 320x180 sampling for the
-    /// whole frame (160x90) plus the banner/feed/top/alive HUD montage
-    /// (24+24+12+12 = 72 rows x 128).
+    /// Reproduce `common_v2.prepare_inputs`: canonical 320x180 sampling for
+    /// the whole frame (160x90) plus the banner/feed/top/center/alive HUD
+    /// montage (44+48+44+48+16 = 200 rows x 160).
     pub fn preprocess(
         frame: &Frame<'_>,
         content: Option<ContentMap>,
@@ -1295,7 +1332,7 @@ mod ml {
         let hp = HUD_IN_H * HUD_IN_W;
         sample_rect_chw(
             frame.rgb, w, h,
-            (BANNER_ROI.x, BANNER_ROI.y, BANNER_ROI.w, BANNER_ROI.h),
+            (ML_BANNER_ROI.x, ML_BANNER_ROI.y, ML_BANNER_ROI.w, ML_BANNER_ROI.h),
             HUD_IN_W, HUD_BANNER_H, hud_buf, hp, 0, content,
         );
         sample_rect_chw(
@@ -1310,8 +1347,15 @@ mod ml {
         );
         sample_rect_chw(
             frame.rgb, w, h,
+            (CENTER_ROI.x, CENTER_ROI.y, CENTER_ROI.w, CENTER_ROI.h),
+            HUD_IN_W, HUD_CENTER_H, hud_buf, hp,
+            HUD_BANNER_H + HUD_FEED_H + HUD_TOP_H, content,
+        );
+        sample_rect_chw(
+            frame.rgb, w, h,
             (ALIVE_ROI.x, ALIVE_ROI.y, ALIVE_ROI.w, ALIVE_ROI.h),
-            HUD_IN_W, HUD_ALIVE_H, hud_buf, hp, HUD_BANNER_H + HUD_FEED_H + HUD_TOP_H, content,
+            HUD_IN_W, HUD_ALIVE_H, hud_buf, hp,
+            HUD_BANNER_H + HUD_FEED_H + HUD_TOP_H + HUD_CENTER_H, content,
         );
         Some(())
     }
@@ -11652,7 +11696,7 @@ mod tests {
         let mut hb = vec![0.0f32; 3 * ml::HUD_IN_H * ml::HUD_IN_W];
         ml::preprocess(&frame, None, &mut fb, &mut hb).unwrap();
         // feed ROI sits in the dark right half
-        let feed_row = 24 + 12;
+        let feed_row = 44 + 12;
         let dark = hb[feed_row * ml::HUD_IN_W + 100];
         assert!(dark < -0.9, "expected dark feed sample, got {dark}");
         // map the window's own canonical space onto the left half of the frame
@@ -11666,8 +11710,9 @@ mod tests {
     #[test]
     fn ml_preprocess_matches_python_reference() {
         // Deterministic 640x360 pattern; reference values computed with
-        // scripts/common.py `prepare_inputs` (float32, no quantisation),
-        // banner/feed/top/alive HUD montage (24+24+12+12 rows x 128).
+        // scripts/common_v2.py `prepare_inputs` (float32, no quantisation),
+        // banner/feed/top/center/alive HUD montage (44+48+44+48+16 = 200 rows
+        // x 160).
         let (w, h) = (640usize, 360usize);
         let mut rgb = vec![0u8; w * h * 3];
         for y in 0..h {
@@ -11684,21 +11729,24 @@ mod tests {
         ml::preprocess(&frame, None, &mut fb, &mut hb).unwrap();
         let fs: f64 = fb.iter().map(|&v| v as f64).sum();
         let hs: f64 = hb.iter().map(|&v| v as f64).sum();
-        assert!((fs - (-169.91294)).abs() < 0.01, "frame sum {fs}");
-        assert!((hs - 6.7086573).abs() < 0.01, "hud sum {hs}");
+        assert!((fs - (-169.91293734312057)).abs() < 0.01, "frame sum {fs}");
+        assert!((hs - 15.770367562770844).abs() < 0.01, "hud sum {hs}");
         let near = |a: f32, b: f32, name: &str| {
             assert!((a - b).abs() < 1e-4, "{name}: rust {a} vs python {b}");
         };
         let f_plane = ml::FRAME_IN_H * ml::FRAME_IN_W;
         let h_plane = ml::HUD_IN_H * ml::HUD_IN_W;
-        near(fb[0], -0.7647059, "frame[0,0,0]");
-        near(fb[2 * f_plane + 89 * 160 + 159], -0.2470588, "frame[2,89,159]");
-        near(hb[0], -0.43137252, "hud[0,0,0]");
-        near(hb[h_plane + 47 * 128 + 64], 0.41229510, "hud[1,47,64]");
-        near(hb[2 * h_plane + 71 * 128 + 127], 0.51168263, "hud[2,71,127]");
-        near(hb[12 * 128 + 32], 0.72941172, "hud[0,12,32]");
-        near(hb[h_plane + 30 * 128 + 96], -0.39685482, "hud[1,30,96]");
-        near(hb[2 * h_plane + 60 * 128 + 10], -0.34795713, "hud[2,60,10]");
+        near(fb[0], -0.7647058963775635, "frame[0,0,0]");
+        near(fb[2 * f_plane + 89 * 160 + 159], -0.24705880880355835, "frame[2,89,159]");
+        near(hb[0], 0.20537006855010986, "hud[0,0,0]");
+        near(hb[h_plane + 47 * 160 + 64], -0.624738872051239, "hud[1,47,64]");
+        near(hb[2 * h_plane + 199 * 160 + 159], 0.5382353067398071, "hud[2,199,159]");
+        near(hb[12 * 160 + 32], -0.16967427730560303, "hud[0,12,32]");
+        near(hb[h_plane + 30 * 160 + 96], 0.19904375076293945, "hud[1,30,96]");
+        near(hb[2 * h_plane + 60 * 160 + 10], 0.07382404804229736, "hud[2,60,10]");
+        near(hb[150 * 160 + 80], -0.01725524663925171, "hud[0,150,80]");
+        near(hb[h_plane + 190 * 160 + 100], -0.4833333492279053, "hud[1,190,100]");
+        near(hb[2 * h_plane + 170 * 160 + 50], 0.917658805847168, "hud[2,170,50]");
     }
 
 }
