@@ -293,6 +293,13 @@ pub struct Vision {
     /// A scene cut was seen; classify the replacement screen once its short
     /// warm-up ends.
     cut_pending: bool,
+    /// Optional tract-onnx screen-state / event lens. `None` keeps the pure
+    /// rule engine (unit-test fixtures); `Some` (production) makes the CNN the
+    /// only event source behind a fail-closed screen-state gate.
+    ml: Option<ml::MlLens>,
+    /// Last CNN verdict: (state class, state prob, event class, event prob,
+    /// health HUD present, gate open).
+    ml_last: Option<(usize, f32, usize, f32, bool, bool)>,
 }
 
 impl Default for Vision {
@@ -332,6 +339,22 @@ const ALIVE_ROI: Rect = Rect {
     y: 158,
     w: 100,
     h: 16,
+};
+/// Bottom-centre result banner ("YOU KILLED / YOU KNOCKED OUT / N KILLS")
+/// in the same 320x180 canonical space; sampled by the CNN HUD montage.
+const BANNER_ROI: Rect = Rect {
+    x: 96,
+    y: 108,
+    w: 128,
+    h: 36,
+};
+/// Top-centre compass strip + "WINNER! WINNER! CHICKEN DINNER!" banner;
+/// sampled by the CNN HUD montage.
+const TOP_ROI: Rect = Rect {
+    x: 78,
+    y: 4,
+    w: 164,
+    h: 48,
 };
 /// Minimum foreground, light-bar and horizontal-span fractions of `ALIVE_ROI`
 /// for the health bar to count as present.
@@ -783,6 +806,518 @@ fn band_relative_shape_change(
     best.unwrap_or_default()
 }
 
+/// Embedded 2-head CNN weights (<= 5 MB) trained by
+/// `/mnt/ssd240/pubg-ml/scripts/train_pubg_cnn.py` on the video-level split
+/// manifest. `Vision::production` runs it through tract-onnx.
+const ML_MODEL_BYTES: &[u8] = include_bytes!("../resources/pubg_vision_cnn.onnx");
+
+// ─────────────── tract-onnx screen-state / event lens (PUBG CNN) ───────────────
+//
+// A lightweight 2-head CNN classifies every 3 Hz frame:
+//   state : lobby_menu / loading / in_match_alive / in_match_dead
+//   event : none / knock / kill / headshot / death / chicken_dinner
+//
+// The network only ever sees the RGB bytes of the OS screen capture the rule
+// engine already reads. It never opens the game process, its memory, its
+// network traffic, a graphics hook or an input injection path.
+//
+// The lens is fail-closed: an unloadable model, an inference error, an
+// uncertain / non-gameplay state head, or an unconfirmed event emit nothing.
+// An `in_match_alive` verdict additionally requires the bottom-centre survival
+// health bar in the HUD anchor, so an out-of-domain lobby/menu screen that the
+// tiny state head mistakes for gameplay cannot open the event gate.
+mod ml {
+    use super::{
+        ContentMap, Detection, EventKind, Frame, ALIVE_ROI, BANNER_ROI, FEED_ROI, TOP_ROI,
+    };
+    use std::io::Cursor;
+    use std::sync::Arc;
+    use std::time::Instant;
+    use tract_onnx::prelude::*;
+
+    pub const FRAME_IN_W: usize = 160;
+    pub const FRAME_IN_H: usize = 90;
+    pub const HUD_IN_W: usize = 128;
+    pub const HUD_IN_H: usize = 72;
+    const HUD_BANNER_H: usize = 24;
+    const HUD_FEED_H: usize = 24;
+    const HUD_TOP_H: usize = 12;
+    const HUD_ALIVE_H: usize = 12;
+    const CANON_W: f32 = 320.0;
+    const CANON_H: f32 = 180.0;
+
+    pub const STATE_CLASSES: [&str; 4] =
+        ["lobby_menu", "loading", "in_match_alive", "in_match_dead"];
+    pub const EVENT_CLASSES: [&str; 6] =
+        ["none", "knock", "kill", "headshot", "death", "chicken_dinner"];
+    pub const STATE_ALIVE: usize = 2;
+    pub const STATE_DEAD: usize = 3;
+
+    /// Minimum EMA state probability before the fail-closed gate opens.
+    pub const STATE_MIN: f32 = 0.55;
+    /// Minimum EMA / raw event probability for a confirmation.
+    pub const EVENT_MIN: f32 = 0.50;
+    /// Consecutive raw-argmax frames required before an event fires.
+    pub const EVENT_CONFIRM: u8 = 2;
+    /// EMA probability under which a fired event class re-arms.
+    pub const REARM: f32 = 0.30;
+    const STATE_ALPHA: f32 = 0.55;
+    const EVENT_ALPHA: f32 = 0.65;
+    const RAW_MIN: f32 = 0.35;
+
+    /// Fail-closed survival-HUD gate for `in_match_alive`. PUBG draws the
+    /// player's health bar as a bright, low-saturation horizontal strip in the
+    /// bottom rows of ALIVE_ROI while a match is live; lobby and loading
+    /// screens do not have that strip. A small ring buffer holds the cue for
+    /// a few frames so a brief occlusion or compression artefact does not
+    /// close the gate mid-fight.
+    const ALIVE_HUD_ROWS: usize = 4;
+    const ALIVE_HUD_MIN_SPAN: f32 = 0.20;
+    const ALIVE_HUD_MIN_WHITE: f32 = 0.04;
+    const ALIVE_HUD_HOLD_FRAMES: usize = 10;
+    const ALIVE_HUD_MIN_HITS: usize = 2;
+
+    pub const SOURCE: &str = "ml";
+
+    type Plan = Arc<tract_onnx::tract_core::plan::SimplePlan<TypedFact, Box<dyn TypedOp>>>;
+
+    struct Ready {
+        plan: Plan,
+        state_ema: [f32; 4],
+        event_ema: [f32; 6],
+        event_run: [u8; 6],
+        armed: [bool; 6],
+        last_emit: [Option<Instant>; 6],
+        alive_hud: [bool; ALIVE_HUD_HOLD_FRAMES],
+        alive_hud_pos: usize,
+        frames: u64,
+    }
+
+    /// Result of one inference step. `None` from `step` means the model could
+    /// not run, so the caller must fail closed (emit nothing).
+    #[derive(Debug, Clone)]
+    pub struct Step {
+        pub state: usize,
+        pub state_prob: f32,
+        pub event: usize,
+        pub event_prob: f32,
+        pub health_hud: bool,
+        pub gate_open: bool,
+        pub emit: Option<Detection>,
+    }
+
+    pub struct MlLens {
+        ready: Option<Ready>,
+        frame_buf: Vec<f32>,
+        hud_buf: Vec<f32>,
+    }
+
+    impl MlLens {
+        /// Build the lens from the embedded ONNX model. Any load failure
+        /// leaves the lens permanently faulted so every frame fails closed.
+        pub fn from_bytes(bytes: &'static [u8]) -> Self {
+            let ready = match Self::load(bytes) {
+                Ok(plan) => Some(Ready {
+                    plan,
+                    state_ema: [0.0; 4],
+                    event_ema: [0.0; 6],
+                    event_run: [0; 6],
+                    armed: [true; 6],
+                    last_emit: [None; 6],
+                    alive_hud: [false; ALIVE_HUD_HOLD_FRAMES],
+                    alive_hud_pos: 0,
+                    frames: 0,
+                }),
+                Err(e) => {
+                    eprintln!("[clips] pubg vision CNN unavailable; fail-closed: {e:#}");
+                    None
+                }
+            };
+            Self {
+                ready,
+                frame_buf: vec![0.0; 3 * FRAME_IN_H * FRAME_IN_W],
+                hud_buf: vec![0.0; 3 * HUD_IN_H * HUD_IN_W],
+            }
+        }
+
+        fn load(bytes: &[u8]) -> TractResult<Plan> {
+            let fact_f = InferenceFact::dt_shape(f32::datum_type(), tvec!(1, 3, 90, 160));
+            let fact_h = InferenceFact::dt_shape(f32::datum_type(), tvec!(1, 3, 72, 128));
+            let plan = tract_onnx::onnx()
+                .model_for_read(&mut Cursor::new(bytes))?
+                .with_input_fact(0, fact_f)?
+                .with_input_fact(1, fact_h)?
+                .into_optimized()?
+                .into_runnable()?;
+            Ok(plan)
+        }
+
+        pub fn is_ready(&self) -> bool {
+            self.ready.is_some()
+        }
+
+        pub fn load_error_is_fail_closed(&self) -> bool {
+            self.ready.is_none()
+        }
+
+        /// Run the CNN over one captured frame and advance the smoothing
+        /// state. Returns `None` whenever the model cannot be evaluated —
+        /// the caller must then emit nothing (fail-closed).
+        pub fn step(
+            &mut self,
+            frame: &Frame<'_>,
+            content: Option<ContentMap>,
+            now: Instant,
+        ) -> Option<Step> {
+            let ready = self.ready.as_mut()?;
+            preprocess(frame, content, &mut self.frame_buf, &mut self.hud_buf)?;
+            // Fail closed on degenerate captures (black screen, minimised or
+            // occluded window, capture fault). The LCN front end normalises
+            // contrast per pixel, so a constant image carries no information
+            // and the network biases alone must never be allowed to fire.
+            if is_flat(&self.frame_buf) || is_flat(&self.hud_buf) {
+                return None;
+            }
+            let tf = Tensor::from_shape(&[1, 3, 90, 160], &self.frame_buf).ok()?;
+            let th = Tensor::from_shape(&[1, 3, 72, 128], &self.hud_buf).ok()?;
+            let out = ready.plan.run(tvec!(tf.into(), th.into())).ok()?;
+            let state_logits = out.first()?.to_plain_array_view::<f32>().ok()?;
+            let event_logits = out.get(1)?.to_plain_array_view::<f32>().ok()?;
+            if state_logits.len() != 4 || event_logits.len() != 6 {
+                return None;
+            }
+            let s = softmax4([
+                state_logits[[0, 0]] as f32,
+                state_logits[[0, 1]] as f32,
+                state_logits[[0, 2]] as f32,
+                state_logits[[0, 3]] as f32,
+            ]);
+            let e = softmax6([
+                event_logits[[0, 0]] as f32,
+                event_logits[[0, 1]] as f32,
+                event_logits[[0, 2]] as f32,
+                event_logits[[0, 3]] as f32,
+                event_logits[[0, 4]] as f32,
+                event_logits[[0, 5]] as f32,
+            ]);
+            if ready.frames == 0 {
+                ready.state_ema = s;
+                ready.event_ema = e;
+            } else {
+                for i in 0..4 {
+                    ready.state_ema[i] = STATE_ALPHA * ready.state_ema[i] + (1.0 - STATE_ALPHA) * s[i];
+                }
+                for i in 0..6 {
+                    ready.event_ema[i] = EVENT_ALPHA * ready.event_ema[i] + (1.0 - EVENT_ALPHA) * e[i];
+                }
+            }
+            ready.frames += 1;
+
+            let health_hud = alive_hud_present(&self.hud_buf);
+            ready.alive_hud[ready.alive_hud_pos] = health_hud;
+            ready.alive_hud_pos = (ready.alive_hud_pos + 1) % ALIVE_HUD_HOLD_FRAMES;
+            let health_hud_recent = ready.alive_hud.iter().filter(|&&seen| seen).count()
+                >= ALIVE_HUD_MIN_HITS;
+
+            let state = argmax4(&ready.state_ema);
+            let state_prob = ready.state_ema[state];
+            // Fail closed: an `in_match_alive` verdict must be backed by the
+            // survival health HUD. `in_match_dead` keeps its own class (the
+            // health bar is gone on the death screen) but cannot emit kill
+            // events, only the local player's own death.
+            let gate_open = state_prob >= STATE_MIN
+                && (state == STATE_DEAD || (state == STATE_ALIVE && health_hud_recent));
+            // The in-match death state keeps attribution off other players'
+            // banners: only the local player's own death can fire.
+            let allowed_events = if state == STATE_ALIVE {
+                [false, true, true, true, true, true]
+            } else if state == STATE_DEAD {
+                [false, false, false, false, true, false]
+            } else {
+                [false; 6]
+            };
+
+            let raw_event = argmax6(&e);
+            for c in 0..6 {
+                if gate_open && allowed_events[c] && raw_event == c && e[c] >= RAW_MIN {
+                    ready.event_run[c] = ready.event_run[c].saturating_add(1);
+                } else {
+                    ready.event_run[c] = 0;
+                }
+                if !ready.armed[c] && ready.event_ema[c] < REARM {
+                    ready.armed[c] = true;
+                }
+            }
+
+            let event = argmax6(&ready.event_ema);
+            let event_prob = ready.event_ema[event];
+            let mut emit = None;
+            if gate_open
+                && event != 0
+                && allowed_events[event]
+                && event_prob >= EVENT_MIN
+                && ready.event_run[event] >= EVENT_CONFIRM
+            {
+                let cooldown = match event_kind(event) {
+                    Some(kind) => kind.cooldown(),
+                    None => std::time::Duration::from_secs(1),
+                };
+                let cool_ok = ready.last_emit[event]
+                    .map_or(true, |t| now.saturating_duration_since(t) >= cooldown);
+                if ready.armed[event] && cool_ok {
+                    if let Some(kind) = event_kind(event) {
+                        emit = Some(Detection { kind, confidence: event_prob, roi: SOURCE });
+                        ready.armed[event] = false;
+                        ready.last_emit[event] = Some(now);
+                        ready.event_run[event] = 0;
+                    }
+                }
+            }
+
+            Some(Step {
+                state,
+                state_prob,
+                event,
+                event_prob,
+                health_hud,
+                gate_open,
+                emit,
+            })
+        }
+    }
+
+    /// True when the preprocessed HUD montage contains a bright, low
+    /// saturation horizontal strip in the bottom rows of the survival HUD
+    /// anchor (the in-match health bar). Values are in [-1, 1], so an 8-bit
+    /// sample is `(v + 1) * 127.5`; the white test matches `classify()` in the
+    /// rule engine (`luma >= 160`, channel spread <= 55).
+    pub(super) fn alive_hud_present(hud: &[f32]) -> bool {
+        if hud.len() != 3 * HUD_IN_H * HUD_IN_W {
+            return false;
+        }
+        let plane = HUD_IN_H * HUD_IN_W;
+        let first_row = HUD_BANNER_H + HUD_FEED_H + HUD_TOP_H + HUD_ALIVE_H - ALIVE_HUD_ROWS;
+        let mut white_cols = 0usize;
+        let mut white_cells = 0usize;
+        for x in 0..HUD_IN_W {
+            let mut column_white = false;
+            for y in first_row..HUD_IN_H {
+                let idx = y * HUD_IN_W + x;
+                let r = (hud[idx].clamp(-1.0, 1.0) + 1.0) * 127.5;
+                let g = (hud[plane + idx].clamp(-1.0, 1.0) + 1.0) * 127.5;
+                let b = (hud[2 * plane + idx].clamp(-1.0, 1.0) + 1.0) * 127.5;
+                let mx = r.max(g).max(b);
+                let mn = r.min(g).min(b);
+                let y_luma = (77.0 * r + 150.0 * g + 29.0 * b) / 256.0;
+                if y_luma >= 160.0 && mx - mn <= 55.0 {
+                    white_cells += 1;
+                    column_white = true;
+                }
+            }
+            if column_white {
+                white_cols += 1;
+            }
+        }
+        let cells = (HUD_IN_W * ALIVE_HUD_ROWS) as f32;
+        white_cols as f32 / HUD_IN_W as f32 >= ALIVE_HUD_MIN_SPAN
+            && white_cells as f32 / cells >= ALIVE_HUD_MIN_WHITE
+    }
+
+    /// True when a preprocessed tensor has (almost) no contrast left, i.e.
+    /// the capture is a flat colour / black screen.
+    fn is_flat(buf: &[f32]) -> bool {
+        let mut lo = f32::INFINITY;
+        let mut hi = f32::NEG_INFINITY;
+        for &v in buf {
+            if v < lo {
+                lo = v;
+            }
+            if v > hi {
+                hi = v;
+            }
+        }
+        !(hi - lo).is_finite() || (hi - lo) < 0.02
+    }
+
+    fn event_kind(class: usize) -> Option<EventKind> {
+        match class {
+            1 => Some(EventKind::Knock),
+            2 => Some(EventKind::Kill),
+            3 => Some(EventKind::Headshot),
+            4 => Some(EventKind::Death),
+            5 => Some(EventKind::ChickenDinner),
+            _ => None,
+        }
+    }
+
+    fn argmax4(v: &[f32; 4]) -> usize {
+        let mut best = 0;
+        for i in 1..4 {
+            if v[i] > v[best] {
+                best = i;
+            }
+        }
+        best
+    }
+
+    fn argmax6(v: &[f32; 6]) -> usize {
+        let mut best = 0;
+        for i in 1..6 {
+            if v[i] > v[best] {
+                best = i;
+            }
+        }
+        best
+    }
+
+    fn softmax4(v: [f32; 4]) -> [f32; 4] {
+        let m = v.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+        let e = [v[0] - m, v[1] - m, v[2] - m, v[3] - m];
+        let e = [e[0].exp(), e[1].exp(), e[2].exp(), e[3].exp()];
+        let s = e[0] + e[1] + e[2] + e[3];
+        [e[0] / s, e[1] / s, e[2] / s, e[3] / s]
+    }
+
+    fn softmax6(v: [f32; 6]) -> [f32; 6] {
+        let m = v.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+        let mut e = [0.0f32; 6];
+        for i in 0..6 {
+            e[i] = (v[i] - m).exp();
+        }
+        let s: f32 = e.iter().sum();
+        let mut o = [0.0f32; 6];
+        for i in 0..6 {
+            o[i] = e[i] / s;
+        }
+        o
+    }
+
+    /// Bilinear sample in the exact `scripts/common.py` convention: the
+    /// sample coordinate is a pixel coordinate whose pixel `i` covers
+    /// `[i, i+1)`, so the pre-normalisation shift is -0.5.
+    fn bilinear(rgb: &[u8], w: usize, h: usize, xs: f32, ys: f32) -> [f32; 3] {
+        let xf = xs - 0.5;
+        let yf = ys - 0.5;
+        let x0 = xf.floor() as i32;
+        let y0 = yf.floor() as i32;
+        let wx = xf - x0 as f32;
+        let wy = yf - y0 as f32;
+        let x1 = x0 + 1;
+        let y1 = y0 + 1;
+        let cx0 = x0.clamp(0, w as i32 - 1) as usize;
+        let cx1 = x1.clamp(0, w as i32 - 1) as usize;
+        let cy0 = y0.clamp(0, h as i32 - 1) as usize;
+        let cy1 = y1.clamp(0, h as i32 - 1) as usize;
+        let p00 = (cy0 * w + cx0) * 3;
+        let p01 = (cy0 * w + cx1) * 3;
+        let p10 = (cy1 * w + cx0) * 3;
+        let p11 = (cy1 * w + cx1) * 3;
+        let mut out = [0.0f32; 3];
+        for c in 0..3 {
+            let a = rgb[p00 + c] as f32 * (1.0 - wx) + rgb[p01 + c] as f32 * wx;
+            let b = rgb[p10 + c] as f32 * (1.0 - wx) + rgb[p11 + c] as f32 * wx;
+            out[c] = a * (1.0 - wy) + b * wy;
+        }
+        out
+    }
+
+    /// Sample a canonical HUD rect into one CHW plane of `dst`, normalising
+    /// (`v / 255 - 0.5) / 0.5` (i.e. to [-1, 1]).
+    /// Sample a canonical HUD rect into one CHW plane of `dst`. With a
+    /// `ContentMap` (Wayland output capture where the game window is a
+    /// sub-rect / rotated / flipped inside the frame) every sample point is
+    /// first mapped from window canonical space into output canonical space,
+    /// matching how the rule engine maps its ROIs. Without a map this is the
+    /// exact `scripts/common.py` direct bilinear sample.
+    #[allow(clippy::too_many_arguments)]
+    fn sample_rect_chw(
+        rgb: &[u8],
+        w: usize,
+        h: usize,
+        rect: (usize, usize, usize, usize),
+        out_w: usize,
+        out_h: usize,
+        dst: &mut [f32],
+        plane_stride: usize,
+        row_off: usize,
+        content: Option<ContentMap>,
+    ) {
+        let (rx, ry, rw, rh) = (
+            rect.0 as f32,
+            rect.1 as f32,
+            rect.2 as f32,
+            rect.3 as f32,
+        );
+        let sx = w as f32 / CANON_W;
+        let sy = h as f32 / CANON_H;
+        let norm = 1.0 / 127.5;
+        for j in 0..out_h {
+            let v = ry + (j as f32 + 0.5) * (rh / out_h as f32);
+            for i in 0..out_w {
+                let u = rx + (i as f32 + 0.5) * (rw / out_w as f32);
+                let (ou, ov) = match content {
+                    Some(c) => c.point(u as f64, v as f64),
+                    None => (u as f64, v as f64),
+                };
+                let xs = ou as f32 * sx;
+                let ys = ov as f32 * sy;
+                let px = bilinear(rgb, w, h, xs, ys);
+                let row = row_off + j;
+                for c in 0..3 {
+                    dst[c * plane_stride + row * out_w + i] = (px[c] * norm) - 1.0;
+                }
+            }
+        }
+    }
+
+    /// Reproduce `common.prepare_inputs`: canonical 320x180 sampling for the
+    /// whole frame (160x90) plus the banner/feed/top/alive HUD montage
+    /// (24+24+12+12 = 72 rows x 128).
+    pub fn preprocess(
+        frame: &Frame<'_>,
+        content: Option<ContentMap>,
+        frame_buf: &mut [f32],
+        hud_buf: &mut [f32],
+    ) -> Option<()> {
+        let w = frame.width;
+        let h = frame.height;
+        frame.rows()?;
+        if frame_buf.len() != 3 * FRAME_IN_H * FRAME_IN_W
+            || hud_buf.len() != 3 * HUD_IN_H * HUD_IN_W
+        {
+            return None;
+        }
+        let fp = FRAME_IN_H * FRAME_IN_W;
+        sample_rect_chw(
+            frame.rgb, w, h, (0, 0, 320, 180), FRAME_IN_W, FRAME_IN_H,
+            frame_buf, fp, 0, content,
+        );
+        let hp = HUD_IN_H * HUD_IN_W;
+        sample_rect_chw(
+            frame.rgb, w, h,
+            (BANNER_ROI.x, BANNER_ROI.y, BANNER_ROI.w, BANNER_ROI.h),
+            HUD_IN_W, HUD_BANNER_H, hud_buf, hp, 0, content,
+        );
+        sample_rect_chw(
+            frame.rgb, w, h,
+            (FEED_ROI.x, FEED_ROI.y, FEED_ROI.w, FEED_ROI.h),
+            HUD_IN_W, HUD_FEED_H, hud_buf, hp, HUD_BANNER_H, content,
+        );
+        sample_rect_chw(
+            frame.rgb, w, h,
+            (TOP_ROI.x, TOP_ROI.y, TOP_ROI.w, TOP_ROI.h),
+            HUD_IN_W, HUD_TOP_H, hud_buf, hp, HUD_BANNER_H + HUD_FEED_H, content,
+        );
+        sample_rect_chw(
+            frame.rgb, w, h,
+            (ALIVE_ROI.x, ALIVE_ROI.y, ALIVE_ROI.w, ALIVE_ROI.h),
+            HUD_IN_W, HUD_ALIVE_H, hud_buf, hp, HUD_BANNER_H + HUD_FEED_H + HUD_TOP_H, content,
+        );
+        Some(())
+    }
+}
+
+
 impl Vision {
     pub fn new() -> Self {
         Self::with_content(None)
@@ -816,7 +1351,19 @@ impl Vision {
             alive_frames: 0,
             non_gameplay: false,
             cut_pending: false,
+            ml: None,
+            ml_last: None,
         }
+    }
+
+    /// Production detector: the embedded tract-onnx CNN is the event source
+    /// and the fail-closed screen-state gate (lobby_menu / loading / uncertain
+    /// => no events). Model load failure leaves the lens faulted, so every
+    /// frame fails closed instead of falling back to un-gated rules.
+    pub fn production() -> Self {
+        let mut vision = Self::with_content(None);
+        vision.ml = Some(ml::MlLens::from_bytes(ML_MODEL_BYTES));
+        vision
     }
 
     fn set_content(&mut self, content: Option<ContentMap>) -> bool {
@@ -1632,6 +2179,70 @@ impl Vision {
     }
 
     pub fn analyze(&mut self, frame: &Frame, now: Instant) -> Vec<Detection> {
+        if self.ml.is_some() {
+            return self.analyze_ml(frame, now);
+        }
+        self.analyze_rules(frame, now)
+    }
+
+    /// Fail-closed CNN path used in production. The screen-state head gates
+    /// every event (lobby_menu / loading / low-confidence state => nothing is
+    /// emitted) and the lens' EMA smoothing + consecutive-frame confirmation
+    /// turns a multi-frame banner into a single emitted event.
+    fn analyze_ml(&mut self, frame: &Frame, now: Instant) -> Vec<Detection> {
+        let step = match self.ml.as_mut() {
+            Some(lens) => lens.step(frame, self.content, now),
+            None => None,
+        };
+        let Some(step) = step else {
+            // No model verdict (load failure, inference error, malformed
+            // frame): fail closed. `non_gameplay` stays latched so a
+            // downstream death hold can never arm from a fault.
+            self.non_gameplay = true;
+            self.ml_last = None;
+            return Vec::new();
+        };
+        self.ml_last = Some((
+            step.state,
+            step.state_prob,
+            step.event,
+            step.event_prob,
+            step.health_hud,
+            step.gate_open,
+        ));
+        self.non_gameplay = !step.gate_open;
+        let mut out = Vec::new();
+        if let Some(det) = step.emit {
+            if det.kind == EventKind::Headshot {
+                // A headshot kill is still a kill: mirror the rule engine's
+                // same-instant headshot + kill pair.
+                out.push(Detection {
+                    kind: EventKind::Kill,
+                    confidence: det.confidence * 0.95,
+                    roi: ml::SOURCE,
+                });
+            }
+            out.push(det);
+        }
+        out
+    }
+
+    /// Diagnostic view of the last CNN verdict: (state class, state prob,
+    /// event class, event prob, health HUD present, gate open).
+    pub fn ml_verdict(&self) -> Option<(&'static str, f32, &'static str, f32, bool, bool)> {
+        self.ml_last.map(|(s, sp, e, ep, health, gate)| {
+            (
+                ml::STATE_CLASSES[s],
+                sp,
+                ml::EVENT_CLASSES[e],
+                ep,
+                health,
+                gate,
+            )
+        })
+    }
+
+    fn analyze_rules(&mut self, frame: &Frame, now: Instant) -> Vec<Detection> {
         if self.sample_canonical(frame).is_none() {
             return Vec::new();
         }
@@ -2690,7 +3301,7 @@ async fn run_screen_target(exe: &Path, target: &CaptureTarget, pid: u32) -> Resu
     // The detector model belongs to the game session. A capture-reader
     // restart after a resize, unmap or window replacement must not forget a
     // death hold and start attributing the spectated player's kills.
-    let mut vision = Vision::new();
+    let mut vision = Vision::production();
     loop {
         // Wait for the replay buffer to be recording before reading screen
         // frames; a paused capture must not keep a screen reader alive.
@@ -2856,7 +3467,7 @@ async fn run_wayland_target(
     let mut failures = 0u32;
     // Keep one detector across output-mode/connection rebuilds so a resize or
     // output change cannot silently release the PUBG death hold.
-    let mut vision = Vision::new();
+    let mut vision = Vision::production();
     loop {
         while crate::recorder::playing()
             && crate::recorder::game_kind() == Some(GameKind::Pubg)
@@ -10865,6 +11476,229 @@ mod tests {
                 "{kind:?}: feed row before its matching banner merged the next row"
             );
         }
+    }
+
+
+    /// Offline harness used while evaluating real YouTube gameplay frames
+    /// (frames are piped in as raw 640x360 RGB24 on stdin, one JSON line per
+    /// frame is written on stdout).
+    #[test]
+    #[ignore]
+    fn ml_probe_stream() {
+        use std::io::{Read, Write};
+        let w = 640usize;
+        let h = 360usize;
+        let mut raw = vec![0u8; w * h * 3];
+        let start = Instant::now();
+        let use_ml = std::env::var("PUBG_ML").map(|v| v == "1").unwrap_or(false);
+        let mut vision = if use_ml { Vision::production() } else { Vision::new() };
+        let mut tick = 0u64;
+        let stdin = std::io::stdin();
+        let mut stdin = stdin.lock();
+        let stdout = std::io::stdout();
+        let mut out = std::io::BufWriter::new(stdout.lock());
+        loop {
+            match stdin.read_exact(&mut raw) {
+                Ok(()) => {}
+                Err(_) => break,
+            }
+            tick += 1;
+            let now = start + Duration::from_millis(tick * 333);
+            let dets = vision.analyze(
+                &Frame {
+                    width: w,
+                    height: h,
+                    rgb: &raw,
+                },
+                now,
+            );
+            let events: Vec<serde_json::Value> = dets
+                .iter()
+                .map(|d| {
+                    serde_json::json!({"k": d.kind.as_str(), "roi": d.roi, "c": d.confidence})
+                })
+                .collect();
+            let line = serde_json::json!({
+                "i": tick - 1,
+                "events": events,
+                "non_gameplay": vision.non_gameplay,
+                "ml": vision.ml_verdict().map(|(s, sp, e, ep, health, gate)| serde_json::json!({
+                    "state": s, "state_prob": sp, "event": e, "event_prob": ep,
+                    "health_hud": health, "gate_open": gate,
+                })),
+            });
+            writeln!(out, "{line}").unwrap();
+        }
+        out.flush().unwrap();
+    }
+
+
+    // ── tract-onnx 2-head CNN lens (production detector) ──────────────────
+
+    #[test]
+    fn ml_lens_loads_embedded_onnx_model() {
+        let lens = ml::MlLens::from_bytes(ML_MODEL_BYTES);
+        assert!(lens.is_ready(), "embedded pubg_vision_cnn.onnx failed to load");
+        assert!(!lens.load_error_is_fail_closed());
+        // The embedded model must stay within the <= 5 MB budget.
+        assert!(ML_MODEL_BYTES.len() <= 5 * 1024 * 1024,
+                "embedded ONNX is {} bytes", ML_MODEL_BYTES.len());
+    }
+
+    #[test]
+    fn ml_lens_fails_closed_on_malformed_model() {
+        let mut lens = ml::MlLens::from_bytes(b"this is not an onnx model");
+        assert!(!lens.is_ready());
+        assert!(lens.load_error_is_fail_closed());
+        let buf = vec![0u8; 64 * 36 * 3];
+        let frame = Frame { width: 64, height: 36, rgb: &buf };
+        assert!(lens.step(&frame, None, Instant::now()).is_none(),
+                "a faulted lens must not return a verdict");
+    }
+
+    #[test]
+    fn production_vision_is_ml_and_fails_closed_on_malformed_frame() {
+        let mut vision = Vision::production();
+        assert!(vision.ml.is_some(), "production detector must use the CNN lens");
+        let short = [0u8; 10];
+        let out = vision.analyze(&Frame { width: 640, height: 360, rgb: &short }, Instant::now());
+        assert!(out.is_empty());
+        assert!(vision.non_gameplay, "malformed frame must latch fail-closed");
+        assert!(vision.ml_verdict().is_none());
+    }
+
+    #[test]
+    fn production_vision_emits_nothing_on_flat_frames() {
+        let mut vision = Vision::production();
+        let buf = vec![0u8; FRAME_BYTES];
+        let start = Instant::now();
+        for i in 0..6u64 {
+            let out = vision.analyze(
+                &Frame { width: FRAME_W, height: FRAME_H, rgb: &buf },
+                start + Duration::from_millis(i * 333),
+            );
+            assert!(out.is_empty(), "flat frame emitted {out:?}");
+        }
+        // A flat capture (black screen / capture fault) is not a game frame:
+        // the lens must fail closed and report no verdict at all.
+        assert!(vision.ml_verdict().is_none(), "flat frame produced a verdict");
+        assert!(vision.non_gameplay, "flat frame must latch fail-closed");
+    }
+
+    #[test]
+    fn ml_alive_hud_gate_requires_white_bottom_health_bar() {
+        let len = 3 * ml::HUD_IN_H * ml::HUD_IN_W;
+        let plane = ml::HUD_IN_H * ml::HUD_IN_W;
+        let mut hud = vec![-1.0f32; len];
+        assert!(!ml::alive_hud_present(&hud));
+
+        // White strip across most of the bottom four rows of the ALIVE anchor.
+        let top = ml::HUD_IN_H - 4;
+        for y in top..ml::HUD_IN_H {
+            for x in 20..108 {
+                let idx = y * ml::HUD_IN_W + x;
+                for c in 0..3 {
+                    hud[c * plane + idx] = 1.0;
+                }
+            }
+        }
+        assert!(ml::alive_hud_present(&hud));
+
+        // The same white strip in the upper part of the anchor is not the
+        // bottom health bar.
+        let mut upper = vec![-1.0f32; len];
+        for y in 60..64 {
+            for x in 20..108 {
+                let idx = y * ml::HUD_IN_W + x;
+                for c in 0..3 {
+                    upper[c * plane + idx] = 1.0;
+                }
+            }
+        }
+        assert!(!ml::alive_hud_present(&upper));
+
+        // A narrow bright patch (span < 20%) is not a health bar.
+        let mut narrow = vec![-1.0f32; len];
+        for y in top..ml::HUD_IN_H {
+            for x in 0..10 {
+                let idx = y * ml::HUD_IN_W + x;
+                for c in 0..3 {
+                    narrow[c * plane + idx] = 1.0;
+                }
+            }
+        }
+        assert!(!ml::alive_hud_present(&narrow));
+    }
+
+    #[test]
+    fn ml_preprocess_respects_content_map() {
+        // A 640x360 frame whose left half is white and right half is black:
+        // without a content map the HUD feed ROI (right side) is dark; with a
+        // content map that shifts the window content to the left half, the
+        // same capture region must sample the bright pixels.
+        let w = 640usize;
+        let h = 360usize;
+        let mut rgb = vec![0u8; w * h * 3];
+        for y in 0..h {
+            for x in 0..(w / 2) {
+                let p = (y * w + x) * 3;
+                rgb[p] = 255;
+                rgb[p + 1] = 255;
+                rgb[p + 2] = 255;
+            }
+        }
+        let frame = Frame { width: w, height: h, rgb: &rgb };
+        let mut fb = vec![0.0f32; 3 * ml::FRAME_IN_H * ml::FRAME_IN_W];
+        let mut hb = vec![0.0f32; 3 * ml::HUD_IN_H * ml::HUD_IN_W];
+        ml::preprocess(&frame, None, &mut fb, &mut hb).unwrap();
+        // feed ROI sits in the dark right half
+        let feed_row = 24 + 12;
+        let dark = hb[feed_row * ml::HUD_IN_W + 100];
+        assert!(dark < -0.9, "expected dark feed sample, got {dark}");
+        // map the window's own canonical space onto the left half of the frame
+        let content = ContentMap { x: 0, y: 0, w: 160, h: 180, rotation: 0, flipped: false };
+        ml::preprocess(&frame, Some(content), &mut fb, &mut hb).unwrap();
+        let bright = hb[feed_row * ml::HUD_IN_W + 100];
+        assert!(bright > 0.9, "expected bright mapped feed sample, got {bright}");
+    }
+
+
+    #[test]
+    fn ml_preprocess_matches_python_reference() {
+        // Deterministic 640x360 pattern; reference values computed with
+        // scripts/common.py `prepare_inputs` (float32, no quantisation),
+        // banner/feed/top/alive HUD montage (24+24+12+12 rows x 128).
+        let (w, h) = (640usize, 360usize);
+        let mut rgb = vec![0u8; w * h * 3];
+        for y in 0..h {
+            for x in 0..w {
+                let p = (y * w + x) * 3;
+                rgb[p] = ((x * 7 + y * 13) % 256) as u8;
+                rgb[p + 1] = ((x * 3 + y * 29) % 256) as u8;
+                rgb[p + 2] = ((x * 11 + y * 5) % 256) as u8;
+            }
+        }
+        let frame = Frame { width: w, height: h, rgb: &rgb };
+        let mut fb = vec![0.0f32; 3 * ml::FRAME_IN_H * ml::FRAME_IN_W];
+        let mut hb = vec![0.0f32; 3 * ml::HUD_IN_H * ml::HUD_IN_W];
+        ml::preprocess(&frame, None, &mut fb, &mut hb).unwrap();
+        let fs: f64 = fb.iter().map(|&v| v as f64).sum();
+        let hs: f64 = hb.iter().map(|&v| v as f64).sum();
+        assert!((fs - (-169.91294)).abs() < 0.01, "frame sum {fs}");
+        assert!((hs - 6.7086573).abs() < 0.01, "hud sum {hs}");
+        let near = |a: f32, b: f32, name: &str| {
+            assert!((a - b).abs() < 1e-4, "{name}: rust {a} vs python {b}");
+        };
+        let f_plane = ml::FRAME_IN_H * ml::FRAME_IN_W;
+        let h_plane = ml::HUD_IN_H * ml::HUD_IN_W;
+        near(fb[0], -0.7647059, "frame[0,0,0]");
+        near(fb[2 * f_plane + 89 * 160 + 159], -0.2470588, "frame[2,89,159]");
+        near(hb[0], -0.43137252, "hud[0,0,0]");
+        near(hb[h_plane + 47 * 128 + 64], 0.41229510, "hud[1,47,64]");
+        near(hb[2 * h_plane + 71 * 128 + 127], 0.51168263, "hud[2,71,127]");
+        near(hb[12 * 128 + 32], 0.72941172, "hud[0,12,32]");
+        near(hb[h_plane + 30 * 128 + 96], -0.39685482, "hud[1,30,96]");
+        near(hb[2 * h_plane + 60 * 128 + 10], -0.34795713, "hud[2,60,10]");
     }
 
 }
