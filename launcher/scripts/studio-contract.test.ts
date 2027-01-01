@@ -4764,6 +4764,44 @@ test("E4: universal export presets — YouTube 1080p/4K60, Shorts 9:16, Discord 
   for (const codec of ["h264", "hevc", "av1"]) assert.ok(clipStudio.includes(`value="${codec}"`));
 });
 
+test("E4: local export preset inherits the live project resolution, fps and aspect", () => {
+  const vertical = model.createBlankProject("vertical-local");
+  vertical.width = 1080;
+  vertical.height = 1920;
+  vertical.fps = 30;
+  vertical.aspect = "9:16";
+
+  const resolved = model.resolveExportPreset(vertical, "local");
+  assert.deepEqual(
+    [resolved.id, resolved.width, resolved.height, resolved.fps, resolved.aspect],
+    ["local", 1080, 1920, 30, "9:16"],
+  );
+  const req = model.presetToRenderRequest(vertical, "local");
+  assert.deepEqual([req.width, req.height, req.fps, req.preset], [1080, 1920, 30, "local"]);
+  assert.deepEqual(
+    [req.project.width, req.project.height, req.project.fps, req.project.aspect],
+    [1080, 1920, 30, "9:16"],
+  );
+  assert.equal(req.capMb, null);
+  assert.equal(req.bitrateKbps, 12_000);
+  // Preset conversion still works on a clone and never mutates the live project.
+  assert.deepEqual(
+    [vertical.width, vertical.height, vertical.fps, vertical.aspect],
+    [1080, 1920, 30, "9:16"],
+  );
+  // Explicit platform presets keep their fixed delivery geometry even when the
+  // project is vertical; only the local preset promises the live project settings.
+  const yt = model.presetToRenderRequest(vertical, "youtube-1080p60");
+  assert.deepEqual([yt.width, yt.height, yt.fps, yt.project.aspect], [1920, 1080, 60, "16:9"]);
+  const shorts = model.presetToRenderRequest(vertical, "shorts-9x16");
+  assert.deepEqual([shorts.width, shorts.height, shorts.fps, shorts.project.aspect], [1080, 1920, 60, "9:16"]);
+  const discord = model.presetToRenderRequest(vertical, "discord-8mb");
+  assert.deepEqual([discord.width, discord.height, discord.fps], [1280, 720, 30]);
+  // The export dialog must display the same effective geometry it will send.
+  assert.ok(clipStudio.includes("const preset = resolveExportPreset(project, presetId);"));
+  assert.ok(clipStudio.includes("import {\n  EXPORT_PRESETS,") && clipStudio.includes("resolveExportPreset"));
+});
+
 /* ───────────────────────── Rust render contract ───────────────────────── */
 
 test("E4: in-flight export can be cancelled and discard partial scratch artifacts", () => {

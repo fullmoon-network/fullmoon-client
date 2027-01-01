@@ -16165,4 +16165,191 @@ mod tests {
             serde_json::to_string_pretty(&summary).unwrap()
         );
     }
+
+    /// The `local` export preset promises the live project settings. A 9:16
+    /// 30 fps project must not silently render as 16:9 60 fps. The TS model
+    /// writes its real `StudioRenderRequest`; this test deserializes that exact
+    /// request, imports the fixture into the Studio media registry, and runs
+    /// the production FFmpeg render path.
+    #[tokio::test]
+    #[ignore = "runs a real FFmpeg render and writes evidence"]
+    async fn local_preset_project_settings_ffmpeg_evidence() {
+        let evidence = evidence_dir().join("local-preset-project-settings");
+        let phase = std::env::var("FULLMOON_LOCAL_PRESET_PHASE").unwrap_or_else(|_| "post-fix".into());
+        assert!(
+            phase == "pre-fix" || phase == "post-fix",
+            "FULLMOON_LOCAL_PRESET_PHASE must be pre-fix or post-fix, got {phase}"
+        );
+        let out_dir = evidence.join(&phase);
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let fixtures = evidence.join("fixtures");
+        std::fs::create_dir_all(&fixtures).unwrap();
+        let fixture = fixtures.join("vertical-1080x1920-30.mp4");
+        if !fixture.is_file() {
+            let status = std::process::Command::new("ffmpeg")
+                .args([
+                    "-y", "-hide_banner", "-loglevel", "error", "-threads", "2",
+                    "-f", "lavfi", "-i", "testsrc2=s=1080x1920:r=30:d=2",
+                    "-f", "lavfi", "-i", "sine=frequency=660:sample_rate=48000:duration=2",
+                    "-c:v", "libx264", "-preset", "veryfast", "-crf", "28",
+                    "-pix_fmt", "yuv420p", "-threads", "2", "-c:a", "aac",
+                    "-b:a", "96k", "-shortest", "-movflags", "+faststart",
+                ])
+                .arg(&fixture)
+                .status()
+                .expect("failed to launch fixture ffmpeg");
+            assert!(status.success(), "failed to generate vertical fixture");
+        }
+
+        let request_path = std::env::var("FULLMOON_LOCAL_PRESET_REQUEST")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| out_dir.join("request.json"));
+        let raw = std::fs::read(&request_path).unwrap_or_else(|error| {
+            panic!(
+                "cannot read TS request {}: {error}; run make-request.mjs {phase} first",
+                request_path.display()
+            )
+        });
+        let mut req: StudioRenderRequest = serde_json::from_slice(&raw).unwrap_or_else(|error| {
+            panic!("invalid TS StudioRenderRequest {}: {error}", request_path.display())
+        });
+
+        let root = evidence.join(format!("render-root-{phase}"));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let assets = imported_assets(&root, &fixtures, &["vertical-1080x1920-30.mp4"]).await;
+        let imported = asset_by_name(&assets, "vertical-1080x1920-30.mp4").clone();
+        req.project.assets = assets;
+        for track in &mut req.project.tracks {
+            for clip in &mut track.clips {
+                if clip.asset_id.is_some() {
+                    clip.asset_id = Some(imported.id.clone());
+                }
+            }
+        }
+        let output_name = format!("local-preset-{phase}");
+        let destination = out_dir.join(format!("{output_name}.mp4"));
+        let _ = std::fs::remove_file(&destination);
+        req.destination = Some(destination.to_string_lossy().into_owned());
+
+        // presetToRenderRequest() rewrites the cloned project inside the
+        // request, so the untouched live project geometry must come from the
+        // model.json that make-request.mjs wrote next to the request.
+        let model_json_path = out_dir.join("model.json");
+        let model_json: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(&model_json_path).unwrap_or_else(|error| {
+                panic!(
+                    "cannot read {}: {error}; run make-request.mjs {phase} first",
+                    model_json_path.display()
+                )
+            }),
+        )
+        .expect("invalid model.json");
+        let live = &model_json["liveProject"];
+        let project_width = live["width"].as_u64().expect("liveProject.width") as u32;
+        let project_height = live["height"].as_u64().expect("liveProject.height") as u32;
+        let project_fps = live["fps"].as_u64().expect("liveProject.fps") as u32;
+        let project_aspect = live["aspect"]
+            .as_str()
+            .expect("liveProject.aspect")
+            .to_string();
+        let request_width = req.width;
+        let request_height = req.height;
+        let request_fps = req.fps;
+
+        let mut log = Vec::new();
+        let result = run_evidence_render(&root, &out_dir, &output_name, &req, &mut log).await;
+        let probe = ffprobe_info(&destination);
+        std::fs::write(
+            out_dir.join(format!("{output_name}.ffprobe.json")),
+            serde_json::to_vec_pretty(&probe).unwrap(),
+        )
+        .unwrap();
+        let video = ffprobe_video_stream(&probe);
+        let output_width = video["width"].as_u64().unwrap_or(0);
+        let output_height = video["height"].as_u64().unwrap_or(0);
+        let output_r_frame_rate = video["r_frame_rate"].as_str().unwrap_or("");
+        let output_avg_frame_rate = video["avg_frame_rate"].as_str().unwrap_or("");
+        let output_dar = video["display_aspect_ratio"].as_str().unwrap_or("");
+        let expected_fps = format!("{request_fps}/1");
+
+        let request_matches_project = request_width == project_width
+            && request_height == project_height
+            && request_fps == project_fps
+            && req.project.width == project_width
+            && req.project.height == project_height
+            && req.project.fps == project_fps
+            && req.project.aspect == project_aspect;
+        let output_matches_request = output_width == u64::from(request_width)
+            && output_height == u64::from(request_height)
+            && output_r_frame_rate == expected_fps
+            && output_avg_frame_rate == expected_fps;
+        let output_matches_project = output_width == u64::from(project_width)
+            && output_height == u64::from(project_height)
+            && output_r_frame_rate == format!("{project_fps}/1")
+            && output_avg_frame_rate == format!("{project_fps}/1")
+            && output_dar == if project_height > project_width { "9:16" } else { "16:9" };
+        // Pre-fix intentionally reproduces the mismatch; post-fix proves the
+        // TS request and the real FFmpeg output inherit the live project.
+        let pass = if phase == "pre-fix" {
+            !request_matches_project && output_matches_request && !output_matches_project
+        } else {
+            request_matches_project && output_matches_request && output_matches_project
+        };
+
+        let summary = serde_json::json!({
+            "at": now_iso(),
+            "phase": phase,
+            "purpose": "the local export preset must inherit the live project geometry instead of hard-coding 1920x1080@60 16:9",
+            "requestJson": request_path.to_string_lossy(),
+            "fixture": fixture.to_string_lossy(),
+            "liveProject": {
+                "width": project_width,
+                "height": project_height,
+                "fps": project_fps,
+                "aspect": project_aspect,
+            },
+            "tsRequest": {
+                "preset": req.preset,
+                "width": request_width,
+                "height": request_height,
+                "fps": request_fps,
+                "project": {
+                    "width": req.project.width,
+                    "height": req.project.height,
+                    "fps": req.project.fps,
+                    "aspect": req.project.aspect,
+                },
+            },
+            "output": {
+                "path": destination.to_string_lossy(),
+                "width": output_width,
+                "height": output_height,
+                "rFrameRate": output_r_frame_rate,
+                "avgFrameRate": output_avg_frame_rate,
+                "displayAspectRatio": output_dar,
+                "sizeBytes": result.size_bytes,
+                "encoder": result.encoder,
+                "durationSec": result.duration_sec,
+            },
+            "checks": {
+                "requestMatchesLiveProject": request_matches_project,
+                "outputMatchesRequest": output_matches_request,
+                "outputMatchesLiveProject": output_matches_project,
+            },
+            "renderLog": log,
+            "pass": pass,
+        });
+        std::fs::write(
+            out_dir.join("ffmpeg.json"),
+            serde_json::to_vec_pretty(&summary).unwrap(),
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(
+            pass,
+            "local preset evidence failed for phase {phase}: {}",
+            serde_json::to_string_pretty(&summary).unwrap()
+        );
+    }
 }

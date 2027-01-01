@@ -2198,13 +2198,38 @@ export function applyOneClickEffect(
   }
 }
 
+/**
+ * Resolve an export preset against the live project.
+ *
+ * Platform presets pin their delivery geometry (YouTube 1080p60 is always
+ * 1920×1080/60fps, even for a vertical project). The `local` preset instead
+ * promises "the current project settings", so it inherits the project's own
+ * width/height/fps/aspect instead of force-converting the render to 1080p60
+ * 16:9. Non-local presets return their fixed table entry unchanged, and the
+ * table itself is never mutated.
+ */
+export function resolveExportPreset(
+  project: Pick<StudioProject, "width" | "height" | "fps" | "aspect">,
+  presetId: StudioExportPresetId,
+): StudioExportPreset {
+  const preset = EXPORT_PRESETS.find((p) => p.id === presetId) ?? EXPORT_PRESETS[0];
+  if (preset.id !== "local") return preset;
+  return {
+    ...preset,
+    width: project.width,
+    height: project.height,
+    fps: project.fps,
+    aspect: project.aspect,
+  };
+}
+
 export function presetToRenderRequest(
   project: StudioProject,
   presetId: StudioExportPresetId,
   codecOverride?: StudioCodec,
   destination: string | null = null,
 ): StudioRenderRequest {
-  const preset = EXPORT_PRESETS.find((p) => p.id === presetId) ?? EXPORT_PRESETS[0];
+  const preset = resolveExportPreset(project, presetId);
   const renderProject = cloneProject(project);
   renderProject.width = preset.width;
   renderProject.height = preset.height;

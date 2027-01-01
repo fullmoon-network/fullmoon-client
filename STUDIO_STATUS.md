@@ -1606,3 +1606,30 @@ E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 �
   - 실제 실측은 640×360@30 단일 클립의 정지 스크럽 1조건이며 Chromium 160과 FFmpeg 7.1.5에 한정된다. 재생 중 연속 시크·속도 변경·역재생·다중 트랙 조합과 23.976/29.97의 실제 FFmpeg 렌더는 별도 실측하지 않았다(소수 fps 보존은 계약 테스트로 검증).
   - 프리뷰 오디오는 같은 ceil 그리드에서 시작하지만 컨테이너/시크 양자화로 실측 톤 위상차가 −0.208ms 남는다(허용치 3ms). 샘플 단위 완전 일치는 아니다.
   - 프로젝트 출력 fps 그리드나 타임라인 썸네일 생성 방식은 바꾸지 않았다. 수정 범위는 클립 인점의 프리뷰 정렬, Chromium 마이크로초 시크 보정, 에셋 소수 fps 보존이다.
+
+### 실결함 수정: 로컬 MP4 내보내기 프리셋이 프로젝트 해상도·fps·비율 대신 1080p60 16:9로 강제 변환하던 문제 (2027-01-01)
+
+- **원인**:
+  - `EXPORT_PRESETS`의 `local` 항목이 `1920×1080 · 60fps · 16:9`로 고정돼 있었고, `presetToRenderRequest()`가 클론한 프로젝트의 `width/height/fps/aspect`를 그 값으로 덮어썼다. `ExportDialog`의 해상도/fps 표시도 같은 고정 테이블 값을 읽었다.
+  - UI 문구(`studio.presetLocalDesc`: "현재 프로젝트 설정으로 고화질 MP4를 만들어요.")와 달리 1080×1920@30 9:16 프로젝트에서 "로컬 MP4"를 내보내면 TS 요청과 실제 FFmpeg 출력이 1920×1080@60 16:9가 되어, 9:16 프리뷰와 내보내기 구도가 어긋났다.
+- **수정(TS/UI 프로덕션만 변경, Rust 프로덕션 무변경 + ignored FFmpeg 증거 테스트 추가)**:
+  - `launcher/src/studio/model.ts`에 `resolveExportPreset(project, presetId)`를 추가했다. `local`만 프로젝트의 `width/height/fps/aspect`를 상속한 새 프리셋 객체를 돌려주고, YouTube 1080p/4K·Shorts·Discord·Clip SNS 프리셋은 기존 고정 규격을 그대로 유지한다. `EXPORT_PRESETS` 테이블은 변형하지 않는다.
+  - `presetToRenderRequest()`가 이 해석 결과를 쓰도록 바꿔 `StudioRenderRequest`의 `width/height/fps`와 `project.*`가 같은 프로젝트 설정으로 채워지게 했다. `local`은 `backgroundBlur` 강제 적용이 없다(기존과 동일).
+  - `ExportDialog`(`launcher/src/screens/ClipStudio.tsx`)가 표시용 해상도/fps/비율도 `resolveExportPreset(project, presetId)`로 계산해, 다이얼로그에 보이는 값과 실제 요청·출력이 일치한다.
+  - 계약 테스트 `E4: local export preset inherits the live project resolution, fps and aspect`와 Rust ignored 증거 테스트 `local_preset_project_settings_ffmpeg_evidence`를 추가했다.
+- **재현·실측** (`/mnt/ssd120/evidence/fullmoon-studio/local-preset-project-settings/`, `comparison.json`·`SHA256SUMS` 포함):
+  - 픽스처는 1080×1920@30 2초 H.264+AAC(`testsrc2`+`sine`), 프로젝트는 1080×1920·30fps·9:16에 1초 미디어 클립 1개다. `make-request.mjs`가 실제 TS `presetToRenderRequest(project, "local", undefined, dest)`로 요청을 만들고, Rust가 그 JSON을 `StudioRenderRequest`로 역직렬화해 `render_core()`로 실제 FFmpeg 렌더를 수행한다.
+  - 수정 전(`pre-fix/model.json`, `pre-fix/ffmpeg.json`): 라이브 프로젝트 **1080×1920@30 9:16** → TS 요청 **1920×1080@60 16:9**(`requestMatchesLiveProject=false`) → 실제 FFmpeg 출력 **1920×1080 · r_frame_rate=60/1 · avg_frame_rate=60/1 · DAR=16:9 · libx264 · 190,099 bytes**(`outputMatchesLiveProject=false`; `pass=true`는 불일치 재현 확인).
+  - 수정 후(`post-fix/model.json`, `post-fix/ffmpeg.json`): TS 요청 **1080×1920@30 9:16**, 실제 FFmpeg 출력 **1080×1920 · r_frame_rate=30/1 · avg_frame_rate=30/1 · DAR=9:16 · libx264 · 529,826 bytes**(`requestMatchesLiveProject=true`, `outputMatchesRequest=true`, `outputMatchesLiveProject=true`, `pass=true`).
+  - 계약 테스트는 수정 전 `node --experimental-strip-types --test --test-name-pattern='local export preset inherits' scripts/studio-contract.test.ts` → **0 pass / 1 fail**(`model.resolveExportPreset is not a function`), 수정 후 같은 명령 → **1 pass / 0 fail**(`post-fix/contract-test.log`). 같은 테스트에서 기존 고정 프리셋(YouTube 1080p60·Shorts 9:16·Discord 8MB) 규격 유지와 원본 프로젝트 비변형도 확인한다.
+  - Rust 증거 테스트는 `FULLMOON_LOCAL_PRESET_PHASE=pre-fix|post-fix cargo test --offline -j 2 local_preset_project_settings_ffmpeg_evidence -- --ignored`로 각각 실제 FFmpeg 렌더 후 **1 passed / 0 failed**(`pre-fix/ffmpeg-evidence.log`, `post-fix/ffmpeg-evidence.log`).
+- **검증** (Haswell 4 logical cores Intel i5-4460, FFmpeg 7.1.5, Node v22.23.5, Rust/Cargo 1.100.0; `verification/environment.txt`):
+  - `npm test` → **178 passed / 0 failed**(`verification/npm-test.log`).
+  - `npx tsc --noEmit` → 통과, 출력 0바이트(`verification/tsc.log`).
+  - `npm run build` → 통과(`index-YVqd0ImV.js` 499.49 kB / gzip 158.39 kB, `verification/npm-build.log`).
+  - `cargo test --offline -j 2 studio` → **46 passed / 0 failed / 27 ignored**(`verification/cargo-test-studio.log`; 신규 FFmpeg 증거 테스트 1건은 ignored).
+  - `git diff --check` 통과. 테스트용 Vite/Chromium은 기동하지 않았고 Cargo·rustc·FFmpeg·ffprobe 잔여 프로세스도 0개다. `release/client-1231-rc`·메인 저장소·타 레인·Opus·push·프로덕션 무접촉. 로컬 커밋 1건 후 clean 유지.
+- **한계(정직)**:
+  - 실측은 1080×1920@30 9:16 프로젝트 1조건(1초 클립, H.264)이며 FFmpeg 7.1.5에 한정된다. 임의 해상도·fps(예: 29.97, 4:3, 1:1)나 4K/장시간 로컬 내보내기, HEVC/AV1 코덱의 로컬 프리셋 실렌더는 별도로 실측하지 않았다(고정 프리셋 회귀는 계약 테스트로만 확인).
+  - 브라우저 UI에서 ExportDialog를 열어 해상도 표시를 읽는 E2E는 수행하지 않았고, 다이얼로그 표시값과 요청의 연결은 계약 테스트(`const preset = resolveExportPreset(project, presetId);` 포함)로 검증했다.
+  - 프로젝트 파일이 수동 편집돼 `width/height`가 홀수이거나 320 미만·7680 초과, `fps`가 15~60 밖인 경우 `local` 프리셋은 프로젝트 값을 그대로 보내므로 Rust `render_core()`가 기존 검증 오류로 거부한다(값 보정은 이번 수정 범위 밖).
