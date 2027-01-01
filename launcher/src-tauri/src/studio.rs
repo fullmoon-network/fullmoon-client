@@ -39,6 +39,10 @@ use crate::{
 /// Matches `KEYFRAME_TIME_EPSILON` in `launcher/src/studio/model.ts`:
 /// keyframes closer than 1 ms are one edit point, never two graph segments.
 const KEYFRAME_TIME_EPSILON: f64 = 0.001;
+/// Matches `MAX_KEYFRAMES_PER_CLIP` in `launcher/src/studio/model.ts`: the
+/// editor caps a clip at 256 keyframes, so export must trim the same
+/// chronological list after clamp, sort and dedupe.
+const MAX_KEYFRAMES_PER_CLIP: usize = 256;
 /// Matches `MAX_AUTO_CROSSFADE` in `launcher/src/studio/model.ts`: the editor
 /// caps overlap crossfades at 2s, so FFmpeg must not recompute a longer fade
 /// from a longer overlap when the export request is normalized again.
@@ -877,7 +881,6 @@ fn normalize_project(project: &mut StudioProject) {
             clip.opacity = clamp(clip.opacity, 0.0, 1.0);
             clip.transition_duration = clamp(clip.transition_duration, 0.0, 5.0);
             clip.crossfade = clamp(clip.crossfade, 0.0, MAX_AUTO_CROSSFADE);
-            clip.keyframes.truncate(256);
             for kf in &mut clip.keyframes {
                 kf.at = clamp(kf.at, 0.0, clip.duration);
                 kf.pos_x = clamp(kf.pos_x, -4.0, 4.0);
@@ -904,6 +907,7 @@ fn normalize_project(project: &mut StudioProject) {
                 deduped_keyframes.push(keyframe);
             }
             clip.keyframes = deduped_keyframes;
+            clip.keyframes.truncate(MAX_KEYFRAMES_PER_CLIP);
             if clip.text.is_none() && clip.kind == StudioClipKind::Text {
                 clip.text = Some(StudioText::default());
             }
@@ -2548,9 +2552,10 @@ fn keyframe_value_expr_with_var(
     }
     // Build a balanced search tree over the interpolation segments instead of
     // a linear if() chain. FFmpeg's expression parser rejects deeply nested
-    // expressions, while the editor allows 256 keyframes; dropping or thinning
-    // keyframes makes export visibly diverge from transformAt(). A balanced
-    // tree keeps O(log n) nesting and preserves every segment.
+    // expressions, while the editor allows MAX_KEYFRAMES_PER_CLIP keyframes;
+    // dropping or thinning keyframes makes export visibly diverge from
+    // transformAt(). A balanced tree keeps O(log n) nesting and preserves
+    // every segment.
     let expr = keyframe_expr_tree(&sorted, 0, sorted.len() - 1, field, clip_start, time_var);
     let first_at = clip_start + sorted[0].at.max(0.0);
     let last_at = clip_start + sorted[sorted.len() - 1].at.max(0.0);
@@ -6648,6 +6653,81 @@ mod tests {
             vec!["k0", "k2", "k3"],
             "the later keyframe at a duplicated timestamp wins"
         );
+    }
+
+    #[test]
+    fn normalize_project_applies_keyframe_cap_after_sort_clamp_and_dedupe() {
+        // 258 raw keyframes: an out-of-range tail is placed first to prove the
+        // old pre-sort truncate kept it; 255 in-range keyframes and a pair of
+        // duplicates at the midpoint of a gap survive clamp/sort/dedupe, then
+        // the cap must keep the 256 earliest canonical keyframes (the later
+        // duplicate wins its timestamp).
+        let duplicate_at = (100.5 * 0.6) / 254.0;
+        let mut frames = vec![keyframe(
+            "over-range-tail",
+            99.0,
+            0.0,
+            0.0,
+            1.0,
+            0.0,
+            0.0,
+            StudioEasing::Linear,
+        )];
+        frames.extend((0..255).map(|index| {
+            keyframe(
+                &format!("in-{index:03}"),
+                (index as f64 * 0.6) / 254.0,
+                0.0,
+                0.0,
+                1.0,
+                0.0,
+                1.0,
+                StudioEasing::Linear,
+            )
+        }));
+        frames.push(keyframe(
+            "duplicate-early",
+            duplicate_at,
+            0.0,
+            0.0,
+            1.0,
+            0.0,
+            0.5,
+            StudioEasing::Linear,
+        ));
+        frames.push(keyframe(
+            "duplicate-late",
+            duplicate_at,
+            0.0,
+            0.0,
+            1.0,
+            0.0,
+            0.25,
+            StudioEasing::Linear,
+        ));
+
+        let mut project = base_project("kf_cap", 640, 360, 30);
+        let mut clip = image_clip("cap-clip", "asset", 0.0, 1.0);
+        clip.keyframes = frames;
+        project.tracks.push(StudioTrack {
+            id: "track".into(),
+            kind: StudioTrackKind::Video,
+            name: "Video".into(),
+            clips: vec![clip],
+            ..StudioTrack::default()
+        });
+        normalize_project(&mut project);
+        let normalized = &project.tracks[0].clips[0].keyframes;
+        assert_eq!(normalized.len(), MAX_KEYFRAMES_PER_CLIP);
+        assert!(!normalized.iter().any(|k| k.id == "over-range-tail"));
+        let duplicate = normalized
+            .iter()
+            .find(|k| (k.at - duplicate_at).abs() < 1e-9)
+            .expect("tie timestamp survives dedupe");
+        assert_eq!(duplicate.id, "duplicate-late");
+        assert_eq!(duplicate.opacity, 0.25);
+        assert!(normalized.windows(2).all(|pair| pair[0].at <= pair[1].at));
+        assert!(normalized.last().unwrap().at <= 0.6 + 1e-9);
     }
 
     /// The editor accepts up to 256 keyframes per clip and previews every
@@ -15509,6 +15589,176 @@ mod tests {
         assert!(
             pass,
             "add-keyframe fade parity failed for phase {phase}: maxGreenDelta={max_green_delta:.2}, durations=({reference_duration:.3},{added_duration:.3})\n{}",
+            serde_json::to_string_pretty(&rows).unwrap()
+        );
+    }
+
+    /// Real FFmpeg evidence for the 256-keyframe editor/exporter limit.
+    /// The TS editor accepted a 257th keyframe and `transformAt()` previewed
+    /// it, while `render_core()` -> `normalize_project()` truncated the list to
+    /// 256 before building the filter graph. This project has 256 opacity=1
+    /// keyframes over 0..0.6 s plus a 257th opacity=0 keyframe at 1.0 s. The TS
+    /// preview at frame 27 (0.9 s) is therefore 0.25 opacity when the 257th
+    /// survives, while the truncated FFmpeg export stays at alpha 1.0.
+    #[tokio::test]
+    #[ignore = "runs real FFmpeg renders of a 257-keyframe clip at the editor limit"]
+    async fn keyframe_limit_parity_ffmpeg_evidence() {
+        let phase = std::env::var("FULLMOON_KF_LIMIT_PHASE")
+            .unwrap_or_else(|_| "post-fix".into());
+        assert!(
+            phase == "pre-fix" || phase == "post-fix",
+            "FULLMOON_KF_LIMIT_PHASE must be pre-fix or post-fix, got {phase}"
+        );
+        let evidence = evidence_dir().join("keyframe-limit-parity");
+        let fixture_dir = evidence.join("fixtures");
+        let fixture = fixture_dir.join("green.png");
+        assert!(fixture.is_file(), "missing fixture {}", fixture.display());
+        let out_dir = evidence.join(&phase);
+        // Both phases render the same raw 257-keyframe seed so Rust's own
+        // normalize_project() is what proves the post-fix cap.
+        let project_path = evidence.join("seed.project.json");
+        let model_path = out_dir.join("model.json");
+        let project_text = std::fs::read_to_string(&project_path)
+            .unwrap_or_else(|error| panic!("could not read {}: {error}", project_path.display()));
+        let mut project: StudioProject = serde_json::from_str(&project_text)
+            .unwrap_or_else(|error| panic!("could not parse {}: {error}", project_path.display()));
+        let model_text = std::fs::read_to_string(&model_path)
+            .unwrap_or_else(|error| panic!("could not read {}: {error}", model_path.display()));
+        let model: serde_json::Value = serde_json::from_str(&model_text)
+            .unwrap_or_else(|error| panic!("could not parse {}: {error}", model_path.display()));
+        let model_count = model["normalizedKeyframeCount"]
+            .as_u64()
+            .expect("model.json needs normalizedKeyframeCount");
+        assert_eq!((project.width, project.height, project.fps), (640, 360, 30));
+
+        let root = scratch_dir("keyframe-limit-evidence");
+        let assets = imported_assets(&root, &fixture_dir, &["green.png"]).await;
+        let imported_id = assets[0].id.clone();
+        project.assets = assets.clone();
+        for track in &mut project.tracks {
+            for clip in &mut track.clips {
+                if clip.asset_id.is_some() {
+                    clip.asset_id = Some(imported_id.clone());
+                }
+            }
+        }
+
+        let name = format!("keyframe-limit-{phase}");
+        let destination = out_dir.join(format!("{name}.mp4"));
+        let _ = std::fs::remove_file(&destination);
+        let req = StudioRenderRequest {
+            project,
+            preset: "youtube-1080p60".into(),
+            codec: StudioCodec::H264,
+            width: 640,
+            height: 360,
+            fps: 30,
+            cap_mb: None,
+            bitrate_kbps: 3_500,
+            destination: Some(destination.to_string_lossy().into_owned()),
+        };
+        let mut log = Vec::new();
+        let result = run_evidence_render(&root, &out_dir, &name, &req, &mut log).await;
+        assert_eq!((result.width, result.height, result.fps), (640, 360, 30));
+        assert!(
+            (result.duration_sec - 1.0).abs() <= 0.05,
+            "keyframe-limit render duration was {:.3}s, expected 1.0s",
+            result.duration_sec
+        );
+        let graph_path = out_dir.join(format!("{name}.filter.txt"));
+        let graph = std::fs::read_to_string(&graph_path).unwrap_or_default();
+
+        let samples = model["previewTailSamples"]
+            .as_array()
+            .expect("model.json needs previewTailSamples");
+        let mut rows = Vec::new();
+        let mut max_green_delta = 0.0_f64;
+        for sample in samples {
+            let frame = sample["frame"].as_u64().expect("sample frame") as u32;
+            let timeline_time = sample["timelineTime"].as_f64().expect("sample time");
+            let preview_opacity = sample["previewOpacity"].as_f64().expect("sample opacity");
+            let rgb = rgb_frame_from_mp4(&destination, frame, 640, 360);
+            let mean = mean_rgb_in_region(&rgb, 640, 360, 0.25, 0.75, 0.25, 0.75);
+            let export_green = mean[1];
+            let preview_green = preview_opacity * 255.0;
+            let delta = (export_green - preview_green).abs();
+            max_green_delta = max_green_delta.max(delta);
+            rows.push(serde_json::json!({
+                "frame": frame,
+                "timelineTime": timeline_time,
+                "previewOpacity": preview_opacity,
+                "previewGreen": preview_green,
+                "exportRgb": [mean[0], mean[1], mean[2]],
+                "exportGreen": export_green,
+                "greenDelta": delta,
+            }));
+        }
+
+        // Pre-fix the 257-keyframe TS model previews opacity ~0.25 at 0.9 s
+        // while the truncated Rust export renders opaque green; after the fix
+        // both sides hold the first 256 chronological keyframes (opacity 1).
+        let preview_agrees_with_export = max_green_delta <= 8.0;
+        let graph_is_static_opaque = graph.contains("colorchannelmixer=aa=1.0000")
+            && !graph.contains("sendcmd=");
+        let pass = if phase == "pre-fix" {
+            model_count == 257
+                && max_green_delta >= 80.0
+                && !preview_agrees_with_export
+                && graph_is_static_opaque
+        } else {
+            model_count == 256
+                && max_green_delta <= 8.0
+                && preview_agrees_with_export
+                && graph_is_static_opaque
+        };
+        let summary = serde_json::json!({
+            "at": now_iso(),
+            "phase": phase,
+            "purpose": "256-keyframe cap must trim the same chronological keyframes in the editor preview and the FFmpeg exporter",
+            "fixture": fixture.to_string_lossy(),
+            "canvas": [640, 360],
+            "fps": 30,
+            "project": project_path.to_string_lossy(),
+            "model": model_path.to_string_lossy(),
+            "modelNormalizedKeyframeCount": model_count,
+            "filterGraph": graph_path.to_string_lossy(),
+            "exportGraph": {
+                "staticOpaqueColorChannelMixer": graph_is_static_opaque,
+                "hasSendCmdOpacityCurve": graph.contains("sendcmd="),
+            },
+            "output": {
+                "path": destination.to_string_lossy(),
+                "sizeBytes": result.size_bytes,
+                "encoder": result.encoder,
+                "durationSec": result.duration_sec,
+                "videoWidth": result.width,
+                "videoHeight": result.height,
+                "fps": result.fps,
+            },
+            "measurement": {
+                "frames": rows,
+                "maxGreenDelta": max_green_delta,
+            },
+            "comparison": {
+                "previewAgreesWithExport": preview_agrees_with_export,
+                "phaseBehaviorReproduced": pass,
+            },
+            "tolerances": {
+                "postFixMaxGreenDelta": 8.0,
+                "preFixExpectedMinGreenDelta": 80.0,
+            },
+            "renderLog": log,
+            "pass": pass,
+        });
+        std::fs::write(
+            out_dir.join("ffmpeg.json"),
+            serde_json::to_vec_pretty(&summary).unwrap(),
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(
+            pass,
+            "keyframe-limit parity evidence failed for phase {phase}: modelCount={model_count}, maxGreenDelta={max_green_delta:.2}, staticOpaque={graph_is_static_opaque}\n{}",
             serde_json::to_string_pretty(&rows).unwrap()
         );
     }

@@ -1856,6 +1856,94 @@ test("E1: persisted keyframes are sanitized, clamped and sorted before transform
   assert.ok(Object.values(tr).every((value) => Number.isFinite(value)));
 });
 
+test("E3: editor enforces the exporter's 256-keyframe limit in preview and Inspector", () => {
+  const MAX_KEYFRAMES = 256;
+  assert.equal(model.MAX_KEYFRAMES_PER_CLIP, MAX_KEYFRAMES, "TS cap must match Rust normalize_project()");
+
+  // 256 linear opacity=1 keyframes over 0..0.6 s plus a 257th opacity=0 at
+  // 1.0 s, intentionally supplied in reverse order. Normalization must sort
+  // and dedupe first, then keep the 256 earliest chronological keyframes so
+  // the editor previews the same curve the FFmpeg expression builder exports.
+  const baseFrames = Array.from({ length: MAX_KEYFRAMES }, (_, index) => ({
+    ...model.makeKeyframe((index * 0.6) / (MAX_KEYFRAMES - 1), { opacity: 1 }),
+    id: `kf-${String(index).padStart(3, "0")}`,
+    easing: "linear" as const,
+  }));
+  const tail = { ...model.makeKeyframe(1, { opacity: 0 }), id: "kf-tail-over-cap", easing: "linear" as const };
+  let raw = model.createBlankProject("kf-limit");
+  raw.width = 640;
+  raw.height = 360;
+  raw.fps = 30;
+  const videoTrack = raw.tracks.find((track) => track.kind === "video")!;
+  videoTrack.clips = [
+    model.blankClip({
+      id: "limit-clip",
+      kind: "image",
+      start: 0,
+      duration: 1,
+      volume: 0,
+      opacity: 1,
+      keyframes: [tail, ...baseFrames].reverse(),
+    }),
+  ];
+  const clean = model.normalizeProject(raw);
+  const clip = model.locateClip(clean, "limit-clip")!.clip;
+  assert.equal(clip.keyframes.length, MAX_KEYFRAMES, "normalizeProject must cap persisted keyframes");
+  assert.ok(!clip.keyframes.some((keyframe) => keyframe.id === "kf-tail-over-cap"), "the 257th chronological keyframe is dropped");
+  assert.equal(clip.keyframes[0].at, 0);
+  assert.ok(clip.keyframes[MAX_KEYFRAMES - 1].at <= 0.600001, "sorting must happen before truncation");
+  assert.deepEqual(
+    clip.keyframes.map((keyframe) => keyframe.at),
+    [...clip.keyframes.map((keyframe) => keyframe.at)].sort((a, b) => a - b),
+    "the kept keyframes stay chronologically sorted",
+  );
+  assert.equal(model.transformAt(clip, 0.9).opacity, 1, "preview holds the capped curve instead of fading to zero");
+
+  // The Inspector's onAddKeyframe path must reject a 257th keyframe without
+  // creating an undo step or dirtying the project.
+  const atCap = structuredClone(clean);
+  const attempted = model.addKeyframeAt(atCap, "limit-clip", 0.8);
+  assert.equal(attempted.keyframeId, null, "addKeyframeAt must refuse a new keyframe at the cap");
+  assert.equal(attempted.project, atCap, "a refused add returns the original project object");
+  assert.equal(model.locateClip(attempted.project, "limit-clip")!.clip.keyframes.length, MAX_KEYFRAMES);
+  // Re-selecting an existing timestamp still returns its id, and freeing a
+  // slot by removing an interior keyframe allows one new keyframe.
+  const existingAtCap = model.addKeyframeAt(atCap, "limit-clip", baseFrames[MAX_KEYFRAMES - 1].at);
+  assert.ok(existingAtCap.project === atCap && existingAtCap.keyframeId, "an existing timestamp is not a new keyframe");
+  const freed = model.removeKeyframe(atCap, "limit-clip", existingAtCap.keyframeId!);
+  const readded = model.addKeyframeAt(freed, "limit-clip", 0.8);
+  assert.ok(readded.keyframeId, "adding must work again after a slot is freed");
+  assert.equal(model.locateClip(readded.project, "limit-clip")!.clip.keyframes.length, MAX_KEYFRAMES);
+
+  // Inspector disables the Add button at the cap instead of calling a no-op
+  // button and then hiding the hint behind an otherwise enabled control.
+  assert.match(inspector, /MAX_KEYFRAMES_PER_CLIP/);
+  assert.ok(
+    inspector.includes("disabled={clip.keyframes.length >= MAX_KEYFRAMES_PER_CLIP}"),
+    "Inspector Add keyframe button must disable at the cap",
+  );
+  assert.ok(
+    inspector.includes('t("studio.keyframeLimitReached")'),
+    "Inspector must explain why adding is disabled at the cap",
+  );
+  assert.ok(en["studio"].keyframeLimitReached?.trim(), "missing en studio.keyframeLimitReached");
+  assert.ok(ko["studio"].keyframeLimitReached?.trim(), "missing ko studio.keyframeLimitReached");
+  assert.ok(en["studio"].keyframeLimitHint?.trim(), "missing en studio.keyframeLimitHint");
+  assert.ok(ko["studio"].keyframeLimitHint?.trim(), "missing ko studio.keyframeLimitHint");
+
+  // Rust must apply the cap after clamp/sort/dedupe, matching TS normalization.
+  assert.ok(studioRs.includes("const MAX_KEYFRAMES_PER_CLIP: usize = 256;"));
+  const normalizeStart = studioRs.indexOf("fn normalize_project(");
+  const normalizeEnd = studioRs.indexOf("fn project_summary(", normalizeStart);
+  assert.ok(normalizeStart >= 0 && normalizeEnd > normalizeStart, "normalize_project() section missing");
+  const normalizeBody = studioRs.slice(normalizeStart, normalizeEnd);
+  assert.ok(!normalizeBody.includes("clip.keyframes.truncate(256);"), "legacy pre-sort truncate must be gone");
+  const dedupeIdx = normalizeBody.indexOf("clip.keyframes = deduped_keyframes;");
+  const capIdx = normalizeBody.indexOf("clip.keyframes.truncate(MAX_KEYFRAMES_PER_CLIP);");
+  assert.ok(dedupeIdx >= 0, "normalize_project dedupe marker missing");
+  assert.ok(capIdx > dedupeIdx, "Rust cap must run after sorting and dedupe");
+});
+
 test("E1: persisted text and sticker metadata are normalized before preview", () => {
   let raw = model.createBlankProject("graphic-normalize");
   raw = model.addTrack(raw, "text");

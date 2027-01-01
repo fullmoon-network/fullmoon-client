@@ -1740,9 +1740,37 @@ E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 �
   - `npx tsc --noEmit` → 통과, 출력 0바이트(`verification/tsc.log`).
   - `npm run build` → 통과(`index-DaCVZjq6.js` **500.52 kB / gzip 158.76 kB**, `verification/npm-build.log`).
   - `cargo test --offline -j 2 studio` → **46 passed / 0 failed / 31 ignored**(`verification/cargo-test-studio.log`; 신규 FFmpeg 증거 테스트 1건은 ignored, 직전 30 ignored + 1).
-  - `SHA256SUMS` **42/42 OK**. `git diff --check` 통과. 테스트용 Vite는 lane 전용 포트 5961에서 실행 후 스크립트 트랩으로 종료, headless Chromium도 즉시 종료되어 잔여 Vite/Chromium/FFmpeg/Cargo 프로세스 0개·포트 닫힘 확인. `release/client-1231-rc`·메인 저장소·타 레인·push·프로덕션 무접촉. 로컬 커밋 1건 후 clean 유지.
+  - `SHA256SUMS` **42/42 OK**. `git diff --check` 통과. 테스트용 Vite는 lane 전용 포트 5961에서 실행 후 스크립트 트랩으로 종료, headless Chromium도 즉시 종료되어 이번 작업에서 기동한 Vite/Chromium/FFmpeg/Cargo 프로세스는 0개·lane 포트는 닫힘 확인. `release/client-1231-rc`·메인 저장소·타 레인·push·프로덕션 무접촉. 로컬 커밋 1건 후 clean 유지.
 - **한계(정직)**:
   - 실제 실측은 640×360@60 단일 클립의 **정지 프레임 스텝(프레임 119) 1조건**이며, headless Chromium 160(Vite mock-core)과 FFmpeg 7.1.5에 한정된다. 네이티브 WebKitGTK 창은 실행하지 않았다.
   - mock-core 미디어 import는 픽스처의 실제 60fps와 달리 `fps: 30`으로 보고했다(`ui-project.json`). 이번 클립은 `sourceStart=0`이라 프레임 그리드 정렬 영향이 없고, 표시 픽셀(초록→빨강)을 직접 읽어 검증했다. 실제 네이티브 import의 60fps 메타데이터 경로는 이 증거의 범위 밖이다.
   - 0.1ms EOF 가드는 의도적으로 남긴 값이다(60fps 프레임의 0.6%, 마지막 프레임 안쪽). `previewSeekTime()`의 1.5µs 마이크로초 보정 때문에 `<video>.currentTime(1.983334)`과 `<audio>.currentTime(1.983333)`은 약 1.5µs 다르다.
   - 재생 중 연속 시크·속도 변경·역재생·다중 트랙 믹스와 23.976/29.97 실제 렌더는 이 clamp 수정에 대해 재실측하지 않았다.
+
+### 실결함 수정: 256개를 넘는 키프레임이 프리뷰에는 보이지만 FFmpeg 내보내기에서 잘리던 문제 (2027-01-02)
+
+- **원인**:
+  - Rust `normalize_project()`는 `clip.keyframes.truncate(256)`로 클립당 키프레임을 256개로 제한하지만, TS `normalizeProject()`와 `addKeyframeAt()`, Inspector의 Add 버튼에는 상한이 없었다. 그래서 사용자가 257번째 키프레임을 추가하면 `transformAt()`은 이를 포함해 프리뷰를 계산하지만, `render_core()`가 같은 프로젝트를 정규화하면서 257번째 이후 키프레임을 버려 FFmpeg 필터 그래프에서는 그 구간이 사라졌다.
+  - Rust의 `truncate(256)`이 clamp·sort·dedupe **이전**에 실행돼, 저장/임포트 파일에 257개 이상의 키프레임이 뒤섞여 있으면 시간순 뒤쪽의 정상 키프레임이 아니라 먼저 들어온 임의의 키프레임을 남기는 문제도 함께 있었다.
+- **수정(TS/Rust 프로덕션 + UI + 테스트)**:
+  - `launcher/src/studio/model.ts`: `MAX_KEYFRAMES_PER_CLIP = 256`을 추가하고, `normalizeProject()`에서 clamp·sort·dedupe 이후 `dedupedKeyframes.slice(0, MAX_KEYFRAMES_PER_CLIP)`로 상한을 적용했다. `addKeyframeAt()`은 상한에 도달하면 프로젝트를 변경하지 않고 `keyframeId: null`을 반환한다(기존 타임스탬프 재선택은 기존 키프레임 id를 그대로 반환). 상한에 걸린 추가는 Undo/Redo 스텝이나 dirty 변경을 만들지 않는다.
+  - `launcher/src/screens/StudioInspector.tsx`: 키프레임이 256개면 Add 버튼을 `disabled`로 막고, 툴팁과 상한 안내 문구를 표시한다. `launcher/src/i18n/en.ts`·`ko.ts`에 `keyframeLimitReached`/`keyframeLimitHint`를 동일하게 추가했다.
+  - `launcher/src-tauri/src/studio.rs`: `MAX_KEYFRAMES_PER_CLIP: usize = 256`을 두고 `normalize_project()`의 clamp·sort·dedupe 뒤에 truncate하도록 옮겨 TS와 같은 "시간순 앞 256개" 규칙을 보장한다. `keyframe_value_expr_with_var()` 주석도 이 상수를 사용하도록 정리했다.
+  - 계약 테스트 `E3: editor enforces the exporter's 256-keyframe limit in preview and Inspector`, Rust 단위 테스트 `normalize_project_applies_keyframe_cap_after_sort_clamp_and_dedupe`, ignored FFmpeg 증거 테스트 `keyframe_limit_parity_ffmpeg_evidence`(`FULLMOON_KF_LIMIT_PHASE=pre-fix|post-fix`)를 추가했다.
+- **재현·실측** (`/mnt/ssd120/evidence/fullmoon-studio/keyframe-limit-parity/`, `comparison.json`·`SHA256SUMS` 포함):
+  - 픽스처: 640×360 단색 초록 RGBA PNG, 프로젝트는 640×360@30 16:9·1.0초 이미지 클립 1개. 키프레임은 0~0.6초에 걸친 선형 opacity=1 키프레임 256개와 1.0초의 257번째 opacity=0 키프레임으로 구성했다. 두 단계 모두 같은 원본 257개 `seed.project.json`을 로드해 정규화한다. 감사 지점은 타임라인 0.9초(30fps 프레임 27).
+  - 수정 전(`pre-fix/model.json`, `pre-fix/browser.json`, `pre-fix/ffmpeg.json`): TS `normalizeProject()` 결과가 **257개**(257번째 유지, 마지막 at=1.0초), 0.9초 `transformAt()` opacity **0.25**. `addKeyframeAt()`은 256개 상태에서도 257번째를 추가(**256→257**, `keyframeId` 반환). 실제 headless Chromium(Vite mock-core, 프로젝트 대화상자로 실제 로드)에서도 Inspector 칩이 **257개**·Add 버튼 활성, 0.9초 프리뷰 레이어 계산 opacity **0.25**, Add 클릭 후 **258개**·오류 0. 같은 `seed.project.json`을 Rust `render_core()` + FFmpeg 7.1.5로 렌더하면 Rust 정규화가 256개로 줄여 정적 `colorchannelmixer=aa=1.0000` 그래프로 내보내고, 프레임 27 중앙 RGB는 `[0,252,0]`(초록)이다. TS 예상 green=63.75·FFmpeg green=252.0으로 **Δ188.25**, 최대 Δ230.75, **프리뷰=내보내기 불일치**(`previewAgreesWithExport=false`; `pass=true`는 불일치 재현 확인).
+  - 수정 후(`post-fix/model.json`, `post-fix/browser.json`, `post-fix/ffmpeg.json`): 같은 시드에서 TS 정규화가 **256개**(257번째 제거, 마지막 at=0.6초), 0.9초 opacity **1.0**. `addKeyframeAt()`은 256→256으로 거부(`keyframeId:null`, 프로젝트 객체 동일). 실제 브라우저에서도 Inspector 칩 **256개**·Add 버튼 `disabled=true`·한국어 상한 안내 표시, Add 클릭은 무시되어 256개 유지, 0.9초 프리뷰 레이어 opacity **1**, 오류 0. 같은 시드의 FFmpeg 출력 프레임 27 RGB `[0,252,0]`·green **252.0**으로 TS 예상 green **255.0**, **Δ3.0**(H.264/YUV 범위 오차), 최대 Δ3.0, **프리뷰=내보내기 일치**(`previewAgreesWithExport=true`). 출력은 양 단계 모두 640×360@30 H.264 libx264 30프레임 1.000초 4,310 bytes다.
+  - 계약 테스트는 수정 전 소스에 새 테스트만 얹어 `node --experimental-strip-types --test --test-name-pattern="editor enforces" scripts/studio-contract.test.ts` → **0 pass / 1 fail**(`model.MAX_KEYFRAMES_PER_CLIP` undefined), 수정 후 같은 명령 → **1 pass / 0 fail**(`pre-fix/contract-test.log`, `post-fix/contract-test.log`). Rust 증거 테스트는 `FULLMOON_KF_LIMIT_PHASE=pre-fix|post-fix CARGO_TARGET_DIR=... cargo test --offline -j 2 keyframe_limit_parity_ffmpeg_evidence -- --ignored`로 각각 실제 FFmpeg 렌더 후 **1 passed / 0 failed**(`pre-fix/ffmpeg-evidence.log`, `post-fix/ffmpeg-evidence.log`).
+- **검증** (Haswell 4 logical cores Intel i5-4460, FFmpeg 7.1.5, Node v22.16.0, Rust/Cargo 1.100.0; `verification/environment.txt`):
+  - `npm test` → **183 passed / 0 failed**(`verification/npm-test.log`, 직전 182건 + 신규 계약 테스트 1건).
+  - `npx tsc --noEmit` → 통과, 출력 0바이트(`verification/tsc.log`).
+  - `npm run build` → 통과(`dist/assets/index-Cz9SUi7y.js` **501.06 kB / gzip 158.93 kB**, `verification/npm-build.log`).
+  - `cargo test --offline -j 2 studio` → **47 passed / 0 failed / 32 ignored**(`verification/cargo-test-studio.log`; 신규 Rust 단위 테스트 1건 통과, 신규 FFmpeg 증거 테스트 1건은 ignored).
+  - `git diff --check` 통과. 테스트용 Vite는 lane 전용 포트 5962에서 실행 후 스크립트 트랩으로 종료, headless Chromium도 즉시 종료되어 잔여 Vite/Chromium/FFmpeg/Cargo 프로세스 0개·포트 닫힘 확인. `release/client-1231-rc`(`d5495a1`)·메인 저장소·타 레인·push·프로덕션 무접촉. 로컬 커밋 1건 후 clean 유지.
+- **한계(정직)**:
+  - 실제 미디어 실측은 640×360@30 이미지 클립 1개·1초·H.264(libx264), FFmpeg 7.1.5와 headless Chromium 1259(Vite mock-core) 1세션에 한정된다. 네이티브 WebKitGTK 창, 4K/장시간 타임라인, 다른 fps/코덱은 재실측하지 않았다.
+  - 브라우저 증거는 Inspector 칩 수·Add 버튼 disabled·툴팁/안내 문구와 프리뷰 레이어의 계산 opacity를 읽었고, 브라우저 캔버스 픽셀을 직접 측정하지는 않았다(FFmpeg 픽셀 측정은 별도).
+  - 상한 규칙은 clamp·sort·dedupe 후 **시간순 앞 256개 유지**다. 이미 257개 이상이 들어 있는 기존 저장 프로젝트를 열면 257번째 이후는 로드 시 잘린다. 수정 전 Rust는 정렬 전에 앞 256개를 잘라 시간순 뒤쪽의 정상 키프레임이 먼저 선택될 수 있었고, 이번 수정으로 그 불일치도 없앴다.
+  - 상한 상태에서도 이미 있는 타임스탬프를 재선택하면 기존 키프레임 id를 반환한다(새 편집이 아님). 키프레임을 하나 삭제하면 다시 추가할 수 있으며, 클립 분할은 양쪽 절반에 각각 최대 256개 상한을 독립 적용한다.
+  - 이번 변경은 키프레임 상한 경로만 실측했고 PiP 크롭/블렌드·오디오 더킹/노멀라이즈·다중 트랙 프리뷰/내보내기·프로젝트 저장/복구·범용 내보내기 프리셋의 다른 경로는 재감사하지 않았다.

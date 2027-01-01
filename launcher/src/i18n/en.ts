@@ -644,6 +644,8 @@ const en: Dict = {
     keyframeAt: "{t}s",
     keyframeHint: "Animate position, scale, rotation and opacity with keyframes.",
     noKeyframes: "No keyframes. Adding one uses the current transform as a starting point.",
+    keyframeLimitReached: "256 keyframes is the per-clip limit. Remove one to add another.",
+    keyframeLimitHint: "Keyframe limit reached (256 per clip)",
     pip: "Picture in picture",
     pipHint: "Shrink into the bottom-right corner",
     chromaKey: "Chroma key",

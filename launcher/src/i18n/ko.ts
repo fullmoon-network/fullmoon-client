@@ -642,6 +642,8 @@ const ko = {
     keyframeAt: "{t}초",
     keyframeHint: "위치 · 크기 · 회전 · 불투명도를 키프레임으로 부드럽게 이어요.",
     noKeyframes: "키프레임이 없어요. 추가하면 현재 변형이 기준점이 돼요.",
+    keyframeLimitReached: "키프레임은 클립당 256개까지예요. 하나를 삭제하면 더 추가할 수 있어요.",
+    keyframeLimitHint: "키프레임 상한(클립당 256개)에 도달했어요",
     pip: "PiP 작은 화면",
     pipHint: "우측 하단에 축소 배치해요",
     chromaKey: "크로마키",

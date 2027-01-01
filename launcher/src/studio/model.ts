@@ -42,6 +42,10 @@ export const PROJECT_VERSION = 1 as const;
 /** Keyframes closer than 1 ms are the same edit point. Keeping two would make
  *  the preview pick one and the FFmpeg expression builder collapse the span. */
 export const KEYFRAME_TIME_EPSILON = 0.001;
+/** Shared with Rust `MAX_KEYFRAMES_PER_CLIP`. Both the editor preview and the
+ *  FFmpeg exporter keep the same first 256 chronological keyframes after
+ *  sorting and dedupe; the Inspector disables adding a 257th keyframe. */
+export const MAX_KEYFRAMES_PER_CLIP = 256;
 /** Shared with Rust `MAX_AUTO_CROSSFADE`: overlap crossfades never exceed this. */
 export const MAX_AUTO_CROSSFADE = 2;
 
@@ -1614,7 +1618,7 @@ export function normalizeProject(project: StudioProject): StudioProject {
           dedupedKeyframes.push(keyframe);
         }
       }
-      clip.keyframes = dedupedKeyframes;
+      clip.keyframes = dedupedKeyframes.slice(0, MAX_KEYFRAMES_PER_CLIP);
       // Caption/sticker metadata also round-trips through saved JSON. A
       // missing block or non-string content used to reach wrapCaptionText()
       // and `.slice()` during preview/timeline render and throw.
@@ -2183,6 +2187,11 @@ export function addKeyframeAt(
     // Re-selecting the playhead is not an edit. Appending a second keyframe at
     // the same time made the preview and FFmpeg graph evaluate different spans.
     return { project, keyframeId: existing.id };
+  }
+  if (clip.keyframes.length >= MAX_KEYFRAMES_PER_CLIP) {
+    // Rust normalize_project() stops at the same cap before exporting. A 257th
+    // editor keyframe would animate the preview but be dropped from the graph.
+    return { project, keyframeId: null };
   }
   // Sample the transform without the clip-level fade/transition envelope.
   // `transformAt()` multiplies `transitionAlpha()` into opacity, so storing
