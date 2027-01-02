@@ -4079,11 +4079,13 @@ test("E3: audio mix parity contract is shared by the preview and the Rust render
   for (const banned of ["sidechaincompress=", "dynaudnorm=", "alimiter="]) {
     assert.ok(!studioProd.includes(banned), `content-dependent ${banned} must be gone`);
   }
-  assert.ok(studioRs.includes("volume={AUDIO_DUCKING_GAIN:.4}:enable='{}'[{}]"));
+  assert.ok(studioRs.includes("aeval=exprs='{}':c=stereo,aformat=sample_fmts=fltp:channel_layouts=stereo[{}]"));
+  assert.ok(studioRs.includes("audio_duck_exprs(&windows)"));
   assert.ok(studioRs.includes("let mut gain = clip.volume;"));
   assert.ok(studioRs.includes("fn merge_audio_windows("));
   assert.ok(studioRs.includes("fn intersect_audio_windows("));
-  assert.ok(studioRs.includes("fn audio_duck_enable("));
+  assert.ok(studioRs.includes("fn audio_duck_sample("));
+  assert.ok(studioRs.includes("fn audio_duck_exprs("));
 
   let project = model.createBlankProject("audio-contract-parity");
   project = { ...project, autoCrossfade: false };
@@ -4126,6 +4128,53 @@ test("E3: audio mix parity contract is shared by the preview and the Rust render
     model.audioMixAt(silent, 2.5, {}, peaks).map((item) => [item.clip.id, item.gain]),
   );
   assert.ok(Math.abs(silentMix.bed - 0.5 * 3.52) < 1e-9, "clips at/below 0.0001 are dropped like Rust build_audio_node");
+});
+
+test("E3: ducking boundaries match the preview sample grid instead of FFmpeg's frame gate", () => {
+  // Preview ducking is an exact timeline predicate: a ducking clip drops to
+  // 0.28 at the first instant where an audible non-ducking voice overlaps,
+  // and returns to unity at the exact instant the voice ends. The export
+  // used `volume=0.28:enable='gte(t,...)*lt(t,...)'`, which FFmpeg evaluates
+  // once per audio filter frame (1024-4096 samples), so its 0.28 step arrived
+  // up to a whole frame late. Rust now emits a sample-indexed `aeval` gate;
+  // this test pins the preview half of that contract at 48 kHz neighbors.
+  let project = model.createBlankProject("duck-boundary");
+  project = { ...project, autoCrossfade: false };
+  const audioTrack = project.tracks.find((track) => track.kind === "audio")!;
+  project = model.addClip(project, audioTrack.id, {
+    ...model.blankClip({ id: "bed", start: 0, duration: 4 }),
+    kind: "audio",
+    assetId: "asset-bed",
+    sourceSpan: 4,
+    volume: 1,
+    ducking: true,
+  });
+  project = model.addClip(project, audioTrack.id, {
+    ...model.blankClip({ id: "voice", start: 1, duration: 1 }),
+    kind: "audio",
+    assetId: "asset-voice",
+    sourceSpan: 1,
+    volume: 1,
+  });
+  const bedGainAt = (time: number): number =>
+    model.audioMixAt(project, time).find((item) => item.clip.id === "bed")?.gain ?? Number.NaN;
+  const sample = 1 / 48000;
+  assert.ok(Math.abs(bedGainAt(1 - sample) - 1) < 1e-9, "bed must be unducked on the sample before the voice starts");
+  assert.ok(Math.abs(bedGainAt(1) - 0.28) < 1e-9, "bed must duck on the voice's first 48 kHz sample");
+  assert.ok(Math.abs(bedGainAt(1 + sample) - 0.28) < 1e-9);
+  assert.ok(Math.abs(bedGainAt(2 - sample) - 0.28) < 1e-9, "bed must stay ducked through the voice's last sample");
+  assert.ok(Math.abs(bedGainAt(2) - 1) < 1e-9, "bed must be unducked on the voice's first sample after its end");
+  assert.ok(Math.abs(bedGainAt(2 + sample) - 1) < 1e-9);
+
+  // Rust must derive the same 48 kHz sample indices (inclusive start,
+  // exclusive end) and feed them to `aeval`'s global sample counter, not to
+  // FFmpeg's per-frame `volume` enable timeline gate.
+  assert.ok(studioRs.includes("let first = audio_duck_sample(*start);"));
+  assert.ok(studioRs.includes("let after_last = audio_duck_sample(*end);"));
+  assert.ok(studioRs.includes("format!(\"gte(n,{first})*lt(n,{after_last})\")"));
+  assert.ok(studioRs.includes("(seconds.max(0.0) * 48_000.0 - 1e-6).ceil() as u64"));
+  assert.ok(!studioRs.includes("volume={AUDIO_DUCKING_GAIN:.4}:enable='"));
+  assert.ok(!studioRs.includes(`fn audio_duck_enable(`));
 });
 
 test("E3: preview AAC trim probe is keyed by the audio mix and delivery tier", () => {
@@ -5226,7 +5275,8 @@ test("Rust render: every universal effect has a real FFmpeg filter path", () => 
     "AUDIO_LIMITER_OVERSAMPLE_RATE",
     "aresample={AUDIO_LIMITER_OVERSAMPLE_RATE},aeval=exprs=",
     "aeval=exprs=",
-    "volume={AUDIO_DUCKING_GAIN:.4}:enable='",
+    "audio_duck_exprs(",
+    "if(gte(n,",
     "volume={gain:.4}",
     "atempo=",
     "afade=t=in",

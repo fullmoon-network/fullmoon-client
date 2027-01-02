@@ -1824,3 +1824,31 @@ E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 �
   - 실제 FFmpeg 실측은 640×360@30 미디어 클립 1개, linear `scale` 키프레임 2개 구간, 1×→2× 속도 변경과 대응 소스 시점 5프레임이다. `posX/posY/rotation/opacity`, ease-in-out 곡선, 오디오 클립, 프리즈 홀드 구간은 같은 `remapKeyframesForSpeed()`와 모델 계약 테스트로 검증했고 각 축·easing·프리즈 조합을 개별 FFmpeg 렌더로 실측하지는 않았다.
   - 연속 속도 변경(2×→4×, 1×→0.25×), 키프레임이 소스 구간과 프리즈 경계를 걸친 경우, 프로젝트 저장·복구 왕복은 같은 순수 함수 경로와 계약 테스트 일부로만 확인했다. UI Inspector 슬라이더/프리셋을 실제 포인터로 조작하거나 headless Chromium 픽셀을 측정하지는 않았다.
   - 속도 변경은 키프레임 시각만 재매핑한다. 클립 길이 변경에 따라 auto-crossfade는 `normalizeProject()`의 기존 인접 클립 overlap 재계산을 따르며, 이번 실측에는 인접 클립·전환이 없는 단일 클립만 포함했다.
+
+### 실결함 수정: 오디오 더킹 게이트가 FFmpeg 프레임 단위로 지연돼 프리뷰와 내보내기 경계가 어긋나던 문제 (2027-01-02)
+
+- **원인**:
+  - 프리뷰 `audioMixAt()`/`clipAudioGain()`은 보이스 클립이 활성인 정확한 타임라인 순간(`time >= voice.start && time < voice.end`)에 더킹 클립 게인을 0.28로 즉시 전환한다. 48 kHz 샘플 격자로 보면 voice가 1.0~2.0초일 때 첫 더킹 샘플은 **48000**(1.0초), 마지막 더킹 샘플은 **95999**(1.999979초), 96000(2.0초)부터 다시 unity다.
+  - Rust 내보내기 `RenderGraph::finalize()`는 이 창을 `volume=0.2800:enable='gte(t,1.0000)*lt(t,2.0000)'`로 적용했다. FFmpeg의 `volume` 필터 timeline `enable`은 오디오 프레임마다 한 번만 평가되며, `build_audio_node()`의 `aresample=48000,aformat=...` 뒤 프레임 크기는 4096 샘플(85.33ms)이었다. 경계를 포함한 프레임이 통째로 이전 상태로 처리돼 더킹 시작과 해제가 다음 프레임 경계로 밀렸다. 또한 `adelay`가 만든 프레임 PTS는 경계에서 `t`가 1 ulp 아래(0.9999999999999999)로 계산돼 `gte(t,1.0)`도 경계 샘플을 놓칠 수 있었다.
+  - 직전 기록의 "voice 경계에서 최대 오디오 프레임 1개(≈21ms) 계단"이라는 한계 서술은 실제보다 낙관적이었다. 이 그래프에서는 프레임이 4096 샘플(85.33ms)이라 지연이 최대 한 프레임(≈85ms)까지 커질 수 있고, 실측에서는 시작이 **+24.0ms(1152 샘플)**, 해제가 **+48.0ms(2304 샘플)** 늦었다.
+- **수정(fix-first, Rust 내보내기 그래프 + 계약/증거 테스트)**:
+  - `launcher/src-tauri/src/studio.rs`: `finalize()`의 더킹 래퍼를 `volume=0.2800:enable='...'`에서 `aeval=exprs='val(0)*if(gte(n,...)*lt(n,...),0.2800,1)|val(1)*...':c=stereo,aformat=sample_fmts=fltp:channel_layouts=stereo`로 바꿨다. `aeval`의 `n`은 `adelay` 이후 클립 라벨의 전역 48 kHz 샘플 인덱스이므로 프레임 크기·PTS 반올림과 무관하다.
+  - `audio_duck_enable()`(타임라인 `t` 식)을 `audio_duck_sample(seconds) = ceil(max(0, seconds) * 48000 - 1e-6)` + `audio_duck_exprs(windows)`로 교체했다. 시작은 첫 포함 샘플(`gte(n,startSample)`), 끝은 첫 제외 샘플(`lt(n,endSample)`)로 프리뷰의 반개구간 `[start, end)` 계약과 48 kHz 샘플 격자에서 정확히 일치한다. 정적 `volume={gain}`, normalize, `afade`, `adelay`, `amix`, 4× soft-knee limiter 경로는 그대로다.
+  - 기존 Rust 단위/증거 테스트의 그래프 기대값을 새 `aeval` 식으로 갱신했고, 비-ignored Rust 단위 테스트 `audio_duck_windows_use_exact_48khz_sample_indices`, TS 계약 테스트 `E3: ducking boundaries match the preview sample grid instead of FFmpeg's frame gate`, ignored FFmpeg 증거 테스트 `audio_ducking_boundary_parity_evidence`(`FULLMOON_AUDIO_DUCK_PHASE=pre-fix|post-fix`)를 추가했다.
+- **재현·실측** (`/mnt/ssd120/evidence/fullmoon-studio/audio-ducking-boundary/`, `comparison.json`·`SHA256SUMS` 포함):
+  - 픽스처: 48 kHz stereo PCM WAV 2개. 베드 `bed-440.wav` = 4.0초 `0.25*cos(2π·440t)`(1.0/2.0초에서 피크), 보이스 `voice-2200.wav` = 1.0초 `0.02*cos(2π·2200t)`. TS가 `createBlankProject()`+`mediaClipFromAsset()`+`addClip()`+`normalizeProject()`로 만든 실제 요청을 Rust가 역직렬화해 `render_core()`로 640×360@30 H.264/AAC 렌더했다.
+  - TS 프리뷰(`model.json`, `audioMixAt()`): 0.999979초(unity) → 1.0초(**0.28**) → 1.999979초(**0.28**) → 2.0초(unity). 경계 판정 4건 모두 true.
+  - 수정 전(`pre-fix/ffmpeg.json`, `audio-duck-pre-fix.mp4` 89,615 bytes / reference 89,612 bytes): 그래프 `volume=0.2800:enable='gte(t,1.0000)*lt(t,2.0000)'`, 디코드 PCM 192,512프레임. 첫 더킹 샘플 **49152 (1.024초, +1152 샘플/+24.0ms)**, 마지막 더킹 샘플 **98303 (2.047979초, end 오차 +2304 샘플/+48.0ms)**. 베드 감쇠(최소자승)는 0.95~1.0초 **0.0002**, 1.0~1.05초 **0.3715**(구간 절반만 더킹), 1.5~1.6초 **0.7169**, 2.0~2.05초 **0.6857**(해제 지연). `pass=true`는 불일치 재현 확인.
+  - 수정 후(`post-fix/ffmpeg.json`, `audio-duck-post-fix.mp4` 89,424 bytes / reference 89,612 bytes): 그래프 `aeval=exprs='val(0)*if(gte(n,48000)*lt(n,96000),0.2800,1)|val(1)*if(gte(n,48000)*lt(n,96000),0.2800,1)':c=stereo,...`. 첫 더킹 샘플 **48000 (1.000초, 오차 0)**, 마지막 더킹 샘플 **95999 (1.999979초, 오차 0)**. 감쇠는 0.95~1.0초 **0.0068**, 1.0~1.05초 **0.7186**, 1.5~1.6초 **0.7155**, 1.95~2.0초 **0.7171**, 2.0~2.05초 **-0.0033**로 프리뷰 계약과 샘플 경계·레벨 모두 일치(중간 구간 감쇠 -10.92 dB, 계약 -11.06 dB, AAC 손실 오차 범위).
+  - 계약 테스트는 수정 전 `pre-fix/contract-test.log` **0 pass / 1 fail**, 수정 후 `post-fix/contract-test.log` **1 pass / 0 fail**. Rust 증거 테스트는 `FULLMOON_AUDIO_DUCK_PHASE=pre-fix|post-fix cargo test --offline -j 2 audio_ducking_boundary_parity_evidence -- --ignored`로 각각 **1 passed / 0 failed**(`pre-fix/ffmpeg-evidence.log`, `post-fix/ffmpeg-evidence.log`).
+- **검증** (Haswell 4 logical cores Intel i5-4460, FFmpeg 7.1.5, Node v22.23.5, Rust/Cargo 1.100.0; `verification/environment.txt`):
+  - `npm test` → **186 passed / 0 failed**(`verification/npm-test.log`, 직전 185건 + 신규 계약 테스트 1건).
+  - `npx tsc --noEmit` → 통과, 출력 0바이트(`verification/tsc.log`).
+  - `npm run build` → 통과(`dist/assets/index-DekG1hSO.js` **501.34 kB / gzip 159.01 kB**, `verification/npm-build.log`).
+  - `cargo test --offline -j 2 studio` → **48 passed / 0 failed / 35 ignored**(`verification/cargo-test-studio.log`; 직전 47 passed/34 ignored + 신규 비-ignored 테스트 1건, 신규 ignored 증거 테스트 1건).
+  - `git diff --check` 통과. Cargo·rustc·FFmpeg·ffprobe 잔여 프로세스 0개 확인. `release/client-1231-rc`(`d5495a15f93718896fb76d0906112365c840ef1c`)·메인 저장소·타 레인·push·프로덕션 무접촉. 로컬 커밋 1건 후 worktree clean.
+- **한계(정직)**:
+  - 실제 FFmpeg 실측은 48 kHz stereo WAV 2클립(4초 베드 + 1초 보이스), 640×360@30 H.264/AAC 1조건이다. 다중 보이스 창·겹침, 다른 샘플레이트 소재(48 kHz로 리샘플됨), 긴 타임라인, `atempo`·프리즈·분할 세그먼트와 조합된 더킹 경계는 같은 `audio_duck_sample()`/`audio_duck_exprs()` 경로와 Rust 단위 테스트로만 검증했다.
+  - 프리뷰는 연속 시간 `audioMixAt()` 계약이고 내보내기는 48 kHz 샘플 격자로 해석하므로, 샘플 사이(≤1/48000초 = 20.8µs)에 걸친 voice 시작/끝은 첫 샘플로 올림된다. 실제 프리뷰 UI는 애니메이션 프레임마다 `audioMixAt()`을 다시 계산해 GainNode/`el.volume`에 반영하므로(기존 동작), UI 청취 경계 정밀도는 모델 계약보다 거칠 수 있다. AAC 인코딩/디코딩 손실은 남지만 이번 측정에서는 샘플 경계가 정확히 보존됐다.
+  - `aeval`은 샘플 단위로 식을 평가하므로 더킹 클립마다 48 kHz에서 부가 연산이 든다. 단일 스레드 600초 stereo 톤 기준 `aeval` **4.70초** vs 기존 `volume` **0.36초**(`-threads 1 -filter_threads 1`, 같은 호스트)로 약 1.2% 실시간 비용이며, 4× limiter `aeval`(192 kHz)에 비하면 훨씬 작다. 다중 트랙·긴 타임라인·저사양 기기에서의 처리량 영향은 별도 실측하지 않았다.
+  - 이번 수정은 더킹 게이트의 시간 정밀도만 다룬다. normalize(피크 기반), `afade` 페이드 커브, 4× soft-knee limiter, AAC true-peak 트림의 레벨/시간 계약은 변경하지 않았고 재감사하지도 않았다.

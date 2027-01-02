@@ -4287,9 +4287,9 @@ impl<'a> RenderGraph<'a> {
                 }
                 let ducked = self.label("duck");
                 self.parts.push(format!(
-                    "[{}]volume={AUDIO_DUCKING_GAIN:.4}:enable='{}'[{}]",
+                    "[{}]aeval=exprs='{}':c=stereo,aformat=sample_fmts=fltp:channel_layouts=stereo[{}]",
                     entry.label,
-                    audio_duck_enable(&windows),
+                    audio_duck_exprs(&windows),
                     ducked
                 ));
                 labels.push(ducked);
@@ -4356,13 +4356,33 @@ fn intersect_audio_windows(voice: &[(f64, f64)], start: f64, end: f64) -> Vec<(f
         .collect()
 }
 
-/// FFmpeg timeline expression for a ducking clip's `volume` `enable` option.
-fn audio_duck_enable(windows: &[(f64, f64)]) -> String {
-    windows
+/// First 48 kHz sample at or after `seconds`, clamped at zero. A tiny guard
+/// keeps exact sample-grid timestamps inclusive despite binary floating point
+/// (`1.0 * 48000.0` can land just above the integer).
+fn audio_duck_sample(seconds: f64) -> u64 {
+    (seconds.max(0.0) * 48_000.0 - 1e-6).ceil() as u64
+}
+
+/// Per-sample `aeval` gain expressions for a ducking clip, matching
+/// `audioMixAt()`'s `time >= start && time < end` contract on the 48 kHz
+/// sample grid. FFmpeg's `volume` `enable` timeline gate is evaluated once per
+/// audio filter frame (here 1024-4096 samples after `aformat`), so the export
+/// stepped late by up to one whole frame; `adelay` also leaves its frame PTS
+/// one ulp below the boundary, which broke `gte(t,...)`. `aeval`'s `n` is the
+/// global output sample index of the (already delayed) clip label, so integer
+/// sample comparison puts the 0.28 step on the exact sample the preview uses.
+fn audio_duck_exprs(windows: &[(f64, f64)]) -> String {
+    let condition = windows
         .iter()
-        .map(|(start, end)| format!("gte(t,{start:.4})*lt(t,{end:.4})"))
+        .map(|(start, end)| {
+            let first = audio_duck_sample(*start);
+            let after_last = audio_duck_sample(*end);
+            format!("gte(n,{first})*lt(n,{after_last})")
+        })
         .collect::<Vec<_>>()
-        .join("+")
+        .join("+");
+    let gain = format!("if({condition},{AUDIO_DUCKING_GAIN:.4},1)");
+    format!("val(0)*{gain}|val(1)*{gain}")
 }
 
 // ── plan assembly ────────────────────────────────────────────
@@ -7485,6 +7505,27 @@ mod tests {
     }
 
     #[test]
+    fn audio_duck_windows_use_exact_48khz_sample_indices() {
+        // Exact grid: inclusive at the first sample of `start`, exclusive at
+        // the first sample of `end` — matching preview `time >= start &&
+        // time < end` without FFmpeg's frame-granular `volume` enable gate.
+        assert_eq!(audio_duck_sample(0.0), 0);
+        assert_eq!(audio_duck_sample(0.25), 12_000);
+        assert_eq!(audio_duck_sample(1.0), 48_000);
+        assert_eq!(audio_duck_sample(1.0000208333333334), 48_001);
+        // A timestamp just below a 48 kHz sample still maps to the first
+        // sample at or after it, so sub-sample offsets round up instead of
+        // shifting the whole duck window by one sample.
+        assert_eq!(audio_duck_sample(0.999999), 48_000);
+        assert_eq!(audio_duck_sample(1.999999), 96_000);
+        let exprs = audio_duck_exprs(&[(1.0, 2.0), (3.5, 4.25)]);
+        assert_eq!(
+            exprs,
+            "val(0)*if(gte(n,48000)*lt(n,96000)+gte(n,168000)*lt(n,204000),0.2800,1)|val(1)*if(gte(n,48000)*lt(n,96000)+gte(n,168000)*lt(n,204000),0.2800,1)"
+        );
+    }
+
+    #[test]
     fn audio_mix_contract_matches_preview_gain_model() {
         let job = scratch_dir("audio-contract-job");
         let mut bed = audio_clip("bed", "aud", 0.0, 8.0);
@@ -7529,15 +7570,16 @@ mod tests {
         let script = &plan.script;
         // Non-ducking audible clips: normal 0.5..1.5, voice-a 2..4, voice-b 3..5.
         // voice-a/voice-b merge to 2..5, the 0.0001 clip at 6..7.5 is ignored,
-        // so both ducking clips (bed, music) share the same enable expression.
-        let enable = "volume=0.2800:enable='gte(t,0.5000)*lt(t,1.5000)+gte(t,2.0000)*lt(t,5.0000)'";
+        // so both ducking clips (bed, music) share the same sample-window
+        // `aeval` expression. 0.5/1.5/2.0/5.0s land exactly on 48 kHz samples.
+        let duck = "aeval=exprs='val(0)*if(gte(n,24000)*lt(n,72000)+gte(n,96000)*lt(n,240000),0.2800,1)|val(1)*if(gte(n,24000)*lt(n,72000)+gte(n,96000)*lt(n,240000),0.2800,1)':c=stereo,aformat=sample_fmts=fltp:channel_layouts=stereo";
         assert_eq!(
-            script.matches(enable).count(),
+            script.matches(duck).count(),
             2,
             "ducking clips should share the merged voice windows:\n{script}"
         );
         assert!(
-            !script.contains("gte(t,6.0000)"),
+            !script.contains("gte(n,288000)"),
             "a clip at volume 0.0001 must not duck anything:\n{script}"
         );
         assert!(script.contains("volume=0.5000"), "bed base gain stays 0.5:\n{script}");
@@ -8016,7 +8058,7 @@ mod tests {
             // Deterministic audio contract: voice (0.5..3.5) ducks every
             // ducking clip, normalize uses the shared 0.5-peak -> 1.76x gain,
             // and the master soft-knee aeval limiter replaces alimiter.
-            "volume=0.2800:enable='gte(t,0.5000)*lt(t,3.5000)'",
+            "aeval=exprs='val(0)*if(gte(n,24000)*lt(n,168000),0.2800,1)|val(1)*if(gte(n,24000)*lt(n,168000),0.2800,1)':c=stereo",
             "volume=1.7600",
             "aeval=exprs='",
             "atempo=1.2500",
@@ -11259,7 +11301,7 @@ mod tests {
             "format=gbrap16",
             "premultiply=inplace=1",
             "unpremultiply=inplace=1",
-            "volume=0.2800:enable='gte(t,0.2500)*lt(t,4.4000)'",
+            "aeval=exprs='val(0)*if(gte(n,12000)*lt(n,211200),0.2800,1)|val(1)*if(gte(n,12000)*lt(n,211200),0.2800,1)':c=stereo",
             "volume=3.0000",
             "volume=4.0000",
             "aeval=exprs='",
@@ -11537,7 +11579,7 @@ mod tests {
                 "audioTrim": result.audio_trim,
                 "hasAudioTrim": has_audio_trim,
                 "limiterOversampleRate": AUDIO_LIMITER_OVERSAMPLE_RATE,
-                "hasDuckEnable": graph.contains("volume=0.2800:enable='"),
+                "hasDuckEnable": graph.contains("if(gte(n,"),
                 "hasSidechain": graph.contains("sidechaincompress="),
                 "hasDynaudnorm": graph.contains("dynaudnorm="),
                 "sizeBytes": result.size_bytes,
@@ -16101,7 +16143,7 @@ mod tests {
                 "exportTrim": rendered.audio_trim,
                 "trimsMatch": (preview.audio_trim - rendered.audio_trim).abs() < 1e-12,
                 "probed": preview.probed,
-                "hasDuckEnable": graph.contains("volume=0.2800:enable='"),
+                "hasDuckEnable": graph.contains("if(gte(n,"),
                 "hasTransitionFadeOut": graph.contains("afade=t=out:"),
                 "truePeakDb": true_peak,
                 "audioCodec": audio_stream["codec_name"],
@@ -17642,7 +17684,7 @@ mod tests {
         let silent_input_audio_refs = graph.matches("[0:a]").count();
         let bed_input_audio_refs = graph.matches("[1:a]").count();
         let duck_enables = graph
-            .matches(&format!("volume={AUDIO_DUCKING_GAIN:.4}:enable='"))
+            .matches(&format!("if(gte(n,"))
             .count();
 
         // The tone bed peaks at 0.3. At unity through the shared limiter the
@@ -17959,6 +18001,248 @@ mod tests {
         );
     }
 
+    /// Real FFmpeg evidence that audio ducking switches on the exact 48 kHz
+    /// sample grid the preview's `audioMixAt()` uses. The pre-fix graph applied
+    /// `volume=0.28:enable='gte(t,...)*lt(t,...)'`; FFmpeg evaluates that
+    /// timeline gate once per audio filter frame (1024-4096 samples here), so
+    /// the export stepped late by a whole frame. Post-fix `aeval` compares the
+    /// global sample index `n` against integer 48 kHz window bounds, putting
+    /// the 0.28 step on the exact sample where the preview switches.
+    #[tokio::test]
+    #[ignore = "runs real FFmpeg renders and writes evidence"]
+    async fn audio_ducking_boundary_parity_evidence() {
+        let evidence = evidence_dir().join("audio-ducking-boundary");
+        let phase =
+            std::env::var("FULLMOON_AUDIO_DUCK_PHASE").unwrap_or_else(|_| "post-fix".into());
+        assert!(
+            phase == "pre-fix" || phase == "post-fix",
+            "FULLMOON_AUDIO_DUCK_PHASE must be pre-fix or post-fix, got {phase}"
+        );
+        let out_dir = evidence.join(&phase);
+        let fixtures = evidence.join("fixtures");
+        let bed_fixture = fixtures.join("bed-440.wav");
+        let voice_fixture = fixtures.join("voice-2200.wav");
+        assert!(bed_fixture.is_file(), "missing fixture {}", bed_fixture.display());
+        assert!(voice_fixture.is_file(), "missing fixture {}", voice_fixture.display());
+        let model_json: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(out_dir.join("model.json")).unwrap_or_else(|error| {
+                panic!(
+                    "cannot read {}: {error}; run make-evidence.mjs {phase} first",
+                    out_dir.join("model.json").display()
+                )
+            }),
+        )
+        .expect("invalid model.json");
+        let request_value: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(out_dir.join("request.json")).unwrap_or_else(|error| {
+                panic!("cannot read request.json: {error}; run make-evidence.mjs {phase} first")
+            }),
+        )
+        .expect("invalid request.json");
+        let mut req: StudioRenderRequest =
+            serde_json::from_value(request_value).expect("invalid StudioRenderRequest");
+        let preview_checks = &model_json["preview"]["checks"];
+        let preview_exact = preview_checks["unduckedBeforeStart"].as_bool() == Some(true)
+            && preview_checks["duckedAtStart"].as_bool() == Some(true)
+            && preview_checks["duckedBeforeEnd"].as_bool() == Some(true)
+            && preview_checks["unduckedAtEnd"].as_bool() == Some(true);
+        let expected_start = model_json["timeline"]["expectedDuckStartSample"]
+            .as_u64()
+            .expect("timeline.expectedDuckStartSample") as usize;
+        let expected_end_exclusive = model_json["timeline"]["expectedDuckEndExclusiveSample"]
+            .as_u64()
+            .expect("timeline.expectedDuckEndExclusiveSample") as usize;
+        let expected_last = expected_end_exclusive - 1;
+
+        let root = scratch_dir("audio-duck-boundary-evidence");
+        let assets = imported_assets(&root, &fixtures, &["bed-440.wav", "voice-2200.wav"]).await;
+        let bed_asset = asset_by_name(&assets, "bed-440.wav").clone();
+        let voice_asset = asset_by_name(&assets, "voice-2200.wav").clone();
+        assert!(bed_asset.has_audio && voice_asset.has_audio);
+        req.project.assets = assets.clone();
+        for track in &mut req.project.tracks {
+            for clip in &mut track.clips {
+                match clip.id.as_str() {
+                    "bed" => clip.asset_id = Some(bed_asset.id.clone()),
+                    "voice" => clip.asset_id = Some(voice_asset.id.clone()),
+                    _ => {}
+                }
+            }
+        }
+
+        // The reference is the same project with the bed's ducking flag off.
+        // Subtracting it from the ducked render isolates the 0.28 step; the
+        // identical voice clip cancels in both the time and frequency domain.
+        let mut reference_req = req.clone();
+        for track in &mut reference_req.project.tracks {
+            for clip in &mut track.clips {
+                if clip.id == "bed" {
+                    clip.ducking = false;
+                }
+            }
+        }
+        let duck_name = format!("audio-duck-{phase}");
+        let reference_name = format!("audio-duck-{phase}-reference");
+        req.destination = Some(out_dir.join(format!("{duck_name}.mp4")).to_string_lossy().into_owned());
+        reference_req.destination =
+            Some(out_dir.join(format!("{reference_name}.mp4")).to_string_lossy().into_owned());
+
+        let mut log = Vec::new();
+        let duck_result =
+            run_evidence_render(&root, &out_dir, &duck_name, &req, &mut log).await;
+        let reference_result =
+            run_evidence_render(&root, &out_dir, &reference_name, &reference_req, &mut log).await;
+        assert_eq!((duck_result.width, duck_result.height), (640, 360));
+
+        let duck_samples = ffmpeg_decode_stereo_f32(&out_dir.join(format!("{duck_name}.mp4")));
+        let reference_samples =
+            ffmpeg_decode_stereo_f32(&out_dir.join(format!("{reference_name}.mp4")));
+        let frames = (duck_samples.len() / 2).min(reference_samples.len() / 2);
+        assert!(
+            frames >= expected_end_exclusive + 48_000,
+            "expected at least 4s of 48 kHz stereo PCM, got {frames} frames"
+        );
+
+        let diff_peak = |frame: usize| -> f64 {
+            let left = (duck_samples[frame * 2] as f64 - reference_samples[frame * 2] as f64).abs();
+            let right = (duck_samples[frame * 2 + 1] as f64
+                - reference_samples[frame * 2 + 1] as f64)
+                .abs();
+            left.max(right)
+        };
+        let first_ducked = (0..frames).find(|&frame| diff_peak(frame) > 0.05);
+        let last_ducked = (0..frames).rev().find(|&frame| diff_peak(frame) > 0.05);
+
+        // Least-squares attenuation of the 440 Hz bed in a window: 0 while
+        // unducked, 0.72 while the 0.28 ducking gain is active. The fixture
+        // bed is `0.25*cos(2*pi*440*t)`; the 2200 Hz voice is identical in both
+        // renders and drops out of the difference.
+        let attenuation = |start: f64, end: f64| -> f64 {
+            let first = (start * 48_000.0).round() as usize;
+            let last = (end * 48_000.0).round() as usize;
+            let mut num = 0.0_f64;
+            let mut den = 0.0_f64;
+            for frame in first.min(frames)..last.min(frames) {
+                let t = frame as f64 / 48_000.0;
+                let bed = 0.25 * (std::f64::consts::TAU * 440.0 * t).cos();
+                let delta = reference_samples[frame * 2] as f64 - duck_samples[frame * 2] as f64;
+                num += delta * bed;
+                den += bed * bed;
+            }
+            if den > 1e-9 { num / den } else { 0.0 }
+        };
+
+        let filter_graph = std::fs::read_to_string(out_dir.join(format!("{duck_name}.filter.txt")))
+            .expect("duck filter graph");
+        let has_sample_aeval =
+            filter_graph.contains("if(gte(n,48000)*lt(n,96000),0.2800,1)");
+        let has_frame_enable = filter_graph.contains("volume=0.2800:enable='");
+        let onset_error = first_ducked.map(|frame| frame as i64 - expected_start as i64);
+        let end_error = last_ducked.map(|frame| frame as i64 - expected_last as i64);
+        let attenuation_before = attenuation(0.95, 1.0);
+        let attenuation_after = attenuation(1.0, 1.05);
+        let attenuation_mid = attenuation(1.5, 1.6);
+        let attenuation_before_end = attenuation(1.95, 2.0);
+        let attenuation_after_end = attenuation(2.0, 2.05);
+        let expected_attenuation = 1.0 - AUDIO_DUCKING_GAIN;
+
+        let pass = if phase == "pre-fix" {
+            // The frame-quantized `enable` gate leaves the first 24 ms of the
+            // voice unducked (1.0..1.05s attenuation is only partial) and keeps
+            // the bed ducked 48 ms past the voice end (2.0..2.05s is still
+            // mostly attenuated). Both boundary errors are many samples wide.
+            preview_exact
+                && has_frame_enable
+                && !has_sample_aeval
+                && onset_error.is_some_and(|delta| delta > 64)
+                && end_error.is_some_and(|delta| delta > 64)
+                && attenuation_before.abs() < 0.05
+                && (0.2..0.6).contains(&attenuation_after)
+                && (attenuation_mid - expected_attenuation).abs() < 0.05
+                && attenuation_after_end > 0.2
+        } else {
+            preview_exact
+                && has_sample_aeval
+                && !has_frame_enable
+                && onset_error == Some(0)
+                && end_error == Some(0)
+                && attenuation_before.abs() < 0.05
+                && (attenuation_after - expected_attenuation).abs() < 0.05
+                && (attenuation_mid - expected_attenuation).abs() < 0.05
+                && (attenuation_before_end - expected_attenuation).abs() < 0.05
+                && attenuation_after_end.abs() < 0.05
+        };
+
+        let summary = serde_json::json!({
+            "at": now_iso(),
+            "phase": phase,
+            "purpose": "audio ducking must start at the first 48 kHz sample of the voice and stop at the first sample after it, matching preview audioMixAt()",
+            "fixture": {
+                "bed": bed_fixture.to_string_lossy(),
+                "voice": voice_fixture.to_string_lossy(),
+                "bedAmplitude": 0.25,
+                "bedFrequencyHz": 440,
+                "voiceAmplitude": 0.02,
+                "voiceFrequencyHz": 2200,
+            },
+            "timeline": {
+                "bed": {"start": 0.0, "duration": 4.0, "ducking": true},
+                "voice": {"start": 1.0, "duration": 1.0, "ducking": false},
+                "sampleRate": 48000,
+            },
+            "tsPreview": {
+                "checks": preview_checks,
+                "previewExactBoundaries": preview_exact,
+                "expectedFirstDuckedSample": expected_start,
+                "expectedLastDuckedSample": expected_last,
+            },
+            "export": {
+                "duck": out_dir.join(format!("{duck_name}.mp4")).to_string_lossy(),
+                "reference": out_dir.join(format!("{reference_name}.mp4")).to_string_lossy(),
+                "duckSizeBytes": duck_result.size_bytes,
+                "referenceSizeBytes": reference_result.size_bytes,
+                "decodedFrames": frames,
+                "firstDuckedSample": first_ducked,
+                "firstDuckedSec": first_ducked.map(|frame| frame as f64 / 48_000.0),
+                "lastDuckedSample": last_ducked,
+                "lastDuckedSec": last_ducked.map(|frame| frame as f64 / 48_000.0),
+                "onsetErrorSamples": onset_error,
+                "onsetErrorMs": onset_error.map(|samples| samples as f64 / 48.0),
+                "endErrorSamples": end_error,
+                "endErrorMs": end_error.map(|samples| samples as f64 / 48.0),
+                "attenuationBeforeBoundary": attenuation_before,
+                "attenuationAfterBoundary": attenuation_after,
+                "attenuationMid": attenuation_mid,
+                "attenuationBeforeEnd": attenuation_before_end,
+                "attenuationAfterEnd": attenuation_after_end,
+                "expectedAttenuation": expected_attenuation,
+                "duckGainDb": 20.0 * (1.0 - attenuation_mid).max(1e-9).log10(),
+                "hasSampleIndexedAeval": has_sample_aeval,
+                "hasFrameQuantizedEnable": has_frame_enable,
+                "filterGraph": filter_graph,
+            },
+            "checks": {
+                "previewExactBoundaries": preview_exact,
+                "onsetErrorSamples": onset_error,
+                "endErrorSamples": end_error,
+                "hasSampleIndexedAeval": has_sample_aeval,
+                "hasFrameQuantizedEnable": has_frame_enable,
+            },
+            "renderLog": log,
+            "pass": pass,
+        });
+        std::fs::write(
+            out_dir.join("ffmpeg.json"),
+            serde_json::to_vec_pretty(&summary).unwrap(),
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(
+            pass,
+            "audio ducking boundary evidence failed for phase {phase}: onset={onset_error:?} end={end_error:?} att=({attenuation_before:.3},{attenuation_after:.3},{attenuation_mid:.3}) aeval={has_sample_aeval} enable={has_frame_enable} preview={preview_exact}\n{}",
+            serde_json::to_string_pretty(&summary).unwrap()
+        );
+    }
 
     fn preview_agrees_with_export_peak(export_peak: f64) -> bool {
         // The preview plays the 0.3 tone bed at gain 1.0 (modulo the shared
