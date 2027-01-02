@@ -1890,3 +1890,42 @@ E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 �
   - 실제 실측은 위 5조건의 stereo 합성 신호다. 44.1kHz, 다중 트랙 장시간, speed/freeze 조합, normalize/ducking 조합, 실제 브라우저/장치 청취는 이번 측정에서 재감사하지 않았다. 기존 비-ignored 관련 회귀 테스트는 전체 실행했다.
   - 1샘플 미만·길이 0·페이드인/아웃 중첩은 모델/그래프 단위 테스트로만 확인했다. 프리뷰 모델은 연속 시간이고 내보내기는 가장 가까운 48kHz 샘플(20.8µs)에 양자화되며 양수 길이에는 최소 1샘플을 적용한다. 실제 프리뷰 GainNode 갱신은 기존대로 애니메이션 프레임 단위다.
   - 리샘플링과 AAC 손실로 작은 수치 오차는 남는다. 변경한 것은 **오디오 페이드**뿐이며, 비디오 `fade_suffix()`의 짧은 페이드 임계값은 의도적으로 유지했다.
+
+### 실결함 수정: 2ms 이하 비디오 알파 페이드가 내보내기에서 사라져 첫 프레임·짧은 자동 겹침이 불투명해지던 문제 (2027-01-02)
+
+- **ea6 수확 / 작업 기준·보호 ref**:
+  - 시작 HEAD **`93c1ea65b94d6e88cee39fd8c339250a02bdcd58`**(`ea6`, 짧은 오디오 페이드 48kHz 그리드 보존)이 로컬 `feat/clips-studio`와 GitHub 동명 브랜치에 이미 동일하게 반영돼 있음을 `git ls-remote --heads origin ...`으로 읽기 전용 확인했다. 기존 ea6 증거 `audio-short-fade/SHA256SUMS` **134개 전부 통과**, 기존 증거·커밋 무변경.
+  - 작업 트리 `/mnt/ssd120/lane-fullmoon-studio`, `feat/clips-studio`에서 실제 결함 **1건**만 수정한다. 로컬 `release/client-1231-rc` **`d5495a15f93718896fb76d0906112365c840ef1c`** 불변. GitHub release는 작업 시작부터 **`465c0e8062dde14d79f9e079c0a48f6e1805ff02`**로 로컬과 달랐으며, 조회만 하고 어느 ref도 맞추거나 변경하지 않았다.
+  - 로컬 커밋 1건으로 마감하며 push·운영 배포 없음. 최종 commit/parent·clean·로컬/원격 refs는 아래 증거의 `verification/commit.txt`, `verification/final-audit.json`, `verification/github-heads-*.txt`에 기록한다.
+- **실결함 / 수정**:
+  - 프리뷰 `transitionAlpha()` → `transformAt()`은 모든 양수 페이드에 알파를 곱하지만, Rust `RenderGraph::fade_suffix()`는 **`fade_in > 0.002` / `fade_out > 0.002`**만 방출했다. 따라서 1ms 페이드인 시작 프레임은 모델 알파 0인데 출력은 불투명이었고, 1ms 자동 겹침도 들어오는 클립이 겹침 시작 프레임에서 바로 불투명해졌다.
+  - 두 조건을 `>0`으로 변경했다. FFmpeg duration의 마이크로초 격자에 맞춰 `st`/`d`를 소수 6자리로 출력하고, 양수 길이는 최소 **1µs**로 보장한다. 단순 조건 변경만으로 아주 작은 양수가 `d=0`으로 반올림되어 기본 25프레임 페이드가 되는 문제도 막는다. 길이 0은 기존 하드 컷 유지.
+  - 변경 프로덕션 경로는 **비디오 알파 페이드 방출 함수 1개**뿐이다. 오디오의 48kHz `ss`/`ns`, normalize/ducking/limiter/AAC 트림, TS 모델·UI 무변경. 기존 2초 페이드 그래프 단언은 동등한 소수 6자리 표기로 갱신했다.
+  - TS 계약 테스트와 Rust 비-ignored `positive_visual_fades_have_no_two_millisecond_dead_zone`를 추가했다. 1ns·10µs·1ms·2ms·50ms, 0 길이, 1ms 자동 겹침, 페이드인/아웃 중첩을 검사한다. 수정 전 TS **0 pass / 1 fail**, Rust **0 passed / 1 failed** → 수정 후 각각 **1 passed / 0 failed**.
+- **실제 FFmpeg 전후 실측**: `/mnt/ssd120/evidence/fullmoon-studio/video-short-fade/` (`README.md`, `make-evidence.mjs`, `comparison.json`, `SHA256SUMS`).
+  - 외부 미디어 없이 합성 초록·빨강·캔버스색 640×360@30 H.264 픽스처를 생성했다. 실제 TS 프로젝트·`presetToRenderRequest()`를 사용하고 `visualClipsAt()` + `transformAt()`의 알파 합성을 기준으로 삼았다. 네이티브 `render_core()` MP4·필터 그래프·ffprobe를 저장하고 **정수 프레임 인덱스**로 디코딩해 중앙 RGB 평균을 비교했다. 아래는 샘플 프레임 중 최대 RGB 채널 오차(0~255)다.
+
+  | 조건 | 수정 전 | 수정 후 |
+  | --- | ---: | ---: |
+  | 명시적 1ms 페이드인(2ms 페이드아웃도 설정) | 241 | 3 |
+  | 명시적 10µs 페이드인 | 241 | 3 |
+  | 명시적 1ns 페이드인(내보내기 최소 1µs) | 241 | 3 |
+  | 1ms 자동 겹침의 들어오는 첫 프레임 | 245 | 2 |
+  | 길이 0 대조군 | 3 | 3 |
+  | 프레임 격자에 맞는 100ms 대조군 | 3 | 3 |
+
+  - 신규 ignored `video_short_fade_parity_evidence`: 원래 프로덕션 함수로 수정 전 **1 passed / 0 failed**(불일치 재현 성공), 수정 후 **1 passed / 0 failed**(전 6조건 RGB 허용 오차 ≤5). 전후 모델 오라클 동일, 0ms·100ms 대조군의 전체 디코딩 RGB 프레임도 **바이트 단위 동일**(`comparison.json`).
+  - ea6의 기존 오디오 실측 5조건(48/8/96kHz 명시적 페이드, 1ms 자동 겹침, 50ms 대조군)을 **격리된 증거 경로**에서 다시 실행해 **1 passed / 0 failed**. 출력 48kHz PCM 5개가 ea6 증거와 **바이트 단위 동일**(`verification/ea6-pcm-unchanged.json`), 최대 PCM RMSE **0.000134493**, 최대 디코딩 AAC RMSE **0.000311411**. 원본 ea6 증거는 다시 SHA 검증했다.
+  - 기존 2초 비주얼 자동 크로스페이드 실측도 격리 경로에서 **1 passed / 0 failed**, 최대 알파 오차 **0.00828730**(`long-crossfade-regression/auto-crossfade-video-short-fixed.json`).
+- **전체 검증 / 신규 회귀 0건** (Haswell, FFmpeg 7.1.5, Node v22.23.5, Rust/Cargo 1.100.0; `verification/environment.txt`, `verification/gates.txt`):
+  - `npm test` → **188 passed / 0 failed**.
+  - `npx tsc --noEmit` → **통과**, 로그 0바이트.
+  - `npm run build` → **통과**, `index-DekG1hSO.js` **501.34 kB / gzip 159.01 kB**(ea6와 동일). 기존 500kB 청크 경고 유지.
+  - `cargo test --offline -j 2 studio` → **50 passed / 0 failed / 37 ignored**. 위 신규/기존 FFmpeg ignored 테스트들은 별도 실행했다. 기존 dead-code 경고 3건 유지.
+  - `git diff --check`, 전후 비교 스크립트 통과. **상태 문서 갱신 전 SHA256SUMS 178개 전부 검증**, 커밋·최종 감사 파일 추가 뒤 manifest 재생성·재검증한다. 실행 로그는 자기 해시를 피하도록 증거 디렉터리 옆 `video-short-fade.SHA256SUMS-*.log`에 둔다.
+  - 레인별 offline Cargo 캐시를 순차·저우선순위(`-j 2`)로 재사용했다. 샌드박스 생성/소스 업로드·외부 소스 다운로드 없음. 초기 진단 실패로 남은 본 테스트 전용 scratch 디렉터리는 정리했다. 브라우저·개발 서버·push·운영 배포·타 레인 소스 수정 없음.
+- **한계 / 남겨 둔 기존 차이(정직)**:
+  - 초기 50ms 대조군에서 FFmpeg의 기존 duration→프레임 양자화 차이도 관측됐다(모델 대비 최대 채널 오차 **78.33334**). 이는 이번 **≤2ms 방출 누락** 수정과 별개이며 고치지 않았다. 전후 디코딩 프레임은 바이트 단위 동일함을 확인했고 `exploratory-50ms/`, `comparison.json`에 원래 로그·측정값을 보존했다. “회귀 0건”은 이 기존 차이까지 해결했다는 뜻이 아니다.
+  - 실제 브라우저/장치 프리뷰 E2E, 다른 FPS, 장시간/다중 트랙, 블러 배경·텍스트·스티커 픽셀 행렬은 측정하지 않았다. 공통 방출 함수를 사용하지만 이번 실측은 비디오 합성 픽스처 + 모델 계약이다.
+  - 2ms 페이드아웃은 그래프/모델 계약으로만 검사했고, 최종 실측은 짧은 페이드인과 자동 겹침의 들어오는 첫 프레임을 검증한다. 자동 겹침의 나가는 클립을 캔버스색으로 둬 기존 소스 EOF 프레임 반올림과 들어오는 알파를 분리했다. 첫 시도에서 마지막 내보내기 프레임을 벗어난 샘플링 실패는 `pre-fix/harness-initial.log`에 남겼다. 소스 EOF 반올림 자체는 수정하지 않았다.
+  - 양수 sub-µs 페이드는 1µs에 양자화되고 임의 sub-frame 시작점은 기존 PTS/프레임 격자 제약을 따른다. 이번 결과를 모든 연속 시간 페이드의 완전한 프레임 패리티로 확대 해석하지 않는다.

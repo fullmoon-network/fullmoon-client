@@ -3601,17 +3601,23 @@ impl<'a> RenderGraph<'a> {
     fn fade_suffix(&self, clip: &StudioClip, siblings: &[StudioClip]) -> String {
         let (fade_in, fade_out) = clip_fades(clip, siblings);
         let mut out = String::new();
-        if fade_in > 0.002 {
+        // A sub-frame fade still controls opacity at its first sampled frame,
+        // including the incoming edge of a tiny automatic overlap. Do not drop
+        // positive ramps. FFmpeg durations use microseconds: keep six decimals
+        // and floor positive lengths to 1us so d=0 cannot select its default
+        // 25-frame fade instead of the preview's near-instant envelope.
+        if fade_in > 0.0 {
             out.push_str(&format!(
-                ",fade=t=in:st={:.4}:d={:.4}:alpha=1",
-                clip.start, fade_in
+                ",fade=t=in:st={:.6}:d={:.6}:alpha=1",
+                clip.start,
+                fade_in.max(0.000001)
             ));
         }
-        if fade_out > 0.002 {
+        if fade_out > 0.0 {
             out.push_str(&format!(
-                ",fade=t=out:st={:.4}:d={:.4}:alpha=1",
+                ",fade=t=out:st={:.6}:d={:.6}:alpha=1",
                 clip.start + clip.duration - fade_out,
-                fade_out
+                fade_out.max(0.000001)
             ));
         }
         out
@@ -8220,11 +8226,11 @@ mod tests {
         let plan = build_render_plan(&project, &resolved, &job, 640, 1000, 30, 5.0).unwrap();
         let script = &plan.script;
         assert!(
-            script.contains("fade=t=in:st=1.0000:d=2.0000"),
+            script.contains("fade=t=in:st=1.000000:d=2.000000"),
             "caption-b fade-in diverged from preview:\n{script}"
         );
         assert!(
-            script.contains("fade=t=out:st=2.0000:d=2.0000"),
+            script.contains("fade=t=out:st=2.000000:d=2.000000"),
             "caption-a fade-out diverged from preview:\n{script}"
         );
         assert!(
@@ -13562,8 +13568,8 @@ mod tests {
 
         let graph_path = outputs.join(format!("{name}.filter.txt"));
         let graph = std::fs::read_to_string(&graph_path).unwrap();
-        let graph_uses_preview_2s = graph.contains("fade=t=in:st=1.0000:d=2.0000")
-            && graph.contains("fade=t=out:st=2.0000:d=2.0000");
+        let graph_uses_preview_2s = graph.contains("fade=t=in:st=1.000000:d=2.000000")
+            && graph.contains("fade=t=out:st=2.000000:d=2.000000");
 
         // 30 fps: frame 60 = 2.0 s, frame 75 = 2.5 s, frame 90 = 3.0 s.
         let mut samples = Vec::new();
@@ -18514,4 +18520,121 @@ mod tests {
         // limiter, which does not engage below the 0.88 knee).
         (export_peak - 0.3).abs() <= 0.02
     }
+
+    #[test]
+    fn positive_visual_fades_have_no_two_millisecond_dead_zone() {
+        let graph = RenderGraph::new(Path::new("."), 640, 360, 30, 1.0, false, 1.0);
+        for duration in [1e-9_f64, 0.00001, 0.001, 0.002, 0.05, 0.75] {
+            let mut clip = video_clip("faded", None, 0.2, 1.0);
+            clip.fade_in = duration;
+            clip.fade_out = duration;
+            let suffix = graph.fade_suffix(&clip, &[]);
+            let d = duration.max(0.000001);
+            assert!(
+                suffix.contains(&format!("fade=t=in:st=0.200000:d={d:.6}:alpha=1")),
+                "{suffix}"
+            );
+            assert!(
+                suffix.contains(&format!(
+                    "fade=t=out:st={:.6}:d={d:.6}:alpha=1",
+                    1.2 - duration
+                )),
+                "{suffix}"
+            );
+            assert!(!suffix.contains(":d=0.000000:"));
+        }
+        let mut outgoing = video_clip("a", None, 0.2, 0.301);
+        outgoing.crossfade = 0.001;
+        let incoming = video_clip("b", None, 0.5, 0.3);
+        let siblings = vec![outgoing.clone(), incoming.clone()];
+        assert!(graph
+            .fade_suffix(&outgoing, &siblings)
+            .contains("fade=t=out:st=0.500000:d=0.001000"));
+        assert!(graph
+            .fade_suffix(&incoming, &siblings)
+            .contains("fade=t=in:st=0.500000:d=0.001000"));
+        assert!(
+            graph.fade_suffix(&incoming, &[]).is_empty(),
+            "zero fades stay hard edges"
+        );
+    }
+
+    /// Compare real render_core() frames with the TS transformAt() oracle.
+    /// In pre-fix mode success means the missing <=2ms fades were reproduced.
+    #[tokio::test]
+    #[ignore = "runs real FFmpeg renders and writes evidence"]
+    async fn video_short_fade_parity_evidence() {
+        let phase =
+            std::env::var("FULLMOON_VIDEO_SHORT_FADE_PHASE").unwrap_or_else(|_| "post-fix".into());
+        assert!(phase == "pre-fix" || phase == "post-fix");
+        let evidence = evidence_dir().join("video-short-fade");
+        let out = evidence.join(&phase);
+        let model: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(out.join("model.json")).expect("run make-evidence.mjs first"),
+        )
+        .unwrap();
+        let root = scratch_dir("video-short-fade-evidence");
+        let assets = imported_assets(
+            &root,
+            &evidence.join("fixtures"),
+            &["green.mp4", "red.mp4", "canvas.mp4"],
+        )
+        .await;
+        let mut rows = Vec::new();
+        let mut log = Vec::new();
+        for case in model["cases"].as_array().unwrap() {
+            let name = case["name"].as_str().unwrap();
+            let mut req: StudioRenderRequest = serde_json::from_slice(
+                &std::fs::read(out.join(format!("{name}.request.json"))).unwrap(),
+            )
+            .unwrap();
+            let id_map: HashMap<String, String> = req
+                .project
+                .assets
+                .iter()
+                .map(|a| (a.id.clone(), asset_by_name(&assets, &a.name).id.clone()))
+                .collect();
+            for track in &mut req.project.tracks {
+                for clip in &mut track.clips {
+                    clip.asset_id = clip.asset_id.as_ref().map(|id| id_map[id].clone());
+                }
+            }
+            req.project.assets = assets.clone();
+            let rendered = run_evidence_render(&root, &out, name, &req, &mut log).await;
+            let mut samples = Vec::new();
+            let mut max_delta = 0.0_f64;
+            for sample in case["samples"].as_array().unwrap() {
+                let frame = sample["frame"].as_u64().unwrap() as u32;
+                let rgb = rgb_frame_from_mp4(&out.join(format!("{name}.mp4")), frame, 640, 360);
+                let actual = mean_rgb_in_region(&rgb, 640, 360, 0.4, 0.6, 0.4, 0.6);
+                let expected: [f64; 3] =
+                    std::array::from_fn(|i| sample["expectedRgb"][i].as_f64().unwrap());
+                let delta = (0..3)
+                    .map(|i| (actual[i] - expected[i]).abs())
+                    .fold(0.0_f64, f64::max);
+                max_delta = max_delta.max(delta);
+                samples.push(serde_json::json!({"frame": frame, "time": sample["time"],
+                    "layers": sample["layers"], "expectedRgb": expected, "actualRgb": actual, "maxChannelDelta": delta}));
+            }
+            let control = name.starts_with("control-");
+            let pass = if phase == "pre-fix" && !control {
+                max_delta > 80.0
+            } else {
+                max_delta <= 5.0
+            };
+            rows.push(serde_json::json!({"case": name, "samples": samples,
+                "maxChannelDelta": max_delta, "outputSize": rendered.size_bytes, "pass": pass}));
+        }
+        let pass = rows.iter().all(|row| row["pass"] == true);
+        let summary = serde_json::json!({"phase": phase, "rows": rows, "renderLog": log,
+            "oracle": "TS visualClipsAt() + transformAt() opacity, RGB alpha-over #070B1A", "maxAllowedChannelDelta": 5, "pass": pass});
+        std::fs::write(
+            out.join("ffmpeg.json"),
+            serde_json::to_vec_pretty(&summary).unwrap(),
+        )
+        .unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+        assert!(pass, "{}", serde_json::to_string_pretty(&summary).unwrap());
+    }
+
 }

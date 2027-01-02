@@ -5857,3 +5857,25 @@ test("E3: positive sub-2ms audio fades and auto-crossfades have no export dead z
   assert.ok(chain.indexOf("aresample=48000,aformat=") < chain.indexOf("afade=t=in"),
     "sample-count fades must follow conversion to the fixed 48kHz mix rate");
 });
+
+test("E3: positive sub-2ms visual fades preserve first-frame opacity and short overlaps", () => {
+  for (const duration of [1e-9, 0.00001, 0.001, 0.002, 0.05]) {
+    const clip = { ...model.blankClip({ id: "short-visual", start: 0.2, duration: 0.301 }),
+      fadeIn: duration, fadeOut: duration };
+    assert.equal(model.transformAt(clip, 0).opacity, 0);
+    assert.ok(Math.abs(model.transformAt(clip, duration / 2).opacity - 0.5) < 1e-9);
+    assert.equal(model.transformAt(clip, 0.1).opacity, 1);
+  }
+  const outgoing = { ...model.blankClip({ id: "a", start: 0.2, duration: 0.301 }), crossfade: 0.001 };
+  const incoming = model.blankClip({ id: "b", start: 0.5, duration: 0.3 });
+  assert.equal(model.transformAt(incoming, 0, [outgoing, incoming]).opacity, 0);
+  assert.ok(Math.abs(model.transformAt(incoming, 0.0005, [outgoing, incoming]).opacity - 0.5) < 1e-9);
+  const clip = { ...outgoing, crossfade: 0, fadeOut: 0.002 };
+  assert.ok(Math.abs(model.transformAt(clip, 0.3).opacity - 0.5) < 1e-9);
+  const start = studioRs.indexOf("fn fade_suffix(");
+  const suffix = studioRs.slice(start, studioRs.indexOf("fn build_audio_node(", start));
+  assert.ok(!suffix.includes("fade_in > 0.002") && !suffix.includes("fade_out > 0.002"),
+    "a positive visual fade must not become an opaque first frame or a hard overlap cut");
+  assert.ok(suffix.includes("if fade_in > 0.0") && suffix.includes("if fade_out > 0.0"));
+  assert.match(suffix, /\.max\(0\.000001\)/, "positive sub-microsecond fades must not become FFmpeg d=0");
+});
