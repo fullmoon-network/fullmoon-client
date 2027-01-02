@@ -39,6 +39,11 @@ const tauri = source("src/core/tauriCore.ts");
 const video = source("src/core/video.ts");
 
 const CLIP_METHODS = [
+  "clips_pin",
+  "clips_storage_stats",
+  "clips_cleanup",
+  "clips_extract_event_clips",
+  "clips_upload_holds",
   "clips_list",
   "clips_status",
   "clips_save",
@@ -215,8 +220,8 @@ test("the clip webview contract carries no OBS wiring or raw core errors", () =>
     obsPassword: "unit-secret",
     ffmpegPath: "/usr/bin/ffmpeg",
   });
-  assert.deepEqual(view, { enabled: false, automatic: true, hotkey: "Ctrl+F9" });
-  assert.deepEqual(Object.keys(view).sort(), ["automatic", "enabled", "hotkey"]);
+  assert.deepEqual(view, { enabled: false, automatic: true, hotkey: "Ctrl+F9", maxStorageGb: 10, retentionDays: 30, autoTrimEvents: true });
+  assert.deepEqual(Object.keys(view).sort(), ["autoTrimEvents", "automatic", "enabled", "hotkey", "maxStorageGb", "retentionDays"]);
 
   assert.deepEqual(
     clipEventPayload("clips://error", {
@@ -480,7 +485,7 @@ test("the publish fields submit on a plain Enter and leave a composing Enter to 
 test("the clips hotkey field saves on a plain Enter and leaves a composing Enter to the IME", () => {
   assert.match(screen, /import \{ composing \} from "\.\.\/core\/keys"/);
   assert.match(screen, /if \(composing\(e\) \|\| e\.key !== "Enter"\) return;/);
-  assert.match(screen, /if \(saving\) return;/);
+  assert.match(screen, /if \(saving \|\| !validDraft\) return;/);
   assert.match(screen, /void saveSettings\(\);/);
   assert.doesNotMatch(screen, /onKeyDown=\{\(e\) => void saveSettings\(\)\}/);
 });
@@ -670,8 +675,8 @@ test("the clip docs describe the shipped capture, upload and Discord surface", (
   ].sort();
   assert.equal(
     registered.length,
-    17,
-    `expected 17 registered clip commands, found ${registered.join(", ")}`,
+    22,
+    `expected 22 registered clip commands, found ${registered.join(", ")}`,
   );
   for (const name of registered) {
     assert.match(doc, new RegExp(`\`${name}`), `docs/CLIPS.md does not document ${name}`);
@@ -729,16 +734,16 @@ test("a clip held by an unfinished upload explains the block instead of a dead d
     "a native disabled icon cannot be focused or clicked to explain why delete is held",
   );
   assert.match(card, /aria-disabled=\{locked \|\| undefined\}/);
-  assert.match(card, /label=\{t\(locked \? "clips\.keep" : "clips\.delete"\)\}/);
+  assert.match(card, /label=\{t\(clip\.pinned \? "clips\.pinnedKeep" : locked \? "clips\.keep" : "clips\.delete"\)\}/);
 
   assert.match(
     screen,
     /const uploadHoldsClip = \(id: string\) =>\n\s+jobs\.some\(\(j\) => j\.publication\.edit\.id === id && j\.state !== "done"\);/,
   );
-  assert.match(screen, /locked=\{uploadHoldsClip\(clip\.id\)\}/);
+  assert.match(screen, /locked=\{Boolean\(clip\.pinned\) \|\| uploadHoldsClip\(clip\.id\)\}/);
   assert.match(
     screen,
-    /onDelete=\{\(id\) => \{\n\s+if \(uploadHoldsClip\(id\)\) \{\n\s+toast\("info", t\("clips\.keep"\)\);\n\s+return;\n\s+\}\n\s+setConfirmId\(id\);/,
+    /onDelete=\{\(id\) => \{[\s\S]*?\?\.pinned[\s\S]*?uploadHoldsClip\(id\)[\s\S]*?clips\.pinnedKeep[\s\S]*?clips\.keep[\s\S]*?return;[\s\S]*?setConfirmId\(id\);/,
   );
 
   const korean = flatten(ko.clips, "clips");
@@ -1207,4 +1212,35 @@ test("PUBG metadata rejections can be corrected in place", () => {
   assert.equal(validFields({ server: "", world: "", title: "", map: "", gameMode: "Squad" }, "pubg"), false);
   assert.equal(validFields({ server: "", world: "", title: "", map: "Erangel", gameMode: "" }, "pubg"), false);
   assert.equal(validFields({ server: "S", world: "W", title: "" }), true);
+});
+
+test("storage and event settings default safely while private wiring stays stripped", () => {
+  assert.deepEqual(clipSettingsView({ maxStorageGb: 2.5, retentionDays: 7, autoTrimEvents: false }), {
+    enabled: true, automatic: true, hotkey: "F8", maxStorageGb: 2.5, retentionDays: 7, autoTrimEvents: false,
+  });
+  for (const bad of [NaN, Infinity, -1, 0, 10001]) assert.equal(clipSettingsView({ maxStorageGb: bad }).maxStorageGb, 10);
+  for (const bad of [0, -1, 1.5, 36501]) assert.equal(clipSettingsView({ retentionDays: bad }).retentionDays, 30);
+});
+
+test("storage IPC is registered and automatic trimming is isolated from capture saving", () => {
+  const main = source("src-tauri/src/main.rs");
+  const native = source("src-tauri/src/commands.rs");
+  const clipStorage = source("src-tauri/src/clip_storage.rs");
+  const clipEvents = source("src-tauri/src/clip_events.rs");
+  const clips = source("src-tauri/src/clips.rs");
+  for (const name of ["clips_pin", "clips_storage_stats", "clips_cleanup", "clips_extract_event_clips", "clips_upload_holds"]) {
+    assert.ok(main.includes(`commands::${name}`));
+    assert.match(native, new RegExp(`pub async fn ${name}\\(`));
+  }
+  assert.match(clips, /captured && settings\.auto_trim_events && !clip\.events\.is_empty\(\)/);
+  assert.match(clips, /clip_events::automatic\(settings\.clone\(\), clip\.clone\(\)\)/);
+  assert.match(clipEvents, /tauri::async_runtime::spawn/);
+  assert.match(clipEvents, /run_event_job/);
+  assert.match(clipStorage, /QUEUE_READY/);
+  assert.match(video, /uploads\.subscribe\(syncUploadProtection\)/);
+  assert.match(video, /await uploadProtectionReady\(\)/);
+  assert.match(screen, /await uploadProtectionReady\(\)/);
+  assert.match(screen, /clips_storage_stats\(\)/);
+  assert.match(screen, /<meter/);
+  assert.match(screen, /aria-pressed=\{Boolean\(clip\.pinned\)\}/);
 });

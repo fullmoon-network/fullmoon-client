@@ -7,6 +7,9 @@ import type { ClipSettings } from "./bindings";
 export function clipSettingsView(raw: unknown): ClipSettings {
   const source = (raw ?? {}) as Record<string, unknown>;
   return {
+    maxStorageGb: typeof source.maxStorageGb === "number" && Number.isFinite(source.maxStorageGb) && source.maxStorageGb >= 0.1 && source.maxStorageGb <= 10000 ? source.maxStorageGb : 10,
+    retentionDays: typeof source.retentionDays === "number" && Number.isInteger(source.retentionDays) && source.retentionDays >= 1 && source.retentionDays <= 36500 ? source.retentionDays : 30,
+    autoTrimEvents: typeof source.autoTrimEvents === "boolean" ? source.autoTrimEvents : true,
     enabled: typeof source.enabled === "boolean" ? source.enabled : true,
     automatic: typeof source.automatic === "boolean" ? source.automatic : true,
     hotkey:

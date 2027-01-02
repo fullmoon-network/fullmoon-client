@@ -5,6 +5,8 @@ mod atomic;
 mod auth;
 mod catalog;
 mod clips;
+mod clip_storage;
+mod clip_events;
 mod commands;
 mod cosmetics;
 mod download;
@@ -75,8 +77,11 @@ fn main() {
                 handle.manage(state);
                 pubg_events::set_app(handle.clone());
                 recorder::watch(handle.clone()).await;
+                clip_events::init(handle.clone());
+                clip_storage::init(handle.clone());
                 Ok::<(), error::Error>(())
             })?;
+            clip_storage::start();
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -131,6 +136,11 @@ fn main() {
             editor::clips_preview,
             editor::clips_preview_proxy,
             editor::clips_export,
+            commands::clips_pin,
+            commands::clips_storage_stats,
+            commands::clips_cleanup,
+            commands::clips_extract_event_clips,
+            commands::clips_upload_holds,
             commands::clips_list,
             commands::clips_status,
             commands::clips_save,

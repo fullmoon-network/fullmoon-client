@@ -183,6 +183,21 @@ pub async fn run_job(
     ffmpeg:&Path,input:&Path,output:&Path,clips_dir:&Path,cancel:Option<EncodeCancel>,
     args: impl FnOnce(&Path,&Path)->Vec<OsString>,
 )->Result<PathBuf>{
+    run_job_impl(ffmpeg, input, output, clips_dir, cancel, true, args).await
+}
+
+/// Small single-threaded event excerpts may encode during gameplay. Interactive
+/// exports keep the existing wait-for-idle policy.
+pub async fn run_event_job(
+    ffmpeg: &Path, input: &Path, output: &Path, clips_dir: &Path,
+    args: impl FnOnce(&Path, &Path) -> Vec<OsString>,
+) -> Result<PathBuf> {
+    run_job_impl(ffmpeg, input, output, clips_dir, None, false, args).await
+}
+async fn run_job_impl(
+    ffmpeg: &Path, input: &Path, output: &Path, clips_dir: &Path, cancel: Option<EncodeCancel>,
+    wait_for_idle: bool, args: impl FnOnce(&Path, &Path) -> Vec<OsString>,
+) -> Result<PathBuf> {
     if !contained_file(clips_dir, input).await {
         return Err(Error::Invalid(
             "the replay master must be inside the launcher's clip folder".into(),
@@ -230,7 +245,7 @@ pub async fn run_job(
     temp_name.push(uuid::Uuid::new_v4().simple().to_string());
     let temp = output.with_file_name(temp_name);
 
-    crate::performance::idle().await;
+    if wait_for_idle { crate::performance::idle().await; }
     let mut command = crate::performance::background(&resolved);
     command
         .args(args(&master,&temp))

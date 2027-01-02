@@ -363,6 +363,7 @@ pub async fn render(edit: &Edit) -> Result<(Clip, PathBuf)> {
 }
 #[tauri::command]
 pub async fn clips_export(edit: Edit) -> Result<Clip> {
+    let _master_lease = crate::clip_storage::lease(&edit.id).await;
     let (master, output) = render(&edit).await.map_err(clip_ui_error)?;
     let id = output.file_stem().unwrap().to_string_lossy().into_owned();
     // A trimmed copy of a PUBG clip keeps the match metadata and moves the

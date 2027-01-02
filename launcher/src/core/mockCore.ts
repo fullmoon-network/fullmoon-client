@@ -11,6 +11,8 @@ import type {
   AuthStatus,
   Clip,
   ClipSettings,
+  ClipStorageStats,
+  ClipCleanupResult,
   ClipStatus,
   CoreClipSettings,
   Cosmetic,
@@ -594,7 +596,11 @@ export class MockCore implements PinionCore {
     },
   ];
   private capturing=true;
+  private uploadHolds = new Set<string>();
   private clipSettings: CoreClipSettings = {
+    maxStorageGb: 10,
+    retentionDays: 30,
+    autoTrimEvents: true,
     automatic:true,
     enabled: true,
     obsUrl: "ws://127.0.0.1:4455",
@@ -1233,6 +1239,36 @@ export class MockCore implements PinionCore {
   /* ── clips: a browser cannot drive OBS, so this mock keeps the shape and
      says the buffer is running; it never writes a file ── */
 
+  async clips_pin(id: string, pinned: boolean): Promise<Clip> {
+    const clip = this.clips.find((clip) => clip.id === id);
+    if (!clip) throw "failed";
+    clip.pinned = pinned;
+    return { ...clip };
+  }
+  async clips_upload_holds(ids: string[]): Promise<void> { this.uploadHolds = new Set(ids); }
+  async clips_storage_stats(): Promise<ClipStorageStats> {
+    return {
+      usedBytes: this.clips.reduce((sum, c) => sum + c.sizeBytes, 0),
+      maxStorageBytes: this.clipSettings.maxStorageGb * 1_000_000_000,
+      protectedBytes: this.clips.filter((c) => c.pinned || this.uploadHolds.has(c.id)).reduce((sum, c) => sum + c.sizeBytes, 0),
+      clipCount: this.clips.length,
+    };
+  }
+  async clips_cleanup(): Promise<ClipCleanupResult> {
+    let used = (await this.clips_storage_stats()).usedBytes;
+    let freedBytes = 0, deletedCount = 0;
+    for (const c of [...this.clips].sort((a, b) => a.createdAt.localeCompare(b.createdAt))) {
+      if (c.pinned || this.uploadHolds.has(c.id)) continue;
+      if (Date.now() - Date.parse(c.createdAt) <= this.clipSettings.retentionDays * 86400000 && used <= this.clipSettings.maxStorageGb * 1e9) continue;
+      this.clips = this.clips.filter((clip) => clip.id !== c.id);
+      used -= c.sizeBytes; freedBytes += c.sizeBytes; deletedCount++;
+    }
+    return { deletedCount, freedBytes, stats: await this.clips_storage_stats() };
+  }
+  async clips_extract_event_clips(_id: string): Promise<Clip[]> {
+    // A browser cannot run ffmpeg: never fabricate a successful extraction.
+    throw "failed";
+  }
   async clips_list(): Promise<Clip[]> {
     await sleep(60);
     return this.clips.map((c) => ({ ...c }));
@@ -1293,6 +1329,7 @@ export class MockCore implements PinionCore {
 
   async clips_delete(id: string): Promise<void> {
     await sleep(60);
+    if (this.clips.some((c) => c.id === id && c.pinned) || this.uploadHolds.has(id)) throw "busy";
     this.clips = this.clips.filter((c) => c.id !== id);
   }
 
@@ -1313,7 +1350,10 @@ export class MockCore implements PinionCore {
 
   async clips_settings_set(patch: Partial<ClipSettings>): Promise<ClipSettings> {
     await sleep(40);
-    this.clipSettings = { ...this.clipSettings, ...patch };
+    const next = { ...this.clipSettings, ...patch };
+    if (!Number.isFinite(next.maxStorageGb) || next.maxStorageGb < 0.1 || next.maxStorageGb > 10000 || !Number.isInteger(next.retentionDays) || next.retentionDays < 1 || next.retentionDays > 36500) throw "failed";
+    this.clipSettings = next;
+    await this.clips_cleanup();
     return clipSettingsView(this.clipSettings);
   }
 

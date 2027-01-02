@@ -304,6 +304,11 @@ fn clip_game_default() -> String {
 #[serde(rename_all="camelCase")]
 pub struct Clip {
     #[serde(default)]
+    pub pinned: bool,
+    /// Present only on an extracted event excerpt; the original is never replaced.
+    #[serde(default)]
+    pub source_clip_id: Option<String>,
+    #[serde(default)]
     pub events:Vec<Marker>,
     /// `"minecraft"` or `"pubg"`. Rows written before PUBG support were Minecraft.
     #[serde(default = "clip_game_default")]
@@ -327,6 +332,12 @@ pub struct Clip {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ClipSettings {
+    #[serde(default="storage_default")]
+    pub max_storage_gb: f64,
+    #[serde(default="retention_default")]
+    pub retention_days: u32,
+    #[serde(default="automatic_default")]
+    pub auto_trim_events: bool,
     #[serde(default="automatic_default")]
     pub automatic:bool,
     pub enabled: bool,
@@ -336,11 +347,16 @@ pub struct ClipSettings {
     pub ffmpeg_path: Option<String>,
 }
 
+fn storage_default() -> f64 { 10.0 }
+fn retention_default() -> u32 { 30 }
 fn automatic_default()->bool{true}
 impl Default for ClipSettings {
     fn default() -> Self {
         Self {
             enabled: true,
+            max_storage_gb: storage_default(),
+            retention_days: retention_default(),
+            auto_trim_events: true,
             automatic:true,
             obs_url: "ws://127.0.0.1:4455".into(),
             obs_password: String::new(),
@@ -356,6 +372,9 @@ impl Default for ClipSettings {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ClipSettingsView {
+    pub max_storage_gb: f64,
+    pub retention_days: u32,
+    pub auto_trim_events: bool,
     pub automatic: bool,
     pub enabled: bool,
     pub hotkey: String,
@@ -364,6 +383,9 @@ pub struct ClipSettingsView {
 impl From<ClipSettings> for ClipSettingsView {
     fn from(settings: ClipSettings) -> Self {
         Self {
+            max_storage_gb: settings.max_storage_gb,
+            retention_days: settings.retention_days,
+            auto_trim_events: settings.auto_trim_events,
             automatic: settings.automatic,
             enabled: settings.enabled,
             hotkey: settings.hotkey,

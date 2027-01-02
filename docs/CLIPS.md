@@ -144,6 +144,47 @@ machine only when the player explicitly publishes it.
   **게시물 열기** opens the public post in the default browser (with a localized error toast
   if the browser cannot be opened).
 
+## Storage management and event library
+
+- Settings default to `maxStorageGb: 10` (decimal GB), `retentionDays: 30` and
+  `autoTrimEvents: true`. Existing settings and clip indexes migrate with these
+  defaults and `pinned: false`; native capture wiring is still not sent to the webview.
+  Limits are editable in the clip settings (0.1–10000 GB and 1–36500 days).
+- The gallery header shows actual indexed video and thumbnail usage, protected
+  bytes, an over-limit explanation, and a confirmed **Clean up old clips** action.
+  The lock on each card moves it into **Archive** without copying the file.
+  Unpin explicitly before deleting a locked clip.
+- Cleanup runs after a save, on policy changes, when upload references synchronize
+  at startup/change, and hourly. It waits for the first upload-queue synchronization
+  after startup to avoid racing legacy browser-only queue references. Expired clips
+  are eligible regardless of quota; otherwise oldest-first deletion stops at the
+  limit. Pinned clips, unfinished upload references (including failed/cancelled rows
+  until removed), active transfers, exports and event-extraction masters are excluded.
+  Protection is persisted as `clips/upload-holds.json`; unreadable protection fails
+  closed. All index/pin/delete/cleanup mutations share the same native lock. Only
+  indexed videos and thumbnails are counted or deleted; temporary files, settings,
+  credentials and files outside the canonical clip directory are never swept.
+- New replay saves with markers automatically schedule single-threaded,
+  low-priority H.264/AAC event excerpts, independently of the capture-save result.
+  Each interval is `[max(0, marker - 8s), min(duration, marker + 5s)]`.
+  Audio is optional; invalid markers are ignored; output is an MP4 with rebased
+  markers and `sourceClipId`. A failed encoder never replaces or unregisters the
+  original, and partial encoder files are removed. The original still follows
+  ordinary retention policy later (pin it to keep it indefinitely).
+- **Extract events** on a marked source supports older recordings or retries.
+  Extraction is serialized and repeat calls reuse the same source/marker IDs;
+  excerpts are never recursively extracted. Normal manual exports keep the existing
+  wait-for-game-idle policy; short event excerpts can encode during gameplay with
+  one encoder/decoder thread and do not hold up capture saving.
+- **All / Event clips / Manual clips / Archive** and the event-type selector compose
+  as filters. Event clips include marked sources and extracted excerpts; manual
+  means clips without markers or an event source. Archive overlaps either category.
+  Empty filters have a dedicated empty state. Korean and English strings cover all
+  controls and errors; raw native errors remain hidden.
+- `clips://updated` refreshes the gallery after automatic extraction or cleanup. `clips://saved`
+  retains its original capture-save meaning; excerpts do not trigger repeated save
+  toasts.
+
 ## Privacy
 
 - Local capture, thumbnails, exports, queue state, and settings never leave the machine.
@@ -155,11 +196,16 @@ machine only when the player explicitly publishes it.
 
 ## IPC surface
 
-`launcher/src/core/bindings.ts` is the frozen interface contract for the eleven read/control
+`launcher/src/core/bindings.ts` is the frozen interface contract for the sixteen read/control
 commands (implemented by the Rust core and by `MockCore` for browser builds):
 
 | Command | Purpose |
 | --- | --- |
+| `clips_pin(id, pinned)` | persist the archive lock; pinned clips cannot be deleted or cleaned automatically |
+| `clips_storage_stats()` | actual indexed video + thumbnail bytes, storage limit, protected bytes and clip count |
+| `clips_cleanup()` | permanently remove expired clips, then oldest unprotected clips until under quota |
+| `clips_extract_event_clips(id)` | non-destructive FFmpeg excerpts around each marker; reuses existing excerpts |
+| `clips_upload_holds(ids)` | mirror all unfinished upload references to native storage before publishing or cleaning |
 | `clips_list()` | list saved clips, newest first |
 | `clips_status()` | capture engine state, replay buffer, hotkey registration, status message |
 | `clips_save()` | save the replay buffer now; rejects with `failed` (the raw capture reason stays in the native log) |
@@ -189,11 +235,35 @@ contract commands expose only `hotkey`/`busy`/`failed`, the desktop preview/expo
 `failed`, and publish keeps its protocol codes with anything unknown collapsed to
 `network`. The screen never prints raw core errors.
 
-## Verification status
+## Storage/events verification (2027-01-02)
+
+- Full Rust gate: `cargo test --offline -j 2`, **124 passed / 0 failed / 19 ignored**.
+  The three new isolated-runtime tests were also explicitly run and passed:
+  real FFmpeg clamping/idempotence/failure preservation, automatic extraction
+  enabled/disabled/fail-safe behavior, and native storage cleanup with persisted
+  pin/upload protection. The remaining 16 ignored tests retain their hardware,
+  credential-vault or external-service prerequisites.
+- Frontend closeout rerun: `npm test` **127 passed / 0 failed**, standalone
+  `npx tsc --noEmit` and `npm run build` (TypeScript checking plus Vite production
+  bundle) all passed with exit 0.
+- UI: **40 headless Chromium screenshots** (10 states × ko/en × dark/light), with
+  assertions for tabs, intersected filters, pin/unpin, numeric settings and the
+  auto-trim toggle, event extraction success/failure, confirmed cleanup and storage
+  errors. Native invoke calls were mocked in this UI run; the Rust/FFmpeg tests
+  above exercised the native implementations separately.
+- Final evidence: `/mnt/ssd120/evidence/fullmoon-clips/storage-and-event-clips/`;
+  `sha256sum -c SHA256SUMS` passed with no mismatches. Original run evidence remains
+  in `/mnt/ssd120/evidence/fullmoon-clips/storage-events-20270102/`. All implementation
+  and test bytes match the tested snapshot; only these docs and STATUS.md differ.
+  Rust builds ran in a disposable 2-vCPU sandbox; media fixtures were silent,
+  synthetic videos. No real OBS/Minecraft desktop roundtrip or Windows/macOS
+  packaging run is claimed by this change.
+
+## Earlier clip SNS verification
 
 Recorded in `STATUS.md` (evidence under `/mnt/ssd120/evidence/fullmoon-clips/`, outside git):
 
-- Unit and build gates: `cargo test` 111 passed / 0 failed / 16 ignored (latest full Rust
+- Earlier unit and build gates: `cargo test` 111 passed / 0 failed / 16 ignored (historical full Rust
   run; the ignored ones need an unlocked OS vault, a local v2 validation server, a real
   game client, or hardware that this host does not have), `npm test` 110 passed,
   `tsc --noEmit`, and the Vite build.
