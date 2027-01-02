@@ -1,7 +1,7 @@
 # Fullmoon PUBG 클립 지원 — 최종 검증 및 마감 상태
 
 - 작성 시각: 2026-12-27 KST
-- 최종 갱신: 2026-12-31 KST (3.44 자동 저장 쿨다운 경계 연속 하이라이트 누락 수정)
+- 최종 갱신: 2027-01-02 KST (3.56 PUBG ML V3.1 로컬 커밋 마감; 정확도 게이트 미달 유지)
 - 워크트리: `/mnt/ssd120/lane-fullmoon-pubg` (branch `feat/clips-pubg`)
 - 빌드 타겟: `launch.sh` 미지정으로 `CARGO_TARGET_DIR=/mnt/ssd240/build/cargo-target/fullmoon-pubg`
 - 작업 영역: `launcher/src-tauri` (Rust core), `launcher/src` (Tauri webview UI)
@@ -632,6 +632,22 @@
 - 게이트: `cargo test --offline -j 2 pubg_events` **63 passed / 0 failed / 21 ignored**(38.85 s), 비침투 스캔 `production_matches=0`·`changed_file_full_matches=0`, `verify_onnx.log` 입출력 6종·SHA 일치. 증거 `/mnt/ssd120/evidence/fullmoon-pubg/pubg-ml-cnn-v3/`의 `cargo_test_v3_pubg_events.log`, `verify_onnx.log`, `holdout_report.json/.txt`, `invasive-scan.txt`, `ort_latency.json`, `rust_vs_python_mirror.txt`, `SHA256SUMS`(전 파일 OK).
 - **MISS: 실플레이 F1 ≥ 0.70 — audited holdout Eb F1 0.6977(0.0023 부족, 15 TP/6 FP/7 FN).** val-only 랜덤 24,000 config(guard-clean 23,181)에서 val pooled 최고 0.6250이며 그 상위 tie 77개가 모두 Eb 0.6977에 수렴해 val-only 임계값 공간은 포화다. death(1/1 Mzm만)·headshot(1/2 Mzm, 0/3 6kBamW, 0/1 JFtFsYJc)는 여전히 약하고, 0.70 초과는 임계값이 아닌 knock/death/headshot 학습 신호 보강이 필요하다.
 - 한계(정직): 실측은 3 Hz로 추출한 18개 영상 holdout 기준이며 실 PUBG/Steam/Proton/BattlEye 라이브·4K/HDR·21:9 압축·색맹 실영상은 미검증이다. 3 Hz 사이에 끝나는 ≤333 ms 배너는 놓칠 수 있고, headshot은 킬 배너와 시각적으로 동일하다.
+
+### 3.56 PUBG ML V3.1 — 로컬 커밋 마감, 정확도 게이트 미달 유지
+
+- **로컬 변경분 마감(정확도 미달 유지):** 수치 안정화 V3 모델(`sha256 e38742cb9a3bca8a2e784723f0daac9d50bfdfcd366e3a514cc246d922935921`, 1,104,832 B)의 Eb holdout은 **TP15 FP6 FN7 / F1 0.697674**로 목표 0.70에 미달한다. 전체 gameplay holdout 합산은 **TP62 FP43 FN29 / F1 0.632653**이며 이 역시 미달이다. 현재 모델 회귀·증거 체크섬은 통과했지만 F1 게이트는 실패 상태다. 최신 사용자 지시에 따라 추가 장시간 실험 없이 현재 변경분을 로컬 커밋 1건으로 마감하며, 이는 정확도 승인이나 운영 배포 승인이 아니다.
+- Rust/Python 전처리는 유리수 pixel-centre bilinear → uint8 ties-to-even → f32 정규화로 통일했다. 회전·flip·홀수 해상도·offscreen을 포함하는 12개 geometry의 전체 4개 tensor SHA256 fixture를 공유한다. 소수 픽셀/합계만 비교하는 기존 테스트를 대체한다.
+- ONNX `InstanceNormalization`의 float32 저대비 상쇄 오차를 동일 epsilon·scale·bias의 **two-pass float64 통계**로 변환했다. 가중치 학습이나 GT 변경이 아닌 수치 안정화다. 이전 모델은 로비 state 판정 1프레임이 불일치했으나 안정화 후 holdout 4개 **13,462프레임**에서 state/event/health/gate 판정 및 방출 집합 모두 일치했다. 최대 state 확률 차이 1.026e-5, event 차이 3.022e-5. 이는 전처리 입력 자체의 동일성과 별도의 추론 교차검증이다.
+- 로비 `IIspzWGtonw`: event 0/4,180프레임 (**FPR 0.00%**). 다른 영상: Eb 15/6/7, Mzm 46/31/22, C1 1/6/0 (TP/FP/FN). Mzm 평탄 프레임 1648..1650은 EMA·이전 입력을 갱신하지 않으면서 원래 333ms 캡처 시각을 유지한다.
+- 오프라인 도구는 `launcher/scripts/pubg_ml/`, 실측·실험은 저장소 밖 `/mnt/ssd120/evidence/fullmoon-pubg/pubg-ml-v3.1/`. 현재 근거는 식별 헤더 포함 바이너리로 재검증한 `rust-current-optimized/report.json`, `verify-current-optimized.log`, `holdout-gate-current.json`(exit 1: 정확도만 미달), `python-tests-final-current.log`(25 tests passed), `cargo-test-current.log`(63 passed / 0 failed / 22 ignored), `preprocess-real-identified.json`(실프레임 256개·1,024 tensors 전체 byte 불일치 0; max input LSB diff=0, 바이너리 SHA 고정). 바이너리 임베드 모델 식별 및 부분 캐시/NaN 거부 검사를 추가했다. 전체 13,462프레임 재실행에서 현재 모델 SHA와 바이너리 SHA를 확인했고 판정/방출 불일치는 0이다. RGB 스트림 절단은 두 probe 모두 exit 101로 거부했다.
+- 현재 manifest는 20개 영상 / 66,557프레임(13 train 39,481 / 3 val 13,614 / 4 holdout 13,462)이다. 3.55의 이전 데이터 집계와 구별하며, `frozen-inputs.json`으로 manifest·GT 41개 파일의 불변 해시를 별도 고정했다.
+- F1 개선 후보는 train/validation에서만 선택한다. 고정 V3 GT, video split, ±3프레임 1:1 matching, headshot+kill 중복 1회 계수는 변경하지 않는다. 검증-only 임계값 재탐색과 frozen-embedding 미세학습은 현 시점까지 개선이 없어 채택하지 않았다. train-only glyph 신호 보강 후보(epoch 6, logit mix 0.5)는 val pooled F1 0.638298(기존 0.6250), train/val lobby 방출 0으로 선택했으나, holdout Python preliminary pooled F1 0.5625(54/47/37), Eb 0.631579(12/4/10)으로 마감 게이트에 실패해 런타임에 채택하지 않았다. train/val 표본 240개에서 PyTorch↔ONNX max state/event logit 차이는 3.014e-5/5.663e-5. 학습 환경은 삭제했고 모델·선택 규칙·10 epoch 이력은 `glyph-repair/`에 보관한다.
+- 2027-01-02 재검증: `visible-repair/cargo-test-cloud.log`에서 요구 명령 `cargo test --offline -j 2 pubg_events` **63 passed / 0 failed / 22 ignored**(35.48 s)를 다시 확인했다. 로컬 Cargo 캐시 검증 후 동일 SHA의 테스트 바이너리를 격리 2-vCPU runner에서 실행했으며 테스트 머신은 삭제했다. `visible-repair/python-tests.log`는 **25 tests passed**, `preprocess-real-recheck.json`은 **256프레임·1,024텐서 불일치 0 / max input LSB diff 0**이다. GT/manifest 41개·기존 source 19개 해시 일치, 안정화 변환 재현 SHA 및 학습 initializer 40개 불변, 비침투 경계·Cargo 의존성 불변을 재확인했다.
+- 추가 train-only 시도: 정제된 glyph 라벨의 60 epoch×5 mix(300개 validation 평가), frozen event MLP 330개 평가, BN/state를 동결한 CNN 미세학습 25개 평가를 수행했다. 미리 고정한 validation F1·로비 방출 0·tie 규칙으로 `visible-final-selection/frozen-selection.json`을 만든 뒤 holdout을 1회 평가했다. 선택된 `ignore-tail` glyph(epoch 4, mix 0.5)는 val F1 **0.638298**(기존 0.6250)·train/val lobby 0이며, export의 240개 train/val 샘플에서 PyTorch↔ONNX max state/event logit 차이는 **3.013e-5 / 7.486e-5**다.
+- 이 후보(`sha256 d3fa2d125376c369aae92cec267b339c5b8078ef4f05b9435d251190cf9c1a09`)의 새 exact-input Python holdout 캐시 13,462프레임은 **pooled TP59 FP40 FN32 / F1 0.621053**, Eb **TP15 FP1 FN7 / F1 0.789474**, lobby **0/4,180**이다. Eb만 통과했다고 전체 마감으로 축소하지 않는다. pooled 0.70 미달로 **미채택**, 후보의 Rust parity는 미실시이며 현재 런타임 모델·임계값은 그대로다. 근거는 `visible-final-selection/cloud-results/holdout-preliminary.json`, `rejection.json`; 클라우드 유효 입력 13,476개 SHA를 대조했고 학습/평가 머신은 모두 삭제해 목록 `[]`을 확인했다.
+- 증거 무결성: 이번 점검 시작 시 `pubg-ml-v3.1/SHA256SUMS`가 없어서 현재 산출물 전체의 manifest를 재생성하고 별도 `source-SHA256SUMS`와 함께 검증했다. 이는 산출물 무결성 통과이며 F1 통과가 아니다. **미달 유지: 전체 holdout F1 ≥ 0.70·Eb F1 ≥ 0.70.** 로컬 커밋은 실패 수치를 그대로 기록하는 체크포인트이며 정확도 통과로 해석하지 않는다.
+- 2027-01-02 로컬 마감 확인: 기존 `pubg-ml-v3.1-checksums-20270102.json`과 `pubg-ml-v3.1-evidence-check-20270102.log`(실제 검증 시각 **18:43:17 KST**)을 대조하고, 현재 소스 19개·증빙 461개의 SHA256을 다시 검증했다. 기존 JSON의 `accuracy_passed: false`·`final_commit_created: false`는 마감 전 스냅샷으로 보존한다. 이후 변경은 이 마감 상태 문서와 `metrics.py`의 EOF 공백 정리뿐이며 모델·Rust 해시는 검증값 그대로다. 최종 커밋·소스 해시·release ref 확인은 저장소 밖 `pubg-ml-v3.1-local-closeout-20270102.json`에 기록한다. 새 학습·holdout 재실행·장시간 실험·push·운영 배포는 하지 않는다.
+- 범위: `feat/clips-pubg`; 시작 HEAD `5a9b86a7741d66450bb078cefe33748bbd57417a`, 보호 release ref `d5495a15f93718896fb76d0906112365c840ef1c`. 화면 파일을 읽는 오프라인 도구만 사용하며 프로세스 메모리·주입·후킹·패킷 접근을 추가하지 않는다. 실제 PUBG/BattlEye 라이브 검증은 여전히 미실시이며 100% 무오탐 보증으로 해석하지 않는다. push·운영 배포 없음.
 
 ## 4. 최종 테스트/빌드 게이트
 

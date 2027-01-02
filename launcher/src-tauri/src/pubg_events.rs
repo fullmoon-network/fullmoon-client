@@ -854,8 +854,6 @@ mod ml {
     const HUD_TOP_H: usize = 44;
     const HUD_CENTER_H: usize = 48;
     const HUD_ALIVE_H: usize = 16;
-    const CANON_W: f32 = 320.0;
-    const CANON_H: f32 = 180.0;
     /// V2 banner band: a tighter bottom-centre banner ROI than the rule
     /// engine's `BANNER_ROI` (which keeps the wider colour-blind area).
     const ML_BANNER_ROI: Rect = Rect {
@@ -1281,85 +1279,90 @@ mod ml {
         o
     }
 
-    /// Bilinear sample in the exact `scripts/common.py` convention: the
-    /// sample coordinate is a pixel coordinate whose pixel `i` covers
-    /// `[i, i+1)`, so the pre-normalisation shift is -0.5.
-    fn bilinear(rgb: &[u8], w: usize, h: usize, xs: f32, ys: f32) -> [f32; 3] {
-        let xf = xs - 0.5;
-        let yf = ys - 0.5;
-        let x0 = xf.floor() as i32;
-        let y0 = yf.floor() as i32;
-        let wx = xf - x0 as f32;
-        let wy = yf - y0 as f32;
-        let x1 = x0 + 1;
-        let y1 = y0 + 1;
-        let cx0 = x0.clamp(0, w as i32 - 1) as usize;
-        let cx1 = x1.clamp(0, w as i32 - 1) as usize;
-        let cy0 = y0.clamp(0, h as i32 - 1) as usize;
-        let cy1 = y1.clamp(0, h as i32 - 1) as usize;
-        let p00 = (cy0 * w + cx0) * 3;
-        let p01 = (cy0 * w + cx1) * 3;
-        let p10 = (cy1 * w + cx0) * 3;
-        let p11 = (cy1 * w + cx1) * 3;
-        let mut out = [0.0f32; 3];
-        for c in 0..3 {
-            let a = rgb[p00 + c] as f32 * (1.0 - wx) + rgb[p01 + c] as f32 * wx;
-            let b = rgb[p10 + c] as f32 * (1.0 - wx) + rgb[p11 + c] as f32 * wx;
-            out[c] = a * (1.0 - wy) + b * wy;
-        }
-        out
+    /// An exact rational pixel coordinate, shifted by -1/2 for pixel centres.
+    /// Keeping weights integral avoids the old +/-1 byte discrepancy at a
+    /// half-LSB tie (float32 coordinate rounding followed by NumPy rint).
+    #[derive(Clone, Copy)]
+    struct SampleAxis {
+        lo: usize,
+        hi: usize,
+        weight: i128,
+        den: i128,
     }
 
-    /// Sample a canonical HUD rect into one CHW plane of `dst`, normalising
-    /// (`v / 255 - 0.5) / 0.5` (i.e. to [-1, 1]).
-    /// Sample a canonical HUD rect into one CHW plane of `dst`. With a
-    /// `ContentMap` (Wayland output capture where the game window is a
-    /// sub-rect / rotated / flipped inside the frame) every sample point is
-    /// first mapped from window canonical space into output canonical space,
-    /// matching how the rule engine maps its ROIs. Without a map this is the
-    /// exact `scripts/common.py` direct bilinear sample.
+    #[allow(clippy::too_many_arguments)]
+    fn sample_axis(
+        start: usize, span: usize, count: usize, canon: usize,
+        origin: i32, extent: i32, size: usize, dest_canon: usize, reverse: bool,
+    ) -> Vec<SampleAxis> {
+        (0..count).map(|i| {
+            let d = (2 * count * canon) as i128;
+            let mut n = (2 * start * count + (2 * i + 1) * span) as i128;
+            if reverse { n = d - n; }
+            let den = 2 * d * dest_canon as i128;
+            let num = 2 * (origin as i128 * d + n * extent as i128) * size as i128
+                - d * dest_canon as i128;
+            let lo = num.div_euclid(den);
+            let rem = num.rem_euclid(den);
+            let (mut a, mut b) = (rem, den);
+            while b != 0 { (a, b) = (b, a % b); }
+            SampleAxis {
+                lo: lo.clamp(0, size as i128 - 1) as usize,
+                hi: (lo + 1).clamp(0, size as i128 - 1) as usize,
+                weight: rem / a,
+                den: den / a,
+            }
+        }).collect()
+    }
+
+    fn bilinear_u8(rgb: &[u8], w: usize, x: SampleAxis, y: SampleAxis, c: usize) -> u8 {
+        let at = |xx, yy| rgb[(yy * w + xx) * 3 + c] as i128;
+        let (wx, wy, dx, dy) = (x.weight, y.weight, x.den, y.den);
+        let num = at(x.lo, y.lo) * (dx-wx) * (dy-wy)
+            + at(x.hi, y.lo) * wx * (dy-wy)
+            + at(x.lo, y.hi) * (dx-wx) * wy
+            + at(x.hi, y.hi) * wx * wy;
+        let den = dx * dy;
+        let (q, rem) = (num / den, num % den);
+        // IEEE round-to-nearest, ties-to-even, without floating point.
+        (q + i128::from(2 * rem > den || (2 * rem == den && q % 2 != 0))) as u8
+    }
+
+    /// V3.1 training/runtime contract: exact rational pixel-centre bilinear,
+    /// uint8 round-to-nearest ties-even, then f32 / 127.5 - 1. Same path for
+    /// direct captures and rotated/flipped/partially off-screen ContentMaps.
     #[allow(clippy::too_many_arguments)]
     fn sample_rect_chw(
-        rgb: &[u8],
-        w: usize,
-        h: usize,
-        rect: (usize, usize, usize, usize),
-        out_w: usize,
-        out_h: usize,
-        dst: &mut [f32],
-        plane_stride: usize,
-        row_off: usize,
-        content: Option<ContentMap>,
+        rgb: &[u8], w: usize, h: usize, rect: (usize, usize, usize, usize),
+        out_w: usize, out_h: usize, dst: &mut [f32], plane_stride: usize,
+        row_off: usize, content: Option<ContentMap>,
     ) {
-        let (rx, ry, rw, rh) = (
-            rect.0 as f32,
-            rect.1 as f32,
-            rect.2 as f32,
-            rect.3 as f32,
-        );
-        let sx = w as f32 / CANON_W;
-        let sy = h as f32 / CANON_H;
-        let norm = 1.0 / 127.5;
+        let m = content.unwrap_or(ContentMap {
+            x: 0, y: 0, w: 320, h: 180, rotation: 0, flipped: false,
+        });
+        let swap = matches!(m.rotation, 90 | 270);
+        let rev_x = matches!(m.rotation, 90 | 180) ^ (m.flipped && !swap);
+        let rev_y = matches!(m.rotation, 180 | 270) ^ (m.flipped && swap);
+        let (rx, ry, rw, rh) = rect;
+        let (xs, ys) = if swap {
+            (sample_axis(ry, rh, out_h, 180, m.x, m.w, w, 320, rev_x),
+             sample_axis(rx, rw, out_w, 320, m.y, m.h, h, 180, rev_y))
+        } else {
+            (sample_axis(rx, rw, out_w, 320, m.x, m.w, w, 320, rev_x),
+             sample_axis(ry, rh, out_h, 180, m.y, m.h, h, 180, rev_y))
+        };
         for j in 0..out_h {
-            let v = ry + (j as f32 + 0.5) * (rh / out_h as f32);
             for i in 0..out_w {
-                let u = rx + (i as f32 + 0.5) * (rw / out_w as f32);
-                let (ou, ov) = match content {
-                    Some(c) => c.point(u as f64, v as f64),
-                    None => (u as f64, v as f64),
-                };
-                let xs = ou as f32 * sx;
-                let ys = ov as f32 * sy;
-                let px = bilinear(rgb, w, h, xs, ys);
-                let row = row_off + j;
+                let (x, y) = if swap { (xs[j], ys[i]) } else { (xs[i], ys[j]) };
                 for c in 0..3 {
-                    dst[c * plane_stride + row * out_w + i] = (px[c] * norm) - 1.0;
+                    dst[c * plane_stride + (row_off+j) * out_w + i] =
+                        bilinear_u8(rgb, w, x, y, c) as f32 / 127.5 - 1.0;
                 }
             }
         }
     }
 
-    /// Reproduce `common_v2.prepare_inputs` + `common_v3.prepare_v3`:
+    /// Reproduce `launcher/scripts/pubg_ml/preprocess.py::prepare`:
     /// canonical 320x180 sampling for the whole frame (160x90), the
     /// banner/feed/top/center/alive HUD montage (44+48+44+48+16 = 200 rows
     /// x 160) and the two V3 hi-res event crops (banner 224x56 at 1:1 px,
@@ -11611,10 +11614,18 @@ mod tests {
         let mut stdin = stdin.lock();
         let stdout = std::io::stdout();
         let mut out = std::io::BufWriter::new(stdout.lock());
+        use sha2::{Digest, Sha256};
+        writeln!(out, "{}", serde_json::json!({
+            "probe_protocol": 1,
+            "model_sha256": format!("{:x}", Sha256::digest(ML_MODEL_BYTES)),
+            "ml_enabled": use_ml,
+        })).unwrap();
         loop {
-            match stdin.read_exact(&mut raw) {
-                Ok(()) => {}
-                Err(_) => break,
+            match stdin.read(&mut raw[..1]) {
+                Ok(0) => break,
+                Ok(1) => stdin.read_exact(&mut raw[1..]).expect("truncated offline RGB frame"),
+                Ok(_) => unreachable!(),
+                Err(e) => panic!("reading offline RGB frame: {e}"),
             }
             tick += 1;
             let now = start + Duration::from_millis(tick * 333);
@@ -11646,6 +11657,42 @@ mod tests {
         out.flush().unwrap();
     }
 
+
+    /// Offline-only exact input-tensor hash probe, with no model inference.
+    #[test]
+    #[ignore = "reads local RGB24 frames on stdin; used by verify_preprocess.py"]
+    fn ml_preprocess_probe_stream() {
+        use std::io::{Read, Write};
+        use sha2::{Digest, Sha256};
+        let mut raw = vec![0u8; FRAME_BYTES];
+        let mut fb = vec![0.0f32; 3*ml::FRAME_IN_H*ml::FRAME_IN_W];
+        let mut hb = vec![0.0f32; 3*ml::HUD_IN_H*ml::HUD_IN_W];
+        let mut bb = vec![0.0f32; 3*ml::BANNER_IN_H*ml::BANNER_IN_W];
+        let mut cb = vec![0.0f32; 3*ml::CENTER_IN_H*ml::CENTER_IN_W];
+        let stdin = std::io::stdin();
+        let mut input = stdin.lock();
+        let stdout = std::io::stdout();
+        let mut output = std::io::BufWriter::new(stdout.lock());
+        let mut i = 0;
+        loop {
+            match input.read(&mut raw[..1]) {
+                Ok(0) => break,
+                Ok(1) => input.read_exact(&mut raw[1..]).expect("truncated offline RGB frame"),
+                Ok(_) => unreachable!(),
+                Err(e) => panic!("reading offline RGB frame: {e}"),
+            }
+            ml::preprocess(&Frame { width:FRAME_W, height:FRAME_H, rgb:&raw }, None,
+                           &mut fb, &mut hb, &mut bb, &mut cb).unwrap();
+            let hashes: Vec<String> = [&fb,&hb,&bb,&cb].iter().map(|buf| {
+                let mut hash=Sha256::new();
+                for v in buf.iter() { hash.update(v.to_le_bytes()); }
+                format!("{:x}",hash.finalize())
+            }).collect();
+            writeln!(output,"{}",serde_json::json!({"input_i":i,"sha256":hashes})).unwrap();
+            i += 1;
+        }
+        output.flush().unwrap();
+    }
 
     // ── tract-onnx 2-head CNN lens (production detector) ──────────────────
 
@@ -11781,64 +11828,41 @@ mod tests {
 
     #[test]
     fn ml_preprocess_matches_python_reference() {
-        // Deterministic 640x360 pattern; reference values computed with
-        // scripts/common_v2.py `prepare_inputs` (float32, no quantisation),
-        // banner/feed/top/center/alive HUD montage (44+48+44+48+16 = 200 rows
-        // x 160).
-        let (w, h) = (640usize, 360usize);
-        let mut rgb = vec![0u8; w * h * 3];
-        for y in 0..h {
-            for x in 0..w {
-                let p = (y * w + x) * 3;
-                rgb[p] = ((x * 7 + y * 13) % 256) as u8;
-                rgb[p + 1] = ((x * 3 + y * 29) % 256) as u8;
-                rgb[p + 2] = ((x * 11 + y * 5) % 256) as u8;
+        use sha2::{Digest, Sha256};
+        let cases: serde_json::Value = serde_json::from_str(include_str!(
+            "../../scripts/pubg_ml/preprocess_golden.json"
+        )).unwrap();
+        for case in cases.as_array().unwrap() {
+            let (w, h) = (case["w"].as_u64().unwrap() as usize,
+                          case["h"].as_u64().unwrap() as usize);
+            let mut rgb = vec![0u8; w * h * 3];
+            for y in 0..h {
+                for x in 0..w {
+                    let i = (y*w+x)*3;
+                    rgb[i] = ((7*x+13*y)%256) as u8;
+                    rgb[i+1] = ((3*x+29*y)%256) as u8;
+                    rgb[i+2] = ((11*x+5*y)%256) as u8;
+                }
+            }
+            let content = case["content"].as_array().map(|v| ContentMap {
+                x: v[0].as_i64().unwrap() as i32, y: v[1].as_i64().unwrap() as i32,
+                w: v[2].as_i64().unwrap() as i32, h: v[3].as_i64().unwrap() as i32,
+                rotation: v[4].as_u64().unwrap() as u16, flipped: v[5].as_bool().unwrap(),
+            });
+            let mut fb = vec![0.0; 3*ml::FRAME_IN_H*ml::FRAME_IN_W];
+            let mut hb = vec![0.0; 3*ml::HUD_IN_H*ml::HUD_IN_W];
+            let mut bb = vec![0.0; 3*ml::BANNER_IN_H*ml::BANNER_IN_W];
+            let mut cb = vec![0.0; 3*ml::CENTER_IN_H*ml::CENTER_IN_W];
+            ml::preprocess(&Frame { width:w, height:h, rgb:&rgb }, content,
+                           &mut fb, &mut hb, &mut bb, &mut cb).unwrap();
+            for (i, buf) in [&fb, &hb, &bb, &cb].iter().enumerate() {
+                let mut hash = Sha256::new();
+                for value in buf.iter() { hash.update(value.to_le_bytes()); }
+                assert_eq!(format!("{:x}",hash.finalize()), case["sha256"][i].as_str().unwrap(),
+                           "{w}x{h} {content:?} tensor {i}");
             }
         }
-        let frame = Frame { width: w, height: h, rgb: &rgb };
-        let mut fb = vec![0.0f32; 3 * ml::FRAME_IN_H * ml::FRAME_IN_W];
-        let mut hb = vec![0.0f32; 3 * ml::HUD_IN_H * ml::HUD_IN_W];
-        let mut bb = vec![0.0f32; 3 * ml::BANNER_IN_H * ml::BANNER_IN_W];
-        let mut cb = vec![0.0f32; 3 * ml::CENTER_IN_H * ml::CENTER_IN_W];
-        ml::preprocess(&frame, None, &mut fb, &mut hb, &mut bb, &mut cb).unwrap();
-        let fs: f64 = fb.iter().map(|&v| v as f64).sum();
-        let hs: f64 = hb.iter().map(|&v| v as f64).sum();
-        assert!((fs - (-169.91293734312057)).abs() < 0.01, "frame sum {fs}");
-        assert!((hs - 15.770367562770844).abs() < 0.01, "hud sum {hs}");
-        let near = |a: f32, b: f32, name: &str| {
-            assert!((a - b).abs() < 1e-4, "{name}: rust {a} vs python {b}");
-        };
-        // V3 hi-res event crops, reference values from common_v3.py
-        // `prepare_event_inputs` on the same deterministic pattern.
-        const BANNER_SUM: f64 = -13.050419747829437;
-        const CENTER_SUM: f64 = 0.5737807154655457;
-        const BANNER_000: f32 = -0.6549019813537598;
-        const BANNER_LAST: f32 = -0.7176470756530762;
-        const CENTER_000: f32 = -0.24019581079483032;
-        const CENTER_LAST: f32 = -0.3093838691711426;
-        let bsum: f64 = bb.iter().map(|&v| v as f64).sum();
-        let csum: f64 = cb.iter().map(|&v| v as f64).sum();
-        assert!((bsum - BANNER_SUM).abs() < 0.02, "banner sum {bsum}");
-        assert!((csum - CENTER_SUM).abs() < 0.02, "center sum {csum}");
-        let b_plane = ml::BANNER_IN_H * ml::BANNER_IN_W;
-        let c_plane = ml::CENTER_IN_H * ml::CENTER_IN_W;
-        near(bb[0], BANNER_000, "banner[0,0,0]");
-        near(bb[2 * b_plane + 55 * 224 + 223], BANNER_LAST, "banner[2,55,223]");
-        near(cb[0], CENTER_000, "center[0,0,0]");
-        near(cb[c_plane + 71 * 224 + 223], CENTER_LAST, "center[1,71,223]");
-        let f_plane = ml::FRAME_IN_H * ml::FRAME_IN_W;
-        let h_plane = ml::HUD_IN_H * ml::HUD_IN_W;
-        near(fb[0], -0.7647058963775635, "frame[0,0,0]");
-        near(fb[2 * f_plane + 89 * 160 + 159], -0.24705880880355835, "frame[2,89,159]");
-        near(hb[0], 0.20537006855010986, "hud[0,0,0]");
-        near(hb[h_plane + 47 * 160 + 64], -0.624738872051239, "hud[1,47,64]");
-        near(hb[2 * h_plane + 199 * 160 + 159], 0.5382353067398071, "hud[2,199,159]");
-        near(hb[12 * 160 + 32], -0.16967427730560303, "hud[0,12,32]");
-        near(hb[h_plane + 30 * 160 + 96], 0.19904375076293945, "hud[1,30,96]");
-        near(hb[2 * h_plane + 60 * 160 + 10], 0.07382404804229736, "hud[2,60,10]");
-        near(hb[150 * 160 + 80], -0.01725524663925171, "hud[0,150,80]");
-        near(hb[h_plane + 190 * 160 + 100], -0.4833333492279053, "hud[1,190,100]");
-        near(hb[2 * h_plane + 170 * 160 + 50], 0.917658805847168, "hud[2,170,50]");
     }
+
 
 }
