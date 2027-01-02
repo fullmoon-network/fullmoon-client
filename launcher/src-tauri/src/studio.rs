@@ -3321,6 +3321,13 @@ fn effective_source_range(clip: &StudioClip, asset: &ResolvedMedia) -> (f64, f64
     (start, span)
 }
 
+/// Nearest sample on the fixed 48 kHz audio mix grid. Positive fade lengths
+/// are separately floored to one sample, so a sub-sample fade never becomes an
+/// invalid `afade` with ns=0. Zero-length fades are not emitted at all.
+fn audio_fade_samples(seconds: f64) -> u64 {
+    (seconds.max(0.0) * 48_000.0).round() as u64
+}
+
 /// One mixed audio clip after its clip-local chain has been emitted.
 /// `start`/`end` are timeline seconds (after `adelay`), used to derive the
 /// same ducking windows the preview computes in `audioMixAt()`.
@@ -3660,22 +3667,28 @@ impl<'a> RenderGraph<'a> {
             gain *= normalize_gain_for_peak(asset.peak);
         }
         chain.push_str(&format!(",volume={gain:.4}"));
-        // Preview `clipAudioGain()` consumes the same clip envelope as
-        // visuals, so auto-crossfade and one-click transitions ramp the
-        // preview and FFmpeg audio chains together.
+        // Apply every positive envelope, just like `clipAudioGain()`; a 2ms
+        // cutoff silently discarded short explicit fades and auto-overlaps.
+        // Convert before sample-count afade so source rates (8/44.1/96 kHz,
+        // etc.) cannot change the length. Integer samples also avoid rounding
+        // tiny positive durations to d=0 in a four-decimal time string.
+        chain.push_str(",aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo");
         let (fade_in, fade_out) = clip_fades(clip, siblings);
         let fade_in = fade_in.min(clip_duration);
         let fade_out = fade_out.min(clip_duration);
-        if fade_in > 0.002 {
-            chain.push_str(&format!(",afade=t=in:st=0:d={fade_in:.4}"));
-        }
-        if fade_out > 0.002 {
+        if fade_in > 0.0 {
             chain.push_str(&format!(
-                ",afade=t=out:st={:.4}:d={fade_out:.4}",
-                clip_duration - fade_out
+                ",afade=t=in:ss=0:ns={}",
+                audio_fade_samples(fade_in).max(1)
             ));
         }
-        chain.push_str(",aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo");
+        if fade_out > 0.0 {
+            chain.push_str(&format!(
+                ",afade=t=out:ss={}:ns={}",
+                audio_fade_samples(clip_duration - fade_out),
+                audio_fade_samples(fade_out).max(1)
+            ));
+        }
         if let Some(delay) = audio_delay_samples_arg(clip.start) {
             chain.push_str(&format!(",adelay={delay}"));
         }
@@ -7623,6 +7636,86 @@ mod tests {
     }
 
     #[test]
+    fn positive_audio_fades_have_no_two_millisecond_dead_zone() {
+        let job = scratch_dir("short-audio-fade-unit");
+        let resolved = HashMap::from([(
+            "aud".into(),
+            ResolvedMedia {
+                path: PathBuf::from("/tmp/aud.wav"),
+                kind: StudioAssetKind::Audio,
+                fps: 0.0,
+                duration_sec: 8.0,
+                video_duration_sec: 0.0,
+                has_audio: true,
+                peak: 0.2,
+            },
+        )]);
+        let mut project = base_project("short-audio-fade", 640, 360, 30);
+        project.auto_crossfade = false;
+        for fade in [
+            0.0,
+            1.0 / 96_000.0,
+            1.0 / 48_000.0,
+            0.001,
+            0.002,
+            0.05,
+            0.75,
+        ] {
+            let mut clip = audio_clip("a", "aud", 0.25, 1.0);
+            clip.fade_in = fade;
+            clip.fade_out = fade;
+            project.tracks = vec![StudioTrack {
+                id: "audio".into(),
+                kind: StudioTrackKind::Audio,
+                name: "Audio".into(),
+                clips: vec![clip],
+                ..StudioTrack::default()
+            }];
+            normalize_project(&mut project);
+            let plan = build_render_plan_with_audio(
+                &project, &resolved, &job, 640, 360, 30, 1.25, true, 1.0,
+            )
+            .unwrap();
+            if fade == 0.0 {
+                assert!(
+                    !plan.script.contains("afade="),
+                    "zero fade must remain a hard edge"
+                );
+            } else {
+                let count = (fade * 48_000.0_f64).round().max(1.0) as u64;
+                let out_start = ((1.0 - fade) * 48_000.0_f64).round() as u64;
+                assert_eq!(
+                    plan.script.matches("afade=").count(),
+                    2,
+                    "fade={fade}: {}",
+                    plan.script
+                );
+                assert!(plan.script.contains(&format!("afade=t=in:ss=0:ns={count}")));
+                assert!(plan
+                    .script
+                    .contains(&format!("afade=t=out:ss={out_start}:ns={count}")));
+                assert!(
+                    plan.script.find("aresample=48000").unwrap()
+                        < plan.script.find("afade=").unwrap()
+                );
+            }
+        }
+        project.auto_crossfade = true;
+        project.tracks[0].clips = vec![
+            audio_clip("a", "aud", 0.25, 1.0),
+            audio_clip("b", "aud", 1.249, 1.0),
+        ];
+        normalize_project(&mut project);
+        let plan =
+            build_render_plan_with_audio(&project, &resolved, &job, 640, 360, 30, 2.249, true, 1.0)
+                .unwrap();
+        assert_eq!(plan.script.matches("afade=").count(), 2);
+        assert!(plan.script.contains("afade=t=out:ss=47952:ns=48"));
+        assert!(plan.script.contains("afade=t=in:ss=0:ns=48"));
+        std::fs::remove_dir_all(job).unwrap();
+    }
+
+    #[test]
     fn overlapping_audio_clips_use_preview_auto_crossfade() {
         let job = scratch_dir("audio-crossfade-unit");
         let mut audio_a = audio_clip("audio-a", "aud", 0.0, 4.0);
@@ -7663,11 +7756,11 @@ mod tests {
             "both sides of the 2s audio auto-crossfade need fades:\n{script}"
         );
         assert!(
-            script.contains("afade=t=out:st=2.0000:d=2.0000"),
+            script.contains("afade=t=out:ss=96000:ns=96000"),
             "the outgoing audio clip must fade over its 2s overlap:\n{script}"
         );
         assert!(
-            script.contains("afade=t=in:st=0:d=2.0000"),
+            script.contains("afade=t=in:ss=0:ns=96000"),
             "the incoming audio clip must fade in over the same 2s overlap:\n{script}"
         );
         let _ = std::fs::remove_dir_all(&job);
@@ -13000,8 +13093,8 @@ mod tests {
         let graph_uses_preview_crossfade = afade_count == 2
             && plan
                 .script
-                .contains("afade=t=out:st=2.0000:d=2.0000")
-            && plan.script.contains("afade=t=in:st=0:d=2.0000");
+                .contains("afade=t=out:ss=96000:ns=96000")
+            && plan.script.contains("afade=t=in:ss=0:ns=96000");
 
         let wav_path = outputs.join(format!("audio-crossfade-{phase}.wav"));
         let render = std::process::Command::new("ffmpeg")
@@ -17999,6 +18092,178 @@ mod tests {
             "speed keyframe parity failed for phase {phase}: maxWidthDelta={max_width_delta}px, maxHeightDelta={max_height_delta}px, referenceWidthSpan={reference_width_span}, speedWidthSpan={speed_span}, durations=({reference_duration:.3},{sped_duration:.3})\n{}",
             serde_json::to_string_pretty(&rows).unwrap()
         );
+    }
+
+    /// Compare real render-plan PCM and render_core AAC against sample values
+    /// generated by model.ts/audioMixAt(), using synthetic calibration tones.
+    #[tokio::test]
+    #[ignore = "runs real FFmpeg renders and writes evidence"]
+    async fn audio_short_fade_parity_evidence() {
+        let phase =
+            std::env::var("FULLMOON_SHORT_FADE_PHASE").unwrap_or_else(|_| "post-fix".into());
+        assert!(phase == "pre-fix" || phase == "post-fix");
+        let evidence = evidence_dir().join("audio-short-fade");
+        let out = evidence.join(&phase);
+        let model: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(out.join("model.json")).expect("run make-evidence.mjs first"),
+        )
+        .unwrap();
+        let root = scratch_dir("audio-short-fade-evidence");
+        let assets = imported_assets(
+            &root,
+            &evidence.join("fixtures"),
+            &["tone-8000.wav", "tone-48000.wav", "tone-96000.wav"],
+        )
+        .await;
+        let mut rows = Vec::new();
+        let mut log = Vec::new();
+        for case in model["cases"].as_array().unwrap() {
+            let name = case["name"].as_str().unwrap();
+            let mut req: StudioRenderRequest = serde_json::from_slice(
+                &std::fs::read(out.join(format!("{name}.request.json"))).unwrap(),
+            )
+            .unwrap();
+            let filename = format!("tone-{}.wav", case["rate"].as_u64().unwrap());
+            let asset = asset_by_name(&assets, &filename).clone();
+            req.project.assets = vec![asset.clone()];
+            for track in &mut req.project.tracks {
+                for clip in &mut track.clips {
+                    clip.asset_id = Some(asset.id.clone());
+                }
+            }
+            normalize_project(&mut req.project);
+            let total = case["duration"].as_f64().unwrap();
+            let resolved = HashMap::from([(
+                asset.id.clone(),
+                ResolvedMedia {
+                    path: evidence.join("fixtures").join(&filename),
+                    kind: StudioAssetKind::Audio,
+                    fps: 0.0,
+                    duration_sec: 1.0,
+                    video_duration_sec: 0.0,
+                    has_audio: true,
+                    peak: 0.2,
+                },
+            )]);
+            let job = root.join(name);
+            std::fs::create_dir_all(&job).unwrap();
+            let plan = build_render_plan_with_audio(
+                &req.project,
+                &resolved,
+                &job,
+                640,
+                360,
+                30,
+                total,
+                true,
+                1.0,
+            )
+            .unwrap();
+            let filter = out.join(format!("{name}.pcm.filter.txt"));
+            std::fs::write(&filter, &plan.script).unwrap();
+            let pcm_path = out.join(format!("{name}.f32"));
+            let result = std::process::Command::new("ffmpeg")
+                .args([
+                    "-v",
+                    "error",
+                    "-nostdin",
+                    "-y",
+                    "-threads",
+                    "1",
+                    "-filter_threads",
+                    "1",
+                    "-filter_complex_threads",
+                    "1",
+                ])
+                .args(input_args(&plan.inputs, 30))
+                .arg("-filter_complex_script")
+                .arg(&filter)
+                .args([
+                    "-map",
+                    "[aout]",
+                    "-c:a",
+                    "pcm_f32le",
+                    "-f",
+                    "f32le",
+                    "-ar",
+                    "48000",
+                    "-ac",
+                    "2",
+                    "-t",
+                    &format!("{total:.6}"),
+                ])
+                .arg(&pcm_path)
+                .current_dir(&job)
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            let read_pcm = |path: &Path| -> Vec<f32> {
+                std::fs::read(path)
+                    .unwrap()
+                    .chunks_exact(4)
+                    .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+                    .collect()
+            };
+            let pcm = read_pcm(&pcm_path);
+            let expected = read_pcm(&out.join(format!("{name}.expected.f32")));
+            assert_eq!(pcm.len(), expected.len());
+            let rendered = run_evidence_render(&root, &out, name, &req, &mut log).await;
+            let aac = ffmpeg_decode_stereo_f32(&out.join(format!("{name}.mp4")));
+            assert!(aac.len() >= expected.len());
+            let mut windows = Vec::new();
+            let mut max_pcm_rmse = 0.0_f64;
+            let mut max_aac_rmse = 0.0_f64;
+            for bounds in case["windows"].as_array().unwrap() {
+                let start = (bounds[0].as_f64().unwrap() * 48_000.0).round() as usize;
+                let end = (bounds[1].as_f64().unwrap() * 48_000.0).round() as usize;
+                let rmse = |actual: &[f32]| -> f64 {
+                    ((start * 2..end * 2)
+                        .map(|i| (actual[i] as f64 - expected[i] as f64).powi(2))
+                        .sum::<f64>()
+                        / ((end - start) * 2) as f64)
+                        .sqrt()
+                };
+                let pcm_rmse = rmse(&pcm);
+                max_pcm_rmse = max_pcm_rmse.max(pcm_rmse);
+                let aac_rmse = rmse(&aac);
+                max_aac_rmse = max_aac_rmse.max(aac_rmse);
+                windows.push(serde_json::json!({
+                    "startSample": start, "endSampleExclusive": end,
+                    "pcmRmse": pcm_rmse, "aacRmse": aac_rmse,
+                    "expectedFirst": expected[start*2], "pcmFirst": pcm[start*2],
+                }));
+            }
+            // 8 kHz resampling contributes a small boundary interpolation error.
+            let pass = if phase == "pre-fix" && name != "control-50ms" {
+                max_pcm_rmse > 0.05
+            } else {
+                max_pcm_rmse < 0.006 && max_aac_rmse < 0.025
+            };
+            rows.push(serde_json::json!({
+                "case": name, "sourceRate": case["rate"], "windows": windows,
+                "maxPcmRmse": max_pcm_rmse, "maxAacRmse": max_aac_rmse,
+                "audioTrim": rendered.audio_trim,
+                "outputSize": rendered.size_bytes, "pass": pass,
+            }));
+        }
+        let pass = rows.iter().all(|row| row["pass"] == true);
+        let summary = serde_json::json!({
+            "phase": phase, "rows": rows, "renderLog": log, "pass": pass,
+            "oracle": "model.ts audioMixAt() sample-by-sample synthetic 1 kHz calibration signal",
+            "postFixMaxPcmRmse": 0.006, "postFixMaxAacRmse": 0.025,
+            "preFixMinShortFadeRmse": 0.05,
+        });
+        std::fs::write(
+            out.join("ffmpeg.json"),
+            serde_json::to_vec_pretty(&summary).unwrap(),
+        )
+        .unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+        assert!(pass, "{}", serde_json::to_string_pretty(&summary).unwrap());
     }
 
     /// Real FFmpeg evidence that audio ducking switches on the exact 48 kHz

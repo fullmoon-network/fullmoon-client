@@ -1852,3 +1852,41 @@ E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 �
   - 프리뷰는 연속 시간 `audioMixAt()` 계약이고 내보내기는 48 kHz 샘플 격자로 해석하므로, 샘플 사이(≤1/48000초 = 20.8µs)에 걸친 voice 시작/끝은 첫 샘플로 올림된다. 실제 프리뷰 UI는 애니메이션 프레임마다 `audioMixAt()`을 다시 계산해 GainNode/`el.volume`에 반영하므로(기존 동작), UI 청취 경계 정밀도는 모델 계약보다 거칠 수 있다. AAC 인코딩/디코딩 손실은 남지만 이번 측정에서는 샘플 경계가 정확히 보존됐다.
   - `aeval`은 샘플 단위로 식을 평가하므로 더킹 클립마다 48 kHz에서 부가 연산이 든다. 단일 스레드 600초 stereo 톤 기준 `aeval` **4.70초** vs 기존 `volume` **0.36초**(`-threads 1 -filter_threads 1`, 같은 호스트)로 약 1.2% 실시간 비용이며, 4× limiter `aeval`(192 kHz)에 비하면 훨씬 작다. 다중 트랙·긴 타임라인·저사양 기기에서의 처리량 영향은 별도 실측하지 않았다.
   - 이번 수정은 더킹 게이트의 시간 정밀도만 다룬다. normalize(피크 기반), `afade` 페이드 커브, 4× soft-knee limiter, AAC true-peak 트림의 레벨/시간 계약은 변경하지 않았고 재감사하지도 않았다.
+
+### 실결함 수정: 2ms 이하 오디오 페이드·자동 크로스페이드가 내보내기에서 사라지던 문제 (2027-01-02)
+
+- **작업 범위/기준**: `/mnt/ssd120/lane-fullmoon-studio`, `feat/clips-studio`, 시작 HEAD **`0867c62a1959bc985e597b3214c4e1a1bb2d5fad`**. `release/client-1231-rc` **`d5495a15f93718896fb76d0906112365c840ef1c`** 불변. 오디오 페이드 패리티 결함 **1건**만 수정하며, 로컬 커밋 1건으로 마감한다(push 없음). 최종 커밋·refs·clean 여부는 아래 증거의 `verification/commit.txt`, `verification/final-audit.json`에 기록한다.
+- **실결함/원인**:
+  - `model.ts`의 `transitionAlpha()` → `clipAudioGain()`은 길이가 양수인 모든 명시적 페이드와 자동 겹침 페이드를 곱한다. 반면 Rust `RenderGraph::build_audio_node()`는 **`fade_in > 0.002` / `fade_out > 0.002`**일 때만 `afade`를 생성했다.
+  - 따라서 유효한 1ms 페이드인·2ms 페이드아웃이 내보내기에서는 하드 컷이 됐다. UI 슬라이더의 0.05초 스텝과 무관하게, 스냅을 끈 클립 위치 편집/불러온 프로젝트의 **1ms 겹침**도 자동 크로스페이드로 정규화되므로 실제 타임라인에서 재현된다. 같은 위상 신호 두 개의 겹침은 프리뷰 합산 게인 1 대신 내보내기 게인 2가 되어 순간 피크가 생겼다.
+  - 단순히 조건만 `>0`으로 바꾸면 기존 `d={:.4}`가 아주 짧은 양수 길이를 `d=0`으로 반올림할 수 있고 소재 샘플레이트에 따라 시간→샘플 변환도 달라진다.
+- **수정**:
+  - `studio.rs`: 오디오의 48kHz/stereo 변환을 페이드 **앞**으로 이동한다. `audio_fade_samples()`로 경계를 가장 가까운 48kHz 샘플에 반올림하고, 모든 양수 길이에 `afade=t=in:ss=0:ns=N` / `afade=t=out:ss=S:ns=N`을 생성한다. 양수 `N`은 최소 1샘플로 보장하며, 길이 0에는 페이드를 생성하지 않는다.
+  - `model.ts`: 기존 연속 시간 게인 정책은 유지하며, 짧은 양수 페이드/내보내기 샘플 양자화 계약을 주석으로 명시했다. 비디오 알파 페이드 임계값, normalize/ducking/limiter/AAC 트림 정책은 변경하지 않았다.
+  - `studio-contract.test.ts`: 1/96000초·1/48000초·1ms·2ms·50ms 명시적 페이드와 길이 0, 1ms 자동 겹침의 프리뷰 게인 및 네이티브 그래프 연결을 검증한다. 수정 전 **0 pass / 1 fail**, 수정 후 **1 pass / 0 fail**.
+  - Rust 비-ignored 회귀 테스트 `positive_audio_fades_have_no_two_millisecond_dead_zone`: 위 경계값 + 0.75초 중첩 페이드의 그래프, 1ms 자동 크로스페이드, 고정 샘플레이트 변환 순서를 검사한다. 수정 전 **0 passed / 1 failed**, 수정 후 `studio` 전체 테스트에서 통과. 기존 2초 크로스페이드 그래프 단언도 동등한 `ss`/`ns` 표기로 갱신했다.
+- **실제 FFmpeg 전후 실측**: `/mnt/ssd120/evidence/fullmoon-studio/audio-short-fade/` (`README.md`, `comparison.json`, `SHA256SUMS`).
+  - 외부 음원 없이 1kHz/피크 0.2의 합성 stereo float WAV(8/48/96kHz)를 생성했다. 실제 TS 모델의 `createBlankProject()`·`addClip()`·`normalizeProject()`·`presetToRenderRequest()`로 요청을 만들고, **모든 48kHz 샘플의 `audioMixAt()` 결과**로 기준 PCM을 생성했다. Rust는 동일 요청을 역직렬화하여 네이티브 오디오 그래프 PCM과 실제 `render_core()`의 640×360@30 H.264/AAC MP4를 각각 렌더했다.
+  - 측정값은 페이드/겹침 구간의 기준 신호 대비 RMSE(선형 진폭)이며, 각 행은 해당 조건의 구간 중 최대값이다.
+
+  | 조건 | 수정 전 PCM RMSE | 수정 후 PCM RMSE | 수정 전 AAC RMSE | 수정 후 AAC RMSE |
+  | --- | ---: | ---: | ---: | ---: |
+  | 48kHz 명시적 1ms in / 2ms out | 0.085565109 | 0.000023921 | 0.085025971 | 0.000311410 |
+  | 48kHz 자동 1ms 크로스페이드 | 0.141296700 | 0.000002283 | 0.140198780 | 0.000235031 |
+  | 8kHz 명시적 1ms in / 2ms out | 0.085564322 | 0.000134493 | 0.085025971 | 0.000311349 |
+  | 96kHz 명시적 1ms in / 2ms out | 0.085566258 | 0.000024013 | 0.085025971 | 0.000311410 |
+  | 48kHz 50ms 대조군 | 0.000001322 | 0.000001322 | 0.000272511 | 0.000272511 |
+
+  - 전후 프리뷰 기준 PCM이 모두 동일함을 확인했다. `compare-evidence.py`는 짧은 페이드의 수정 후 PCM RMSE <0.001, AAC RMSE <0.005 및 PCM 오차 100배 이상 감소를 단언한다. **50ms 대조군의 내보내기 PCM은 전후 바이트 단위 동일**하다.
+  - `audio_short_fade_parity_evidence`는 전후 각각 **1 passed / 0 failed**. `pre-fix`의 pass는 패리티 성공이 아니라 **불일치 재현 성공**이다. 필터·PCM·MP4·ffprobe·로그·기준/최종 소스를 함께 보존했다.
+  - 별도로 기존 `audio_crossfade_render_evidence`를 새 증거 하위 디렉터리에서 재실행: **1 passed / 0 failed**, 2초 크로스페이드 최대 진폭 오차 **0.000000534**(허용 0.012). 이전 증거는 덮어쓰지 않았다.
+- **필수 검증** (Haswell, Node v22.23.5, Rust/Cargo 1.100.0, FFmpeg 7.1.5; 상세 환경/명령은 `verification/`):
+  - `npm test` → **187 passed / 0 failed**.
+  - `npx tsc --noEmit` → **통과**, 로그 0바이트.
+  - `npm run build` → **통과** (`index-DekG1hSO.js` 501.34 kB / gzip 159.01 kB; 기존 500kB 청크 경고는 남음).
+  - `cargo test --offline -j 2 studio` → **49 passed / 0 failed / 36 ignored**. ignored FFmpeg 테스트 중 신규 전후 실측과 기존 2초 크로스페이드는 위와 같이 별도 실행했다. 기존 dead-code 경고 3건은 남는다.
+  - `git diff --check` 및 증거 `SHA256SUMS` 검증 통과. 시작 시 경쟁 빌드가 없는 상태에서 레인별 offline Cargo 캐시를 재사용하고 빌드를 순차 실행했다. 클라우드 샌드박스 생성·외부 소스 다운로드·push·프로덕션·타 레인 소스 변경 없음.
+- **한계(정직)**:
+  - 실제 실측은 위 5조건의 stereo 합성 신호다. 44.1kHz, 다중 트랙 장시간, speed/freeze 조합, normalize/ducking 조합, 실제 브라우저/장치 청취는 이번 측정에서 재감사하지 않았다. 기존 비-ignored 관련 회귀 테스트는 전체 실행했다.
+  - 1샘플 미만·길이 0·페이드인/아웃 중첩은 모델/그래프 단위 테스트로만 확인했다. 프리뷰 모델은 연속 시간이고 내보내기는 가장 가까운 48kHz 샘플(20.8µs)에 양자화되며 양수 길이에는 최소 1샘플을 적용한다. 실제 프리뷰 GainNode 갱신은 기존대로 애니메이션 프레임 단위다.
+  - 리샘플링과 AAC 손실로 작은 수치 오차는 남는다. 변경한 것은 **오디오 페이드**뿐이며, 비디오 `fade_suffix()`의 짧은 페이드 임계값은 의도적으로 유지했다.

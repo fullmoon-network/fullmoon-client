@@ -2042,7 +2042,9 @@ export function clipAudioGain(
 ): number {
   // Share the visual fade envelope with Rust `clip_fades()` so explicit
   // fades, one-click transitions and overlap-derived auto-crossfades ramp
-  // the preview audio and the FFmpeg audio chain identically.
+  // the preview audio and the FFmpeg audio chain identically. Every positive
+  // duration counts, including <=2ms auto-overlaps; native audio quantizes
+  // fades to the nearest 48kHz sample (at least one for a positive duration).
   let g = clip.volume * transitionAlpha(clip, siblings, localTime);
   if (clip.ducking && hasVoice) g *= STUDIO_DUCKING_GAIN;
   return g * (clip.normalize ? normalizeGainForPeak(assetPeak) : 1);

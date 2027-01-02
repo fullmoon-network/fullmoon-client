@@ -5818,3 +5818,42 @@ test("E3: changing clip speed remaps keyframes to the new clip timeline instead 
     ],
   );
 });
+
+test("E3: positive sub-2ms audio fades and auto-crossfades have no export dead zone", () => {
+  for (const duration of [1 / 96000, 1 / 48000, 0.001, 0.002, 0.05]) {
+    const clip = {
+      ...model.blankClip({ id: "faded", start: 0.25, duration: 1 }),
+      kind: "audio" as const, sourceSpan: 1, volume: 1,
+      fadeIn: duration, fadeOut: duration,
+    };
+    assert.equal(model.clipAudioGain(clip, 0, false), 0);
+    assert.ok(Math.abs(model.clipAudioGain(clip, duration / 2, false) - 0.5) < 1e-9);
+    assert.equal(model.clipAudioGain(clip, 0.5, false), 1);
+    assert.ok(Math.abs(model.clipAudioGain(clip, 1 - duration / 2, false) - 0.5) < 1e-9);
+    assert.equal(model.clipAudioGain(clip, 1, false), 0);
+  }
+  const zero = { ...model.blankClip({ id: "zero", duration: 1 }), volume: 1 };
+  assert.equal(model.clipAudioGain(zero, 0, false), 1, "zero remains a hard edge");
+  let project = model.createBlankProject("tiny-audio-overlap");
+  project.autoCrossfade = true;
+  const track = project.tracks.find((t) => t.kind === "audio")!;
+  for (const [id, start] of [["a", 0.25], ["b", 1.249]] as const) {
+    project = model.addClip(project, track.id, {
+      ...model.blankClip({ id, start, duration: 1 }), kind: "audio", sourceSpan: 1, volume: 1,
+    });
+  }
+  const mix = model.audioMixAt(project, 1.2495);
+  assert.equal(mix.length, 2);
+  for (const { gain } of mix) assert.ok(Math.abs(gain - 0.5) < 1e-9);
+  assert.ok(Math.abs(mix.reduce((sum, item) => sum + item.gain, 0) - 1) < 1e-9);
+  const start = studioRs.indexOf("fn build_audio_node(");
+  const end = studioRs.indexOf("fn overlay_layer(", start);
+  const chain = studioRs.slice(start, end);
+  assert.ok(!chain.includes("fade_in > 0.002") && !chain.includes("fade_out > 0.002"),
+    "export must not drop positive fades at or below 2ms");
+  assert.ok(chain.includes("if fade_in > 0.0") && chain.includes("if fade_out > 0.0"));
+  assert.ok(chain.includes("afade=t=in:ss=0:ns={}"));
+  assert.ok(chain.includes("afade=t=out:ss={}:ns={}"));
+  assert.ok(chain.indexOf("aresample=48000,aformat=") < chain.indexOf("afade=t=in"),
+    "sample-count fades must follow conversion to the fixed 48kHz mix rate");
+});
