@@ -5906,3 +5906,19 @@ test("E3: short retimed source EOF stays visible throughout a tail freeze", () =
   assert.match(video, /tpad=stop_mode=clone:stop_duration=\{source_pad:\.4\},setpts=\(PTS-STARTPTS\)\/\{speed:\.4\},fps=/,
     "retain the decoded source frame before fps EOF rounding can erase the stream; trim bounds the safety pad");
 });
+
+test("E3: partial last video/image frames remain present until the exclusive clip end", () => {
+  for (const fps of [24, 30, 60]) {
+    const duration = 0.27;
+    const clip = { ...model.blankClip({ id: "partial", duration }), sourceSpan: duration };
+    const lastFrame = Math.ceil(duration * fps) - 1;
+    assert.ok(lastFrame / fps < duration);
+    assert.equal(model.transformAt(clip, lastFrame / fps).opacity, 1);
+    assert.ok((lastFrame + 1) / fps >= duration);
+  }
+  const start = studioRs.indexOf("fn build_media_layer(");
+  const chain = studioRs.slice(start, studioRs.indexOf("let base_label", start));
+  assert.match(chain, /trim=end_frame=\{clip_frames\}/,
+    "duration-based trim rounds down partial end frames on the 1/fps timebase");
+  assert.ok(!chain.includes("trim=duration={clip_duration:.4}"));
+});

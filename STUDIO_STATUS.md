@@ -2008,3 +2008,45 @@ E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 �
 - **한계 / 폐기한 초기안(정직)**:
   - 첫 후보인 `trim → setpts → tpad → fps`도 실제 검증에서 실패했다. FFmpeg 7.1.5의 `setpts` 뒤 frame-rate metadata가 **60/1 → 1/0**이 되어 duration 기반 `tpad`가 복제하지 않는 것을 `showinfo`로 확인했다. 초기 요청·그래프·영상·실패 결과·진단 로그를 `initial-pad-after-setpts-diagnostic/`에 보존했고, 최종 수정은 `tpad`를 **setpts 앞으로** 옮긴 뒤 12조건과 전체 게이트를 다시 실행한 것이다. 허용 오차나 oracle을 완화하지 않았다.
   - 이번 실측은 **완전한 출력 프레임**과 균일색 선택 소스의 EOF/프리즈 보존이다. 실제 브라우저 재생·seek E2E, VFR, 비영점 소스 start_time, 서로 다른 FPS에서 움직이는 영상의 프레임 선택 정합, 임의 FPS·부분 마지막 프레임/전역 PTS 경계, 장시간 성능은 이번에 재감사하지 않았다. 기존 전역 PTS/enable 경계와 키프레임 opacity 샘플 상한은 변경하지 않았다. 색 변환·8-bit H.264 잔여 오차는 남는다.
+
+### 실결함 수정: 부분 마지막 프레임의 trim·출력 길이 반올림으로 프리뷰에 보이는 끝 프레임이 누락되던 문제 + 1280×800 UI 증빙 (2027-01-02~03 KST)
+
+- **842860c 수확 / 작업 경계·보호 ref**:
+  - 기준 HEAD **`842860cea8c2d96af70370fb90ea3980d3544b1b`**(retimed source EOF 프레임 보존), 시작 `feat/clips-studio`·clean을 확인했다. 이전 `source-eof-frame/SHA256SUMS` **431개를 시작·검증 후 재검증해 모두 통과**했다. 이전 커밋·증거 무변경.
+  - GitHub feature는 시작 시 **a0c5961**이었으나 작업 중 외부에서 **842860c**로 전진한 것을 마감 전 `git ls-remote`로 확인했다. 이 작업은 읽기 전용 조회만 했으며 **push하지 않았다**(`verification/github-observation.json`). 기준 842860c의 GitHub 수확도 최종 확인됐다.
+  - 로컬 `release/client-1231-rc` **`d5495a15f93718896fb76d0906112365c840ef1c`**, 원격 release의 기존 별도 SHA **`465c0e8062dde14d79f9e079c0a48f6e1805ff02`** 모두 불변. `/mnt/ssd120/lane-fullmoon-studio`의 새 로컬 커밋 **1건**으로 마감하며 **push·운영 배포 금지 준수**. 최종 commit/parent·clean·ref는 아래 `verification/commit.txt`, `final-audit.json`에 남긴다.
+- **실제 결함 1건 / 수정**:
+  - TS 프리뷰는 `[start,end)` 안의 시각을 활성화한다. 하지만 FFmpeg의 비디오 `trim=duration`과 출력 `-t`는 end를 해당 timebase의 가까운 프레임 tick으로 반올림해, **270ms 클립의 마지막 유효 PTS를 버렸다**. 실제 30fps는 **8/9**, 60fps는 **16/17**프레임으로 내보냈다. 합성 canvas·graphic source의 소수 3자리 duration도 sub-ms 부분 꼬리를 없앨 수 있었다.
+  - 공통 **`visual_frame_count(duration,fps)=ceil(duration×fps)`**로 `[0,duration)`에 시작 PTS가 속하는 프레임 수를 계산한다. 영상·이미지의 최종 trim, canvas·blend carrier·graphic source를 **`trim=end_frame=N`**으로 제한하고, 최종 출력도 **`-frames:v N` + `-t N/fps`(소수 9자리)**로 일치시킨다. 두 곳 중 한 곳만 고쳐 다른 경계에서 다시 누락되는 것을 막는다.
+  - **마지막 비디오 프레임은 정상 CFR 한 간격을 유지**하므로 컨테이너/영상 duration이 원래 프로젝트보다 **1프레임 미만 길어질 수 있다**. 오디오 그래프를 그 길이로 늘리지 않는다. 실제 모든 전후 출력의 오디오 duration은 TS total에 대해 **1.1ms 이내**였고, 400.1ms 꼬리도 확인했다. 오디오 처리·코덱/비트레이트/상한 선택·seek·fade/opacity·chroma math·TS 모델·UI는 무변경이다(`unchanged-paths.json`).
+  - 새 Rust 비-ignored 계약은 24/30/60fps × 6 duration × 영상/이미지 **36조합**과 각 조합의 H.264/HEVC/AV1 출력 인자 **108검사**를 통과했다. TS 계약 추가, 기존 EOF 테스트의 최종 trim 표기만 동등한 frame count로 갱신했다. 수정 전 TS **0/1**, Rust **0/1** 예상 red → 최종 전체 실행에서 모두 green.
+- **실제 FFmpeg 전후 실측**: `/mnt/ssd120/evidence/fullmoon-studio/partial-last-frame/` (`README.md`, `make-evidence.mjs`, `comparison.json`, `SHA256SUMS`).
+  - 외부 미디어 없이 합성 빨강 640×360 H.264/PNG를 만들었다. 실제 TS `presetToRenderRequest()`·`visualClipsAt()`·`transformAt()`의 **부분 마지막 프레임을 포함한 모든 `frame/fps < total`**을 oracle로 삼았다. 프로덕션 `render_core()` MP4·그래프·명령 파일·ffprobe·RGB 실측을 저장했다. 4K도 실제 해상도로 렌더하며 디코딩 시 중앙 64×64를 crop해 메모리만 제한했다.
+
+  | 실제 출력 조건 | 수정 전 프레임 | 수정 후 프레임 |
+  | --- | ---: | ---: |
+  | 270ms 영상·이미지 @30fps, 영상 2×+opacity 키프레임, 이미지 50ms fade·chroma, HEVC·AV1 | 각 8/9 | 각 9/9 |
+  | 270ms 영상 @60fps | 16/17 | 17/17 |
+  | 210ms 이미지 @24fps | 5/6 | 6/6 |
+  | YouTube 1080p60 **1920×1080**, 4K60 **3840×2160**, Shorts **1080×1920@60** | 각 16/17 | 각 17/17 |
+  | Discord 8MB **1280×720@30**, 25MB **1920×1080@30** | 각 8/9 | 각 9/9 |
+  | 정수 프레임 경계·반올림 상승·긴 정수 대조군 3조건 | 9/9·9/9·30/30 | 동일 |
+
+  - 전후 **17조건에서 누락 14건 → 0건**, 최종 추가 **4조건 포함 21조건 모두 통과**. 추가 조건은 긴 타임라인 내부의 영상·이미지 클립 끝, 정수 end 배타 경계, **400.1ms total의 0.1ms 꼬리(13/13)**다. 최종 RGB 최대 채널 오차 **3.866667 이하 / 허용 6**, 전후 동일 oracle·허용치를 유지했다. baseline의 `actualRgb:null`/delta 255는 **누락 프레임 sentinel**이지 RGB 실측값으로 주장하지 않는다.
+  - 실제 코덱·해상도·fps·파일 크기를 ffprobe/bytes로 확인했다. **Discord 두 출력 모두 2-pass**와 각 상한 검사를 통과했다. 각 프레임의 실제 PTS를 ffprobe `-show_frames`로 별도 확인해 **index/fps와 10µs 이내**, 전후 모든 audio duration도 위 허용치 이내임을 검사했다(`*.frames.json`, `compare-evidence.py`).
+  - 신규 ignored FFmpeg harness와 기존 **source EOF 12조건·프레임 격자 fade 12조건·sub-2ms 시각 fade 6조건·48kHz 오디오 fade 5조건·2초 텍스트 자동 크로스페이드**를 신규 `regressions/` 아래 격리 실행해 모두 통과했다. 이전 증거·출력은 덮어쓰지 않았다.
+- **Headless Chromium 시각 증빙 / 잔여 프로세스 0개**:
+  - 요청 경로 **`/mnt/ssd120/evidence/fullmoon-studio/studio-ui-audit.png`**에 **1280×800, DPR 1** PNG 저장, 실제 이미지 확인 완료. 미디어 bin·프리뷰·Inspector·transport·timeline이 보이는 **Studio 메인 화면 1장**, modal 없음. SHA256 **`0ec9c3bcdffe5bedd626caa9b8ccf1c81a3e2f59ab69bf847bf5524ea9ab7849`**.
+  - **HeadlessChrome 159.0.8154.112**, 최종 production build를 loopback Vite preview로 열었다. `?studio=stress`의 일회용 64트랙/256클립·웹 mock core 화면이며, 네이티브 Tauri/실미디어 playback이라고 주장하지 않는다. 페이지 오류 **0**, 콘솔 오류 **0**. UI DOM·viewport·브라우저 버전·프로세스 PID는 `ui-audit.json`/`screenshot-receipt.json`에 기록했다.
+  - 캡처 스크립트 `finally`에서 Chromium과 Vite를 종료했다. 독립 `ps` 재검사 **Chromium/Vite 0개**, 소유 PID의 `/proc`도 모두 없어짐(`process-audit.json`). 타 레인 프로세스는 종료하지 않았다. `SHA256SUMS`는 복사본만이 아니라 **`../studio-ui-audit.png`로 요청한 실제 파일**을 검증한다.
+- **전체 검증 / 신규 회귀 0건** (최종 게이트 **2027-01-03 00:01~00:07 KST**, `verification/gates.txt`, `environment.txt`):
+  - `npm test` **191 passed / 0 failed**.
+  - `npx tsc --noEmit` **통과**, 로그 0바이트.
+  - `npm run build` **통과**, `index-DekG1hSO.js` **501.34 kB / gzip 159.01 kB**. JS/CSS **7개 바이트 동일**. 기존 500kB 청크 경고 유지.
+  - `cargo test --offline -j 2 studio` **54 passed / 0 failed / 40 ignored**. 관련 ignored FFmpeg 6개는 별도 실행했다. 기존 dead-code 경고 3개 유지.
+  - `git diff --check`·전후 PTS/audio 비교·이전 431개 SHA 재검증 통과. **상태 문서 갱신 전 신규 manifest 507개 전부 통과(실제 스크린샷 포함)**. commit/status/final audit 추가 뒤 manifest 재생성·최종 검증하며, 자기 해시를 피하도록 로그/receipt는 디렉터리 옆 `partial-last-frame.SHA256SUMS-*.log/json`에 둔다.
+  - 순차·저우선순위·워밍 레인 캐시·offline Cargo `-j 2`를 사용했다. 타 레인의 독립 빌드는 존재하며 호스트 독점을 주장하지 않는다. 클라우드/비밀/소스 업로드·외부 소스 다운로드·운영 배포·push 없음. 신규 red 테스트 전용 scratch만 정리했다.
+- **한계·진단 기록(정직)**:
+  - 첫 native 계약이 이미지 입력의 `-t`를 출력 `-t`로 잘못 골라 실패했다. `position`을 마지막 출력 인자를 고르는 `rposition`으로 고치고 최종 계약·전체 suite를 재실행했다. 프로덕션 동작·허용치 변경 없음. 진단 로그 보존.
+  - 첫 캡처 preflight가 `earlyoom` 인자 속 browser regex를 실제 Chromium으로 오인해 브라우저를 띄우기 **전에** 중단했다. 실제 process comm/path로 검사하도록 수정해 재실행했고 캡처·독립 종료 감사를 통과했다. 초기 runner/gate/log와 설명도 보존했다. 제품 테스트 실패를 숨긴 것이 아니다.
+  - 코덱×프리셋 전체 교차곱, 장시간 4K·상한 근접 복잡 영상 화질/비트레이트, VFR/비영점 start_time·임의 clip-start PTS 정합, 실제 브라우저 재생 E2E는 이번 대상이 아니다. 새 graphic/blend source의 정책은 공통 frame count와 기존 텍스트 크로스페이드로 확인했으나 부분 프레임 글리프/블렌드 전체 픽셀 행렬은 수행하지 않았다. 기존 global overlay enable의 임의 offset 경계를 해결했다고 확대 주장하지 않는다.

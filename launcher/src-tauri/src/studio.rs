@@ -3158,6 +3158,14 @@ fn audio_delay_samples_arg(seconds: f64) -> Option<String> {
     (samples > 0).then(|| format!("{samples}S:all=1"))
 }
 
+/// CFR samples whose start PTS lies in [0, duration), including a partial
+/// final frame. FFmpeg's duration-based trim and output -t instead round the
+/// boundary to the nearest frame tick and can discard that valid sample.
+fn visual_frame_count(duration: f64, fps: u32) -> u64 {
+    (duration.max(0.0) * f64::from(fps)).ceil() as u64
+}
+
+
 /// FFmpeg's accurate `-ss` seek keeps the first video frame whose PTS is at or
 /// after the requested time. Snap the clip in-point to that frame so video and
 /// audio consume the same source instant. A 0.1 ms guard keeps container
@@ -3550,8 +3558,8 @@ impl<'a> RenderGraph<'a> {
         };
         if !audio_only {
             graph.parts.push(format!(
-                "color=c=0x070B1A:s={}x{}:r={}:d={:.3},format=gbrap[canvas0]",
-                width, height, fps, total
+                "color=c=0x070B1A:s={}x{}:r={},trim=end_frame={},format=gbrap[canvas0]",
+                width, height, fps, visual_frame_count(total, fps)
             ));
         }
         graph
@@ -3757,8 +3765,8 @@ impl<'a> RenderGraph<'a> {
         //   4. maskedmerge keeps the canvas wherever the mask is 0.
         let carrier = self.label("blendcarrier");
         self.parts.push(format!(
-            "color=c=0x000000@0.0:s={}x{}:r={}:d={:.3},format=gbrap[{}]",
-            self.width, self.height, self.fps, self.total, carrier
+            "color=c=0x000000@0.0:s={}x{}:r={},trim=end_frame={},format=gbrap[{}]",
+            self.width, self.height, self.fps, visual_frame_count(self.total, self.fps), carrier
         ));
         let full_source = self.label("blendfull");
         self.parts.push(format!(
@@ -3852,11 +3860,12 @@ impl<'a> RenderGraph<'a> {
         timing: ClipSourceTiming,
     ) -> Result<()> {
         let clip_duration = clip.duration.max(0.05);
+        let clip_frames = visual_frame_count(clip_duration, self.fps);
         let is_image = asset.kind == StudioAssetKind::Image
             || clip.kind == StudioClipKind::Image;
         let base = if is_image {
             format!(
-                "[{input_index}:v]trim=duration={clip_duration:.4},setpts=PTS-STARTPTS,fps={},format=rgba",
+                "[{input_index}:v]trim=end_frame={clip_frames},setpts=PTS-STARTPTS,fps={},format=rgba",
                 self.fps
             )
         } else {
@@ -3883,7 +3892,7 @@ impl<'a> RenderGraph<'a> {
                 )
             };
             chain.push_str(&format!(
-                ",trim=duration={clip_duration:.4},setpts=PTS-STARTPTS,format=rgba"
+                ",trim=end_frame={clip_frames},setpts=PTS-STARTPTS,format=rgba"
             ));
             chain
         };
@@ -4051,6 +4060,7 @@ impl<'a> RenderGraph<'a> {
         siblings: &[StudioClip],
     ) -> Result<()> {
         let duration = clip.duration.max(0.05);
+        let graphic_frames = visual_frame_count(duration, self.fps);
         let is_sticker = clip.kind == StudioClipKind::Sticker;
         let (content, font_size, color, background, bold, align, padding_ratio) = if is_sticker {
             let sticker = clip.sticker.clone().unwrap_or_default();
@@ -4135,7 +4145,7 @@ impl<'a> RenderGraph<'a> {
             "drawtext={font_opt}:textfile={file_name}.txt:expansion=none:text_align={align}:fontsize={font_px}{line_opts}:x='(w-text_w)/2':y='{y_expr}'"
         );
         let mask_source = format!(
-            "color=c=0x000000@0.0:s={}x{}:r={}:d={duration:.3},format=rgba",
+            "color=c=0x000000@0.0:s={}x{}:r={},trim=end_frame={graphic_frames},format=rgba",
             self.width, self.height, self.fps
         );
         let text_mask = self.label("textmask");
@@ -4178,14 +4188,14 @@ impl<'a> RenderGraph<'a> {
                 "[{text_mask_raw}]{text_drawtext},alphaextract,format=gray[{text_mask}]"
             ));
             self.parts.push(format!(
-                "color=c={bg_rgb}:s={}x{}:r={}:d={duration:.3},format=gbrap[{box_src}]",
+                "color=c={bg_rgb}:s={}x{}:r={},trim=end_frame={graphic_frames},format=gbrap[{box_src}]",
                 self.width, self.height, self.fps
             ));
             self.parts.push(format!(
                 "[{box_src}][{box_mask}]alphamerge{box_alpha}[{box_layer}]"
             ));
             self.parts.push(format!(
-                "color=c={fg_rgb}:s={}x{}:r={}:d={duration:.3},format=gbrap[{text_color_src}]",
+                "color=c={fg_rgb}:s={}x{}:r={},trim=end_frame={graphic_frames},format=gbrap[{text_color_src}]",
                 self.width, self.height, self.fps
             ));
             self.parts.push(format!(
@@ -4200,7 +4210,7 @@ impl<'a> RenderGraph<'a> {
                 "{mask_source},{text_drawtext},alphaextract,format=gray[{text_mask}]"
             ));
             self.parts.push(format!(
-                "color=c={fg_rgb}:s={}x{}:r={}:d={duration:.3},format=gbrap[{text_color_src}]",
+                "color=c={fg_rgb}:s={}x{}:r={},trim=end_frame={graphic_frames},format=gbrap[{text_color_src}]",
                 self.width, self.height, self.fps
             ));
             self.parts.push(format!(
@@ -5237,7 +5247,11 @@ fn ffmpeg_pass_args(
         "-ac".into(),
         "2".into(),
         "-t".into(),
-        format!("{:.4}", ctx.total).into(),
+        // -t is also quantized by the encoder. Give the final partial frame
+        // its complete CFR interval, with an explicit count guarding overshoot.
+        format!("{:.9}", visual_frame_count(ctx.total, ctx.fps) as f64 / f64::from(ctx.fps)).into(),
+        "-frames:v".into(),
+        visual_frame_count(ctx.total, ctx.fps).to_string().into(),
         "-movflags".into(),
         "+faststart".into(),
     ]);
@@ -7944,8 +7958,8 @@ mod tests {
                     build_render_plan(&project, &resolved, &job, 640, 360, 30, clip.duration)
                         .unwrap();
                 assert!(plan.script.contains(&format!(
-                    "tpad=stop_mode=clone:stop_duration={:.4},setpts=(PTS-STARTPTS)/{speed:.4},fps=30,trim=duration={:.4}",
-                    clip.duration * speed, clip.duration)), "{}", plan.script);
+                    "tpad=stop_mode=clone:stop_duration={:.4},setpts=(PTS-STARTPTS)/{speed:.4},fps=30,trim=end_frame={}",
+                    clip.duration * speed, visual_frame_count(clip.duration, 30))), "{}", plan.script);
             }
         }
         std::fs::remove_dir_all(job).unwrap();
@@ -18926,7 +18940,7 @@ mod tests {
                         source.contains(&format!("stop_duration={:.4}", clip.duration * speed)),
                         "the downstream trim must bound a full-clip EOF safety pad: {source}"
                     );
-                    assert!(source.contains(&format!(",trim=duration={:.4}", clip.duration)));
+                    assert!(source.contains(&format!(",trim=end_frame={}", visual_frame_count(clip.duration, fps))));
                 }
             }
         }
@@ -19043,6 +19057,239 @@ mod tests {
         let summary = serde_json::json!({"phase":phase,"rows":rows,"renderLog":log,"pass":pass,
             "oracle":"actual TS previewSourceTarget(), visualClipsAt(), transformAt()/transitionAlpha(); source red until 0.4s then green",
             "maxAllowedChannelDelta":5});
+        std::fs::write(
+            out.join("ffmpeg.json"),
+            serde_json::to_vec_pretty(&summary).unwrap(),
+        )
+        .unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+        assert!(pass, "{}", serde_json::to_string_pretty(&summary).unwrap());
+    }
+
+
+    #[test]
+    fn partial_last_frames_use_half_open_frame_counts() {
+        let job = scratch_dir("partial-last-contract");
+        for fps in [24, 30, 60] {
+            for duration in [0.07, 0.21, 0.27, 0.29, 0.3, 0.4001] {
+                let expected = (duration * f64::from(fps)).ceil() as u64;
+                for image in [false, true] {
+                    let mut project = base_project("partial", 640, 360, fps);
+                    let clip = if image {
+                        image_clip("clip", "a", 0.0, duration)
+                    } else {
+                        video_clip("clip", Some("a"), 0.0, duration)
+                    };
+                    project.tracks.push(StudioTrack {
+                        id: "video".into(),
+                        kind: StudioTrackKind::Video,
+                        clips: vec![clip],
+                        ..StudioTrack::default()
+                    });
+                    let resolved = HashMap::from([(
+                        "a".into(),
+                        ResolvedMedia {
+                            path: PathBuf::from(if image { "/tmp/a.png" } else { "/tmp/a.mp4" }),
+                            kind: if image {
+                                StudioAssetKind::Image
+                            } else {
+                                StudioAssetKind::Video
+                            },
+                            fps: 60.0,
+                            duration_sec: 2.0,
+                            video_duration_sec: 2.0,
+                            has_audio: false,
+                            peak: 0.0,
+                        },
+                    )]);
+                    let plan =
+                        build_render_plan(&project, &resolved, &job, 640, 360, fps, duration)
+                            .unwrap();
+                    assert!(plan
+                        .script
+                        .contains(&format!("trim=end_frame={expected},format=gbrap[canvas0]")));
+                    let ctx = JobContext {
+                        ffmpeg: Path::new("ffmpeg"),
+                        job_dir: &job,
+                        inputs: &plan.inputs,
+                        script: Path::new("filter.txt"),
+                        width: 640,
+                        height: 360,
+                        fps,
+                        total: duration,
+                    };
+                    for (encoder, codec) in [
+                        ("libx264", StudioCodec::H264),
+                        ("libx265", StudioCodec::Hevc),
+                        ("libaom-av1", StudioCodec::Av1),
+                    ] {
+                        let args = ffmpeg_pass_args(
+                            &ctx,
+                            Path::new("filter.txt"),
+                            "[vout]",
+                            encoder,
+                            codec,
+                            1500,
+                            false,
+                            0,
+                            Path::new("pass"),
+                            Some(Path::new("out.mp4")),
+                        )
+                        .into_iter()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .collect::<Vec<_>>();
+                        let count_at = args.iter().position(|s| s == "-frames:v").unwrap();
+                        assert_eq!(args[count_at + 1], expected.to_string());
+                        let time_at = args.iter().rposition(|s| s == "-t").unwrap();
+                        let end = args[time_at + 1].parse::<f64>().unwrap();
+                        assert!((end - expected as f64 / f64::from(fps)).abs() < 1e-8);
+                    }
+                    let source = plan
+                        .script
+                        .split(';')
+                        .find(|s| s.contains("[0:v]"))
+                        .unwrap();
+                    assert!(source.contains(&format!("trim=end_frame={expected}")),
+                        "trim=duration rounds the exclusive end to a frame tick, losing valid PTS: {source}");
+                    assert!(
+                        !source.contains(&format!("trim=duration={duration:.4}")),
+                        "{source}"
+                    );
+                }
+            }
+        }
+        std::fs::remove_dir_all(job).unwrap();
+    }
+
+    /// TS-model half-open frame oracle, including the final partial output frame.
+    #[tokio::test]
+    #[ignore = "runs real FFmpeg preset/codec renders and writes evidence"]
+    async fn partial_last_frame_parity_evidence() {
+        let phase =
+            std::env::var("FULLMOON_PARTIAL_LAST_PHASE").unwrap_or_else(|_| "post-fix".into());
+        assert!(phase == "pre-fix" || phase == "post-fix");
+        let evidence = evidence_dir().join("partial-last-frame");
+        let out = evidence.join(&phase);
+        let model: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(out.join("model.json")).unwrap()).unwrap();
+        let root = scratch_dir("partial-last-evidence");
+        let assets =
+            imported_assets(&root, &evidence.join("fixtures"), &["red.mp4", "red.png"]).await;
+        let mut rows = Vec::new();
+        let mut log = Vec::new();
+        for case in model["cases"].as_array().unwrap() {
+            let name = case["name"].as_str().unwrap();
+            let mut req: StudioRenderRequest = serde_json::from_slice(
+                &std::fs::read(out.join(format!("{name}.request.json"))).unwrap(),
+            )
+            .unwrap();
+            let ids: HashMap<String, String> = req
+                .project
+                .assets
+                .iter()
+                .map(|a| (a.id.clone(), asset_by_name(&assets, &a.name).id.clone()))
+                .collect();
+            for track in &mut req.project.tracks {
+                for clip in &mut track.clips {
+                    clip.asset_id = clip.asset_id.as_ref().map(|id| ids[id].clone());
+                }
+            }
+            req.project.assets = assets.clone();
+            let rendered = run_evidence_render(&root, &out, name, &req, &mut log).await;
+            let commands = out.join(format!("{name}.commands"));
+            std::fs::create_dir_all(&commands).unwrap();
+            for entry in
+                std::fs::read_dir(Path::new(&rendered.filter_graph_path).parent().unwrap()).unwrap()
+            {
+                let path = entry.unwrap().path();
+                if path.extension().is_some_and(|e| e == "cmd") {
+                    std::fs::copy(&path, commands.join(path.file_name().unwrap())).unwrap();
+                }
+            }
+            // Crop before decoding to a bounded RGB buffer, even for actual 4K delivery.
+            let decoded = std::process::Command::new("ffmpeg")
+                .args(["-v", "error", "-threads", "1", "-filter_threads", "1", "-i"])
+                .arg(out.join(format!("{name}.mp4")))
+                .args([
+                    "-map",
+                    "0:v",
+                    "-vf",
+                    "crop=64:64:(iw-64)/2:(ih-64)/2",
+                    "-fps_mode",
+                    "passthrough",
+                    "-f",
+                    "rawvideo",
+                    "-pix_fmt",
+                    "rgb24",
+                    "-",
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                decoded.status.success(),
+                "{}",
+                String::from_utf8_lossy(&decoded.stderr)
+            );
+            let bytes = 64 * 64 * 3;
+            assert_eq!(decoded.stdout.len() % bytes, 0);
+            let actual_frames = decoded.stdout.len() / bytes;
+            let mut samples = Vec::new();
+            let mut max_delta = 0.0_f64;
+            for sample in case["samples"].as_array().unwrap() {
+                let frame = sample["frame"].as_u64().unwrap() as usize;
+                let expected: [f64; 3] =
+                    std::array::from_fn(|i| sample["expectedRgb"][i].as_f64().unwrap());
+                let rgb = if frame < actual_frames {
+                    Some(mean_rgb_in_region(
+                        &decoded.stdout[frame * bytes..(frame + 1) * bytes],
+                        64,
+                        64,
+                        0.0,
+                        1.0,
+                        0.0,
+                        1.0,
+                    ))
+                } else {
+                    None
+                };
+                let delta = rgb.map_or(255.0, |rgb| {
+                    (0..3)
+                        .map(|i| (rgb[i] - expected[i]).abs())
+                        .fold(0.0_f64, f64::max)
+                });
+                max_delta = max_delta.max(delta);
+                samples.push(serde_json::json!({"frame":frame,"time":sample["time"],"expectedRgb":expected,"actualRgb":rgb,"maxChannelDelta":delta}));
+            }
+            let count_ok = actual_frames as u64 == case["expectedFrames"].as_u64().unwrap();
+            let probe = ffprobe_info(&out.join(format!("{name}.mp4")));
+            let video = probe["streams"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|s| s["codec_type"] == "video")
+                .unwrap();
+            assert_eq!(video["width"], case["width"]);
+            assert_eq!(video["height"], case["height"]);
+            assert_eq!(video["codec_name"], case["codec"]);
+            assert_eq!(video["r_frame_rate"], format!("{}/1", req.fps));
+            rows.push(serde_json::json!({"case":name,"control":case["control"] == true,
+                "maxChannelDelta":max_delta,"samples":samples,"expectedFrames":case["expectedFrames"],
+                "decodedFrames":actual_frames,"matchesPreview":count_ok && max_delta <= 6.0,
+                "width":video["width"],"height":video["height"],"codec":video["codec_name"],
+                "outputSize":rendered.size_bytes,"passes":rendered.passes}));
+        }
+        let pass = if phase == "pre-fix" {
+            rows.iter()
+                .filter(|r| r["control"] == true)
+                .all(|r| r["matchesPreview"] == true)
+                && rows
+                    .iter()
+                    .any(|r| r["control"] == false && r["matchesPreview"] == false)
+        } else {
+            rows.iter().all(|r| r["matchesPreview"] == true)
+        };
+        let summary = serde_json::json!({"phase":phase,"rows":rows,"renderLog":log,"pass":pass,
+            "oracle":"actual TS visualClipsAt/transformAt; every frame whose PTS is strictly less than project duration, including partial last frame", "maxAllowedChannelDelta":6});
         std::fs::write(
             out.join("ffmpeg.json"),
             serde_json::to_vec_pretty(&summary).unwrap(),
