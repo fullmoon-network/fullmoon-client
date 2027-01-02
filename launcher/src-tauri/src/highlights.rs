@@ -279,7 +279,7 @@ mod tests {
         for (id, enabled) in [("auto-off", false), ("auto-on", true)] {
             settings.auto_trim_events = enabled;
             let path = dir.join(format!("{id}.mp4")); tokio::fs::copy(&fixture, &path).await.unwrap();
-            let master = clips::register(&settings, id.into(), path.clone(), Some(end), vec![]).await.unwrap();
+            let master = clips::register(&settings, id.into(), path.clone(), Some(end), vec![], None).await.unwrap();
             assert_eq!(master.events.len(), 1);
             tokio::time::timeout(Duration::from_secs(20), async {
                 while crate::clip_storage::protected(&dir, id).await.unwrap() {
@@ -297,7 +297,7 @@ mod tests {
             std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o700)).unwrap();
             settings.auto_trim_events = true; settings.ffmpeg_path = Some(bad.to_string_lossy().into_owned());
             let path = dir.join("auto-failed.mp4"); tokio::fs::copy(&fixture, &path).await.unwrap();
-            let master = clips::register(&settings, "auto-failed".into(), path.clone(), Some(end), vec![]).await.expect("a failed encoder must not fail capture saving");
+            let master = clips::register(&settings, "auto-failed".into(), path.clone(), Some(end), vec![], None).await.expect("a failed encoder must not fail capture saving");
             tokio::time::timeout(Duration::from_secs(20), async {
                 while crate::clip_storage::protected(&dir, &master.id).await.unwrap() { tokio::time::sleep(Duration::from_millis(20)).await; }
             }).await.unwrap();

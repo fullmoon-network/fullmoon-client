@@ -20431,6 +20431,8 @@ mod tests {
                 path: PathBuf::from("/tmp/cam.mp4"),
                 kind: StudioAssetKind::Video,
                 duration_sec: 2.5,
+                video_duration_sec: 2.5,
+                fps: 30.0,
                 has_audio: false,
                 peak: 0.0,
             },
@@ -20779,6 +20781,8 @@ mod tests {
                 path: PathBuf::from("/tmp/cam.mp4"),
                 kind: StudioAssetKind::Video,
                 duration_sec: 2.0,
+                video_duration_sec: 2.0,
+                fps: 30.0,
                 has_audio: false,
                 peak: 0.0,
             },
@@ -20976,6 +20980,23 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// Inspect the emitted frame-grid commands, not the retired FFmpeg fade
+    /// spelling: verify both directions at their 2 s ramp midpoint and plateau.
+    fn r14_frame_grid_fades_match_preview(script: &str, job: &Path) -> bool {
+        let fades: Vec<&str> = script.split(';')
+            .filter(|part| part.contains("sendcmd=f=fade"))
+            .map(|part| part.split("sendcmd=f=").nth(1).unwrap().split('[').next().unwrap())
+            .collect();
+        if fades.len() != 2 { return false; }
+        [3.0, 5.0].iter().all(|time| {
+            let mut values: Vec<f64> = fades.iter()
+                .map(|tail| scheduled_visual_fade_at(&format!("sendcmd=f={tail}"), job, *time))
+                .collect();
+            values.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            (values[0] - 0.5).abs() < 1e-6 && (values[1] - 1.0).abs() < 1e-6
+        })
+    }
+
     #[test]
     fn r14_auto_crossfade_cap_matches_preview_normalization() {
         let job = scratch_dir("r14-plan");
@@ -21013,24 +21034,16 @@ mod tests {
                 path: PathBuf::from("/tmp/cam.mp4"),
                 kind: StudioAssetKind::Video,
                 duration_sec: 6.0,
+                video_duration_sec: 6.0,
+                fps: 30.0,
                 has_audio: false,
                 peak: 0.0,
             },
         );
         let plan = build_render_plan(&project, &resolved, &job, 640, 360, 30, 22.0).unwrap();
         let script = &plan.script;
-        assert!(
-            script.contains("fade=t=out:st=4.0000:d=2.0000:alpha=1"),
-            "first clip fade-out must match the preview's 2 s ramp: {script}"
-        );
-        assert!(
-            script.contains("fade=t=in:st=2.0000:d=2.0000:alpha=1"),
-            "second clip fade-in must match the preview's 2 s ramp: {script}"
-        );
-        assert!(
-            !script.contains("d=4.0000"),
-            "export used the unclamped 4 s overlap: {script}"
-        );
+        assert!(r14_frame_grid_fades_match_preview(script, &job),
+            "emitted alpha commands must match both preview 2 s ramps: {script}");
 
         let mut off = project.clone();
         off.auto_crossfade = false;
@@ -21167,13 +21180,14 @@ mod tests {
             .map(|output| output.status.success())
             .unwrap_or(false);
         let graph = std::fs::read_to_string(&result.filter_graph_path).unwrap_or_default();
+        let command_dir = Path::new(&result.filter_graph_path).parent().unwrap();
+        let frame_grid_fades_match = r14_frame_grid_fades_match_preview(&graph, command_dir);
         let observed = serde_json::json!({
             "renderOk": true,
             "crossfade": crossfade,
             "durationSec": result.duration_sec,
             "ffprobeDuration": duration,
-            "graphHas2sFadeOut": graph.contains("fade=t=out:st=4.0000:d=2.0000"),
-            "graphHas2sFadeIn": graph.contains("fade=t=in:st=2.0000:d=2.0000"),
+            "frameGridFadesMatchPreview": frame_grid_fades_match,
             "previewAlpha": {
                 "redAt3": 1.0,
                 "blueAt3": 0.5,
@@ -21220,14 +21234,8 @@ mod tests {
             crossfade, 2.0,
             "export normalization must cap the 4 s overlap at the preview's 2 s crossfade"
         );
-        assert!(
-            graph.contains("fade=t=out:st=4.0000:d=2.0000"),
-            "export fade-out is not the preview's 2 s ramp:\n{graph}"
-        );
-        assert!(
-            graph.contains("fade=t=in:st=2.0000:d=2.0000"),
-            "export fade-in is not the preview's 2 s ramp:\n{graph}"
-        );
+        assert!(frame_grid_fades_match,
+            "export alpha command files do not match the preview's 2 s ramps:\n{graph}");
         assert!(
             red_only[0] > 200 && red_only[2] < 60,
             "t=1.0 should be the red shot only, got {red_only:?}"

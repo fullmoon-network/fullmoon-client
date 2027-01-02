@@ -212,7 +212,7 @@ mod tests {
     #[tokio::test]
     async fn what_the_launcher_writes_is_the_file_the_mod_opens() {
         let root = std::env::temp_dir().join(format!("fullmoon-hud-{}", std::process::id()));
-        std::env::set_var("FULLMOON_DATA_ROOT", &root);
+        let _profile = paths::test_data_root(&root);
 
         write("wiring", &defaults()).await.expect("write");
 

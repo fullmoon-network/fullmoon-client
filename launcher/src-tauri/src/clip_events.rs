@@ -259,7 +259,16 @@ mod tests {
                 },
             ],
             None,
-            None,
+            Some(clips::ClipSource {
+                game: "pubg".into(),
+                ended_utc: None,
+                clip_start_utc: Some("2027-01-02T00:00:00Z".into()),
+                replay: Some(crate::pubg_replay::ReplayMeta {
+                    map: Some("Erangel".into()),
+                    match_id: Some("integration-pubg".into()),
+                    ..Default::default()
+                }),
+            }),
         )
         .await
         .unwrap();
@@ -267,6 +276,8 @@ mod tests {
         assert_eq!(excerpts.len(), 3);
         for (clip, expected) in excerpts.iter().zip([6., 13., 9.]) {
             assert_eq!(clip.source_clip_id.as_deref(), Some(master.id.as_str()));
+            assert_eq!(clip.game, "pubg", "excerpts must not adopt the active capture game");
+            assert_eq!(clip.replay, master.replay);
             assert!((clip.duration_sec.unwrap() - expected).abs() < 0.15);
             assert!(clip
                 .events
@@ -275,6 +286,9 @@ mod tests {
             assert!(clip.size_bytes > 0);
             assert!(clip.thumbnail_path.is_some());
         }
+        assert_eq!(excerpts[0].clip_start_utc.as_deref(), Some("2027-01-02T00:00:00Z"));
+        assert_eq!(excerpts[1].clip_start_utc.as_deref(), Some("2027-01-02T00:00:02Z"));
+        assert_eq!(excerpts[2].clip_start_utc.as_deref(), Some("2027-01-02T00:00:11Z"));
         assert_eq!(excerpts[0].events[0].offset_s, 1.);
         assert_eq!(excerpts[1].events[0].offset_s, 8.);
         assert_eq!(excerpts[2].events[0].offset_s, 8.);

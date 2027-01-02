@@ -213,3 +213,37 @@ mod tests {
         assert!(instance_dir("..").starts_with(instances_dir()));
     }
 }
+
+// Tests that redirect the process-wide profile must hold the same lock for
+// their entire async I/O transaction, then restore the old root even on panic.
+#[cfg(test)]
+static TEST_DATA_ROOT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+pub(crate) struct TestDataRoot {
+    previous: Option<std::ffi::OsString>,
+    _guard: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+pub(crate) fn test_data_root(root: &Path) -> TestDataRoot {
+    let guard = TEST_DATA_ROOT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let previous = std::env::var_os("FULLMOON_DATA_ROOT");
+    std::env::set_var("FULLMOON_DATA_ROOT", root);
+    TestDataRoot {
+        previous,
+        _guard: guard,
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestDataRoot {
+    fn drop(&mut self) {
+        match self.previous.take() {
+            Some(value) => std::env::set_var("FULLMOON_DATA_ROOT", value),
+            None => std::env::remove_var("FULLMOON_DATA_ROOT"),
+        }
+    }
+}

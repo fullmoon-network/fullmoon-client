@@ -416,7 +416,6 @@ export function ClipsScreen() {
   const tabLabels = { all: "clips.tab_all", events: "clips.tab_events", manual: "clips.tab_manual", archive: "clips.tab_archive" } as const;
   const kinds = eventKinds(clips);
   const activeKind = kinds.includes(kind) ? kind : "";
-  const libraryClips = filterClips(clips, tab, activeKind);
   const validDraft = draft !== null && Number.isFinite(draft.maxStorageGb) && draft.maxStorageGb >= 0.1 && draft.maxStorageGb <= 10000
     && Number.isInteger(draft.retentionDays) && draft.retentionDays >= 1 && draft.retentionDays <= 36500;
 
@@ -429,8 +428,7 @@ export function ClipsScreen() {
   const obsTone = obs === "connected" ? "ok" : obs === "error" ? "err" : "dim";
   const gameCount = (game: ClipGame) =>
     clips.filter((c) => c.game === game).length;
-  const visible =
-    filter === "all" ? libraryClips : libraryClips.filter((c) => c.game === filter);
+  const visible = filterClips(clips, tab, activeKind, filter);
   const filterOptions: Array<{ value: "all" | ClipGame; label: string; n: number }> = [
     { value: "all", label: t("clips.games.all"), n: clips.length },
     { value: "minecraft", label: t("clips.games.minecraft"), n: gameCount("minecraft") },

@@ -251,8 +251,7 @@ mod tests {
             std::process::id(),
             uuid::Uuid::new_v4().simple()
         ));
-        let previous = std::env::var_os("FULLMOON_DATA_ROOT");
-        std::env::set_var("FULLMOON_DATA_ROOT", &root);
+        let _profile = paths::test_data_root(&root);
 
         let props = paths::instance_iris_properties("demo");
         std::fs::create_dir_all(props.parent().expect("props parent")).expect("config dir");
@@ -273,10 +272,6 @@ mod tests {
         std::fs::write(&pack, b"zip").expect("pack");
         let valid = status("demo").await;
 
-        match previous {
-            Some(value) => std::env::set_var("FULLMOON_DATA_ROOT", value),
-            None => std::env::remove_var("FULLMOON_DATA_ROOT"),
-        }
         let _ = std::fs::remove_dir_all(&root);
 
         assert_eq!(ignored.pack_file, None, "path-like shaderPack must be ignored");

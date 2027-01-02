@@ -5911,7 +5911,7 @@ test("E3: short retimed source EOF stays visible throughout a tail freeze", () =
 });
 
 
-test("R13: an extended media clip keeps its out-point while freeze clamps to 10 s", () => {
+test("R13: current editor caps an extended clip at playable source plus 10 s freeze", () => {
   const asset: StudioAsset = {
     id: "a-r13-extend",
     name: "replay-cam.mp4",
@@ -5930,22 +5930,22 @@ test("R13: an extended media clip keeps its out-point while freeze clamps to 10 
     project.tracks[0].id,
     model.mediaClipFromAsset(asset, "video", 0, "r13-clip"),
   );
-  // Inspector duration edit: syncClipSpanToDuration would write freeze = 13,
-  // but normalizeProject clamps the stored freeze to the 10 s limit. The
-  // timeline out-point stays at 15 s and the preview holds the last frame.
+  // The newer Studio span invariant caps fresh edits at source + MAX_FREEZE.
+  // R13's native tests separately keep legacy/raw export requests visible all
+  // the way to their explicit out-point, even beyond this editor limit.
   project = model.updateClip(project, "r13-clip", { duration: 15 });
   const clip = model.locateClip(project, "r13-clip")!.clip;
-  assert.equal(clip.duration, 15);
+  assert.equal(clip.duration, 12);
   assert.equal(clip.sourceSpan, 2);
   assert.equal(clip.freeze, 10);
-  assert.equal(model.projectDuration(project), 15);
+  assert.equal(model.projectDuration(project), 12);
   assert.ok(
-    model.visiblePreviewClipsAt(project, 12.5, { [asset.id]: asset }).some(
+    model.visiblePreviewClipsAt(project, 11.5, { [asset.id]: asset }).some(
       (item) => item.clip.id === "r13-clip",
     ),
-    "preview keeps the extended clip mounted past source + clamped freeze",
+    "preview keeps the final source frame mounted through the capped freeze",
   );
-  assert.equal(model.transformAt(clip, 12.5, []).opacity, 1);
+  assert.equal(model.transformAt(clip, 11.5, []).opacity, 1);
 });
 
 test("R14: auto crossfade caps long overlaps at 2 s like the Rust normalizer", () => {

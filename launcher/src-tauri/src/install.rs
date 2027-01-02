@@ -395,14 +395,9 @@ mod tests {
             java_version: None,
         };
 
-        let previous = std::env::var_os("FULLMOON_DATA_ROOT");
-        std::env::set_var("FULLMOON_DATA_ROOT", &root);
+        let _profile = paths::test_data_root(&root);
         let client = reqwest::Client::new();
         let out = asset_items(&client, &v).await;
-        match previous {
-            Some(value) => std::env::set_var("FULLMOON_DATA_ROOT", value),
-            None => std::env::remove_var("FULLMOON_DATA_ROOT"),
-        }
         let _ = std::fs::remove_dir_all(&root);
 
         assert!(

@@ -936,8 +936,7 @@ mod tests {
             std::process::id(),
             uuid::Uuid::new_v4().simple()
         ));
-        let previous = std::env::var_os("FULLMOON_DATA_ROOT");
-        std::env::set_var("FULLMOON_DATA_ROOT", &root);
+        let _profile = paths::test_data_root(&root);
 
         put_session(Session {
             uuid: "unit-user".into(),
@@ -955,10 +954,6 @@ mod tests {
             .mode()
             & 0o777;
 
-        match previous {
-            Some(value) => std::env::set_var("FULLMOON_DATA_ROOT", value),
-            None => std::env::remove_var("FULLMOON_DATA_ROOT"),
-        }
         let _ = std::fs::remove_dir_all(&root);
 
         assert_eq!(mode, 0o600, "sessions.json carries bearer tokens");
