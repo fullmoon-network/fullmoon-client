@@ -5892,3 +5892,17 @@ test("E3: 50ms visual fades sample continuous alpha at each actual output frame"
   assert.match(suffix, /sendcmd=f=/);
   assert.match(suffix, /colorchannelmixer@/);
 });
+
+test("E3: short retimed source EOF stays visible throughout a tail freeze", () => {
+  const clip = { ...model.blankClip({ id: "eof", start: 0.2, duration: 0.4125 }),
+    sourceSpan: 0.05, speed: 4, freeze: 0.4 };
+  for (const local of [0, 1 / 30, 0.2, 0.4]) {
+    assert.ok(Math.abs(model.previewSourceTarget(clip, local) - Math.min(local * 4, 0.0499)) < 1e-9);
+    assert.equal(model.transformAt(clip, local).opacity, 1);
+  }
+  const start = studioRs.indexOf("fn build_media_layer(");
+  const end = studioRs.indexOf("let base_label", start);
+  const video = studioRs.slice(studioRs.indexOf("let source_span = timing.source_span", start), end);
+  assert.match(video, /tpad=stop_mode=clone:stop_duration=\{source_pad:\.4\},setpts=\(PTS-STARTPTS\)\/\{speed:\.4\},fps=/,
+    "retain the decoded source frame before fps EOF rounding can erase the stream; trim bounds the safety pad");
+});

@@ -1971,3 +1971,40 @@ E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 �
   - 첫 블러 배경 픽스처가 이미지의 기본 Ken Burns 키프레임을 유지해 scale/position을 덮어쓰고 전경이 측정 영역을 가렸다. 초기 결과와 요청·그래프·영상은 `initial-fixture-diagnostic/`에 보존했다. 해당 키를 명시적으로 비운 뒤 **전후 12조건을 모두 재실행**했으며 최종 행렬에는 예외나 완화된 허용 오차가 없다.
   - 실제 브라우저/장치 청취·재생 E2E, 임의 FPS, speed/freeze 조합, 소스 EOF 프레임 반올림, 장시간 다중 트랙 성능은 이번 실측 대상이 아니다. 10시간 테스트는 명령 파일 크기 검사이지 10시간 영상 처리량 측정이 아니다.
   - 50ms 픽셀 행렬은 미디어·이미지·배경이며, 텍스트/스티커는 같은 방출 함수와 네이티브 계약·기존 2초 텍스트 크로스페이드 실측으로 확인했다. 새 50ms 글리프 래스터 행렬은 수행하지 않았다. 기존 PTS/enable 경계와 키프레임 opacity의 1800샘플 상한은 변경하지 않았다. 알파 소수 6자리·8-bit 색 변환/인코딩 잔여 오차는 남는다.
+
+### 실결함 수정: 짧은 소스 구간의 속도 변경·EOF 반올림으로 프리즈 영상까지 사라지던 문제 (2027-01-02)
+
+- **이전 시각 페이드 수확 / GitHub·보호 ref 확인**:
+  - 시작 HEAD **`a0c5961bc5a336f87d1fbfaca0138ec076e817c3`**(출력 프레임 그리드 정합)과 그 선행 **`da8c38c675900466a49cdb78079112a4aa05b82f`**(sub-2ms 시각 페이드 보존)을 확인했다. 작업 시작·마감 전 `git ls-remote`에서 GitHub `feat/clips-studio`가 **a0c5961**로 동일하며, da8c38c도 그 조상임을 읽기 전용 확인했다. 이전 `video-short-fade/SHA256SUMS` **188개**, `visual-fade-frame-grid/SHA256SUMS` **299개**를 시작·검증 후 각각 재검증해 모두 통과했다. 기존 두 증거 묶음 무변경.
+  - `/mnt/ssd120/lane-fullmoon-studio`, `feat/clips-studio`에서 **실제 결함 1건**만 수정했다. 로컬 `release/client-1231-rc` **`d5495a15f93718896fb76d0906112365c840ef1c`** 불변. GitHub release는 시작부터 별도 SHA **`465c0e8062dde14d79f9e079c0a48f6e1805ff02`**였으며, 어느 ref도 동기화·수정하지 않는다.
+  - 로컬 커밋 1건으로 마감하며 **push·운영 배포 없음**. 최종 commit/parent·clean·로컬/원격 refs는 아래 증거의 `verification/commit.txt`, `verification/final-audit.json`, `verification/github-heads-*.txt`에 남긴다.
+- **실결함 / 최종 수정**:
+  - 프리뷰 `previewSourceTarget()`은 짧은 양수 소스 구간의 마지막 영상을 프리즈 동안 유지한다. 반면 기존 Rust 그래프는 `trim → setpts/speed → fps → tpad` 순서라, **60fps 소스 50ms / 4× / 400ms 프리즈 / 24·30fps 출력**에서 `fps`의 EOF 반올림으로 프레임이 **0개**가 됐다. 뒤의 `tpad`는 복제할 프레임이 없어 프리즈 전체도 캔버스색으로 내보냈다.
+  - 최종 그래프는 **`소스 trim → tpad(stop_duration=clip_duration×speed) → setpts/speed → fps → clip_duration trim`**이다. 실제 선택 소스의 마지막 디코드 프레임을 **소스 시간**에서 먼저 보존하고, 최종 `trim`으로 요청 길이를 유지한다. 무한 패딩이 아닌 유한 안전 여유이며, 소스 trim 뒤에 복제하므로 out-point 이후 원본 프레임을 더 소비하지 않는다.
+  - 메타데이터 기반 `video_tail_hold_seconds()`는 이 일반 EOF 보존 경로에 흡수했다. 기존 오디오 overhang 단위 테스트는 offset·속도·누락된 video duration을 포함한 **16개 렌더 그래프 조합**으로 바꿨다. 기존 실제 audio-overhang 렌더도 전체 studio suite에서 재통과했다.
+  - 새 Rust 비-ignored `source_eof_padding_precedes_fps_and_covers_the_clip`는 소스 5/30/60fps × 출력 24/30/60fps × 0.25/1/2/4× **36조합**에서 padding 위치·소스 시간 환산·최종 trim을 검사한다. TS 계약 테스트도 추가했다. 수정 전 TS **0 pass / 1 fail**, Rust **0 passed / 1 failed** → 최종 전체 실행에서 모두 통과.
+  - 이미지·프리즈 전용 경로와 프리뷰/UI·프로젝트 정규화·소스 seek 정합·오디오 처리·시각 페이드 명령·opacity 함수는 무변경이다(`verification/unchanged-paths.json`). JS/CSS 빌드 산출물 **7개도 기존과 바이트 동일**하다(`dist-identical.log`).
+- **실제 FFmpeg 전후 실측**: `/mnt/ssd120/evidence/fullmoon-studio/source-eof-frame/` (`README.md`, `make-evidence.mjs`, `comparison.json`, `SHA256SUMS`).
+  - 외부 미디어 없이 합성 640×360 H.264 5/30/60fps를 생성했다. 선택 구간은 빨강, 이후 구간은 초록으로 구분했다. 실제 TS 프로젝트·`presetToRenderRequest()`·`previewSourceTarget()`·알파 모델을 oracle로 삼고, 프로덕션 `render_core()` MP4·그래프·명령 파일·ffprobe를 저장했다. **정수 출력 프레임 인덱스**의 중앙 RGB 평균을 비교했다. 아래는 RGB 최대 채널 오차(0~255), 허용치는 전후 동일한 **5**다.
+
+  | 조건 | 수정 전 | 수정 후 |
+  | --- | ---: | ---: |
+  | 50ms 소스 / 4× / 30fps / 400ms 프리즈 | 249 | 3 |
+  | 동일 소스 / 4× / 24fps | 249 | 3 |
+  | 100ms 소스 in-point 오프셋 / 4× / 30fps | 249 | 3 |
+  | 블러 배경 / 작은 전경을 중앙 측정 영역 밖으로 이동 | 204.36 | 1 |
+  | 50ms 시각 페이드 결합 / 4× / 30fps | 249 | 3 |
+  | 60fps 출력·2× 짧은 소스·1×·0.25×·5fps 소스·프리즈 없음·프리즈 전용, 7조건 | 3 | 3 |
+
+  - 총 **12조건**, 수정 전 불일치 **5건 → 수정 후 0건**. 신규 ignored `source_eof_frame_parity_evidence`는 pre-fix에서 실제 차이 재현, post-fix에서 12조건 전부 일치를 요구하며 각각 **1 passed / 0 failed**. 전후 oracle·샘플 수·대조군을 비교하는 `compare-evidence.py`도 통과했다.
+  - 이전 **출력 프레임 격자 시각 페이드 12조건**, **sub-2ms 시각 페이드 6조건**, **48kHz 짧은 오디오 페이드 5조건**, **프리즈 전용**, **2초 자동 크로스페이드** FFmpeg 회귀를 신규 `regressions/` 아래에서 격리 재실행해 모두 통과했다. 기존 목적지·이전 증거는 덮어쓰지 않았다.
+- **전체 검증 / 신규 회귀 0건** (`verification/environment.txt`, `gates.txt`; 최종 게이트 2027-01-02 23:03~23:05 KST, Haswell, FFmpeg 7.1.5, Node v22.23.5, Rust/Cargo 1.100.0):
+  - `npm test` → **190 passed / 0 failed**.
+  - `npx tsc --noEmit` → **통과**, 로그 0바이트.
+  - `npm run build` → **통과**, `index-DekG1hSO.js` **501.34 kB / gzip 159.01 kB**, 기존 산출물과 동일. 기존 500kB 청크 경고 유지.
+  - `cargo test --offline -j 2 studio` → **53 passed / 0 failed / 39 ignored**. 관련 ignored FFmpeg 테스트 6개는 위처럼 별도 실행했다. 기존 dead-code 경고 3건 유지.
+  - `git diff --check`·전후 비교·기존 두 SHA manifest 재검증 통과. **상태 문서 갱신 전 신규 증거 SHA256SUMS 422개 전부 통과**. 상태 문서·commit·최종 감사 파일 추가 후 manifest를 재생성·재검증한다. 해시 검증 로그/receipt는 자기 해시를 피하도록 증거 디렉터리 옆 `source-eof-frame.SHA256SUMS-*.log/json`에 둔다.
+  - 레인별 워밍 캐시·offline·`-j 2`·저우선순위 순차 실행을 사용했다. 호스트 독점을 주장하지 않는다. 클라우드 샌드박스 생성·소스/비밀 업로드·외부 소스 다운로드·개발 서버·push·운영 배포·타 레인 소스 수정 없음. 실패한 신규 red 테스트의 전용 scratch를 정리했다.
+- **한계 / 폐기한 초기안(정직)**:
+  - 첫 후보인 `trim → setpts → tpad → fps`도 실제 검증에서 실패했다. FFmpeg 7.1.5의 `setpts` 뒤 frame-rate metadata가 **60/1 → 1/0**이 되어 duration 기반 `tpad`가 복제하지 않는 것을 `showinfo`로 확인했다. 초기 요청·그래프·영상·실패 결과·진단 로그를 `initial-pad-after-setpts-diagnostic/`에 보존했고, 최종 수정은 `tpad`를 **setpts 앞으로** 옮긴 뒤 12조건과 전체 게이트를 다시 실행한 것이다. 허용 오차나 oracle을 완화하지 않았다.
+  - 이번 실측은 **완전한 출력 프레임**과 균일색 선택 소스의 EOF/프리즈 보존이다. 실제 브라우저 재생·seek E2E, VFR, 비영점 소스 start_time, 서로 다른 FPS에서 움직이는 영상의 프레임 선택 정합, 임의 FPS·부분 마지막 프레임/전역 PTS 경계, 장시간 성능은 이번에 재감사하지 않았다. 기존 전역 PTS/enable 경계와 키프레임 opacity 샘플 상한은 변경하지 않았다. 색 변환·8-bit H.264 잔여 오차는 남는다.

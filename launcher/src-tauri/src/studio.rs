@@ -3193,27 +3193,6 @@ fn render_clip_timing(clip: &StudioClip, asset: &ResolvedMedia) -> ClipSourceTim
     clip_source_timing(clip, asset, align_to_video)
 }
 
-/// Output-domain clone hold needed when a container (and therefore its media
-/// clips) outlives the video stream, for example an audio recorder tail that
-/// runs past the final picture frame. The preview `<video>` element holds its
-/// last frame while the audio tail plays; export must do the same instead of
-/// ending the video layer early and letting the dark canvas show through.
-fn video_tail_hold_seconds(
-    asset: &ResolvedMedia,
-    timing: ClipSourceTiming,
-    speed: f64,
-) -> f64 {
-    if asset.kind != StudioAssetKind::Video || asset.video_duration_sec <= 0.0 {
-        return 0.0;
-    }
-    let video_available = (asset.video_duration_sec - timing.input_start()).max(0.0);
-    let shortfall = (timing.source_span - video_available).max(0.0);
-    if shortfall <= 0.0005 {
-        return 0.0;
-    }
-    shortfall / clamp(speed, 0.25, 4.0)
-}
-
 /// Timestamp of the last frame a constant-frame-rate video of `duration` and
 /// `fps` can expose. Used by freeze-only clips whose `source_start` points at
 /// the exclusive source end: seeking there can land past EOF, most visibly
@@ -3892,18 +3871,16 @@ impl<'a> RenderGraph<'a> {
                     self.fps
                 )
             } else {
-                let mut chain = format!(
-                    "[{input_index}:v]trim=start=0:duration={source_span:.4},setpts=(PTS-STARTPTS)/{speed:.4},fps={}",
+                // fps can round a short retimed source down to zero frames;
+                // padding afterwards cannot recover the lost picture. Clone
+                // before setpts too: it clears the frame-rate metadata tpad
+                // needs to turn stop_duration into frames. Pad in source time,
+                // then let the downstream trim bound the finite safety hold.
+                let source_pad = clip_duration * speed;
+                format!(
+                    "[{input_index}:v]trim=start=0:duration={source_span:.4},tpad=stop_mode=clone:stop_duration={source_pad:.4},setpts=(PTS-STARTPTS)/{speed:.4},fps={}",
                     self.fps
-                );
-                let tail_hold = video_tail_hold_seconds(asset, timing, speed);
-                let hold = (clip.freeze.min(30.0) + tail_hold).min(clip_duration);
-                if hold > 0.002 {
-                    chain.push_str(&format!(
-                        ",tpad=stop_mode=clone:stop_duration={hold:.4}"
-                    ));
-                }
-                chain
+                )
             };
             chain.push_str(&format!(
                 ",trim=duration={clip_duration:.4},setpts=PTS-STARTPTS,format=rgba"
@@ -7932,51 +7909,46 @@ mod tests {
 
     #[test]
     fn video_tail_hold_tracks_audio_overhang_and_speed() {
-        let mut asset = ResolvedMedia {
-            path: PathBuf::from("/tmp/audio-overhang.mp4"),
-            kind: StudioAssetKind::Video,
-            duration_sec: 2.1,
-            video_duration_sec: 2.0,
-            fps: 30.0,
-            has_audio: true,
-            peak: 0.0,
-        };
-        let timing = ClipSourceTiming {
-            source_start: 0.0,
-            source_span: 2.1,
-            atempo_prime: 0.0,
-        };
-        assert!(
-            (video_tail_hold_seconds(&asset, timing, 1.0) - 0.1).abs() < 1e-9,
-            "container overhang must hold 0.1s of video"
-        );
-        assert!(
-            (video_tail_hold_seconds(&asset, timing, 2.0) - 0.05).abs() < 1e-9,
-            "tail hold must follow post-speed output time"
-        );
-
-        // An in-point inside the file still leaves exactly the same 0.1s
-        // container tail after the video stream ends.
-        let offset = ClipSourceTiming {
-            source_start: 0.5,
-            source_span: 1.6,
-            atempo_prime: 0.0,
-        };
-        assert!((video_tail_hold_seconds(&asset, offset, 1.0) - 0.1).abs() < 1e-9);
-
-        // Clips that stop with the video stream, and non-video assets, do not
-        // get an extra tpad segment.
-        let exact = ClipSourceTiming {
-            source_start: 0.0,
-            source_span: 2.0,
-            atempo_prime: 0.0,
-        };
-        assert_eq!(video_tail_hold_seconds(&asset, exact, 1.0), 0.0);
-        asset.video_duration_sec = 0.0;
-        assert_eq!(video_tail_hold_seconds(&asset, timing, 1.0), 0.0);
-        asset.video_duration_sec = 2.0;
-        asset.kind = StudioAssetKind::Audio;
-        assert_eq!(video_tail_hold_seconds(&asset, timing, 1.0), 0.0);
+        let job = scratch_dir("video-tail-hold");
+        for (source_start, source_span, video_duration) in [
+            (0.0, 2.1, 2.0),
+            (0.5, 1.6, 2.0),
+            (0.0, 2.0, 2.0),
+            (0.0, 2.1, 0.0),
+        ] {
+            for speed in [0.25, 1.0, 2.0, 4.0] {
+                let mut clip = video_clip("tail", Some("vid"), 0.0, source_span / speed);
+                clip.source_start = source_start;
+                clip.source_span = source_span;
+                clip.speed = speed;
+                let mut project = base_project("tail", 640, 360, 30);
+                project.tracks.push(StudioTrack {
+                    id: "video".into(),
+                    kind: StudioTrackKind::Video,
+                    clips: vec![clip.clone()],
+                    ..StudioTrack::default()
+                });
+                let resolved = HashMap::from([(
+                    "vid".into(),
+                    ResolvedMedia {
+                        path: PathBuf::from("/tmp/audio-overhang.mp4"),
+                        kind: StudioAssetKind::Video,
+                        duration_sec: 2.1,
+                        video_duration_sec: video_duration,
+                        fps: 30.0,
+                        has_audio: true,
+                        peak: 0.0,
+                    },
+                )]);
+                let plan =
+                    build_render_plan(&project, &resolved, &job, 640, 360, 30, clip.duration)
+                        .unwrap();
+                assert!(plan.script.contains(&format!(
+                    "tpad=stop_mode=clone:stop_duration={:.4},setpts=(PTS-STARTPTS)/{speed:.4},fps=30,trim=duration={:.4}",
+                    clip.duration * speed, clip.duration)), "{}", plan.script);
+            }
+        }
+        std::fs::remove_dir_all(job).unwrap();
     }
 
     #[test]
@@ -18906,5 +18878,179 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
         assert!(pass, "{}", serde_json::to_string_pretty(&summary).unwrap());
     }
+
+    #[test]
+    fn source_eof_padding_precedes_fps_and_covers_the_clip() {
+        let job = scratch_dir("source-eof-order");
+        for fps in [24, 30, 60] {
+            for source_fps in [5.0, 30.0, 60.0] {
+                for speed in [0.25, 1.0, 2.0, 4.0] {
+                    let mut clip = video_clip("held", Some("vid"), 0.2, 0.05 / speed + 0.4);
+                    clip.source_span = 0.05;
+                    clip.speed = speed;
+                    clip.freeze = 0.4;
+                    let mut project = base_project("eof", 640, 360, fps);
+                    project.tracks.push(StudioTrack {
+                        id: "video".into(),
+                        kind: StudioTrackKind::Video,
+                        clips: vec![clip.clone()],
+                        ..StudioTrack::default()
+                    });
+                    let resolved = HashMap::from([(
+                        "vid".into(),
+                        ResolvedMedia {
+                            path: PathBuf::from("/tmp/eof.mp4"),
+                            kind: StudioAssetKind::Video,
+                            fps: source_fps,
+                            duration_sec: 2.0,
+                            video_duration_sec: 2.0,
+                            has_audio: false,
+                            peak: 0.0,
+                        },
+                    )]);
+                    let plan =
+                        build_render_plan(&project, &resolved, &job, 640, 360, fps, 1.0).unwrap();
+                    let source = plan
+                        .script
+                        .split(';')
+                        .find(|s| s.contains("[0:v]"))
+                        .unwrap();
+                    let pad = source
+                        .find("tpad=stop_mode=clone:")
+                        .expect("EOF must retain a frame");
+                    let resample = source.find(&format!("fps={fps}")).unwrap();
+                    let retime = source.find("setpts=(PTS-STARTPTS)").unwrap();
+                    assert!(pad < retime && retime < resample,
+                        "retain frame-rate metadata and a decoded picture before retiming/fps: {source}");
+                    assert!(
+                        source.contains(&format!("stop_duration={:.4}", clip.duration * speed)),
+                        "the downstream trim must bound a full-clip EOF safety pad: {source}"
+                    );
+                    assert!(source.contains(&format!(",trim=duration={:.4}", clip.duration)));
+                }
+            }
+        }
+        std::fs::remove_dir_all(job).unwrap();
+    }
+
+    /// Actual TS model requests, production render_core(), and decoded MP4 pixels.
+    #[tokio::test]
+    #[ignore = "runs real FFmpeg renders and writes evidence"]
+    async fn source_eof_frame_parity_evidence() {
+        let phase =
+            std::env::var("FULLMOON_SOURCE_EOF_PHASE").unwrap_or_else(|_| "post-fix".into());
+        assert!(phase == "pre-fix" || phase == "post-fix");
+        let evidence = evidence_dir().join("source-eof-frame");
+        let out = evidence.join(&phase);
+        let model: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(out.join("model.json")).unwrap()).unwrap();
+        let root = scratch_dir("source-eof-evidence");
+        let assets = imported_assets(
+            &root,
+            &evidence.join("fixtures"),
+            &["red-60.mp4", "red-30.mp4", "red-5.mp4"],
+        )
+        .await;
+        let mut rows = Vec::new();
+        let mut log = Vec::new();
+        for case in model["cases"].as_array().unwrap() {
+            let name = case["name"].as_str().unwrap();
+            let mut req: StudioRenderRequest = serde_json::from_slice(
+                &std::fs::read(out.join(format!("{name}.request.json"))).unwrap(),
+            )
+            .unwrap();
+            let id_map: HashMap<String, String> = req
+                .project
+                .assets
+                .iter()
+                .map(|a| (a.id.clone(), asset_by_name(&assets, &a.name).id.clone()))
+                .collect();
+            for track in &mut req.project.tracks {
+                for clip in &mut track.clips {
+                    clip.asset_id = clip.asset_id.as_ref().map(|id| id_map[id].clone());
+                }
+            }
+            req.project.assets = assets.clone();
+            let rendered = run_evidence_render(&root, &out, name, &req, &mut log).await;
+            let command_out = out.join(format!("{name}.commands"));
+            std::fs::create_dir_all(&command_out).unwrap();
+            for entry in
+                std::fs::read_dir(Path::new(&rendered.filter_graph_path).parent().unwrap()).unwrap()
+            {
+                let path = entry.unwrap().path();
+                if path.extension().is_some_and(|e| e == "cmd") {
+                    std::fs::copy(&path, command_out.join(path.file_name().unwrap())).unwrap();
+                }
+            }
+            let decoded = std::process::Command::new("ffmpeg")
+                .args(["-v", "error", "-threads", "1", "-filter_threads", "1", "-i"])
+                .arg(out.join(format!("{name}.mp4")))
+                .args(["-map", "0:v", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
+                .output()
+                .unwrap();
+            assert!(
+                decoded.status.success(),
+                "{}",
+                String::from_utf8_lossy(&decoded.stderr)
+            );
+            let frame_bytes = 640 * 360 * 3;
+            assert_eq!(decoded.stdout.len() % frame_bytes, 0);
+            let mut samples = Vec::new();
+            let mut max_delta = 0.0_f64;
+            for sample in case["samples"].as_array().unwrap() {
+                let frame = sample["frame"].as_u64().unwrap() as usize;
+                assert!(
+                    (frame + 1) * frame_bytes <= decoded.stdout.len(),
+                    "missing frame {frame}: {name}"
+                );
+                let rgb = mean_rgb_in_region(
+                    &decoded.stdout[frame * frame_bytes..(frame + 1) * frame_bytes],
+                    640,
+                    360,
+                    0.48,
+                    0.52,
+                    0.48,
+                    0.52,
+                );
+                let expected: [f64; 3] =
+                    std::array::from_fn(|i| sample["expectedRgb"][i].as_f64().unwrap());
+                let delta = (0..3)
+                    .map(|i| (rgb[i] - expected[i]).abs())
+                    .fold(0.0_f64, f64::max);
+                max_delta = max_delta.max(delta);
+                samples.push(serde_json::json!({"frame":frame,"time":sample["time"],
+                    "sourceTargets":sample["targets"],"expectedRgb":expected,"actualRgb":rgb,"maxChannelDelta":delta}));
+            }
+            rows.push(
+                serde_json::json!({"case":name,"control":case["control"] == true,
+                "samples":samples,"maxChannelDelta":max_delta,"matchesPreview":max_delta <= 5.0,
+                "decodedFrames":decoded.stdout.len()/frame_bytes,"outputSize":rendered.size_bytes}),
+            );
+        }
+        let controls_ok = rows
+            .iter()
+            .filter(|r| r["control"] == true)
+            .all(|r| r["matchesPreview"] == true);
+        let mismatch_reproduced = rows
+            .iter()
+            .any(|r| r["control"] == false && r["maxChannelDelta"].as_f64().unwrap() > 10.0);
+        let pass = controls_ok
+            && if phase == "pre-fix" {
+                mismatch_reproduced
+            } else {
+                rows.iter().all(|r| r["matchesPreview"] == true)
+            };
+        let summary = serde_json::json!({"phase":phase,"rows":rows,"renderLog":log,"pass":pass,
+            "oracle":"actual TS previewSourceTarget(), visualClipsAt(), transformAt()/transitionAlpha(); source red until 0.4s then green",
+            "maxAllowedChannelDelta":5});
+        std::fs::write(
+            out.join("ffmpeg.json"),
+            serde_json::to_vec_pretty(&summary).unwrap(),
+        )
+        .unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+        assert!(pass, "{}", serde_json::to_string_pretty(&summary).unwrap());
+    }
+
 
 }
