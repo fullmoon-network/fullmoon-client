@@ -5877,5 +5877,18 @@ test("E3: positive sub-2ms visual fades preserve first-frame opacity and short o
   assert.ok(!suffix.includes("fade_in > 0.002") && !suffix.includes("fade_out > 0.002"),
     "a positive visual fade must not become an opaque first frame or a hard overlap cut");
   assert.ok(suffix.includes("if fade_in > 0.0") && suffix.includes("if fade_out > 0.0"));
-  assert.match(suffix, /\.max\(0\.000001\)/, "positive sub-microsecond fades must not become FFmpeg d=0");
+  assert.match(suffix, /sendcmd=f=/, "even sub-microsecond fades must sample their first-frame alpha");
+});
+
+test("E3: 50ms visual fades sample continuous alpha at each actual output frame", () => {
+  const clip = { ...model.blankClip({ id: "fractional-frame-fade", start: 0.2, duration: 0.4 }),
+    fadeIn: 0.05, fadeOut: 0.05 };
+  assert.ok(Math.abs(model.transformAt(clip, 1 / 30).opacity - 2 / 3) < 1e-9);
+  assert.ok(Math.abs(model.transformAt(clip, 11 / 30).opacity - 2 / 3) < 1e-9);
+  const start = studioRs.indexOf("fn fade_suffix(");
+  const suffix = studioRs.slice(start, studioRs.indexOf("fn build_audio_node(", start));
+  assert.ok(!suffix.includes("fade=t=in:") && !suffix.includes("fade=t=out:"),
+    "FFmpeg fade rounds 50ms to frame counts instead of sampling the preview envelope");
+  assert.match(suffix, /sendcmd=f=/);
+  assert.match(suffix, /colorchannelmixer@/);
 });

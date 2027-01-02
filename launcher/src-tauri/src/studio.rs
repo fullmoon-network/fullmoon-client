@@ -7,7 +7,7 @@
 //! two-pass H.264 and atomic destination writes.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     ffi::OsString,
     path::{Path, PathBuf},
     process::Stdio,
@@ -3598,29 +3598,66 @@ impl<'a> RenderGraph<'a> {
         )
     }
 
-    fn fade_suffix(&self, clip: &StudioClip, siblings: &[StudioClip]) -> String {
+    fn fade_suffix(&mut self, clip: &StudioClip, siblings: &[StudioClip]) -> Result<String> {
         let (fade_in, fade_out) = clip_fades(clip, siblings);
-        let mut out = String::new();
-        // A sub-frame fade still controls opacity at its first sampled frame,
-        // including the incoming edge of a tiny automatic overlap. Do not drop
-        // positive ramps. FFmpeg durations use microseconds: keep six decimals
-        // and floor positive lengths to 1us so d=0 cannot select its default
-        // 25-frame fade instead of the preview's near-instant envelope.
+        if fade_in <= 0.0 && fade_out <= 0.0 {
+            return Ok(String::new());
+        }
+        // FFmpeg's fade filter rounds duration to an integer frame count:
+        // 50ms at 30fps becomes two frames, not the preview's continuous ramp.
+        // Sample transitionAlpha() on the actual *timeline* frame grid after
+        // setpts, independently of keyframed opacity and background alpha.
+        let alpha_at = |time: f64| {
+            let local = time - clip.start;
+            let mut alpha = 1.0;
+            if fade_in > 0.0 {
+                alpha *= (local / fade_in).clamp(0.0, 1.0);
+            }
+            if fade_out > 0.0 {
+                alpha *= ((clip.duration - local) / fade_out).clamp(0.0, 1.0);
+            }
+            alpha
+        };
+        let fps = self.fps as f64;
+        let first_frame = (clip.start * fps).floor().max(0.0) as u64;
+        let initial = alpha_at(first_frame as f64 / fps);
+        let mut frames = BTreeSet::new();
+        let mut sample_range = |start: f64, end: f64| {
+            let first = ((start * fps).floor().max(0.0) as u64).max(first_frame + 1);
+            let last = (end * fps).ceil().max(0.0) as u64;
+            frames.extend(first..=last);
+        };
+        // Include the first frame after each ramp to restore unity/zero. Only
+        // the fading ranges need commands (<= 2 * (5s * fps + 2)), even on a
+        // multi-hour clip. A set deduplicates overlapping in/out envelopes;
+        // their gains multiply, just as they do in transitionAlpha().
         if fade_in > 0.0 {
-            out.push_str(&format!(
-                ",fade=t=in:st={:.6}:d={:.6}:alpha=1",
-                clip.start,
-                fade_in.max(0.000001)
-            ));
+            sample_range(clip.start, clip.start + fade_in);
         }
         if fade_out > 0.0 {
-            out.push_str(&format!(
-                ",fade=t=out:st={:.6}:d={:.6}:alpha=1",
+            sample_range(
                 clip.start + clip.duration - fade_out,
-                fade_out.max(0.000001)
+                clip.start + clip.duration,
+            );
+        }
+        let instance = self.label("fade");
+        let file_name = format!("{instance}.cmd");
+        let mut commands = String::new();
+        for frame in frames {
+            let time = frame as f64 / fps;
+            // sendcmd applies entries on the first PTS at/after their time.
+            // Midpoints avoid decimal rounding deferring a value by one frame.
+            let command_time = (frame as f64 - 0.5) / fps;
+            commands.push_str(&format!(
+                "{command_time:.6} colorchannelmixer@{instance} aa {:.6};\n",
+                alpha_at(time)
             ));
         }
-        out
+        std::fs::write(self.job_dir.join(&file_name), commands)
+            .map_err(|e| Error::Invalid(format!("could not write visual fade curve: {e}")))?;
+        Ok(format!(
+            ",sendcmd=f={file_name},colorchannelmixer@{instance}=aa={initial:.6}"
+        ))
     }
 
     fn build_audio_node(
@@ -3895,6 +3932,7 @@ impl<'a> RenderGraph<'a> {
                 .max(1.0) as u32;
             let blur_w = (self.width as f64 * BG_BLUR_ZOOM).round().max(1.0) as u32;
             let blur_h = (self.height as f64 * BG_BLUR_ZOOM).round().max(1.0) as u32;
+            let fades = self.fade_suffix(clip, siblings)?;
             let bg_chain = format!(
                 "[{bg_raw}]scale={}:{}:force_original_aspect_ratio=increase,crop={}:{},boxblur={}:2,eq=saturation=1.15,format=rgba,colorchannelmixer=aa=0.8200,setpts=PTS+{:.4}/TB{}",
                 blur_w,
@@ -3903,7 +3941,7 @@ impl<'a> RenderGraph<'a> {
                 self.height,
                 blur_radius,
                 clip.start,
-                self.fade_suffix(clip, siblings)
+                fades
             );
             let bg_layer = self.label("bglayer");
             self.parts.push(format!("{bg_chain}[{bg_layer}]"));
@@ -4019,7 +4057,7 @@ impl<'a> RenderGraph<'a> {
             push(grade.trim_start_matches(',').to_string());
         }
         push("setsar=1".into());
-        let fades = self.fade_suffix(clip, siblings);
+        let fades = self.fade_suffix(clip, siblings)?;
         if !fades.is_empty() {
             for item in fades.trim_start_matches(',').split(',') {
                 push(item.to_string());
@@ -4253,7 +4291,7 @@ impl<'a> RenderGraph<'a> {
             push("unpremultiply=inplace=1".into());
         }
         push("setsar=1".into());
-        let fades = self.fade_suffix(clip, siblings);
+        let fades = self.fade_suffix(clip, siblings)?;
         if !fades.is_empty() {
             for item in fades.trim_start_matches(',').split(',') {
                 push(item.to_string());
@@ -8225,14 +8263,27 @@ mod tests {
         let resolved = HashMap::new();
         let plan = build_render_plan(&project, &resolved, &job, 640, 1000, 30, 5.0).unwrap();
         let script = &plan.script;
-        assert!(
-            script.contains("fade=t=in:st=1.000000:d=2.000000"),
-            "caption-b fade-in diverged from preview:\n{script}"
-        );
-        assert!(
-            script.contains("fade=t=out:st=2.000000:d=2.000000"),
-            "caption-a fade-out diverged from preview:\n{script}"
-        );
+        let fades: Vec<&str> = script
+            .split(';')
+            .filter(|part| part.contains("sendcmd=f=fade"))
+            .map(|part| {
+                part.split("sendcmd=f=")
+                    .nth(1)
+                    .unwrap()
+                    .split('[')
+                    .next()
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(fades.len(), 2, "both caption edges need a fade curve");
+        for time in [1.5, 3.5] {
+            let mut values: Vec<f64> = fades
+                .iter()
+                .map(|tail| scheduled_visual_fade_at(&format!("sendcmd=f={tail}"), &job, time))
+                .collect();
+            values.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            assert_eq!(values, vec![0.25, 1.0], "2s envelope at {time}s");
+        }
         assert!(
             !script.contains("d=3.0000"),
             "overlap length must not override the 2s crossfade cap:\n{script}"
@@ -13568,8 +13619,8 @@ mod tests {
 
         let graph_path = outputs.join(format!("{name}.filter.txt"));
         let graph = std::fs::read_to_string(&graph_path).unwrap();
-        let graph_uses_preview_2s = graph.contains("fade=t=in:st=1.000000:d=2.000000")
-            && graph.contains("fade=t=out:st=2.000000:d=2.000000");
+        let graph_uses_preview_2s = graph.matches("sendcmd=f=fade").count() == 2
+            && !graph.contains(",fade=t=");
 
         // 30 fps: frame 60 = 2.0 s, frame 75 = 2.5 s, frame 90 = 3.0 s.
         let mut samples = Vec::new();
@@ -18521,42 +18572,61 @@ mod tests {
         (export_peak - 0.3).abs() <= 0.02
     }
 
+    /// Replay the actual command file at a frame PTS, including its initial gain.
+    fn scheduled_visual_fade_at(suffix: &str, job: &Path, time: f64) -> f64 {
+        let mut gain: f64 = suffix.rsplit("=aa=").next().unwrap().parse().unwrap();
+        let name = suffix
+            .split("sendcmd=f=")
+            .nth(1)
+            .unwrap()
+            .split(',')
+            .next()
+            .unwrap();
+        for line in std::fs::read_to_string(job.join(name)).unwrap().lines() {
+            let parts: Vec<&str> = line.trim_end_matches(';').split_whitespace().collect();
+            if parts[0].parse::<f64>().unwrap() <= time {
+                gain = parts[3].parse().unwrap();
+            }
+        }
+        gain
+    }
+
     #[test]
     fn positive_visual_fades_have_no_two_millisecond_dead_zone() {
-        let graph = RenderGraph::new(Path::new("."), 640, 360, 30, 1.0, false, 1.0);
+        let job = scratch_dir("positive-visual-fades");
+        let mut graph = RenderGraph::new(&job, 640, 360, 30, 1.0, false, 1.0);
         for duration in [1e-9_f64, 0.00001, 0.001, 0.002, 0.05, 0.75] {
             let mut clip = video_clip("faded", None, 0.2, 1.0);
             clip.fade_in = duration;
             clip.fade_out = duration;
-            let suffix = graph.fade_suffix(&clip, &[]);
-            let d = duration.max(0.000001);
-            assert!(
-                suffix.contains(&format!("fade=t=in:st=0.200000:d={d:.6}:alpha=1")),
-                "{suffix}"
-            );
-            assert!(
-                suffix.contains(&format!(
-                    "fade=t=out:st={:.6}:d={d:.6}:alpha=1",
-                    1.2 - duration
-                )),
-                "{suffix}"
-            );
-            assert!(!suffix.contains(":d=0.000000:"));
+            let suffix = graph.fade_suffix(&clip, &[]).unwrap();
+            assert!(suffix.contains("sendcmd=f=fade"));
+            for frame in 6..=36 {
+                let time = frame as f64 / 30.0;
+                let local = time - clip.start;
+                let expected = (local / duration).clamp(0.0, 1.0)
+                    * ((clip.duration - local) / duration).clamp(0.0, 1.0);
+                let actual = scheduled_visual_fade_at(&suffix, &job, time);
+                assert!(
+                    (actual - expected).abs() < 0.000002,
+                    "duration={duration}, frame={frame}: {actual} != {expected}"
+                );
+            }
         }
         let mut outgoing = video_clip("a", None, 0.2, 0.301);
         outgoing.crossfade = 0.001;
         let incoming = video_clip("b", None, 0.5, 0.3);
         let siblings = vec![outgoing.clone(), incoming.clone()];
-        assert!(graph
-            .fade_suffix(&outgoing, &siblings)
-            .contains("fade=t=out:st=0.500000:d=0.001000"));
-        assert!(graph
-            .fade_suffix(&incoming, &siblings)
-            .contains("fade=t=in:st=0.500000:d=0.001000"));
+        let out = graph.fade_suffix(&outgoing, &siblings).unwrap();
+        let inc = graph.fade_suffix(&incoming, &siblings).unwrap();
+        assert!((scheduled_visual_fade_at(&out, &job, 0.5) - 1.0).abs() < 1e-6);
+        assert_eq!(scheduled_visual_fade_at(&inc, &job, 0.5), 0.0);
+        assert_eq!(scheduled_visual_fade_at(&inc, &job, 16.0 / 30.0), 1.0);
         assert!(
-            graph.fade_suffix(&incoming, &[]).is_empty(),
+            graph.fade_suffix(&incoming, &[]).unwrap().is_empty(),
             "zero fades stay hard edges"
         );
+        std::fs::remove_dir_all(job).unwrap();
     }
 
     /// Compare real render_core() frames with the TS transformAt() oracle.
@@ -18628,6 +18698,206 @@ mod tests {
         let pass = rows.iter().all(|row| row["pass"] == true);
         let summary = serde_json::json!({"phase": phase, "rows": rows, "renderLog": log,
             "oracle": "TS visualClipsAt() + transformAt() opacity, RGB alpha-over #070B1A", "maxAllowedChannelDelta": 5, "pass": pass});
+        std::fs::write(
+            out.join("ffmpeg.json"),
+            serde_json::to_vec_pretty(&summary).unwrap(),
+        )
+        .unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+        assert!(pass, "{}", serde_json::to_string_pretty(&summary).unwrap());
+    }
+
+    #[test]
+    fn visual_fades_sample_continuous_alpha_on_the_output_frame_grid() {
+        let job = scratch_dir("visual-fade-frame-grid");
+        for fps in [30, 60] {
+            for start in [0.2, 0.21] {
+                let mut project = base_project("fade-frame-grid", 640, 360, fps);
+                let mut clip = text_clip("fade", start, 0.4);
+                clip.fade_in = 0.05;
+                clip.fade_out = 0.05;
+                project.tracks.push(StudioTrack {
+                    id: "text".into(),
+                    kind: StudioTrackKind::Text,
+                    clips: vec![clip],
+                    ..StudioTrack::default()
+                });
+                let plan =
+                    build_render_plan(&project, &HashMap::new(), &job, 640, 360, fps, 1.0).unwrap();
+                assert!(
+                    plan.script.contains("sendcmd=f=fade"),
+                    "visual ramps must not round to frame counts: {}",
+                    plan.script
+                );
+                let suffix = plan.script.split("sendcmd=f=fade").nth(1).unwrap();
+                let name = format!("fade{}", suffix.split(',').next().unwrap());
+                let commands = std::fs::read_to_string(job.join(name)).unwrap();
+                let mut events: Vec<(f64, f64)> = commands
+                    .lines()
+                    .map(|line| {
+                        let parts: Vec<&str> =
+                            line.trim_end_matches(';').split_whitespace().collect();
+                        (parts[0].parse().unwrap(), parts[3].parse().unwrap())
+                    })
+                    .collect();
+                events.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+                for frame in
+                    (start * fps as f64).ceil() as u32..((start + 0.4) * fps as f64).ceil() as u32
+                {
+                    let time = frame as f64 / fps as f64;
+                    let local = time - start;
+                    let expected =
+                        (local / 0.05).clamp(0.0, 1.0) * ((0.4 - local) / 0.05).clamp(0.0, 1.0);
+                    let actual = events
+                        .iter()
+                        .filter(|(at, _)| *at <= time)
+                        .last()
+                        .map(|(_, v)| *v)
+                        .unwrap_or(0.0);
+                    assert!(
+                        (actual - expected).abs() < 0.000002,
+                        "fps={fps}, start={start}, frame={frame}: {actual} != {expected}"
+                    );
+                }
+                assert!(
+                    events.len() < 20,
+                    "only fading ranges need commands, not the whole clip"
+                );
+            }
+        }
+        std::fs::remove_dir_all(job).unwrap();
+    }
+
+    #[test]
+    fn visual_fade_commands_stay_bounded_and_report_write_errors() {
+        let job = scratch_dir("visual-fade-command-bounds");
+        let mut graph = RenderGraph::new(&job, 640, 360, 60, 36_000.0, false, 1.0);
+        let mut clip = video_clip("ten-hours", None, 1000.01, 36_000.0);
+        clip.fade_in = 5.0;
+        clip.fade_out = 5.0;
+        let suffix = graph.fade_suffix(&clip, &[]).unwrap();
+        let name = suffix
+            .split("sendcmd=f=")
+            .nth(1)
+            .unwrap()
+            .split(',')
+            .next()
+            .unwrap();
+        let commands = std::fs::read_to_string(job.join(name)).unwrap();
+        assert!(
+            commands.lines().count() <= 604,
+            "must not sample the full ten-hour clip"
+        );
+        assert!((scheduled_visual_fade_at(&suffix, &job, 2000.0) - 1.0).abs() < 1e-6);
+        let missing = job.join("missing");
+        let mut graph = RenderGraph::new(&missing, 640, 360, 60, 1.0, false, 1.0);
+        let err = graph.fade_suffix(&clip, &[]).unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("could not write visual fade curve"));
+        std::fs::remove_dir_all(job).unwrap();
+    }
+
+    /// Actual TS render requests and continuous-alpha oracle, real render_core()
+    /// MP4s. Pre-fix success means a fractional-frame fade mismatch is reproduced.
+    #[tokio::test]
+    #[ignore = "runs real FFmpeg renders and writes evidence"]
+    async fn visual_fade_frame_grid_parity_evidence() {
+        let phase =
+            std::env::var("FULLMOON_VISUAL_FADE_GRID_PHASE").unwrap_or_else(|_| "post-fix".into());
+        assert!(phase == "pre-fix" || phase == "post-fix");
+        let evidence = evidence_dir().join("visual-fade-frame-grid");
+        let out = evidence.join(&phase);
+        let model: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(out.join("model.json")).unwrap()).unwrap();
+        let root = scratch_dir("visual-fade-grid-evidence");
+        let assets = imported_assets(
+            &root,
+            &evidence.join("fixtures"),
+            &["green.mp4", "red.mp4", "green.png"],
+        )
+        .await;
+        let mut rows = Vec::new();
+        let mut log = Vec::new();
+        for case in model["cases"].as_array().unwrap() {
+            let name = case["name"].as_str().unwrap();
+            let mut req: StudioRenderRequest = serde_json::from_slice(
+                &std::fs::read(out.join(format!("{name}.request.json"))).unwrap(),
+            )
+            .unwrap();
+            let id_map: HashMap<String, String> = req
+                .project
+                .assets
+                .iter()
+                .map(|a| (a.id.clone(), asset_by_name(&assets, &a.name).id.clone()))
+                .collect();
+            for track in &mut req.project.tracks {
+                for clip in &mut track.clips {
+                    clip.asset_id = clip.asset_id.as_ref().map(|id| id_map[id].clone());
+                }
+            }
+            req.project.assets = assets.clone();
+            let rendered = run_evidence_render(&root, &out, name, &req, &mut log).await;
+            let command_out = out.join(format!("{name}.commands"));
+            std::fs::create_dir_all(&command_out).unwrap();
+            for entry in
+                std::fs::read_dir(Path::new(&rendered.filter_graph_path).parent().unwrap()).unwrap()
+            {
+                let path = entry.unwrap().path();
+                if path.extension().is_some_and(|e| e == "cmd") {
+                    std::fs::copy(&path, command_out.join(path.file_name().unwrap())).unwrap();
+                }
+            }
+            let decoded = std::process::Command::new("ffmpeg")
+                .args(["-v", "error", "-threads", "1", "-filter_threads", "1", "-i"])
+                .arg(out.join(format!("{name}.mp4")))
+                .args(["-map", "0:v", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
+                .output()
+                .unwrap();
+            assert!(
+                decoded.status.success(),
+                "{}",
+                String::from_utf8_lossy(&decoded.stderr)
+            );
+            let frame_bytes = 640 * 360 * 3;
+            assert_eq!(decoded.stdout.len() % frame_bytes, 0);
+            let mut samples = Vec::new();
+            let mut max_delta = 0.0_f64;
+            for sample in case["samples"].as_array().unwrap() {
+                let frame = sample["frame"].as_u64().unwrap() as usize;
+                assert!(
+                    (frame + 1) * frame_bytes <= decoded.stdout.len(),
+                    "missing frame {frame}: {name}"
+                );
+                let rgb = mean_rgb_in_region(
+                    &decoded.stdout[frame * frame_bytes..(frame + 1) * frame_bytes],
+                    640,
+                    360,
+                    0.48,
+                    0.52,
+                    0.48,
+                    0.52,
+                );
+                let expected: [f64; 3] =
+                    std::array::from_fn(|i| sample["expectedRgb"][i].as_f64().unwrap());
+                let delta = (0..3)
+                    .map(|i| (rgb[i] - expected[i]).abs())
+                    .fold(0.0_f64, f64::max);
+                max_delta = max_delta.max(delta);
+                samples.push(serde_json::json!({"frame":frame,"time":sample["time"],"layers":sample["layers"],"expectedRgb":expected,"actualRgb":rgb,"maxChannelDelta":delta}));
+            }
+            let control = case["control"].as_bool().unwrap();
+            let pass = if phase == "pre-fix" && !control {
+                max_delta > 10.0
+            } else {
+                max_delta <= 5.0
+            };
+            rows.push(serde_json::json!({"case":name,"fps":case["fps"],"control":control,"samples":samples,
+                "maxChannelDelta":max_delta,"decodedFrames":decoded.stdout.len()/frame_bytes,"outputSize":rendered.size_bytes,"pass":pass}));
+        }
+        let pass = rows.iter().all(|r| r["pass"] == true);
+        let summary = serde_json::json!({"phase":phase,"rows":rows,"renderLog":log,"pass":pass,
+            "oracle":"actual TS visualClipsAt()+transformAt()/transitionAlpha() at frame/fps, RGB-over #070B1A","maxAllowedChannelDelta":5});
         std::fs::write(
             out.join("ffmpeg.json"),
             serde_json::to_vec_pretty(&summary).unwrap(),
