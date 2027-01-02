@@ -35,6 +35,10 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 uuid = { version = "1", features = ["v3", "v4", "md5", "serde"] }
 time = { version = "0.3", features = ["formatting", "parsing", "serde"] }
 dirs = "5"
+# Pure-Rust ONNX inference for the PUBG screen-state / event CNN.
+# default-features=false skips tract-transformers (tokenisers) and keeps the
+# dependency graph free of native shared libraries.
+tract-onnx = { version = "0.23", default-features = false }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 x11rb = "0.13"
