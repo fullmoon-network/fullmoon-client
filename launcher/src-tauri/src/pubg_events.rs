@@ -839,6 +839,16 @@ mod ml {
     pub const FRAME_IN_H: usize = 90;
     pub const HUD_IN_W: usize = 160;
     pub const HUD_IN_H: usize = 200;
+    /// V3 hi-res event crops sampled from the same 640x360 capture frame at
+    /// (near) native resolution: banner 1:1 px, centre 0.68x.
+    pub const BANNER_IN_W: usize = 224;
+    pub const BANNER_IN_H: usize = 56;
+    pub const CENTER_IN_W: usize = 224;
+    pub const CENTER_IN_H: usize = 72;
+    /// Canonical 320x180 rects (mirror of `scripts/common_v3.py`
+    /// `BANNER_ROI_V3` / `CENTER_ROI_V3`).
+    const EV_BANNER_ROI: Rect = Rect { x: 106, y: 112, w: 112, h: 28 };
+    const EV_CENTER_ROI: Rect = Rect { x: 78, y: 60, w: 164, h: 54 };
     const HUD_BANNER_H: usize = 44;
     const HUD_FEED_H: usize = 48;
     const HUD_TOP_H: usize = 44;
@@ -865,18 +875,22 @@ mod ml {
     /// Minimum EMA state probability before the fail-closed gate opens.
     pub const STATE_MIN: f32 = 0.50;
     /// Minimum EMA / raw event probability for a confirmation.
-    pub const EVENT_MIN: f32 = 0.50;
+    pub const EVENT_MIN: f32 = 0.52;
     /// Consecutive raw-argmax frames required before an event fires.
     pub const EVENT_CONFIRM: u8 = 2;
     /// EMA probability under which a fired event class re-arms.
-    pub const REARM: f32 = 0.45;
-    const STATE_ALPHA: f32 = 0.55;
+    pub const REARM: f32 = 0.20;
+    const STATE_ALPHA: f32 = 0.75;
     const EVENT_ALPHA: f32 = 0.60;
-    const RAW_MIN: f32 = 0.35;
+    const RAW_MIN: f32 = 0.45;
+    /// A confident raw event on an `in_match_alive` state opens the gate on
+    /// its own, so a brief occlusion or compression artefact of the survival
+    /// health strip does not hide a real banner.
+    const GATE_RAW_MIN: f32 = 0.80;
     /// Raw chicken-dinner probability that opens the gate on its own: the
     /// WINNER overlay replaces the survival health bar, so the chicken class
     /// itself is the health cue. Still requires an `in_match_alive` state.
-    const CHICKEN_RAW_MIN: f32 = 0.50;
+    const CHICKEN_RAW_MIN: f32 = 0.55;
 
     /// Lens-local refractory periods (mirror of `scripts/v2_stream.py`
     /// `cooldown_ms`). Deliberately shorter than the rule engine's
@@ -887,7 +901,7 @@ mod ml {
     fn ml_cooldown(kind: EventKind) -> std::time::Duration {
         match kind {
             EventKind::Headshot => std::time::Duration::from_millis(666),
-            EventKind::Kill => std::time::Duration::from_millis(1332),
+            EventKind::Kill => std::time::Duration::from_millis(666),
             EventKind::Knock => std::time::Duration::from_millis(666),
             EventKind::Death => std::time::Duration::from_millis(4995),
             EventKind::ChickenDinner => std::time::Duration::from_millis(9990),
@@ -939,6 +953,10 @@ mod ml {
         ready: Option<Ready>,
         frame_buf: Vec<f32>,
         hud_buf: Vec<f32>,
+        banner_buf: Vec<f32>,
+        center_buf: Vec<f32>,
+        banner_prev: Vec<f32>,
+        center_prev: Vec<f32>,
     }
 
     impl MlLens {
@@ -966,16 +984,26 @@ mod ml {
                 ready,
                 frame_buf: vec![0.0; 3 * FRAME_IN_H * FRAME_IN_W],
                 hud_buf: vec![0.0; 3 * HUD_IN_H * HUD_IN_W],
+                banner_buf: vec![0.0; 3 * BANNER_IN_H * BANNER_IN_W],
+                center_buf: vec![0.0; 3 * CENTER_IN_H * CENTER_IN_W],
+                banner_prev: vec![0.0; 3 * BANNER_IN_H * BANNER_IN_W],
+                center_prev: vec![0.0; 3 * CENTER_IN_H * CENTER_IN_W],
             }
         }
 
         fn load(bytes: &[u8]) -> TractResult<Plan> {
             let fact_f = InferenceFact::dt_shape(f32::datum_type(), tvec!(1, 3, 90, 160));
             let fact_h = InferenceFact::dt_shape(f32::datum_type(), tvec!(1, 3, 200, 160));
+            let fact_b = InferenceFact::dt_shape(f32::datum_type(), tvec!(1, 3, 56, 224));
+            let fact_c = InferenceFact::dt_shape(f32::datum_type(), tvec!(1, 3, 72, 224));
             let plan = tract_onnx::onnx()
                 .model_for_read(&mut Cursor::new(bytes))?
                 .with_input_fact(0, fact_f)?
                 .with_input_fact(1, fact_h)?
+                .with_input_fact(2, fact_b.clone())?
+                .with_input_fact(3, fact_c.clone())?
+                .with_input_fact(4, fact_b)?
+                .with_input_fact(5, fact_c)?
                 .into_optimized()?
                 .into_runnable()?;
             Ok(plan)
@@ -999,7 +1027,14 @@ mod ml {
             now: Instant,
         ) -> Option<Step> {
             let ready = self.ready.as_mut()?;
-            preprocess(frame, content, &mut self.frame_buf, &mut self.hud_buf)?;
+            preprocess(
+                frame,
+                content,
+                &mut self.frame_buf,
+                &mut self.hud_buf,
+                &mut self.banner_buf,
+                &mut self.center_buf,
+            )?;
             // Fail closed on degenerate captures (black screen, minimised or
             // occluded window, capture fault). The LCN front end normalises
             // contrast per pixel, so a constant image carries no information
@@ -1007,9 +1042,24 @@ mod ml {
             if is_flat(&self.frame_buf) || is_flat(&self.hud_buf) {
                 return None;
             }
+            if ready.frames == 0 {
+                // No previous frame yet: the temporal diff is zero, matching
+                // the training tensors' `prev = max(i - 1, 0)` convention.
+                self.banner_prev.copy_from_slice(&self.banner_buf);
+                self.center_prev.copy_from_slice(&self.center_buf);
+            }
             let tf = Tensor::from_shape(&[1, 3, 90, 160], &self.frame_buf).ok()?;
             let th = Tensor::from_shape(&[1, 3, 200, 160], &self.hud_buf).ok()?;
-            let out = ready.plan.run(tvec!(tf.into(), th.into())).ok()?;
+            let tb = Tensor::from_shape(&[1, 3, 56, 224], &self.banner_buf).ok()?;
+            let tc = Tensor::from_shape(&[1, 3, 72, 224], &self.center_buf).ok()?;
+            let tbp = Tensor::from_shape(&[1, 3, 56, 224], &self.banner_prev).ok()?;
+            let tcp = Tensor::from_shape(&[1, 3, 72, 224], &self.center_prev).ok()?;
+            self.banner_prev.copy_from_slice(&self.banner_buf);
+            self.center_prev.copy_from_slice(&self.center_buf);
+            let out = ready
+                .plan
+                .run(tvec!(tf.into(), th.into(), tb.into(), tc.into(), tbp.into(), tcp.into()))
+                .ok()?;
             let state_logits = out.first()?.to_plain_array_view::<f32>().ok()?;
             let event_logits = out.get(1)?.to_plain_array_view::<f32>().ok()?;
             if state_logits.len() != 4 || event_logits.len() != 6 {
@@ -1060,10 +1110,12 @@ mod ml {
             let chicken_gate = state == STATE_ALIVE
                 && raw_event == 5
                 && e[5] >= CHICKEN_RAW_MIN;
+            let raw_gate = state == STATE_ALIVE && e[raw_event] >= GATE_RAW_MIN;
             let gate_open = state_prob >= STATE_MIN
                 && (state == STATE_DEAD
                     || (state == STATE_ALIVE && health_hud_recent)
-                    || chicken_gate);
+                    || chicken_gate
+                    || raw_gate);
             // The in-match death state keeps attribution off other players'
             // banners: only the local player's own death can fire.
             let allowed_events = if state == STATE_ALIVE {
@@ -1307,20 +1359,26 @@ mod ml {
         }
     }
 
-    /// Reproduce `common_v2.prepare_inputs`: canonical 320x180 sampling for
-    /// the whole frame (160x90) plus the banner/feed/top/center/alive HUD
-    /// montage (44+48+44+48+16 = 200 rows x 160).
+    /// Reproduce `common_v2.prepare_inputs` + `common_v3.prepare_v3`:
+    /// canonical 320x180 sampling for the whole frame (160x90), the
+    /// banner/feed/top/center/alive HUD montage (44+48+44+48+16 = 200 rows
+    /// x 160) and the two V3 hi-res event crops (banner 224x56 at 1:1 px,
+    /// centre 224x72 at 0.68x) used for the temporal event branch.
     pub fn preprocess(
         frame: &Frame<'_>,
         content: Option<ContentMap>,
         frame_buf: &mut [f32],
         hud_buf: &mut [f32],
+        banner_buf: &mut [f32],
+        center_buf: &mut [f32],
     ) -> Option<()> {
         let w = frame.width;
         let h = frame.height;
         frame.rows()?;
         if frame_buf.len() != 3 * FRAME_IN_H * FRAME_IN_W
             || hud_buf.len() != 3 * HUD_IN_H * HUD_IN_W
+            || banner_buf.len() != 3 * BANNER_IN_H * BANNER_IN_W
+            || center_buf.len() != 3 * CENTER_IN_H * CENTER_IN_W
         {
             return None;
         }
@@ -1356,6 +1414,18 @@ mod ml {
             (ALIVE_ROI.x, ALIVE_ROI.y, ALIVE_ROI.w, ALIVE_ROI.h),
             HUD_IN_W, HUD_ALIVE_H, hud_buf, hp,
             HUD_BANNER_H + HUD_FEED_H + HUD_TOP_H + HUD_CENTER_H, content,
+        );
+        let bp = BANNER_IN_H * BANNER_IN_W;
+        sample_rect_chw(
+            frame.rgb, w, h,
+            (EV_BANNER_ROI.x, EV_BANNER_ROI.y, EV_BANNER_ROI.w, EV_BANNER_ROI.h),
+            BANNER_IN_W, BANNER_IN_H, banner_buf, bp, 0, content,
+        );
+        let cp = CENTER_IN_H * CENTER_IN_W;
+        sample_rect_chw(
+            frame.rgb, w, h,
+            (EV_CENTER_ROI.x, EV_CENTER_ROI.y, EV_CENTER_ROI.w, EV_CENTER_ROI.h),
+            CENTER_IN_W, CENTER_IN_H, center_buf, cp, 0, content,
         );
         Some(())
     }
@@ -11694,14 +11764,16 @@ mod tests {
         let frame = Frame { width: w, height: h, rgb: &rgb };
         let mut fb = vec![0.0f32; 3 * ml::FRAME_IN_H * ml::FRAME_IN_W];
         let mut hb = vec![0.0f32; 3 * ml::HUD_IN_H * ml::HUD_IN_W];
-        ml::preprocess(&frame, None, &mut fb, &mut hb).unwrap();
+        let mut bb = vec![0.0f32; 3 * ml::BANNER_IN_H * ml::BANNER_IN_W];
+        let mut cb = vec![0.0f32; 3 * ml::CENTER_IN_H * ml::CENTER_IN_W];
+        ml::preprocess(&frame, None, &mut fb, &mut hb, &mut bb, &mut cb).unwrap();
         // feed ROI sits in the dark right half
         let feed_row = 44 + 12;
         let dark = hb[feed_row * ml::HUD_IN_W + 100];
         assert!(dark < -0.9, "expected dark feed sample, got {dark}");
         // map the window's own canonical space onto the left half of the frame
         let content = ContentMap { x: 0, y: 0, w: 160, h: 180, rotation: 0, flipped: false };
-        ml::preprocess(&frame, Some(content), &mut fb, &mut hb).unwrap();
+        ml::preprocess(&frame, Some(content), &mut fb, &mut hb, &mut bb, &mut cb).unwrap();
         let bright = hb[feed_row * ml::HUD_IN_W + 100];
         assert!(bright > 0.9, "expected bright mapped feed sample, got {bright}");
     }
@@ -11726,7 +11798,9 @@ mod tests {
         let frame = Frame { width: w, height: h, rgb: &rgb };
         let mut fb = vec![0.0f32; 3 * ml::FRAME_IN_H * ml::FRAME_IN_W];
         let mut hb = vec![0.0f32; 3 * ml::HUD_IN_H * ml::HUD_IN_W];
-        ml::preprocess(&frame, None, &mut fb, &mut hb).unwrap();
+        let mut bb = vec![0.0f32; 3 * ml::BANNER_IN_H * ml::BANNER_IN_W];
+        let mut cb = vec![0.0f32; 3 * ml::CENTER_IN_H * ml::CENTER_IN_W];
+        ml::preprocess(&frame, None, &mut fb, &mut hb, &mut bb, &mut cb).unwrap();
         let fs: f64 = fb.iter().map(|&v| v as f64).sum();
         let hs: f64 = hb.iter().map(|&v| v as f64).sum();
         assert!((fs - (-169.91293734312057)).abs() < 0.01, "frame sum {fs}");
@@ -11734,6 +11808,24 @@ mod tests {
         let near = |a: f32, b: f32, name: &str| {
             assert!((a - b).abs() < 1e-4, "{name}: rust {a} vs python {b}");
         };
+        // V3 hi-res event crops, reference values from common_v3.py
+        // `prepare_event_inputs` on the same deterministic pattern.
+        const BANNER_SUM: f64 = -13.050419747829437;
+        const CENTER_SUM: f64 = 0.5737807154655457;
+        const BANNER_000: f32 = -0.6549019813537598;
+        const BANNER_LAST: f32 = -0.7176470756530762;
+        const CENTER_000: f32 = -0.24019581079483032;
+        const CENTER_LAST: f32 = -0.3093838691711426;
+        let bsum: f64 = bb.iter().map(|&v| v as f64).sum();
+        let csum: f64 = cb.iter().map(|&v| v as f64).sum();
+        assert!((bsum - BANNER_SUM).abs() < 0.02, "banner sum {bsum}");
+        assert!((csum - CENTER_SUM).abs() < 0.02, "center sum {csum}");
+        let b_plane = ml::BANNER_IN_H * ml::BANNER_IN_W;
+        let c_plane = ml::CENTER_IN_H * ml::CENTER_IN_W;
+        near(bb[0], BANNER_000, "banner[0,0,0]");
+        near(bb[2 * b_plane + 55 * 224 + 223], BANNER_LAST, "banner[2,55,223]");
+        near(cb[0], CENTER_000, "center[0,0,0]");
+        near(cb[c_plane + 71 * 224 + 223], CENTER_LAST, "center[1,71,223]");
         let f_plane = ml::FRAME_IN_H * ml::FRAME_IN_W;
         let h_plane = ml::HUD_IN_H * ml::HUD_IN_W;
         near(fb[0], -0.7647058963775635, "frame[0,0,0]");
