@@ -1,6 +1,6 @@
 # Replay Studio Status
 
-- 기준일: 2027-01-01
+- 기준일: 2027-01-02
 - 레인: `/mnt/ssd240/lane-fullmoon-replay`
 - 브랜치: `feat/clips-replaymod-studio`
 - 릴리즈 격리: **12/31 릴리즈(`release/client-1231-rc`)와 완전 별개.** 메인 저장소, Oracle, 타 레인 수정 없음.
@@ -25,6 +25,7 @@
 | **R13** | Studio 타임라인에서 원본보다 길게 늘린 미디어 클립의 후반부가 내보내기에서 캔버스 배경으로 사라지던 freeze/tpad 불일치 수정, 실제 FFmpeg/ffprobe 검증 | **구현·검증 완료** |
 | **R14** | Studio 자동 크로스페이드가 2초 초과 겹침에서도 프리뷰는 2초·내보내기는 겹침 전체(최대 5초)로 렌더되던 프리뷰/내보내기 페이드 불일치 수정, 실제 FFmpeg/ffprobe·픽셀 검증 | **구현·검증 완료** |
 | **R15** | Studio 16:9 프로젝트에서도 배경 블러 토글이 내보내기에는 적용되지만 프리뷰에서 9:16으로 제한되어 누락되던 프리뷰/내보내기 불일치 수정, 실제 StudioPreview 렌더·FFmpeg/ffprobe·픽셀 검증 | **구현·검증 완료** |
+| **R16** | ZIP 구조만 정상인 손상 백업을 원본 복원 시 현재 정상 리플레이에 덮어쓴 뒤 오류를 반환하던 데이터 손실 수정, 교체 전 리플레이 읽기 검증·6종 백업 거부·바이트/SHA-256 보존·정상 재시도 검증 | **구현·검증 완료** |
 
 ## R1 완료 범위
 
@@ -262,6 +263,18 @@
 - [x] 검증: replaymod 26개, R15 16:9 background blur export 1개, R14 자동 크로스페이드 2개, R13 확장 클립 2개, R12 키프레임/멀티캠 2개, R11 극단 경로·R4 멀티캠·R7 프록시·렌더 취소·Studio 배치 가져오기·R9 폰트 회귀, background blur plan 1개, FFmpeg 인자·그래프·키프레임·중복 키프레임·색 프리셋·자막 줄바꿈·오디오 계약 단위, `npm test` 300개, `npx tsc --noEmit`, `npm run build`
 - [x] R15 증거: `/mnt/ssd240/evidence/fullmoon-replay/` (`R15_GATE.md`, `R15_SUMMARY.md`, `R15_ts-contract-pre-fix-fail.log`, `R15_ts-contract-post-fix-pass.log`, `R15_pre-fix-export.log`, `R15_post-fix-pass.log`, `R15_ts-blur-contract.log`, `r15-artifacts/`, `R15_SHA256SUMS`)
 
+## R16 안정화 완료 범위
+
+- [x] 원본 복원에서 손상 백업을 정상 리플레이에 먼저 덮어쓰던 데이터 손실 결함 1건 수정
+  - 기존 `restore_camera_in()`은 임시 백업의 ZIP 구조와 `recording.tmcpr` 존재만 확인한 뒤 `atomic::replace_prepared()`로 교체하고, 교체 후에야 `snapshot_recording_sync()`로 메타데이터·마커·카메라 정보를 읽었다. ZIP 구조가 정상이지만 이 정보가 손상된 백업이면 복원 오류를 반환하면서 현재 정상 `.mcpr`까지 손상 상태로 바뀌었다.
+  - 임시 파일을 같은 `snapshot_recording_sync()`로 **교체 전에** 읽어 검증하고, 검증에서 얻은 카메라 수를 성공 응답에 재사용한다. 파싱 실패 시 임시 파일만 지우고 현재 파일과 백업은 바이트 그대로 보존한다. 원자적 교체 이후 실패할 수 있던 중복 파싱은 제거했다. UI·IPC 계약이나 사용자 문구는 바꾸지 않아 내부 형식·파서 오류가 새로 노출되지 않는다.
+  - 회귀: 한글·공백 경로에서 실제 카메라 프리셋을 적용한 후, ZIP 안전 검사를 통과하지만 읽기는 실패하는 백업 6종(메타데이터 누락·JSON 절단·배열형 메타데이터·잘못된 재생 길이·절단 마커 JSON·배열형 카메라 정보)을 각각 복원한다. 오류 반환, 현재 파일·백업 불변, 후속 `inspect_in()` 성공, 임시 파일 없음, 정상 백업으로 재시도 시 최초 원본 바이트/SHA-256 일치 및 카메라 수 3을 모두 검증한다.
+  - fix-first: 동일 테스트가 패치 전 exit 101이며 6종 모두 `currentPreserved=false`, `readableAfterRejection=false`로 재현된다. 패치 후 exit 0이며 6종 모두 보존·재검사·정상 재시도가 통과한다. 독립 Python 감사가 전/후/전체 테스트 18개 사례의 실제 ZIP CRC·`recording.tmcpr` 바이트·관측 SHA-256과 파일의 일치를 확인한다.
+- [x] 필수 검증: `npm test` **300 passed**, `npx --no-install tsc --noEmit` exit 0, `npm run build` exit 0, **필터 없는** `cargo test --offline -j 2` **374 passed / 0 failed / 67 ignored**(기존 실환경·수동 증거 테스트), `git diff --check` exit 0
+  - 전체 Rust 테스트에 4종 카메라·마커 주입·최초 백업/원본 SHA-256 왕복·R5 복구·동시 영상 인계·R10 마커 복구/멀티캠·R11–R15 회귀가 포함된다. R4의 실제 1·3인칭 멀티캠은 H.264 1280×720·30fps·2.5초·75프레임, 마커 2개·동시 시작 트랙 2개를 유지한다.
+- [x] 증거: `/mnt/ssd240/evidence/fullmoon-replay/` (`R16_GATE.md`, `R16_SUMMARY.md`, `R16_pre-fix-fail.log`, `R16_post-fix-pass.log`, `R16_cargo-test.log`, `R16_binary-audit.json`, `r16-artifacts/`, `R16_SHA256SUMS`)
+- [x] `feat/clips-replaymod-studio`에서 기준 `b49cc17` 이후 R16 로컬 커밋 1건. `release/client-1231-rc`는 `d5495a15f93718896fb76d0906112365c840ef1c`로 유지하며 push·병합·Opus 사용 없음.
+
 ## R2 공개 계약
 
 R2에서 기존 6개 ReplayMod IPC에 아래 2개를 추가했다.
@@ -322,6 +335,7 @@ npm run build
 - R13 안정화 증거: `/mnt/ssd120/evidence/fullmoon-replay/` (확장 클립 freeze/tpad fix-first 실패·통과 로그, 실제 FFmpeg 렌더·ffprobe·픽셀·전체 디코드 실측, 전체 게이트 로그, R13_SHA256SUMS)
 - R14 안정화 증거: `/mnt/ssd240/evidence/fullmoon-replay/` (자동 크로스페이드 2초 상한 fix-first 실패·통과 로그, 실제 FFmpeg 렌더·ffprobe·필터그래프·픽셀·전체 디코드 실측, 전체 게이트 로그, R14_SHA256SUMS)
 - R15 안정화 증거: `/mnt/ssd240/evidence/fullmoon-replay/` (16:9 배경 블러 프리뷰 누락 fix-first 실패·통과 로그, 실제 StudioPreview 렌더·FFmpeg 렌더·ffprobe·필터그래프·픽셀·전체 디코드 실측, 전체 게이트 로그, R15_SHA256SUMS)
+- R16 안정화 증거: `/mnt/ssd240/evidence/fullmoon-replay/` (손상 백업 사전 검증 fix-first 실패·통과, 6종 백업 거부·원본/백업 바이트·SHA-256 보존·정상 복원 재시도, 독립 ZIP/바이트 감사, 필터 없는 전체 Rust 테스트·프런트엔드 게이트 로그, R16_SHA256SUMS)
 - R4 통합 검증 증거: `/mnt/ssd240/evidence/fullmoon-replay/r4/` (R4_GATE, 브리지 UI 캡처, `.mcpr` SHA-256 왕복 실측, 멀티캠 FFmpeg 렌더·ffprobe, 전체 명령 로그)
 - R3 브리지 검증 증거: `/mnt/ssd240/evidence/fullmoon-replay/r3/` (Java 테스트·모드 빌드, Rust replaymod 테스트, TS 계약, 의존성 스캔)
 - R2 스크린샷·브라우저 검증 증거: `/mnt/ssd240/evidence/fullmoon-replay/r2-ui/`

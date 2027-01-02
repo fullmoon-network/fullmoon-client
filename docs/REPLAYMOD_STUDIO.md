@@ -198,7 +198,7 @@ Fabric/모드 구조:
   - 디스크 부족 시뮬레이션(`write_rewritten_zip_into`의 실패 sink): 쓰기가 실패하고 임시 파일이 제거되며 원본·백업이 유지된다.
   - 동시 편집 4건: `EDIT_LOCK`으로 직렬화되어 마커·카메라가 모두 반영되고 최초 `.bak`이 원본과 바이트 일치하며 복구 후 원본으로 돌아간다.
   - Unix에서 편집 중 열린 읽기 핸들은 이전 inode의 완전한 원본을 계속 읽고, 새 파일은 검증된 완전한 ZIP이다. Windows의 공유/액세스 거부 재시도(`MoveFileExW`, `replace_with_retry`)는 플랫폼 공용 단위 테스트로 고정되어 있다.
-  - 손상된 `.bak`은 복구를 거부하고 현재 리플레이를 건드리지 않는다. `.bak`이 없으면 안정적인 오류를 반환한다.
+  - 손상된 `.bak`은 복구를 거부하고 현재 리플레이를 건드리지 않는다. `.bak`이 없으면 안정적인 오류를 반환한다. R16부터는 복사한 임시 파일을 `snapshot_recording_sync()`로 읽어 ZIP 안전성뿐 아니라 메타데이터·마커·카메라 정보까지 검증한 뒤 원자적으로 교체한다. 따라서 ZIP 구조가 정상이어도 리플레이 정보가 손상된 백업은 교체 전에 거부하며, 거부 시 현재 파일과 백업을 바이트 그대로 보존하고 임시 파일을 정리한다.
 - 접근성·카피
   - 키보드: 목록 카드(ArrowUp/Down), 타임바(ArrowLeft/Right·Home·End), 하이라이트 점프(Enter), 구간 창(Tab 포커스 트랩·Escape·포커스 복귀), 카메라 프리셋(Enter/Space).
   - 스크린리더: 구간 창 `aria-labelledby`/`aria-describedby`, 타임바 설명 연결, 시간 읽기 `aria-live`, 점프 알림용 `.sr-only` `role="status"`, `aria-pressed`/`aria-busy` 유지.

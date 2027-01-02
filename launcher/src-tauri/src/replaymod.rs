@@ -2023,8 +2023,9 @@ pub async fn restore_camera_in(root: &Path, id: &str) -> Result<ReplayEditResult
         ));
     }
 
-    // Copy to an exclusively-created sibling, validate it with the same safe
-    // ZIP rules as every other write, then atomically replace the recording.
+    // Validate the staged replay, not just its ZIP structure, before replacing
+    // the current recording. Metadata/marker/timeline parsing can still fail
+    // on a structurally valid archive; a failed restore must not destroy it.
     let temp = temp_path(&original);
     let copied = async {
         let mut source = tokio::fs::File::open(&backup).await?;
@@ -2046,29 +2047,22 @@ pub async fn restore_camera_in(root: &Path, id: &str) -> Result<ReplayEditResult
 
     let check_path = temp.clone();
     let validated = tokio::task::spawn_blocking(move || {
-        let mut archive = open_archive(&check_path)?;
-        validate_archive(&mut archive)?;
-        ensure_recording_entry(&mut archive)?;
-        Ok::<_, Error>(())
+        snapshot_recording_sync(&check_path).map(|snapshot| snapshot.camera_keyframe_count)
     })
     .await
     .map_err(|error| Error::Invalid(format!("replay restore task failed: {error}")))?;
-    if let Err(error) = validated {
-        let _ = tokio::fs::remove_file(&temp).await;
-        return Err(error);
-    }
+    let camera_keyframes = match validated {
+        Ok(count) => count,
+        Err(error) => {
+            let _ = tokio::fs::remove_file(&temp).await;
+            return Err(error);
+        }
+    };
     if let Err(error) = atomic::replace_prepared(&temp, &original).await {
         let _ = tokio::fs::remove_file(&temp).await;
         return Err(error);
     }
     invalidate_summary_cache(&original);
-
-    let snapshot_path = original.clone();
-    let camera_keyframes = tokio::task::spawn_blocking(move || {
-        snapshot_recording_sync(&snapshot_path).map(|snapshot| snapshot.camera_keyframe_count)
-    })
-    .await
-    .map_err(|error| Error::Invalid(format!("replay restore task failed: {error}")))??;
 
     Ok(ReplayEditResult {
         id: item.id,
@@ -3132,6 +3126,135 @@ mod tests {
             .filter(|entry| entry.file_name().to_string_lossy().contains(".part"))
             .collect();
         assert!(leftovers.is_empty(), "restore temp file was not cleaned up");
+    }
+
+    /// R16: a valid ZIP is not necessarily a readable replay. Failed restores
+    /// must leave the current recording intact, even when parsing fails only
+    /// after the archive structure and recording entry have been accepted.
+    #[tokio::test]
+    async fn r16_restore_rejects_unreadable_backup_before_replacing_recording() {
+        let cases: [(&str, &str, Option<&[u8]>); 6] = [
+            ("missing-metadata", ENTRY_META, None),
+            ("malformed-metadata", ENTRY_META, Some(b"{")),
+            ("non-object-metadata", ENTRY_META, Some(b"[]")),
+            ("invalid-duration", ENTRY_META, Some(br#"{"duration":"broken"}"#)),
+            ("malformed-markers", ENTRY_MARKERS, Some(b"{")),
+            ("invalid-timelines", ENTRY_TIMELINES, Some(b"[]")),
+        ];
+        let evidence_dir = std::env::var_os("FULLMOON_R16_EVIDENCE").map(PathBuf::from);
+        let mut observations = Vec::new();
+        for (name, damaged_entry, replacement) in cases {
+            let workspace = TempWorkspace::new(name);
+            let recording = workspace.write_fixture("한글 리플레이 (원본 보존).mcpr");
+            let original = std::fs::read(&recording).unwrap();
+            let original_sha = sha256_file_streaming(&recording);
+            let entries: Vec<(&str, Vec<u8>)> =
+                [ENTRY_META, ENTRY_MARKERS, ENTRY_TIMELINES, ENTRY_RECORDING]
+                    .iter()
+                    .filter_map(|entry| {
+                        if *entry == damaged_entry {
+                            replacement.map(|bytes| (*entry, bytes.to_vec()))
+                        } else {
+                            Some((*entry, zip_entry_bytes(&recording, entry)))
+                        }
+                    })
+                    .collect();
+            let damaged_backup = build_zip_owned(&entries);
+            let item = discover_in(&workspace.root).await.remove(0);
+            apply_preset_in(
+                &workspace.root,
+                ReplayPresetRequest {
+                    id: item.id.clone(),
+                    preset: ReplayCameraPreset::Orbit,
+                    start_ms: Some(1000),
+                    end_ms: Some(4000),
+                    focus: None,
+                },
+            )
+            .await
+            .unwrap();
+            let edited = std::fs::read(&recording).unwrap();
+            let edited_sha = sha256_file_streaming(&recording);
+            assert_ne!(edited, original);
+            let backup = backup_path(&recording);
+            assert_eq!(std::fs::read(&backup).unwrap(), original);
+            std::fs::write(&backup, &damaged_backup).unwrap();
+            let backup_sha = sha256_file_streaming(&backup);
+
+            // These backups pass the old preflight, but not replay parsing.
+            let mut archive = open_archive(&backup).unwrap();
+            validate_archive(&mut archive).unwrap();
+            ensure_recording_entry(&mut archive).unwrap();
+            drop(archive);
+            assert!(snapshot_recording_sync(&backup).is_err());
+
+            let result = restore_camera_in(&workspace.root, &item.id).await;
+            let after = std::fs::read(&recording).unwrap();
+            let after_sha = sha256_file_streaming(&recording);
+            let current_preserved = after == edited;
+            let backup_preserved = std::fs::read(&backup).unwrap() == damaged_backup;
+            let readable_after_rejection = inspect_in(&workspace.root, &item.id).await.is_ok();
+            let temp_clean = no_part_or_junk(&workspace.root.join(REPLAY_RECORDINGS_DIR));
+            let mut observation = json!({
+                "case": name,
+                "error": result.as_ref().err().map(ToString::to_string),
+                "rejected": result.is_err(),
+                "originalSha256": original_sha,
+                "editedSha256": edited_sha,
+                "backupSha256": backup_sha,
+                "afterRejectionSha256": after_sha,
+                "currentPreserved": current_preserved,
+                "backupPreserved": backup_preserved,
+                "readableAfterRejection": readable_after_rejection,
+                "tempClean": temp_clean,
+                "validBackupRetryByteExact": false,
+            });
+            if let Some(dir) = &evidence_dir {
+                let dir = dir.join(name);
+                std::fs::create_dir_all(&dir).unwrap();
+                for (file, bytes) in [
+                    ("original.mcpr", &original),
+                    ("edited-before.mcpr", &edited),
+                    ("invalid-backup.mcpr.bak", &damaged_backup),
+                    ("after-rejection.mcpr", &after),
+                ] {
+                    std::fs::write(dir.join(file), bytes).unwrap();
+                }
+            }
+            if current_preserved && readable_after_rejection {
+                std::fs::write(&backup, &original).unwrap();
+                let restored = restore_camera_in(&workspace.root, &item.id).await.unwrap();
+                assert_eq!(restored.camera_keyframes, 3);
+                assert_eq!(std::fs::read(&recording).unwrap(), original);
+                assert_eq!(sha256_file_streaming(&recording), original_sha);
+                assert_eq!(std::fs::read(&backup).unwrap(), original);
+                assert!(no_part_or_junk(&workspace.root.join(REPLAY_RECORDINGS_DIR)));
+                observation["validBackupRetryByteExact"] = json!(true);
+            }
+            observations.push(observation);
+        }
+        let report = json!({ "cases": observations });
+        println!("R16_RESTORE_OBSERVED={report}");
+        if let Some(dir) = &evidence_dir {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(
+                dir.join("restore-observed.json"),
+                serde_json::to_vec_pretty(&report).unwrap(),
+            )
+            .unwrap();
+        }
+        for case in report["cases"].as_array().unwrap() {
+            for field in [
+                "rejected",
+                "currentPreserved",
+                "backupPreserved",
+                "readableAfterRejection",
+                "tempClean",
+                "validBackupRetryByteExact",
+            ] {
+                assert_eq!(case[field], true, "{}: {field} failed: {case}", case["case"]);
+            }
+        }
     }
 
     // ── R3 optional in-game ReplayMod bridge ─────────────────
