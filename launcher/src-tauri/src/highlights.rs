@@ -262,4 +262,50 @@ mod tests {
             "the event should land as a {expected} marker: {got}"
         );
     }
+
+    #[tokio::test]
+    #[ignore = "requires FFmpeg and an isolated FULLMOON_DATA_ROOT"]
+    async fn real_automatic_extraction_honors_toggle_and_never_fails_the_saved_master() {
+        assert!(std::env::var("FULLMOON_DATA_ROOT").is_ok());
+        let dir = crate::paths::clips_dir(); tokio::fs::create_dir_all(&dir).await.unwrap();
+        let fixture = dir.join("auto-fixture.mp4");
+        assert!(tokio::process::Command::new("ffmpeg").args([
+            "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=160x90:rate=10",
+            "-t", "20", "-an", "-c:v", "libx264", "-threads", "1",
+        ]).arg(&fixture).status().await.unwrap().success());
+        let original = tokio::fs::read(&fixture).await.unwrap();
+        let mut settings = crate::model::ClipSettings::default();
+        let end = Instant::now(); reset(); TRACK.lock().unwrap().push(end - Duration::from_secs(5), "kill");
+        for (id, enabled) in [("auto-off", false), ("auto-on", true)] {
+            settings.auto_trim_events = enabled;
+            let path = dir.join(format!("{id}.mp4")); tokio::fs::copy(&fixture, &path).await.unwrap();
+            let master = clips::register(&settings, id.into(), path.clone(), Some(end), vec![]).await.unwrap();
+            assert_eq!(master.events.len(), 1);
+            tokio::time::timeout(Duration::from_secs(20), async {
+                while crate::clip_storage::protected(&dir, id).await.unwrap() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }).await.unwrap();
+            let extracted: Vec<_> = clips::load_index().await.into_iter().filter(|c| c.source_clip_id.as_deref() == Some(id)).collect();
+            assert_eq!(extracted.len(), usize::from(enabled));
+            if enabled { assert!((extracted[0].duration_sec.unwrap() - 13.).abs() < 0.15); }
+            assert_eq!(tokio::fs::read(path).await.unwrap(), original);
+        }
+        #[cfg(unix)] {
+            use std::os::unix::fs::PermissionsExt;
+            let bad = dir.join("broken-auto-ffmpeg"); tokio::fs::write(&bad, b"#!/bin/sh\nexit 9\n").await.unwrap();
+            std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o700)).unwrap();
+            settings.auto_trim_events = true; settings.ffmpeg_path = Some(bad.to_string_lossy().into_owned());
+            let path = dir.join("auto-failed.mp4"); tokio::fs::copy(&fixture, &path).await.unwrap();
+            let master = clips::register(&settings, "auto-failed".into(), path.clone(), Some(end), vec![]).await.expect("a failed encoder must not fail capture saving");
+            tokio::time::timeout(Duration::from_secs(20), async {
+                while crate::clip_storage::protected(&dir, &master.id).await.unwrap() { tokio::time::sleep(Duration::from_millis(20)).await; }
+            }).await.unwrap();
+            assert_eq!(tokio::fs::read(path).await.unwrap(), original);
+            assert!(clips::find_clip(&master.id).await.is_ok());
+            assert!(!clips::load_index().await.iter().any(|c| c.source_clip_id.as_deref() == Some("auto-failed")));
+        }
+        reset();
+    }
+
 }

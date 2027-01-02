@@ -2056,3 +2056,16 @@
 .clip-job-edit { flex:1 1 100%; display:grid; gap:10px; padding-top:4px; }
 .clip-job-edit label { display:grid; gap:6px; font-weight:600; font-size:var(--text-small); min-width:0; }
 .clip-job-edit .input { width:100%; font-weight:400; }
+
+/* Storage usage and clip-library navigation */
+.clip-storage { padding: 16px 20px; margin: 18px 0; }
+.clip-storage-summary { display: flex; gap: 14px; align-items: center; flex-wrap: wrap; }
+.clip-storage-summary .num { margin-left: auto; }
+.clip-storage-meter { display: block; width: 100%; height: 16px; margin: 10px 0; accent-color: var(--accent); }
+.clip-filters { display: flex; gap: 16px; justify-content: space-between; align-items: end; flex-wrap: wrap; margin-bottom: 18px; }
+.clip-tabs { display: flex; flex-wrap: wrap; gap: 6px; }
+.clip-kind-filter { min-width: 180px; }
+.clip-card-actions { flex-wrap: wrap; }
+.clip-storage-meter::-webkit-meter-bar { background: var(--surface); border: 1px solid var(--line); border-radius: 999px; }
+.clip-storage-meter::-webkit-meter-optimum-value { background: var(--accent); border-radius: 999px; }
+.clip-storage-meter::-moz-meter-bar { background: var(--accent); border-radius: 999px; }

@@ -258,6 +258,8 @@ export interface ServerStatus {
    generated cover. `createdAt` is RFC 3339 UTC. */
 
 export interface Clip {
+  pinned?: boolean;
+  sourceClipId?: string | null;
   events?: {kind:string; offsetS:number}[];
   id: string;
   path: string;
@@ -271,6 +273,9 @@ export interface Clip {
  *  stores its capture wiring (OBS endpoint/password, ffmpeg path) beside these,
  *  but those stay in the core process and never cross the IPC boundary. */
 export interface ClipSettings {
+  maxStorageGb: number;
+  retentionDays: number;
+  autoTrimEvents: boolean;
   automatic: boolean;
   enabled: boolean;
   hotkey: string;
@@ -282,6 +287,18 @@ export interface CoreClipSettings extends ClipSettings {
   obsUrl: string;
   obsPassword: string;
   ffmpegPath: string | null;
+}
+
+export interface ClipStorageStats {
+  usedBytes: number;
+  maxStorageBytes: number;
+  protectedBytes: number;
+  clipCount: number;
+}
+export interface ClipCleanupResult {
+  deletedCount: number;
+  freedBytes: number;
+  stats: ClipStorageStats;
 }
 
 export type ClipObsState = "connected" | "disconnected" | "error";
@@ -298,6 +315,7 @@ export interface ClipStatus {
 export interface CoreEvents {
   "auth://device": { userCode: string; verificationUri: string; expiresIn: number };
   "clips://saved": Clip;
+  "clips://updated": null;
   /** stable code only — the core's raw OBS/transport error stays native */
   "clips://error": { message: "failed" };
   "download://progress": {
@@ -387,6 +405,11 @@ export interface PinionCore {
   economy_transactions(): Promise<WalletTx[]>;
 
   // clips — OBS replay buffer, saved into the launcher's own clip folder
+  clips_pin(id: string, pinned: boolean): Promise<Clip>;
+  clips_storage_stats(): Promise<ClipStorageStats>;
+  clips_cleanup(): Promise<ClipCleanupResult>;
+  clips_extract_event_clips(id: string): Promise<Clip[]>;
+  clips_upload_holds(ids: string[]): Promise<void>;
   clips_list(): Promise<Clip[]>;
   clips_status(): Promise<ClipStatus>;
   /** save the replay buffer now; rejects with a stable code when it cannot */

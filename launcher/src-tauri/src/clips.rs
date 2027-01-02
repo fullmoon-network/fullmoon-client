@@ -35,9 +35,12 @@ struct ClipError {
 
 // ── settings ──────────────────────────────────────────────────
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ClipSettingsPatch {
+    pub max_storage_gb: Option<f64>,
+    pub retention_days: Option<u32>,
+    pub auto_trim_events: Option<bool>,
     pub enabled: Option<bool>,
     pub automatic: Option<bool>,
     pub obs_url: Option<String>,
@@ -77,6 +80,10 @@ fn settings_from_bytes(bytes: &[u8]) -> ClipSettings {
 }
 
 fn normalize(settings: &mut ClipSettings) {
+    if !settings.max_storage_gb.is_finite() || !(0.1..=10000.).contains(&settings.max_storage_gb) {
+        settings.max_storage_gb = 10.;
+    }
+    if !(1..=36500).contains(&settings.retention_days) { settings.retention_days = 30; }
     if !valid_obs_url(&settings.obs_url) {
         settings.obs_url = DEFAULT_OBS_URL.into();
     }
@@ -121,6 +128,15 @@ async fn write_settings_to(dir: &Path, settings: &ClipSettings) -> Result<()> {
 }
 
 fn apply_patch(mut settings: ClipSettings, patch: ClipSettingsPatch) -> Result<ClipSettings> {
+    if let Some(v) = patch.max_storage_gb {
+        if !v.is_finite() || !(0.1..=10000.).contains(&v) { return Err(Error::Invalid("storage".into())); }
+        settings.max_storage_gb = v;
+    }
+    if let Some(v) = patch.retention_days {
+        if !(1..=36500).contains(&v) { return Err(Error::Invalid("retention".into())); }
+        settings.retention_days = v;
+    }
+    if let Some(v) = patch.auto_trim_events { settings.auto_trim_events = v; }
     if let Some(v) = patch.automatic {
         settings.automatic = v;
     }
@@ -157,7 +173,7 @@ pub async fn update_settings(patch: ClipSettingsPatch) -> Result<ClipSettings> {
 
 // ── index ─────────────────────────────────────────────────────
 
-static INDEX: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+pub(crate) static INDEX: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static SAVE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 #[derive(Clone)]
 struct SavedClip {
@@ -172,14 +188,14 @@ pub async fn load_index() -> Vec<Clip> {
 
 /// The file as written, without dropping entries. Deleting a clip whose file
 /// has already vanished has to succeed — the user asked for it gone, and it is.
-async fn read_raw_index(dir: &Path) -> Vec<Clip> {
+pub(crate) async fn read_raw_index(dir: &Path) -> Vec<Clip> {
     match tokio::fs::read(dir.join("index.json")).await {
         Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
         Err(_) => Vec::new(),
     }
 }
 
-async fn load_index_from(dir: &Path) -> Vec<Clip> {
+pub(crate) async fn load_index_from(dir: &Path) -> Vec<Clip> {
     let saved = read_raw_index(dir).await;
 
     let mut kept = Vec::with_capacity(saved.len());
@@ -205,7 +221,7 @@ async fn load_index_from(dir: &Path) -> Vec<Clip> {
     kept
 }
 
-async fn write_index_to(dir: &Path, clips: &[Clip]) -> Result<()> {
+pub(crate) async fn write_index_to(dir: &Path, clips: &[Clip]) -> Result<()> {
     paths::ensure_dir(dir).await?;
     let bytes = serde_json::to_vec_pretty(clips)?;
     let tmp = dir.join("index.json.tmp");
@@ -245,7 +261,7 @@ fn sanitize_id(id: &str) -> String {
 }
 
 /// True only for a path that resolves to a file strictly inside `dir`.
-async fn contained(dir: &Path, candidate: &Path) -> bool {
+pub(crate) async fn contained(dir: &Path, candidate: &Path) -> bool {
     let Ok(dir) = tokio::fs::canonicalize(dir).await else {
         return false;
     };
@@ -396,11 +412,27 @@ pub async fn register(
     end: Option<std::time::Instant>,
     events: Vec<crate::model::Marker>,
 ) -> Result<Clip> {
+    let captured = end.is_some();
+    let _lease = crate::clip_storage::lease(&id).await;
+    let clip = register_inner(settings, id, destination, end, events, None).await?;
+    if captured && settings.auto_trim_events && !clip.events.is_empty() {
+        crate::clip_events::automatic(settings.clone(), clip.clone());
+    }
+    crate::clip_storage::automatic().await;
+    Ok(clip)
+}
+
+pub(crate) async fn register_inner(
+    settings: &ClipSettings, id: String, destination: PathBuf,
+    end: Option<std::time::Instant>, events: Vec<crate::model::Marker>, source_clip_id: Option<String>,
+) -> Result<Clip> {
     let size = tokio::fs::metadata(&destination).await?.len();
     let duration = probe_duration(settings, &destination).await;
     let thumbnail = make_thumbnail(settings, &destination, &id, duration).await;
 
     let clip = Clip {
+        pinned: false,
+        source_clip_id,
         events: end
             .map(|at| crate::highlights::markers(at, duration.unwrap_or_default()))
             .unwrap_or(events),
@@ -559,11 +591,11 @@ fn mime_for(extension: Option<&str>) -> &'static str {
 
 pub async fn delete(id: &str) -> Result<()> {
     let _guard = INDEX.lock().await;
-    if crate::social::protected(&sanitize_id(id)) { return Err(Error::Invalid("busy".into())); }
+    if crate::clip_storage::protected(&paths::clips_dir(), &sanitize_id(id)).await? { return Err(Error::Invalid("busy".into())); }
     delete_from(&paths::clips_dir(), id).await
 }
 
-async fn delete_from(dir: &Path, id: &str) -> Result<()> {
+pub(crate) async fn delete_from(dir: &Path, id: &str) -> Result<()> {
     let id = sanitize_id(id);
     // the raw index, not the pruned one: a clip whose file is already gone must
     // still be deletable, because the user asked for it to be gone
@@ -572,16 +604,17 @@ async fn delete_from(dir: &Path, id: &str) -> Result<()> {
         .iter()
         .position(|c| c.id == id)
         .ok_or_else(|| Error::NotFound(format!("clip {id}")))?;
+    if index[position].pinned { return Err(Error::Invalid("busy".into())); }
     let clip = index.remove(position);
 
-    let targets = std::iter::once(Some(PathBuf::from(&clip.path)))
-        .chain(std::iter::once(
-            clip.thumbnail_path.as_deref().map(PathBuf::from),
-        ))
-        .flatten();
+    // Remove the thumbnail first: if the master cannot be removed the index
+    // still points to it and a later read merely drops the missing cover.
+    let mut targets = Vec::new();
+    if let Some(thumb) = &clip.thumbnail_path { targets.push(PathBuf::from(thumb)); }
+    targets.push(PathBuf::from(&clip.path));
     for target in targets {
         if contained(dir, &target).await {
-            let _ = tokio::fs::remove_file(&target).await;
+            tokio::fs::remove_file(&target).await?;
         }
     }
 
@@ -752,6 +785,8 @@ mod tests {
 
     fn clip(id: &str, created: &str, path: PathBuf) -> Clip {
         Clip {
+            pinned: false,
+            source_clip_id: None,
             events: vec![],
             id: id.into(),
             path: path.to_string_lossy().into_owned(),
@@ -788,6 +823,9 @@ mod tests {
         let patched = apply_patch(
             ClipSettings::default(),
             ClipSettingsPatch {
+                max_storage_gb: None,
+                retention_days: None,
+                auto_trim_events: None,
                 automatic: None,
                 enabled: Some(false),
                 obs_url: Some("wss://obs.example:4455".into()),
@@ -810,6 +848,9 @@ mod tests {
         let cleared = apply_patch(
             patched,
             ClipSettingsPatch {
+                max_storage_gb: None,
+                retention_days: None,
+                auto_trim_events: None,
                 automatic: None,
                 enabled: None,
                 obs_url: None,
@@ -828,6 +869,9 @@ mod tests {
         let bad_url = apply_patch(
             ClipSettings::default(),
             ClipSettingsPatch {
+                max_storage_gb: None,
+                retention_days: None,
+                auto_trim_events: None,
                 automatic: None,
                 enabled: None,
                 obs_url: Some("http://127.0.0.1:4455".into()),
@@ -841,6 +885,9 @@ mod tests {
         let bad_key = apply_patch(
             ClipSettings::default(),
             ClipSettingsPatch {
+                max_storage_gb: None,
+                retention_days: None,
+                auto_trim_events: None,
                 automatic: None,
                 enabled: None,
                 obs_url: None,
@@ -863,6 +910,9 @@ mod tests {
     async fn settings_round_trip_and_are_private_on_unix() {
         let dir = scratch("settings");
         let settings = ClipSettings {
+            max_storage_gb: 10.,
+            retention_days: 30,
+            auto_trim_events: true,
             automatic: true,
             enabled: false,
             obs_url: "ws://10.0.0.5:4455".into(),
@@ -944,6 +994,8 @@ mod tests {
         let dir = scratch("delete-gone");
         std::fs::write(dir.join("thumb.jpg"), b"x").expect("thumb");
         let entries = vec![Clip {
+            pinned: false,
+            source_clip_id: None,
             thumbnail_path: Some(dir.join("thumb.jpg").to_string_lossy().into_owned()),
             ..clip("gone", "2026-01-01T00:00:00Z", dir.join("gone.mkv"))
         }];
@@ -1029,5 +1081,34 @@ mod tests {
             thumbnail("no-such-clip").await,
             Err(Error::NotFound(_))
         ));
+    }
+}
+
+#[cfg(test)]
+mod policy_settings_tests {
+    use super::*;
+    #[test]
+    fn old_settings_and_index_entries_migrate_without_losing_fields() {
+        let bytes = br#"{"enabled":false,"automatic":false,"obsUrl":"ws://old:4455","obsPassword":"private","hotkey":"F9","ffmpegPath":null}"#;
+        let settings = settings_from_bytes(bytes);
+        assert!(!settings.enabled); assert!(!settings.automatic); assert_eq!(settings.hotkey, "F9");
+        assert_eq!(settings.max_storage_gb, 10.); assert_eq!(settings.retention_days, 30); assert!(settings.auto_trim_events);
+        let clip: Clip = serde_json::from_str(r#"{"id":"old","path":"old.mp4","thumbnailPath":null,"createdAt":"2026-01-01T00:00:00Z","durationSec":10,"sizeBytes":1}"#).unwrap();
+        assert!(!clip.pinned); assert!(clip.source_clip_id.is_none());
+        let view = serde_json::to_value(crate::model::ClipSettingsView::from(settings)).unwrap();
+        assert_eq!(view["maxStorageGb"], 10.); assert_eq!(view["retentionDays"], 30); assert_eq!(view["autoTrimEvents"], true);
+        for key in ["obsUrl", "obsPassword", "ffmpegPath"] { assert!(view.get(key).is_none()); }
+    }
+    #[test]
+    fn policy_patches_validate_limits_and_preserve_unmentioned_settings() {
+        let patched = apply_patch(ClipSettings::default(), ClipSettingsPatch {
+            max_storage_gb: Some(2.5), retention_days: Some(7), auto_trim_events: Some(false), ..Default::default()
+        }).unwrap();
+        assert_eq!(patched.max_storage_gb, 2.5); assert_eq!(patched.retention_days, 7); assert!(!patched.auto_trim_events);
+        assert_eq!(patched.hotkey, "F8");
+        for bad in [0., -1., f64::NAN, f64::INFINITY, 10001.] {
+            assert!(apply_patch(patched.clone(), ClipSettingsPatch { max_storage_gb: Some(bad), ..Default::default() }).is_err());
+        }
+        assert!(apply_patch(patched, ClipSettingsPatch { retention_days: Some(0), ..Default::default() }).is_err());
     }
 }

@@ -200,6 +200,7 @@ pub async fn clips_publish(
     publication: Publication,
     progress: tauri::ipc::Channel<u8>,
 ) -> Result<String> {
+    let _master_lease = crate::clip_storage::lease(&publication.edit.id).await;
     cancellable(job, publication.edit.id.clone(), async move {
         let _ = progress.send(0);
         publish(

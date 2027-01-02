@@ -11,6 +11,8 @@ import type {
   AuthStatus,
   Clip,
   ClipSettings,
+  ClipStorageStats,
+  ClipCleanupResult,
   ClipStatus,
   CoreClipSettings,
   Cosmetic,
@@ -154,6 +156,11 @@ export class TauriCore implements PinionCore {
     this.call<Record<string, ServerStatus>>("servers_ping", { addresses });
 
   // clips
+  clips_pin = (id: string, pinned: boolean) => this.clipCall<Clip>("clips_pin", { id, pinned });
+  clips_storage_stats = () => this.clipCall<ClipStorageStats>("clips_storage_stats");
+  clips_cleanup = () => this.clipCall<ClipCleanupResult>("clips_cleanup");
+  clips_extract_event_clips = (id: string) => this.clipCall<Clip[]>("clips_extract_event_clips", { id });
+  clips_upload_holds = (ids: string[]) => this.clipCall<void>("clips_upload_holds", { ids });
   clips_list = () => this.clipCall<Clip[]>("clips_list");
   clips_status = () => this.clipCall<ClipStatus>("clips_status");
   clips_save = () => this.clipCall<Clip>("clips_save");

@@ -795,6 +795,27 @@ pub async fn game_log(state: State<'_, AppState>) -> Result<Vec<LogEvent>> {
 // ── clips ─────────────────────────────────────────────────────
 
 #[tauri::command]
+pub async fn clips_pin(id: String, pinned: bool) -> Result<Clip> {
+    crate::clip_storage::pin(&id, pinned).await.map_err(clip_ui_error)
+}
+#[tauri::command]
+pub async fn clips_storage_stats() -> Result<crate::clip_storage::StorageStats> {
+    crate::clip_storage::stats().await.map_err(clip_ui_error)
+}
+#[tauri::command]
+pub async fn clips_cleanup() -> Result<crate::clip_storage::CleanupResult> {
+    crate::clip_storage::cleanup().await.map_err(clip_ui_error)
+}
+#[tauri::command]
+pub async fn clips_upload_holds(ids: Vec<String>) -> Result<()> {
+    crate::clip_storage::set_upload_holds(ids).await.map_err(clip_ui_error)
+}
+#[tauri::command]
+pub async fn clips_extract_event_clips(id: String) -> Result<Vec<Clip>> {
+    crate::clip_events::extract(&id).await.map_err(clip_ui_error)
+}
+
+#[tauri::command]
 pub async fn clips_list() -> Result<Vec<Clip>> {
     Ok(clips::load_index().await)
 }
@@ -856,6 +877,7 @@ pub async fn clips_settings_set(
     let settings = clips::update_settings(patch).await.map_err(clip_ui_error)?;
     if !settings.enabled {crate::recorder::stop().await;} else if crate::recorder::playing(){crate::recorder::start().await.map_err(clip_ui_error)?;}
     clips::install_hotkey(&app).await;
+    crate::clip_storage::automatic().await;
     Ok(settings.into())
 }
 

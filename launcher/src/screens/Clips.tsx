@@ -12,8 +12,10 @@ import {
   Toggle,
 } from "../components/ui";
 import { core } from "../core/client";
+import { uploadProtectionReady } from "../core/video";
+import { filterClips, eventKinds, type ClipTab } from "../core/clipLibrary";
 import { composing } from "../core/keys";
-import type { Clip, ClipSettings, ClipStatus } from "../core/bindings";
+import type { Clip, ClipSettings, ClipStatus, ClipStorageStats } from "../core/bindings";
 import { useStore } from "../state/store";
 import { useT } from "../i18n";
 
@@ -45,6 +47,10 @@ function ClipCard({
   onOpen,
   onReveal,
   onDelete,
+  onPin,
+  onExtract,
+  extracting,
+  pinning,
   locked,
   t,
   lang,
@@ -54,6 +60,10 @@ function ClipCard({
   onReveal: (id: string) => void;
   locked: boolean;
   onDelete: (id: string) => void;
+  onPin: (clip: Clip) => void;
+  onExtract: (id: string) => void;
+  extracting: boolean;
+  pinning: boolean;
   t: (path: string, vars?: Record<string, string | number>) => string;
   lang: string;
 }) {
@@ -137,12 +147,24 @@ function ClipCard({
             {t("clips.reveal")}
           </Button>
           <IconButton
+            icon={clip.pinned ? "lock" : "unlock"}
+            label={t(clip.pinned ? "clips.unpin" : "clips.pin")}
+            aria-pressed={Boolean(clip.pinned)}
+            disabled={pinning}
+            onClick={() => onPin(clip)}
+          />
+          {Boolean(clip.events?.length) && !clip.sourceClipId && (
+            <Button size="sm" variant="ghost" loading={extracting} onClick={() => onExtract(clip.id)}>
+              {t("clips.extract")}
+            </Button>
+          )}
+          <IconButton
             icon="trash"
             danger
             /* aria-disabled, not disabled: the button must stay reachable so
                pressing it can explain why the upload history still holds it */
             aria-disabled={locked || undefined}
-            label={t(locked ? "clips.keep" : "clips.delete")}
+            label={t(clip.pinned ? "clips.pinnedKeep" : locked ? "clips.keep" : "clips.delete")}
             onClick={() => onDelete(clip.id)}
           />
         </div>
@@ -169,12 +191,23 @@ export function ClipsScreen() {
   const [setupOpen, setSetupOpen] = useState(false);
   const [confirmId, setConfirmId] = useState<string | null>(null);
   const [deleting, setDeleting] = useState(false);
+  const [storage, setStorage] = useState<ClipStorageStats | null>(null);
+  const [storageFailed, setStorageFailed] = useState(false);
+  const [cleanupOpen, setCleanupOpen] = useState(false);
+  const [cleaning, setCleaning] = useState(false);
+  const [pinning, setPinning] = useState<string | null>(null);
+  const [extracting, setExtracting] = useState<string | null>(null);
+  const [tab, setTab] = useState<ClipTab>("all");
+  const [kind, setKind] = useState("");
 
   const refresh = useCallback(async () => {
-    const [list, state] = await Promise.allSettled([
+    const [list, state, space] = await Promise.allSettled([
       core.clips_list(),
       core.clips_status(),
+      core.clips_storage_stats(),
     ]);
+    setStorage(space.status === "fulfilled" ? space.value : null);
+    setStorageFailed(space.status === "rejected");
     if (list.status === "fulfilled") setClips(list.value);
     if (state.status === "fulfilled") setStatus(state.value);
     setStatusStale(state.status === "rejected");
@@ -226,12 +259,14 @@ export function ClipsScreen() {
       );
       void refresh();
     });
+    const offUpdated = core.on("clips://updated", () => { void refresh(); });
     const offError = core.on("clips://error", () => {
       void syncStatus();
     });
     return () => {
       clearInterval(timer);
       offSaved();
+      offUpdated();
       offError();
     };
   }, [refresh, syncStatus]);
@@ -258,7 +293,7 @@ export function ClipsScreen() {
       const clip = await core.clips_save();
       setClips((prev) => [clip, ...prev.filter((c) => c.id !== clip.id)]);
       toast("success", t("clips.savedToast"));
-      await syncStatus();
+      await refresh();
     } catch (e) {
       toast("error", t("clips.failed"));
     } finally {
@@ -285,16 +320,20 @@ export function ClipsScreen() {
   };
 
   const saveSettings = async () => {
-    if (!draft) return;
+    if (!draft || !Number.isFinite(draft.maxStorageGb) || !Number.isInteger(draft.retentionDays)) return;
     setSaving(true);
     try {
       const next = await core.clips_settings_set({
         enabled: draft.enabled,
         automatic: draft.automatic,
         hotkey: draft.hotkey.trim() || "F8",
+        maxStorageGb: draft.maxStorageGb,
+        retentionDays: draft.retentionDays,
+        autoTrimEvents: draft.autoTrimEvents,
       });
       setSettings(next);
       setDraft(next);
+      await refresh();
       /* the save already succeeded: a status refresh hiccup must not turn it
          into an "invalid hotkey" error toast */
       await syncStatus();
@@ -329,12 +368,50 @@ export function ClipsScreen() {
       await core.clips_delete(id);
       setClips((prev) => prev.filter((c) => c.id !== id));
       toast("info", t("clips.deletedToast"));
+      await refresh();
     } catch {
       toast("error", t("clips.deleteError"));
     } finally {
       setDeleting(false);
     }
   };
+
+  const togglePin = async (clip: Clip) => {
+    setPinning(clip.id);
+    try {
+      const next = await core.clips_pin(clip.id, !clip.pinned);
+      setClips((prev) => prev.map((c) => c.id === next.id ? next : c));
+      await refresh();
+    } catch { toast("error", t("clips.pinError")); }
+    finally { setPinning(null); }
+  };
+  const clean = async () => {
+    setCleanupOpen(false);
+    setCleaning(true);
+    try {
+      await uploadProtectionReady();
+      const result = await core.clips_cleanup();
+      toast("info", t("clips.cleanupDone", { n: result.deletedCount, mb: (result.freedBytes / 1_000_000).toFixed(1) }));
+      await refresh();
+    } catch { toast("error", t("clips.cleanupError")); }
+    finally { setCleaning(false); }
+  };
+  const extract = async (id: string) => {
+    setExtracting(id);
+    try {
+      const result = await core.clips_extract_event_clips(id);
+      toast("success", t("clips.extractDone", { n: result.length }));
+      setTab("events");
+      setKind("");
+    } catch { toast("error", t("clips.extractError")); }
+    finally { setExtracting(null); await refresh(); }
+  };
+  const tabLabels = { all: "clips.tab_all", events: "clips.tab_events", manual: "clips.tab_manual", archive: "clips.tab_archive" } as const;
+  const kinds = eventKinds(clips);
+  const activeKind = kinds.includes(kind) ? kind : "";
+  const visible = filterClips(clips, tab, activeKind);
+  const validDraft = draft !== null && Number.isFinite(draft.maxStorageGb) && draft.maxStorageGb >= 0.1 && draft.maxStorageGb <= 10000
+    && Number.isInteger(draft.retentionDays) && draft.retentionDays >= 1 && draft.retentionDays <= 36500;
 
   /* a clip cannot be deleted while any unfinished upload row points at it;
      the share history has to release it first */
@@ -384,6 +461,18 @@ export function ClipsScreen() {
           </Button>
         </div>
       </div>
+
+      <section className="clip-storage card" aria-label={t("clips.storageTitle")}>
+        <div className="clip-storage-summary">
+          <strong>{t("clips.storageTitle")}</strong>
+          <span className="num" aria-live="polite">{storage ? t("clips.storageUsage", { used: (storage.usedBytes / 1e9).toFixed(2), max: (storage.maxStorageBytes / 1e9).toFixed(1) }) : t(storageFailed ? "clips.storageError" : "clips.storageLoading")}</span>
+          <Button variant="outline" size="sm" loading={cleaning} disabled={!storage || Boolean(extracting)} onClick={() => setCleanupOpen(true)}>{t("clips.cleanup")}</Button>
+        </div>
+        {storage && <>
+          <meter className="clip-storage-meter" min={0} max={Math.max(1, storage.maxStorageBytes)} value={Math.min(storage.usedBytes, storage.maxStorageBytes)} aria-label={t("clips.storageTitle")} />
+          <p className="clip-sub">{t("clips.storageProtected", { gb: (storage.protectedBytes / 1e9).toFixed(2) })}{storage.usedBytes > storage.maxStorageBytes && ` · ${t("clips.storageOver")}`}</p>
+        </>}
+      </section>
 
       <div
         className="clip-status"
@@ -495,6 +584,18 @@ export function ClipsScreen() {
                 onChange={(automatic) => patchDraft({ automatic })}
               />
             </div>
+            <div className="clip-setup-row">
+              <div><strong>{t("clips.autoTrim")}</strong><p className="clip-setup-hint">{t("clips.autoTrimHint")}</p></div>
+              <Toggle checked={draft.autoTrimEvents} label={t("clips.autoTrim")} onChange={(autoTrimEvents) => patchDraft({ autoTrimEvents })} />
+            </div>
+            <div className="clip-setup-grid">
+              <label className="field"><span className="field-label">{t("clips.maxStorage")}</span>
+                <input className="input" type="number" min="0.1" max="10000" step="0.1" value={Number.isFinite(draft.maxStorageGb) ? draft.maxStorageGb : ""} onChange={(e) => patchDraft({ maxStorageGb: e.target.value === "" ? NaN : Number(e.target.value) })} />
+              </label>
+              <label className="field"><span className="field-label">{t("clips.retention")}</span>
+                <input className="input" type="number" min="1" max="36500" step="1" value={Number.isFinite(draft.retentionDays) ? draft.retentionDays : ""} onChange={(e) => patchDraft({ retentionDays: e.target.value === "" ? NaN : Number(e.target.value) })} />
+              </label>
+            </div>
             <div className="clip-setup-grid">
               <label className="field">
                 <span className="field-label">{t("clips.hotkey")}</span>
@@ -507,7 +608,7 @@ export function ClipsScreen() {
                   onKeyDown={(e) => {
                     // Hangul IME composition owns Enter until the syllable is committed.
                     if (composing(e) || e.key !== "Enter") return;
-                    if (saving) return;
+                    if (saving || !validDraft) return;
                     e.preventDefault();
                     void saveSettings();
                   }}
@@ -523,6 +624,7 @@ export function ClipsScreen() {
                 variant="soft"
                 icon="check"
                 loading={saving}
+                disabled={!validDraft}
                 onClick={() => void saveSettings()}
               >
                 {t("clips.saveSettings")}
@@ -537,8 +639,20 @@ export function ClipsScreen() {
       <div className="clip-gallery-head">
         <h2>{t("clips.galleryTitle")}</h2>
         <span className="clip-count num">
-          {t("clips.countFmt", { n: clips.length })}
+          {t("clips.countFmt", { n: visible.length })}
         </span>
+      </div>
+
+      <div className="clip-filters">
+        <div className="clip-tabs" role="group" aria-label={t("clips.galleryTitle")}>
+          {(["all", "events", "manual", "archive"] as const).map((value) => <button key={value} className={`btn btn-sm ${tab === value ? "btn-soft" : "btn-ghost"}`} aria-pressed={tab === value} onClick={() => setTab(value)}>{t(tabLabels[value])}</button>)}
+        </div>
+        <label className="field clip-kind-filter"><span className="field-label">{t("clips.eventFilter")}</span>
+          <select className="input" value={activeKind} onChange={(e) => setKind(e.target.value)}>
+            <option value="">{t("clips.allKinds")}</option>
+            {kinds.map((value) => <option key={value} value={value}>{clipKindLabel(t, value)}</option>)}
+          </select>
+        </label>
       </div>
 
       {loading ? (
@@ -580,9 +694,11 @@ export function ClipsScreen() {
             )
           }
         />
+      ) : visible.length === 0 ? (
+        <Empty icon="clips" title={t("clips.noMatches")} hint={t("clips.noMatchesHint")} />
       ) : (
         <div className="clip-grid stagger">
-          {clips.map((clip) => (
+          {visible.map((clip) => (
             <ClipCard
               key={clip.id}
               clip={clip}
@@ -590,10 +706,14 @@ export function ClipsScreen() {
               lang={lang}
               onOpen={() => setEditing(clip)}
               onReveal={(id) => void openOrReveal(id, true)}
-              locked={uploadHoldsClip(clip.id)}
+              locked={Boolean(clip.pinned) || uploadHoldsClip(clip.id)}
+              pinning={pinning !== null}
+              extracting={extracting === clip.id}
+              onPin={(clip) => void togglePin(clip)}
+              onExtract={(id) => void extract(id)}
               onDelete={(id) => {
-                if (uploadHoldsClip(id)) {
-                  toast("info", t("clips.keep"));
+                if (clips.find((clip) => clip.id === id)?.pinned || uploadHoldsClip(id)) {
+                  toast("info", t(clips.find((clip) => clip.id === id)?.pinned ? "clips.pinnedKeep" : "clips.keep"));
                   return;
                 }
                 setConfirmId(id);
@@ -610,6 +730,8 @@ export function ClipsScreen() {
           refresh={() => void refresh()}
         />
       )}
+      <ConfirmModal open={cleanupOpen} onClose={() => setCleanupOpen(false)} onConfirm={() => void clean()}
+        title={t("clips.cleanup")} body={t("clips.cleanupConfirm")} confirmLabel={t("clips.cleanup")} />
       <ConfirmModal
         open={confirmId !== null}
         onClose={() => setConfirmId(null)}
