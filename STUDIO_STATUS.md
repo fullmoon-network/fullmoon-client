@@ -1330,3 +1330,681 @@ E4 프리셋 실측(05:53) 당시에는 GPU 후보 목록에 VA-API가 없어 �
   - 실측은 640×360@30 H.264/AAC 12초 합성 소재의 4세그먼트 수동 트림·speed `0.8/1.0/1.25/1.5`·freeze 조합이며, UI 드래그 E2E나 실사 소재 전체 구간 검증은 아니다.
   - 비디오 인점을 다음 프레임(`ceil`)으로 정렬하므로 비정렬 트림에서는 기존 비디오 출력과 동일하게 최대 1프레임 trim phase가 이동할 수 있다. 이번 수정은 그 프레임에 오디오를 맞추는 방향이며, WSOLA 잔여 오차는 실측 최대 **10.44ms**(오디오) / **17.23ms**(A/V) 수준이다(허용 임계 15ms/25ms).
   - 극단 speed `0.25/4.0`의 다단 `atempo` priming은 단위 테스트로만 확인했고 실제 FFmpeg 디코드 실측은 하지 않았다.
+
+### 실결함 수정: 연속 분할 오디오 세그먼트의 정수 ms 지연 반올림으로 인한 팝·구간 중첩/공백 (2026-12-31)
+
+- **원인**:
+  - `build_audio_node()`가 클립의 타임라인 시작 지연을 `(clip.start * 1000.0).round()`로 계산해 `adelay=<정수 ms>:all=1`에 넣었다. 48 kHz 파이프라인에서 1 ms는 48 samples이므로, ms 정수가 아닌 시작점은 최대 **24 samples(0.5 ms)**까지 반올림됐다.
+  - 연속 분할된 클립이 `0.5005s / 1.0010s / 1.5015s` 같은 비정수 ms 시작점을 가지면 `adelay`가 `500 / 1001 / 1502 ms`로 바뀐다. 앞 세그먼트의 실제 끝과 다음 세그먼트의 실제 시작이 어긋나 첫 seam에서는 **24 samples 겹쳐 톤 피크가 약 +6 dB** 튀고, 뒤 두 seam에서는 **24 samples 무음 구멍**이 생겼다.
+  - 수정 전 그래프(`pre-fix/split.filter.txt`)의 실제 지연은 `adelay=500:all=1`, `adelay=1001:all=1`, `adelay=1502:all=1`이었고, 수정 전 실제 FFmpeg 7.1.5 렌더(`pre-fix/split.mp4`)를 디코딩하면 2000 Hz 톤의 seam 피크가 참조 `-10.46 dB`에서 `-4.53 dB`로 상승했다.
+- **수정(`launcher/src-tauri/src/studio.rs`만 변경, Rust 프로덕션 그래프 + 테스트)**:
+  - `audio_delay_samples_arg(seconds)`를 추가해 타임라인 시작을 48 kHz 샘플 그리드로 반올림하고 `adelay=<samples>S:all=1` 형식으로 출력한다. FFmpeg의 `S` 접미사는 지연을 ms가 아닌 samples 단위로 해석하므로 `0.5005s → 24024S`, `1.0010s → 48048S`, `1.5015s → 72072S`가 정확히 들어간다.
+  - `build_audio_node()`의 최종 클립 배치 지연만 샘플 단위로 바꿨다. `atempo` priming과 `atrim`/`apad` 경로는 변경하지 않았다.
+  - non-ignored 회귀 테스트 `split_audio_segments_keep_sample_exact_seams` 추가: 48 kHz stereo 2000 Hz·진폭 0.3 WAV를 2.002초 참조 1클립과 4개 연속 분할 클립으로 각각 실제 `render_core()` H.264/AAC 내보내기한 뒤, 디코딩한 stereo f32 PCM을 샘플 단위로 비교한다. seam 피크·seam RMS·전체 max/RMS 차이·디코드 프레임 수·ffprobe 스트림과 길이를 측정한다. 빠른 단위 테스트 `audio_delay_uses_exact_48k_sample_counts`도 추가했다.
+- **수정 전/후 실측** (`/mnt/ssd120/evidence/fullmoon-studio/split-audio-delay/`):
+  - fixture: 640×360@30 H.264 + 48 kHz stereo AAC, 2.002초, 2000 Hz 사인 진폭 0.3, 세그먼트 `start/duration = 0/0.5005, 0.5005/0.5005, 1.0010/0.5005, 1.5015/0.5005`. `audioTrim`은 양쪽 모두 `1.0`.
+  - 수정 전(`pre-fix/summary.json`, `pre-fix-test.log`): `maxAbsDiff=0.3017`, `rmsDiff=0.00579`, `maxSeamPeakDeltaDb=5.93`, `maxSeamRmsDiff=0.08748`, 전역 피크 `-9.65 dB` vs `-4.53 dB`(Δ`5.12 dB`). seam 0.5005초 피크 `0.3000 → 0.5936`(Δ`5.93 dB`), 디코드 프레임은 `96256` vs `96256`(Δ0), 길이 차이 `0.0s`, 비디오 `h264`·오디오 `aac` 2ch/48 kHz. `pass=false` — 회귀 테스트 **FAILED**.
+  - 수정 후(`post-fix/summary.json`, `post-fix-test.log`): `adelay=24024S/48048S/72072S`, `maxAbsDiff=0.0`, `rmsDiff=0.0`, `maxSeamPeakDeltaDb=0.0`, `maxSeamRmsDiff=0.0`, 전역 피크 `-9.65 dB` 동일, 디코드 프레임 `96256` vs `96256`, 길이 차이 `0.0s`, 스트림 동일. 참조와 분할 렌더의 디코딩 PCM이 **완전히 일치**했고 `pass=true` — 회귀 테스트 **PASS**.
+  - 증거 파일: `pre-fix/`·`post-fix/`의 `reference.mp4`, `split.mp4`, `reference.filter.txt`, `split.filter.txt`, `tone-2k.wav`, `*.ffprobe.json`, `*.render-result.json`, `summary.json`, 그리고 `pre-fix-test.log`, `post-fix-test.log`.
+- **검증**:
+  - `cargo test --offline -j 2 studio` → **39 passed / 0 failed / 21 ignored**(`cargo-test-studio.log`; 신규 단위·실렌더 회귀 2건 포함).
+  - `PATH=/opt/node22/bin:$PATH npm test` → **171 passed / 0 failed**(`npm-test.log`).
+  - `npx tsc --noEmit` → 통과, 출력 0바이트(`tsc.log`).
+  - `PATH=/opt/node22/bin:$PATH npm run build` → 통과(`index-D5swCzU-.js` 497.09 kB / gzip 157.52 kB, `npm-build.log`).
+  - `git diff --check` 통과. 테스트용 Vite/Chromium/FFmpeg/ffprobe 잔여 프로세스 0개. `release/client-1231-rc`·메인 저장소·타 레인·Opus·push·프로덕션 무접촉.
+- **한계(정직)**:
+  - 실측은 2.002초 640×360 합성 H.264/AAC와 4개 오디오 트랙 분할 클립 기준이다. 비디오 클립 내장 오디오를 UI에서 마우스로 분할하는 E2E나 실사 소재 전체 구간 검증은 아니다.
+  - 이번 패치는 클립 **시작 지연의 정수 ms 반올림**을 고쳤다. 테스트 시작점은 0.5 ms(24 samples) 그리드에 정확히 놓인 값이며, UI가 만드는 0.1 ms 미만 임의 시각은 기존 `atrim`/`apad`의 `{:.4}` 필터 문자열 정밀도(최대 0.05 ms)를 그대로 거친다.
+  - 0% 볼륨 세그먼트, 급격한 크로스페이드 전환, 전 구간 음소거 시 오디오 스트림 존재 여부는 이번 수정·실측 범위에 포함하지 않았다. 선택한 실제 결함은 연속 분할 seam 중첩/공백 팝이다.
+
+### 실결함 수정: 무음 비디오와 유음 클립 혼합 내보내기에서 오디오 필터그래프 실패 (2026-12-31)
+
+- **원인**:
+  - 정상 import된 무음 비디오(`has_audio=false`)는 이미 그래프에서 오디오 입력을 열지 않았지만, **브라우저 0×0 메타데이터 재분류·구 프로젝트 복원 등으로 무음 녹화본이 `kind=audio`, `hasAudio=true`로 남은 stale 메타데이터**에서는 `probe_media(..., StudioAssetKind::Audio)`가 ffprobe 결과와 무관하게 `has_audio = true`를 강제했다. `effective_asset_kind()`도 `Video→Audio` 단방향 재분류만 해 `Audio+video-only`를 되돌리지 못했다.
+  - 그 결과 무음 녹화본이 유음 클립과 같은 타임라인에 있으면 AAC true-peak probe/내보내기 필터그래프가 오디오 스트림이 없는 입력을 `[i:a]`로 참조해 FFmpeg가 `matches no streams ... Error binding filtergraph inputs/outputs: Invalid argument`로 실패했고, 오디오 트랙 루프는 음소거/무음 클립에도 불필요한 input을 추가했다.
+- **수정(`launcher/src-tauri/src/studio.rs`만 변경, Rust 프로덕션 그래프 + 테스트)**:
+  - `effective_asset_kind()`를 양방향으로 보완: `Audio` + video stream만 있음 + audio stream 없음 → `Video`.
+  - `probe_media()`의 `StudioAssetKind::Audio` 분기에서 `has_audio = true` 강제를 제거해 ffprobe stream truth를 유지.
+  - visual track의 `StudioClipKind::Audio` 처리에서 asset의 picture/audio 실재와 `clip.volume > 0.0001`을 판정해, 무음 녹화본은 화면(picture)만 `build_media_layer`로 내보내고 오디오 노드/입력은 열지 않는다. picture·audio 둘 다 없으면 input 자체를 추가하지 않는다.
+  - media clip의 `has_clip_audio`에 `clip.volume > 0.0001`을 반영하고, audio-only track 루프는 `!asset.has_audio || clip.volume <= 0.0001` 클립의 input 추가를 건너뛴다.
+  - 회귀 테스트 `silent_video_mixed_with_audio_clip_exports_full_audio_stream` 추가. 실제 FFmpeg로 2초 무음 `testsrc2` H.264 MP4와 2초 440 Hz 48 kHz stereo WAV를 만들고, 자산을 stale 상태(`kind=Audio`, `has_audio=true`)로 오염시킨 뒤 두 배치를 `render_core()`로 실제 내보내기한다. (A) 무음 녹화본이 video track + 톤이 audio track, (B) 무음 녹화본이 audio track의 `Audio`-kind 클립 + 같은 트랙에 톤.
+- **수정 전/후 실측** (`/mnt/ssd120/evidence/fullmoon-studio/mixed-silent-audio/`):
+  - fixture/타임라인: `silent-recording.mp4`(비디오만, 2.0초) + `tone-440.wav`(440 Hz, 48 kHz stereo, 2.0초), 타임라인 4.0초, `audioTrim=1.0`.
+  - 수정 전(`pre-fix/summary.json`, `pre-fix-test.log`): `resolvedSilentAsset={kind:audio, hasAudio:true}`, `staleAssetProbe.reportsSilentVideo=false`. 두 케이스 모두 `AAC true-peak probe failed ... matches no streams / Error binding filtergraph inputs/outputs: Invalid argument`로 실패, `pass=false` — 회귀 테스트 **FAILED**.
+  - 수정 후(`post-fix/summary.json`, `post-fix-test.log`): `resolvedSilentAsset={kind:video, hasAudio:false}`, `staleAssetProbe={kind:video, hasAudio:false, reportsSilentVideo:true}`. 케이스 A는 그래프가 톤을 `[1:a]`만 참조하고 무음 입력 `[0:a]`는 부재, 케이스 B는 무음 input을 완전히 건너뛰어 톤을 `[0:a]`만 참조(`[1:a]` 부재). 두 케이스 모두 H.264 + AAC 2ch/48 kHz, 비디오/오디오 길이 **4.0s / 4.0s**, 디코딩 오디오 프레임 `192512`, 무음 구간(0~2s) 피크 **0.0 (-120 dB)**, 톤 구간(2~4s) 피크 **0.30024 (-10.45 dB)**, `pass=true` — 회귀 테스트 **PASS**.
+  - 증거 파일: `pre-fix/`·`post-fix/`의 `summary.json`, `*.filter.txt`, `*.ffprobe.json`, `*.render-result.json`, `*.mp4`(post), `*.error.txt`(pre), 그리고 `pre-fix-test.log`, `post-fix-test.log`, `cargo-test-studio.log`, `npm-test.log`, `tsc.log`, `npm-build.log`, `environment.txt`.
+- **검증** (Haswell 4 logical cores, FFmpeg 7.1.5, Node v22.16.0):
+  - `cargo test --offline -j 2 studio` → **40 passed / 0 failed / 21 ignored**(`cargo-test-studio.log`; 신규 실렌더 회귀 포함).
+  - `PATH=/opt/node22/bin:$PATH npm test` → **171 passed / 0 failed**(`npm-test.log`).
+  - `npx tsc --noEmit` → 통과, 출력 0바이트(`tsc.log`).
+  - `PATH=/opt/node22/bin:$PATH npm run build` → 통과(`index-D5swCzU-.js` 497.09 kB / gzip 157.52 kB, `npm-build.log`).
+  - `git diff --check` 통과. 테스트용 Vite/Chromium/FFmpeg/ffprobe 잔여 프로세스 0개. `release/client-1231-rc`·메인 저장소·타 레인·Opus·push·프로덕션 무접촉.
+- **한계(정직)**:
+  - 정상적으로 `has_audio=false`로 import된 무음 클립 혼합은 수정 전 HEAD에서도 대부분 통과했다. 이번 결함은 stale/legacy 프로젝트 메타데이터와 audio track에 들어간 무음 클립 경로에서 재현·수정한 것이다.
+  - 실측은 320×320 2초 합성 무음 H.264와 2초 440 Hz WAV의 실제 FFmpeg 렌더이며, UI에서 무음 녹화본을 드래그해 혼합 배치하는 브라우저 E2E는 포함하지 않았다.
+
+### 실결함 수정: 저프레임 원본의 꼬리 프리즈 헤드 트림이 마지막 프레임 대신 캔버스로 내보내지던 문제 (2026-12-31)
+
+- **원인**:
+  - `trimClip()`으로 클립 헤드를 tail freeze 안쪽까지 당기면 `sourceStart=원본 끝(2.0s)`, `sourceSpan=0`, `freeze=1.5`, `duration=1.5`인 프리즈 전용 클립이 된다(위 `effective_source_range()` 수정으로 export도 `trim=end_frame=1,tpad=stop_mode=clone` 경로를 탄다).
+  - 그러나 `clip_source_timing()`은 freeze-only 클립에서도 `sourceStart`를 `duration - 0.001`로 클램프해 FFmpeg `-ss`에 넣었다. 15fps 2초 원본의 마지막 디코더블 프레임은 `1.9333s`인데 `-ss 1.999`는 사실상 EOF를 넘어가, `trim=end_frame=1`이 빈 입력을 받고 `tpad=stop_mode=clone`이 복제할 프레임 없이 **다크 캔버스 `[7,11,26]`** 만 1.5초간 출력했다(수정 전 실제 디코드 RGB `[6,10,25]`).
+  - 같은 이유로 컨테이너 오디오가 비디오보다 길게 남는 파일은 `ffprobe format.duration`(= 오디오 끝)으로 마지막 프레임을 계산하면 60fps에서도 비디오 EOF를 넘을 수 있었다.
+- **수정(TS/Rust)**:
+  - `launcher/src-tauri/src/studio.rs`:
+    - `last_video_frame_time(duration, fps)`: 상수 프레임률 원본의 마지막 디코더블 프레임 타임스탬프 `(floor(duration*fps + 1e-3) - 1) / fps`.
+    - `clip_source_timing()`: freeze-only 클립(`source_span<=0.0001 && freeze>0.002 && duration<=freeze+0.06`)은 `sourceStart`를 마지막 프레임으로 클램프한 뒤 기존 프레임 정렬(`align_source_start_to_frame`)을 적용한다. 소스 중간에 있는 freeze-only 클립(예: `sourceStart=1.0`)은 그대로다.
+    - `MediaProbe`/`ResolvedMedia`에 ffprobe **video stream duration**(`video_duration_sec`)을 추가해 freeze 클램프에는 비디오 스트림 길이(없으면 컨테이너 길이)를 사용한다. 클립/소스 경계(`duration_sec`)는 기존 컨테이너 길이를 유지한다.
+    - 단위 테스트 `freeze_only_clip_seeks_to_last_frame_at_source_end`(15/30/60fps + 60fps 비디오 2s·컨테이너 30s 오디오 오버행), 실제 FFmpeg 회귀 테스트 `freeze_only_head_trim_keeps_held_frame_for_low_fps_sources` 추가. 후자는 15fps 640×360 2초 H.264/AAC(앞 1초 빨강, 마지막 프레임 초록)를 실제로 만들고 production `resolve_project_media()` + `render_core()`로 내보내 RGB·길이·코덱·무음·그래프·SHA256을 기록한다.
+  - `launcher/src/studio/model.ts` / `launcher/src/screens/StudioPreview.tsx`: `lastFrameTimestamp()`·`previewSourceTarget()`를 추가해 프리뷰도 freeze-only 홀드를 같은 마지막 소스 프레임으로 클램프한다. `launcher/scripts/studio-contract.test.ts`에 `E3: preview source target clamps freeze-only holds to the last source frame` 계약 테스트를 추가.
+- **수정 전/후 실측** (`/mnt/ssd120/evidence/fullmoon-studio/freeze-eof-tail-trim/`, `SHA256SUMS` 포함):
+  - 픽스처: `freeze-eof-15fps.mp4` 640×360@15fps 2.0s(30프레임, 마지막 프레임 `1.9333s` 초록 평균 RGB `[0,177,0]`), H.264/AAC 48kHz stereo. 픽스처 sha256 `4b78af12…c42a34e2`(재생성 일치 확인).
+  - 수정 전(`pre-fix/`, `pre-fix-test.log`; `fd2e21d` 프로덕션 코드에 동일 테스트 적용): `plannedInputStart=1.9990`, 그래프는 동일하게 `trim=end_frame=1`+`tpad=stop_mode=clone`+`anullsrc`, 출력 `H.264+AAC 2ch/48kHz`, 비디오/오디오 `1.5s/1.5s`, 오디오 피크 `-120.0 dB`였지만 0.25s·1.00s 프레임 RGB가 모두 `[6,10,25]`(캔버스)로 `frames=false` → **회귀 테스트 FAILED, `pass=false`**, 출력 sha256 `70e67445…d02fe73`.
+  - 수정 후(`post-fix/`, `post-fix-test.log`): `plannedInputStart=1.9332`(=`29/15 - 0.0001`), 필터그래프 구조는 동일(해시 `7f6a9d69…2e782c5`)하고 입력 `-ss`만 마지막 프레임으로 이동했다. 0.25s·1.00s 프레임 RGB 모두 `[0,175,0]`(기대 `[0,177,0]`, 오차 ≤24), 출력 H.264+AAC 2ch/48kHz, 비디오/오디오 `1.5s/1.5s`, 오디오 피크 `-120.0 dB` → **회귀 테스트 PASS, `pass=true`**, 출력 sha256 `deb31947…dba41649d`.
+- **검증** (Haswell 4 logical cores, FFmpeg 7.1.5, Node v22.23.5):
+  - `cargo test --offline -j 2 studio` → **42 passed / 0 failed / 21 ignored**(`cargo-test-studio.log`).
+  - `npm test` → **172 passed / 0 failed**(`npm-test.log`).
+  - `npx tsc --noEmit` → 통과, 출력 0바이트(`tsc.log`).
+  - `npm run build` → 통과(`index-gBBZhCoo.js` 497.41 kB / gzip 157.64 kB, `npm-build.log`).
+  - `git diff --check` 통과. 테스트용 FFmpeg/ffprobe/Vite/Chromium 잔여 프로세스 0개. `release/client-1231-rc`·메인 저장소·타 레인·Opus·push·프로덕션 무접촉.
+- **한계(정직)**:
+  - 실측은 640×360@15fps 2초 합성 H.264/AAC 픽스처의 production `render_core()` 내보내기이며, UI 드래그 트림 E2E나 실사 가변 프레임률(VFR) 소재 검증은 아니다.
+  - 프리뷰 클램프는 브라우저 메타데이터의 `asset.durationSec`(컨테이너 길이)를 쓰고, Rust는 ffprobe 비디오 스트림 길이를 쓴다. 오디오가 비디오보다 긴 컨테이너에서 freeze-only 클립의 프리뷰 `<video>` seek가 export보다 뒤로 갈 수 있으나, 이번 실측 범위의 15fps 2s 픽스처에서는 동일하다.
+  - ≥20fps 소재는 수정 전과 같은 프레임(`(frames-1)/fps - 0.0001`)으로 시킹한다. 이번 수정은 20fps 미만에서 50ms end guard가 마지막 프레임을 넘어서던 경우를 없앤다.
+
+### 실결함 수정: 오디오가 비디오보다 긴 컨테이너의 미디어 클립 꼬리가 캔버스로 내보내지던 문제 (2026-12-31)
+
+- **원인**:
+  - `probe_media()`는 컨테이너 길이(`duration_sec`, 오디오 끝)와 비디오 스트림 길이(`video_duration_sec`, 비디오 끝)를 모두 읽지만, 일반 미디어 클립의 `sourceSpan`은 컨테이너 길이를 쓴다. 예를 들어 30fps 2.0초 비디오 + 2.1초 오디오 MP4는 `duration_sec=2.1`, `video_duration_sec=2.0`이다.
+  - `build_media_layer()`의 일반 경로는 명시적 `clip.freeze`가 있을 때만 `tpad=stop_mode=clone`을 붙였다. 따라서 2.0초에서 비디오 입력이 EOF로 끝나면 `overlay_layer(..., eof_action=pass)`가 레이어를 끝내고 2.0~2.1초 구간에 다크 캔버스 `[7,11,26]`(실제 H.264 디코드 RGB `[6,10,25]`)가 노출됐다. 오디오 꼬리는 계속 재생되지만 프리뷰 `<video>`가 마지막 프레임을 유지하는 것과 달리 내보내기만 캔버스로 바뀌었다.
+- **수정(`launcher/src-tauri/src/studio.rs`만 변경, Rust 프로덕션 그래프 + 테스트)**:
+  - `video_tail_hold_seconds(asset, timing, speed)`를 추가해 비디오 자산의 `source_span - (video_duration_sec - input_start)` 부족분을 계산하고, `speed`를 반영한 출력 시간 도메인의 클론 홀드(0.5ms 미만은 무시)를 반환한다.
+  - `build_media_layer()`의 일반 미디어 경로에서 기존 `clip.freeze.min(30.0)`와 비디오 스트림 꼬리 홀드를 하나의 `tpad=stop_mode=clone:stop_duration=...`으로 합쳐 `trim=duration=clip_duration` 전에 적용한다(홀드는 `clip_duration`으로 상한). 비디오 스트림이 소스 구간을 덮는 일반 파일은 기존 경로와 동일하게 `tpad`가 붙지 않는다. 오디오 체인은 컨테이너 `source_span`을 그대로 사용해 꼬리 오디오가 유지된다.
+  - 빠른 단위 테스트 `video_tail_hold_tracks_audio_overhang_and_speed`와 실제 FFmpeg 회귀 테스트 `audio_overhang_media_clip_holds_last_video_frame` 추가. 후자는 640×360@30 2.0초 초록 H.264(60프레임)와 2.1초 440Hz 48kHz stereo AAC를 실제로 생성하고, production `import_media_in()`→`resolve_project_media()`→`render_core()`로 내보내 1.95s/2.02s/2.05s RGB, 길이, 프레임 수, 꼬리 오디오 피크, 그래프, SHA256을 기록한다.
+- **수정 전/후 실측** (`/mnt/ssd120/evidence/fullmoon-studio/audio-overhang-tail-hold/`, `SHA256SUMS` 포함):
+  - 픽스처: `audio-overhang.mp4` 컨테이너 **2.1s**, 비디오 스트림 **2.0s**(60프레임), 오디오 스트림 **2.1s**(48kHz, 2ch). 픽스처 sha256 `b51f1e18…598501f7`.
+  - 수정 전(`pre-fix/summary.json`, `pre-fix-test.log`; HEAD `1d4a64b` 프로덕션 코드에 동일 회귀 테스트 적용): `plannedInputStart=0.0`, 그래프에 `tpad` 없음(`graphTailHold=false`). 출력은 H.264+AAC 2ch/48kHz, 비디오/오디오 **2.1s/2.1s**, 63프레임이었지만 1.95s RGB `[0,252,0]` → 2.02s `[6,10,25]` → 2.05s `[6,10,25]`로 꼬리가 캔버스였다. 꼬리 오디오(2.0~2.1s) 피크는 `-20.8 dB`로 유지됐지만 `frames=false` → **회귀 테스트 FAILED, `pass=false`**. 출력 sha256 `a1ad23df…048fe7e7`, 필터 sha256 `50e132dc…d279b417`, 렌더 실측 `2178.2 ms`.
+  - 수정 후(`post-fix/summary.json`, `post-fix-test.log`): 동일 픽스처·요청에서 그래프가 `[0:v]trim=start=0:duration=2.1000,setpts=(PTS-STARTPTS)/1.0000,fps=30,tpad=stop_mode=clone:stop_duration=0.1000,trim=duration=2.1000,...`로 바뀌었다(`graphTailHold=true`). 1.95s/2.02s/2.05s RGB가 모두 `[0,252,0]`(기대 `[0,254,0]`, 오차 2 ≤ 24)로 마지막 비디오 프레임을 유지했고, H.264+AAC 2ch/48kHz, 비디오/오디오 **2.1s/2.1s**, 63프레임, 꼬리 오디오 피크 `-20.8 dB` → **회귀 테스트 PASS, `pass=true`**. 출력 sha256 `b7dda8db…7a3f8e4d`, 필터 sha256 `5622b5bc…721a918b`, 렌더 실측 `2179.6 ms`.
+  - 증거 파일: `pre-fix/`·`post-fix/`의 `summary.json`, `filter.txt`, `fixture.mp4`, `source.ffprobe.json`, `output.mp4`, `output.ffprobe.json`, `render-result.json`, 그리고 `pre-fix-test.log`, `post-fix-test.log`, `cargo-test-studio.log`, `npm-test.log`, `tsc.log`, `npm-build.log`, `environment.txt`, `SHA256SUMS`.
+- **검증** (Haswell 4 logical cores Intel i5-4460, FFmpeg 7.1.5, Node v22.23.5):
+  - `cargo test --offline -j 2 studio` → **44 passed / 0 failed / 21 ignored**(`cargo-test-studio.log`; 신규 실렌더·단위 회귀 포함).
+  - `npm test` → **172 passed / 0 failed**(`npm-test.log`).
+  - `npx tsc --noEmit` → 통과, 출력 0바이트(`tsc.log`).
+  - `npm run build` → 통과(`index-gBBZhCoo.js` 497.41 kB / gzip 157.64 kB, `npm-build.log`).
+  - `git diff --check` 통과. 테스트용 FFmpeg/ffprobe/Vite/Chromium 잔여 프로세스 0개. `release/client-1231-rc`·메인 저장소·타 레인·Opus·push·프로덕션 무접촉. 로컬 커밋 1건 후 clean 유지.
+- **한계(정직)**:
+  - 실측은 640×360@30 2.0초 합성 H.264 + 2.1초 AAC 픽스처의 production `render_core()` 내보내기이며, 실제 레코더 파일·VFR 소재·UI E2E 검증은 아니다. 픽스처 수치는 합성 테스트 조건이다.
+  - 이번 홀드는 클립 입력 시작점이 비디오 EOF 이전인 경우를 고친다. `source_start`가 이미 비디오 EOF 이후인 오디오-only 오버행 구간에서 시작하는 클립은 FFmpeg `-ss`가 비디오 프레임을 하나도 만들지 않아 `tpad=clone`이 복제할 프레임이 없으므로 별도 설계가 필요하다(이번 회귀 범위 밖).
+  - 스트림 `duration`은 ffprobe가 보고한 값을 사용한다. 오디오/비디오 스트림 길이가 컨테이너와 다른 실사 VFR·비정상 타임스탬프 파일에서는 추가 검증이 필요하다.
+
+### 실결함 수정: 96개 이상 키프레임 애니메이션이 FFmpeg 내보내기에서 누락되던 문제 (2027-01-01)
+
+- **원인**:
+  - 편집기와 프로젝트 정규화는 클립당 키프레임을 최대 256개까지 보존하고, 프리뷰 `transformAt()`은 모든 구간을 선형/ease-in-out 보간한다. 반면 Rust `keyframe_value_expr_with_var()`는 FFmpeg 표현식 길이를 줄이려고 `sorted.len() > 48`일 때 `step_by(len / 48)`로 키프레임을 솎아냈다.
+  - 실제로는 49~95개는 `step=1`이라 그대로였고 96개부터 `step=2`가 되어 홀수 인덱스 키프레임이 사라졌다. 256개 상한에서도 5개 중 4개가 버려져 위치·스케일·회전 키프레임이 프리뷰와 다른 내보내기를 만들었다. 예를 들어 30fps 프레임 경계마다 좌우로 번갈아 점프하는 96개 위치 키프레임은 홀수 프레임에서 프리뷰 `posX=+0.85`인데 내보내기는 이전 짝수 값을 유지했다.
+  - 단순히 선형 `if()` 체인을 늘리면 FFmpeg 7.1.5 표현식 파서가 중첩 한도를 넘어 `Missing ')' or too many args`로 실패하므로, 키프레임을 버리지 않으면서 식 깊이를 낮추는 방식이 필요했다.
+- **수정(`launcher/src-tauri/src/studio.rs`만 변경, Rust 프로덕션 그래프 + 테스트)**:
+  - `keyframe_value_expr_with_var()`에서 48개 샘플로 줄이던 `step_by` 로직을 제거해 정규화된 키프레임 전체를 내보내기 표현식에 반영했다.
+  - `keyframe_segment_expr()`로 각 인접 구간의 기존 선형/ease-in-out 공식을 그대로 만들고, `keyframe_expr_tree()`가 구간 배열을 균형 이진 탐색 트리의 `if(lt(t, split), left, right)`로 결합한다. 첫/마지막 시각 바깥은 기존과 동일하게 첫/마지막 키프레임 값으로 클램프한다. 256개에서도 표현식 분기 깊이가 `O(log n)`이고 구간 선택 평가는 최대 8회 수준이라 기존 48단 선형 체인보다 평가 부담도 작다.
+  - 단위 회귀 테스트 `editor_limit_keyframes_emit_one_search_branch_per_keyframe`은 256개(선형/ease-in-out 혼합) 위치 키프레임에서 `if(lt(` 분기가 정확히 256개(254개 구간 분기 + 2개 경계 가드)이고 첫/끝 구간이 남는지 검증한다.
+  - 실제 FFmpeg 회귀 테스트 `dense_position_keyframes_keep_every_segment_in_ffmpeg_export`는 320×320, 30fps, 32×32 초록 PNG를 `scale=0.25`로 96개 위치 키프레임과 함께 production `render_core()`로 내보낸다. 31번·63번 프레임의 초록 박스 실제 중심 X와 프리뷰 `keyframe_value_at()` 기준 중심 X를 비교하고, 필터·ffprobe·MP4·SHA256을 기록한다.
+- **수정 전/후 실측** (`/mnt/ssd120/evidence/fullmoon-studio/dense-keyframes/`, `SHA256SUMS` 포함):
+  - 픽스처: `320×320`, 30fps, 3.2초, 32×32 초록 PNG, `scale=0.25`, `fit=contain`, 96개 위치 키프레임(`index/30`초마다 `-0.85`/`+0.85` 교대), `posX=0.0`.
+  - 수정 전(`pre-fix/summary.json`, `pre-fix/test.log`; HEAD `96e126e` 프로덕션 코드에 동일 회귀 테스트 적용): 31번 프레임(1.0333s)과 63번 프레임(2.1s) 모두 기대 중심 X **276.96px**에 대해 실제 **42.5px**(초록 bbox `[3,120,82,199]`), 오차 **234.46px**, 필터그래프 6,357자, `pass=false` — 회귀 테스트 **FAILED**. 출력 sha256 `54b58d2e…94fbe8e7`, 필터 sha256 `d75a3b8f…b1238c64`.
+  - 수정 후(`post-fix/summary.json`, `post-fix/test.log`): 같은 프레임에서 실제 중심 X **275.5px**(초록 bbox `[236,120,315,199]`, 기대 276.96px, 오차 **1.46px ≤ 5px**)로 프리뷰와 일치했고, 필터그래프는 11,950자로 모든 구간을 포함하면서 256 키프레임에서도 제한된 깊이를 유지한다. `pass=true` — 회귀 테스트 **PASS**. 출력 sha256 `4f48bbd5…3a3786a9`, 필터 sha256 `77538fa4…ef8e37db8`.
+  - 증거 파일: `pre-fix/`·`post-fix/`의 `summary.json`, `filter.txt`, `fixture.png`, `output.mp4`, `output.ffprobe.json`, `render-result.json`, `test.log`, 그리고 `verification/`의 `cargo-test-studio.log`, `npm-test.log`, `tsc.log`, `npm-build.log`, `environment.txt`, `change.patch`, `SHA256SUMS`.
+- **검증** (Haswell 4 logical cores Intel i5-4460, FFmpeg 7.1.5, Node v22.23.5):
+  - `cargo test --offline -j 2 studio` → **46 passed / 0 failed / 21 ignored**(`verification/cargo-test-studio.log`; 신규 256개 단위 테스트와 실제 FFmpeg 회귀 포함).
+  - `npm test` → **172 passed / 0 failed**(`verification/npm-test.log`).
+  - `npx tsc --noEmit` → 통과, 출력 0바이트(`verification/tsc.log`).
+  - `npm run build` → 통과(`index-gBBZhCoo.js` 497.41 kB / gzip 157.64 kB, `verification/npm-build.log`).
+  - `git diff --check` 통과. 테스트용 FFmpeg/ffprobe/Vite/Chromium 잔여 프로세스 0개. `release/client-1231-rc`·메인 저장소·타 레인·Opus·push·프로덕션 무접촉. 로컬 커밋 1건 후 clean 유지.
+- **한계(정직)**:
+  - 실제 FFmpeg 픽셀 실측은 96개 선형 키프레임·위치 축 단일 케이스다. 256개 한도는 별도 단위 테스트로 분기 수·구간 보존·표현식 크기(<40,000자)를 확인했고, 스케일(`zoompan`)·회전(`rotate`)도 같은 `keyframe_value_expr_with_var()` 경로를 쓰지만 각각의 실렌더는 이번 범위에 포함하지 않았다.
+  - 실시간 64트랙 프리뷰 성능 재측정이나 UI 드래그 E2E는 이번 범위가 아니다. 수정은 내보내기 필터그래프의 키프레임 보존·표현식 깊이에만 국한되며 TS 프리뷰 경로는 변경하지 않았다.
+
+### 실결함 수정: 16:9 프로젝트에서 배경 블러가 프리뷰에만 빠지던 문제 (2027-01-01)
+
+- **원인**:
+  - Inspector 효과 탭의 `쇼츠 배경 블러` 토글은 프로젝트 비율과 무관하게 노출되고 `clip.backgroundBlur=true`를 저장한다(타임라인에도 `BLUR` 배지가 붙는다). TS `presetToRenderRequest()`는 Shorts 프리셋에서 이 값을 켜고, 16:9 프리셋(YouTube 1080p/4K, Discord 등) 렌더 복사본에서는 사용자가 켠 값을 그대로 유지한다. Rust `build_media_layer()` 역시 `clip.background_blur`만 보고 캔버스 비율과 무관하게 `boxblur` 배경 레이어를 합성하며, 단위 테스트 `background_blur_normalizes_zoom_and_radius_to_canvas`가 1280×720(16:9) 케이스까지 잠그고 있다.
+  - 그런데 `StudioPreview.tsx`는 `.studio-layer-bg`를 `shorts && clip.backgroundBlur`로 감싸 **9:16에서만** 배경 블러 레이어를 마운트했다. 그래서 16:9 프로젝트에서는 세로/정사각 클립의 좌우 필러박스 바가 스테이지 void로 남고, 같은 문서를 FFmpeg로 내보내면 바가 블러로 채워졌다. 프리뷰-내보내기 정밀도 불일치이며, 토글을 켜도 16:9 프리뷰에서는 아무 변화가 없어 기능이 동작하지 않는 것처럼 보였다.
+  - CSS 쪽은 이미 캔버스 상대 지오메트리였다. `.studio-layer-bg { inset: -8%; filter: blur(calc(0.0185185 * min(100cqw, 100cqw / var(--stage-ratio, 1.7777778)))) saturate(1.15) }`이고 스테이지가 16:9일 때 `--stage-ratio: 1.7777778`을 넣으므로, 잘못된 것은 마운트 게이트 한 곳뿐이었다.
+- **수정(`launcher/src/screens/StudioPreview.tsx` + 계약 테스트 + Rust ignored 증거 테스트; Rust 프로덕션 그래프 무변경)**:
+  - `.studio-layer-bg` 조건에서 `shorts &&`를 제거해 `clip.backgroundBlur && (kind media|image)`이면 어떤 비율에서도 Rust처럼 배경 레이어를 마운트한다. `previewMediaEqual`·`syncVideo` effect 의존성(배경 `<video>` seek/rate 동기화, `0.82 × transitionAlpha`)은 그대로라 16:9에서도 9:16과 같은 페이드·동기화 의미를 따른다. 관련 주석의 "9:16" 문구를 실제 동작에 맞게 고쳤다.
+  - 계약 테스트 `E3: background blur preview layer follows clip.backgroundBlur on 16:9 too` 추가: `.studio-layer-bg` 직전 조건이 `clip.backgroundBlur`를 쓰고 `shorts`에 묶이지 않는지, CSS가 `--stage-ratio`(16:9=1.7777778)로 반지름을 정규화하는지, Rust `build_media_layer()`와 16:9 1280×720 단위 테스트가 비율 무관 합성을 잠그는지, `presetToRenderRequest(project, "youtube-1080p60")`이 16:9 렌더 복사본에서 명시적 `backgroundBlur`를 유지하는지 단언한다.
+  - 실제 FFmpeg 증거 테스트 `background_blur_16x9_preview_parity_evidence`(ignored) 추가: TS 모델이 만든 `project.json`(640×360·30fps·16:9·정사각 PNG·`backgroundBlur=true`)을 `render_core()`로 실제 내보내고, 헤드리스 Chromium이 측정한 프리뷰 스테이지 픽셀과 비교한다.
+- **재현·실측** (`/mnt/ssd120/evidence/fullmoon-studio/blur-16x9-parity/`, `SHA256SUMS` 포함):
+  - 픽스처: 360×360 6색 세로 줄무늬 PNG(`fixtures/blur-square-stripes.png`). 16:9(`?studio=stress` → 새 빈 프로젝트)에 업로드·타임라인 추가 후 Inspector 효과 탭에서 `쇼츠 배경 블러` ON. 프리뷰 스테이지 760×428(Chromium 1259, 1600×1000, mock core, 오류 0). 좌우 필러박스 바(가로 7~17% / 84~96%, 세로 35~65%)와 중앙(46~54%) 평균 RGB를 샘플링했다.
+  - 수정 전(`pre-fix/browser.json`, `pre-fix/pre-fix-stage-blur-on.png`): 토글 `aria-checked=true`·클립 배지 `BLUR`인데도 `.studio-layer-bg` **0개**, 좌측 바 **[5,6,8]**, 우측 바 **[5,6,8]**로 blur OFF 상태와 완전히 동일(토글 전후 델타 **0.0**)했다. 중앙은 **[55,195,144]**로 정상.
+  - 수정 후(`post-fix/browser.json`, `post-fix/post-fix-stage-blur-on.png`): `.studio-layer-bg` **1개**, `filter: blur(7.89583px) saturate(1.15)`·`opacity: 0.82`·바운드 879.25×493.56. 좌측 바 **[197,101,29]**, 우측 바 **[126,53,180]**, 중앙 **[55,195,144]**(전경 변화 없음). 토글 OFF 시 배경 레이어 **0개**·바 **[5,6,8]**로 복귀(토글 델타 **192.0**), 오류 **0**.
+  - 실제 FFmpeg(`pre-fix/ffmpeg.json`·`post-fix/ffmpeg.json`, `render_core()` 640×360@30, `libx264` 31,756 B): 필터그래프에 `[bgraw2]scale=742:418:force_original_aspect_ratio=increase,crop=640:360,boxblur=8:2,eq=saturation=1.15,format=rgba,colorchannelmixer=aa=0.8200,setpts=PTS+0.0000/TB[bglayer4]` + `overlay=format=gbrp:x=0:y=0`가 포함된다(16:9에서도 `boxblur=8` = 24×360/1080). 내보내기 바 픽셀은 좌 **[193.63,102.80,27.53]**, 우 **[122.18,52.95,177.56]**, 중앙 **[54.0,194.0,144.5]**로 수정 전/후 동일하다.
+  - 프리뷰-내보내기 채널 최대 델타: 수정 전 좌 **188.63**·우 **169.56**(중앙 1.0) → 수정 후 좌 **3.37**·우 **3.82**(중앙 1.0). 두 단계 모두 `ffmpeg.json`의 `pass=true`(수정 전은 불일치 재현, 수정 후는 일치 확인). `comparison.json`에 전/후 요약과 필터·MP4·브라우저 리포트 SHA256을 기록했다.
+  - 회귀 테스트: `node --experimental-strip-types --test scripts/studio-contract.test.ts` 수정 전 **116 pass / 1 fail**(`the blur layer must not be gated on the 9:16 aspect`) → 수정 후 **117 pass / 0 fail**(`pre-fix/contract-test.log`, `post-fix/contract-test.log`).
+- **검증** (Haswell 4 logical cores Intel i5-4460, FFmpeg 7.1.5, Node v22.23.5):
+  - `npm test` → **173 passed / 0 failed**(`verification/npm-test.log`).
+  - `npx tsc --noEmit` → 통과, 출력 0바이트(`verification/tsc.log`).
+  - `npm run build` → 통과(`index-CW3aaHj4.js` 497.41 kB / gzip 157.64 kB, `verification/npm-build.log`).
+  - `cargo test --offline -j 2 studio` → **46 passed / 0 failed / 22 ignored**(`verification/cargo-test-studio.log`; 신규 FFmpeg 증거 테스트는 ignored 1건 추가).
+  - 테스트용 Vite(5947)·Chromium은 실행 스크립트 트랩으로 즉시 종료했고 잔여 프로세스 0개·포트 5947 닫힘 확인. `release/client-1231-rc`·메인 저장소·타 레인·Opus·push·프로덕션 무접촉. 로컬 커밋 1건 후 clean 유지.
+- **한계(정직)**:
+  - 실측은 16:9·정지 재생(플레이헤드 0s)·정사각 PNG 클립 1개 조건이다. 16:9에서의 영상 배경 레이어 재생 동기화, 다중 클립·키프레임 스케일 변형 중 바 픽셀, 4K 캔버스는 이번 범위에서 렌더 실측하지 않았다(같은 마운트 경로와 기존 9:16 영상 동기화 테스트가 커버).
+  - CSS `blur(7.90px)`와 FFmpeg `boxblur=8`은 반지름 정규화 계수가 완전히 같지는 않아(24/1080 vs 0.0185185) 경계 근처 픽셀은 수 RGB 차이가 남는다. 바 내부 평균은 3~4 수준으로 일치했다.
+  - 제품 문구(`쇼츠 배경 블러`)는 그대로다. 이제 16:9에서도 실제로 보이고 내보내기와 일치하지만, 라벨을 "배경 블러"로 바꾸는 카피 변경은 이번 최소 수정 범위 밖이다.
+
+### 실결함 수정: 헤드 트림 시 키프레임 애니메이션이 재매핑되지 않아 프리뷰·FFmpeg 내보내기가 어긋나던 문제 (2027-01-01)
+
+- **원인**:
+  - `trimClip(project, clipId, "start", t)`는 클립의 `start`·`duration`·`sourceStart`만 조정하고 `clip.keyframes`의 클립 로컬 시각을 전혀 이동·샘플링하지 않았다. 키프레임은 클립 시작 기준 초 단위이므로, 헤드를 `t`만큼 자르면 남는 애니메이션도 같은 타임라인/소스 순간에 고정되도록 전부 `-t` 재매핑되고 절단점 값은 `at=0` 경계로 샘플링돼야 한다.
+  - 4초 클립(0s scale 0.3 → 2s 0.9 → 4s 0.3, linear)을 2초 헤드 트림하면 기대값은 `[0s:0.9, 2s:0.3]`다. 수정 전에는 키프레임이 `[0,2,4]`로 남은 뒤 `normalizeProject()`가 4초 키프레임을 새 duration 2초로 clamp하고 같은 시각의 0.9를 0.3으로 덮어써 `[0s:0.3, 2s:0.3]`가 됐다. 2.5초에서 자르면 원래 0.75로 시작해야 하는데 0.3으로 시작했고, 3.5초에서는 마지막 값이 유지되지 않았다.
+  - 같은 컷의 `splitClipAt()` 오른쪽 절반은 `[0s:0.9, 2s:0.3]`로 올바르게 움직였으므로, "헤드 트림 = split 후 왼쪽 폐기"라는 비파괴 편집 계약과도 불일치했다. 또한 키프레임 **사이**를 자를 때 `splitClipAt()`은 경계값을 샘플링하지 않아 오른쪽 절반이 첫 프레임부터 다음 키프레임 값으로 튀었고, 왼쪽 절반도 컷 프레임에서 이전 키프레임 값을 유지했다.
+- **수정(`launcher/src/studio/model.ts` + 계약 테스트 + Rust ignored 증거 테스트; Rust 프로덕션 코드 무변경)**:
+  - `findKeyframeAt()`·`sampleKeyframeAt()`·`remapHeadKeyframes()`를 추가했다. `sampleKeyframeAt()`은 클립 페이드/전환을 곱하지 않는 키프레임 기준 `posX/posY/scale/rotation/opacity`와 구간의 outgoing easing을 `transformAt()`과 같은 `easingValue()` 규칙으로 보간한다.
+  - `trimClip(..., "start", ...)`는 미디어 소스 공개(clamp 포함) 후 실제 `delta = start - prevStart`를 사용해 키프레임을 재매핑한다. 절단점에 키프레임이 정확히 있으면 1 ms 정규화 허용오차로 찾아 id를 보존한 채 `at=0`으로 옮기고, 키프레임 사이면 보간한 새 경계 키프레임을 `at=0`에 만들며, 이후 생존 키프레임은 `at - delta`로 이동한다. 마지막 키프레임 이후를 자르면 절단점 샘플을 `at=0`에 두고 남은 꼬리 구간을 보존한다. 비미디어 헤드 확장처럼 `delta < 0`이면 생존 키프레임을 `-delta`만큼 뒤로 밀어 같은 타임라인 순간을 유지한다. 엔드 트림 동작은 바꾸지 않았다.
+  - `splitClipAt()`도 같은 `findKeyframeAt()`/`sampleKeyframeAt()`을 사용해 정확한 키프레임 경계는 양쪽에 복제(오른쪽은 새 id)하고, 키프레임 사이 컷은 양쪽의 컷 프레임에 샘플 경계 키프레임을 넣는다. 이제 `trimClip(head)` 결과와 `splitClipAt(right)` 결과가 동일한 애니메이션 계약을 따른다.
+  - 계약 테스트 `E3: head trimming a keyframed clip keeps the animation anchored at the cut` 추가: 키프레임 경계 트림의 시각·스케일·id 보존, `splitClipAt()` 오른쪽 절반과의 일치, 2.5초 경계 샘플(0.75)과 구간 easing 유지, 3.5초 꼬리 보존, 비미디어 헤드 확장 시 키프레임 지연, 엔드 트림 비변경을 단언한다.
+  - 실제 FFmpeg 증거 테스트 `keyframe_head_trim_parity_evidence`(ignored) 추가: TS 모델이 생성한 `reference.project.json`과 `trimmed.project.json`을 `render_core()`로 각각 H.264/libx264 렌더하고, 같은 타임라인 프레임(2.0/2.5/3.0/3.5s)의 초록 사각형 bounding box를 비교한다.
+- **재현·실측** (`/mnt/ssd120/evidence/fullmoon-studio/kf-head-trim/`, `comparison.json`·`SHA256SUMS` 포함):
+  - 픽스처: 320×320 단색 `#22C55E` PNG(`fixtures/keyframe-square.png`), 640×360@30·16:9·4초 이미지 클립 1개, linear 키프레임 `0s=0.3 / 2s=0.9 / 4s=0.3`, `youtube-1080p60` 프리셋 요청을 640×360@30·3,500 kbps로 스케일다운한 실제 `render_core()` 렌더. 샘플 시각 2.0/2.5/3.0/3.5s의 참조 스케일은 0.9/0.75/0.6/0.45다.
+  - 모델 수정 전(`pre-fix/model.json`): 헤드 트림 키프레임 `[k0@0=0.3, k2@2=0.3]`, 샘플 스케일 `0.3/0.3/0.3/0.3`, `maxTrimVsReferenceScaleDelta=0.6`, `trimmedMatchesSplit=false`(split right는 `0.9/0.75/0.6/0.45`). 계약 테스트 수정 전(`pre-fix/contract-test.log`): **117 pass / 1 fail** — `E3: head trimming a keyframed clip keeps the animation anchored at the cut`.
+  - 모델 수정 후(`post-fix/model.json`): 헤드 트림 키프레임 `[k1@0=0.9, k2@2=0.3]`(id 보존), 샘플 스케일 `0.9/0.75/0.6/0.45`, `maxTrimVsReferenceScaleDelta=1.11e-16`, `trimmedMatchesSplit=true`. 계약 테스트 수정 후(`post-fix/contract-test.log`): **118 pass / 0 fail**.
+  - 실제 FFmpeg 수정 전(`pre-fix/ffmpeg.json`, `kf-head-trim-pre-fix.mp4`, `kf-head-trim-reference.mp4`): 초록 박스 폭이 참조 **323 / 268 / 216 / 161 px**인데 헤드 트림은 **108 / 108 / 108 / 108 px**로 평탄했다. `maxWidthDeltaPx=215`, `maxHeightDeltaPx=215`, `referenceWidthSpanPx=162` vs `trimmedWidthSpanPx=0`, `pass=true`(불일치 재현). 렌더 로그상 첫 프레임부터 0.3 스케일이 유지됐다.
+  - 실제 FFmpeg 수정 후(`post-fix/ffmpeg.json`, `kf-head-trim-post-fix.mp4`, `kf-head-trim-reference.mp4`): 참조·트림 모두 **323 / 268 / 216 / 161 px**다. `maxWidthDeltaPx=0`, `maxHeightDeltaPx=1`, `referenceWidthSpanPx=162`, `trimmedWidthSpanPx=162`, `pass=true`(일치 확인). 두 단계 모두 640×360·30fps·`libx264`·`gpu=false`·ffprobe `h264` 1스트림이다.
+  - `comparison.json`에 전/후 모델·FFmpeg 요약과 주요 산출물 SHA256을 기록했고, `SHA256SUMS`로 모든 증거 파일을 검증했다.
+- **검증** (Haswell 4 logical cores Intel i5-4460, FFmpeg 7.1.5, Node v22.23.5, Rust/Cargo 1.100.0; `verification/environment.txt`):
+  - `npm test` → **174 passed / 0 failed**(`verification/npm-test.log`).
+  - `npx tsc --noEmit` → 통과, 출력 0바이트(`verification/tsc.log`).
+  - `npm run build` → 통과(`index-C7kRgvqF.js` 498.55 kB / gzip 158.06 kB, `verification/npm-build.log`).
+  - `cargo test --offline -j 2 studio` → **46 passed / 0 failed / 23 ignored**(`verification/cargo-test-studio.log`; 신규 FFmpeg 증거 테스트 1건은 ignored). 별도로 `FULLMOON_KF_TRIM_PHASE=post-fix cargo test ... keyframe_head_trim_parity_evidence -- --ignored` → **1 passed / 0 failed**(`post-fix/ffmpeg-evidence.log`).
+  - `git diff --check` 통과. 테스트용 Vite/Chromium은 사용하지 않았고 실행한 Cargo·rustc·FFmpeg·ffprobe 잔여 프로세스 0개, scratch 디렉터리 정리 확인. `release/client-1231-rc`·메인 저장소·타 레인·Opus·push·프로덕션 무접촉. 로컬 커밋 1건 후 clean 유지.
+- **한계(정직)**:
+  - 실제 FFmpeg 픽셀 실측은 `scale` 키프레임 축(정사각 이미지의 bounding box 폭/높이)과 2.0~3.5초 구간이다. `posX/posY/rotation/opacity`는 같은 `sampleKeyframeAt()` 보간 경로를 쓰지만 각 축을 개별 FFmpeg 렌더로 실측하지는 않았다.
+  - UI에서 트림 핸들을 마우스로 드래그하는 E2E가 아니라 실제 TS `trimClip()`·`splitClipAt()` 함수 호출과 그 결과 프로젝트의 실제 FFmpeg 렌더다. 미디어 소스 공개 clamp·스피드·프리즈가 결합된 헤드 확장은 모델 계약 테스트 범위이며 별도 FFmpeg 실측은 하지 않았다.
+  - 엔드 트림은 기존 `normalizeProject()`의 duration clamp 동작을 그대로 둔다. 이번 수정은 헤드 트림·비파괴 분할의 애니메이션 앵커 정합성에 한정된다.
+
+### 실결함 수정: 레거시 프로젝트의 미기록 클립 이펙트 필드가 프리뷰 유령 페이드와 네이티브에서 깨지는 저장 파일을 만들던 문제 (2027-01-01)
+
+- **원인**:
+  - `normalizeProject()`는 클립의 수치·키프레임·크로마키·캡션/스티커는 정규화했지만, 범용 이펙트 필드 `blend`/`fit`/`colorPreset`/`transition`/`backgroundBlur`/`normalize`/`ducking`은 손대지 않았다. Rust `StudioClip`은 `#[serde(default)]`로 같은 키가 없는 파일을 `Normal/Contain/None/false`로 채우지만(예: `StudioBlend::Normal`, `StudioFit::Contain`, `StudioTransition::None`), TS는 v0·레거시/복구 JSON을 읽어도 이 필드들을 `undefined`로 남겼다.
+  - `transitionAlpha()`의 게이트가 `clip.transition !== "none"`이라 **필드가 없는 레거시 클립**을 활성 트랜지션으로 오판했다. 트랙에 클립이 2개 이상이면 `fadeOut = max(fadeOut, transitionDuration=0.35)`가 켜져 프리뷰의 `opacity`와 `clipAudioGain()`(=`volume × transitionAlpha`)이 클립 끝 0.35초 동안 1→0으로 페이드됐다. 같은 문서를 FFmpeg로 내보내면 Rust `clip_fades()`가 `transition.is_active()==false`(serde 기본 None)라 페이드가 없다 → 프리뷰↔내보내기 불일치.
+  - 같은 `undefined`가 `coversPreviewStage()`의 `clip.fit === "contain"` 분기를 건너뛰어, 9:16 스테이지의 16:9 MP4(contain, 레터박스)를 "풀프레임 커버"로 오인해 아래 트랙을 프리뷰에서 마운트하지 않았다(FFmpeg는 `StudioFit::Contain` 기본값으로 아래 트랙을 그린다).
+  - 손상·수기 편집·복구 파일의 enum 문자열(`"blend":"sparkle"`, `"transition":"spin"` 등)도 `decodeProjectValue()`가 받아들여 그대로 두었다. TS `encodeProjectFile()`은 이를 저장 파일에 그대로 다시 써서, 네이티브 `decode_project_file()`(`serde_json::from_value`)이 `unknown variant`로 거부하는 `.fmproj`를 만들어냈다(네이티브 프로젝트 목록에서도 사라진다).
+- **수정(`launcher/src/studio/model.ts` + 계약 테스트 + Rust ignored 증거 테스트; Rust 프로덕션 코드 무변경)**:
+  - `STUDIO_BLENDS`/`STUDIO_TRANSITIONS` 목록을 추가하고 `normalizeProject()` 클립 루프에서 7개 이펙트 필드를 Rust serde 기본값과 동일하게 정규화한다: `blend∈{normal,screen,multiply,overlay,lighten}→normal`, `fit∈{contain,cover}→contain`, `colorPreset∈COLOR_PRESETS→none`, `transition∈{none,fade,dissolve,slide,zoom,wipe}→none`, `backgroundBlur/normalize/ducking === true`만 true.
+  - 계약 테스트 `E1: legacy clip effect enums normalize to preview/Rust defaults` 추가: 레거시 키 누락 JSON의 7개 기본값, 1.7~1.9667초 프리뷰 alpha/transform opacity/audio gain=1(명시적 `transition:"none"` 참조와 동일), 잘못된 enum·boolean 문자열 clamp, `.fmproj` 저장→재로드 정규값 유지, `fit` 누락 9:16 컷팅이 아래 트랙을 유지함을 단언한다.
+  - Rust ignored 증거 테스트 `legacy_clip_defaults_ffmpeg_evidence` 추가: TS 모델이 만든 `reference.project.json`·`legacy.project.json`을 `render_core()`로 실제 H.264 렌더하고, 1.0~1.9667초 테일 프레임의 초록 채널 비율과 1.7~1.933초 오디오 `volumedetect` 피크를 TS 프리뷰 엔벨로프와 비교한다. TS가 실제로 저장한 `ts-reencoded-*.fmproj`는 Rust `decode_project_file()`로 다시 읽고 렌더한다.
+- **재현·실측** (`/mnt/ssd120/evidence/fullmoon-studio/legacy-clip-defaults/`, `comparison.json`·`SHA256SUMS` 포함):
+  - 픽스처: 320×320 `#22C55E`/`#2563EB` PNG 2장 + 440 Hz 4초 WAV, 640×360@30·16:9·비디오 트랙 이미지 2클립(0–2/2–4초)·오디오 트랙 톤 2클립(0–2/2–4초), `autoCrossfade=false`. 레거시 raw JSON은 현대 기본값이 명시된 참조 프로젝트에서 클립 이펙트 키 8개를 지운 형태다(`legacy.project.json` sha256 `9ca80f82…e705d4`, 전/후 단계 동일).
+  - 모델 수정 전(`pre-fix/model.json`): 디코드 결과 `blend/fit/colorPreset/transition/backgroundBlur/normalize/ducking=undefined`. 프리뷰 alpha·audio gain = **0.8571/0.5714/0.2857/0.1905/0.0952**(1.7/1.8/1.9/1.9333/1.9667초). `fit` 누락 9:16 컷팅 테스트는 참조 `["clip-lower","clip-top"]` 대비 **`["clip-top"]`**만 보였다. 잘못된 enum raw는 `blend="sparkle"`/`transition="spin"` 그대로 디코드되고 `transitionAlpha@1.9=0.2857`이었다.
+  - 계약 테스트 수정 전(`pre-fix/contract-test.log`): **118 pass / 1 fail** — `E1: legacy clip effect enums normalize to preview/Rust defaults`가 `undefined !== "normal"`로 실패.
+  - 실제 FFmpeg 수정 전(`pre-fix/ffmpeg.json`, `legacy-clip-defaults-legacy.mp4`): 레거시 raw를 Rust가 디코드하면 serde 기본값으로 전 테일 프레임 `exportOpacityRatio=1.000`(정상 그린 195.0), 참조 렌더와 `maxReferenceDelta=0.0`, `minExportOpacityRatio=1.000`, 오디오 테일 피크 델타 0 dB 유지 → **프리뷰 예측과 비교해 `maxVideoMismatch=0.9048`, `maxAudioMismatchDb=14.50 dB`** 불일치. TS가 저장한 `ts-reencoded-legacy.fmproj`는 네이티브 디코드 OK(`Normal/Contain/None/false`)+테일 1.0, `ts-reencoded-invalid.fmproj`는 네이티브 디코드 **거부**(`invalid-project: unknown variant 'sparkle', expected one of normal, screen, multiply, overlay, lighten`), `pass=true`(결함 재현).
+  - 모델 수정 후(`post-fix/model.json`): 7개 필드가 `normal/contain/none/none, false,false,false`, 프리뷰 alpha·audio gain 전 샘플 **1.000**, 잘못된 enum raw도 기본값으로 clamp(`transitionAlpha@1.9=1.000`), `fit` 누락 컷팅도 참조와 같은 `["clip-lower","clip-top"]`·`fit=contain`.
+  - 계약 테스트 수정 후(`post-fix/contract-test.log`): **119 pass / 0 fail**.
+  - 실제 FFmpeg 수정 후(`post-fix/ffmpeg.json`, `legacy-clip-defaults-legacy.mp4`): 같은 레거시 raw 렌더의 테일 `exportOpacityRatio=1.000`, 참조 델타 0.0, `maxVideoMismatch=0.000`, `maxAudioMismatchDb=0.10 dB`, `minExportOpacityRatio=1.000`. `ts-reencoded-legacy.fmproj`·`ts-reencoded-invalid.fmproj` 모두 네이티브 디코드 OK(후자는 `Normal/Contain/None/false`로 clamp)이고 두 렌더의 테일 비율 1.0, `pass=true`(일치 확인). 두 단계 모두 640×360·30fps·H.264/libx264·`gpu=false`.
+  - `comparison.json`에 전/후 모델·FFmpeg 요약과 주요 산출물 SHA256을 기록했고 `SHA256SUMS`로 모든 증거 파일을 검증했다.
+- **검증** (Haswell 4 logical cores Intel i5-4460, FFmpeg 7.1.5, Node v22.23.5, Rust/Cargo 1.100.0; `verification/environment.txt`):
+  - `npm test` → **175 passed / 0 failed**(`verification/npm-test.log`).
+  - `npx tsc --noEmit` → 통과, 출력 0바이트(`verification/tsc.log`).
+  - `npm run build` → 통과(`index-BGb6ScjQ.js` 498.96 kB / gzip 158.21 kB, `verification/npm-build.log`).
+  - `cargo test --offline -j 2 studio` → **46 passed / 0 failed / 24 ignored**(`verification/cargo-test-studio.log`; 신규 FFmpeg 증거 테스트 1건은 ignored). 별도로 `FULLMOON_LEGACY_PHASE=pre-fix|post-fix cargo test ... legacy_clip_defaults_ffmpeg_evidence -- --ignored` → 각각 **1 passed / 0 failed**(`pre-fix/ffmpeg-evidence.log`, `post-fix/ffmpeg-evidence.log`).
+  - `git diff --check` 통과. 테스트용 Vite/Chromium 서버는 사용하지 않았고, 실행한 Cargo·rustc·FFmpeg·ffprobe 잔여 프로세스 0개, 이번 run이 만든 scratch 디렉터리 정리 확인. `release/client-1231-rc`·메인 저장소·타 레인·Opus·push·프로덕션 무접촉. 로컬 커밋 1건 후 clean 유지.
+- **한계(정직)**:
+  - 실제 FFmpeg 실측은 이미지 2클립+톤 2클립(640×360@30, 4초) 단일 레거시 문서와 그 TS 저장 파일이다. 레거시 필드가 실제로 어떤 조합으로 누락됐는지는 빌드 이력에 따라 다르며, 이번 수정은 7개 이펙트 필드의 누락·오문자열을 모두 같은 기본값으로 정규화한다.
+  - 프리뷰 쪽 실측은 실제 브라우저 렌더가 아니라 TS 모델의 `transitionAlpha()`·`transformAt()`·`clipAudioGain()`·`visiblePreviewClipsAt()` 값과 실제 FFmpeg 렌더 픽셀/피크의 비교다. Chromium 픽셀 캡처나 UI 조작 E2E는 이번 범위가 아니다.
+  - `clip.kind`·`assetId`·`name` 등 Rust serde 기본값이 있는 다른 클립 필드는 이번 이펙트 필드 결함 범위 밖이라 정규화를 추가하지 않았다.
+
+
+### 실결함 수정: 레거시 크로마키 기본값이 TS 디코더와 Rust/FFmpeg에서 서로 달라 같은 파일의 키 알파가 어긋나던 문제 (2027-01-01)
+
+- **원인**:
+  - Rust `StudioChromaKey::default()`는 `similarity=0.25`, `blend=0.12`다. `StudioClip`/`StudioChromaKey`가 `#[serde(default)]`라 `"chromaKey":{"enabled":true,"color":"#00FF00"}`처럼 두 필드가 빠진 레거시 JSON을 네이티브 디코더와 `render_core()`가 읽으면 0.25/0.12가 채워진다.
+  - 반면 TS `normalizeProject()`, `blankClip()`, `chromaKeyRamp()`의 NaN/누락 fallback은 0.28/0.08이었다. 같은 레거시 문서가 브라우저(mock) 코어에서는 0.28/0.08, 네이티브 로드/직접 FFmpeg 경로에서는 0.25/0.12로 디코드되어 키 알파가 달라지고, TS가 다시 저장한 `.fmproj`에는 0.28/0.08이 고정됐다.
+  - `#C0FFC0` 고체 이미지를 키 `#00FF00`로 뺄 때 한계 거리 0.29535 기준 예상 알파는 0.28/0.08에서 **0.1918**, 0.25/0.12에서 **0.3779**로 약 **0.186** 차이다.
+- **수정(TS 프로덕션 코드만 변경, Rust 프로덕션 무변경 + 계약/증거 테스트 추가)**:
+  - `launcher/src/studio/chroma.ts`에 `CHROMA_KEY_DEFAULT_SIMILARITY=0.25`, `CHROMA_KEY_DEFAULT_BLEND=0.12`를 공용 상수로 선언하고 `chromaKeyRamp()`의 누락/NaN fallback에 사용한다.
+  - `launcher/src/studio/model.ts`의 `blankClip()` 기본 블록과 `normalizeProject()`의 누락/NaN fallback을 같은 상수로 통일해 Rust `StudioChromaKey::default()`와 일치시킨다. 명시적으로 저장된 유효 similarity/blend 값은 그대로 보존한다.
+  - 계약 테스트 `E3: legacy partial chroma-key blocks adopt the native FFmpeg defaults`를 추가하고 기존 크로마 정규화 기대값을 0.25/0.12로 갱신했다. 수정 전에는 부분 블록 디코드가 `0.28/0.08`을 내 1건 실패했고(`pre-fix/contract-test.log`), 수정 후 통과했다(`post-fix/contract-test.log`).
+  - Rust ignored 증거 테스트 `chroma_key_legacy_defaults_ffmpeg_evidence`를 추가해 raw 레거시 JSON과 TS 정규화 JSON을 모두 `render_core()`로 실제 H.264 렌더한다. Rust 프로덕션 코드는 바꾸지 않았다.
+- **재현·실측** (`/mnt/ssd120/evidence/fullmoon-studio/chroma-legacy-defaults/`, `comparison.json`·`SHA256SUMS` 포함):
+  - 픽스처: 640×360 `#C0FFC0` PNG + 투명 PNG, 640×360@30·16:9·이미지 클립 1개(0~1초), `autoCrossfade=false`. 레거시 raw는 `chromaKey`에 `enabled/color`만 남긴 문서다. 실제 렌더는 640×360·30fps·H.264/libx264·`gpu=false`, opaque(크로마 OFF)·canvas(투명)·raw 레거시·TS 정규화 4종이며, 중앙 RGB에서 `P = α·opaque + (1−α)·canvas` 최소제곱으로 α를 역산했다.
+  - 수정 전 TS 디코드(`pre-fix/model.json`): `similarity=0.28`, `blend=0.08`, 예상 프리뷰 알파 **0.19182**. 실제 FFmpeg에서 raw/네이티브 경로는 `chromakey=0x00FF00:0.2500:0.1200`으로 **α=0.38242**(중앙 RGB `[77,104,88]`), TS 정규화 경로는 `chromakey=0x00FF00:0.2800:0.0800`으로 **α=0.19602**(`[42,58,58]`), **차이 0.18639**. 예상 알파 대비 실측 오차는 TS 0.00421·Rust 기본 0.00454로 필터 수식이 맞고 기본값만 어긋났음을 확인했다.
+  - 수정 후 TS 디코드(`post-fix/model.json`): `similarity=0.25`, `blend=0.12`, 예상 프리뷰 알파 **0.37788**. raw·TS 정규화 렌더 모두 `chromakey=0x00FF00:0.2500:0.1200`, 실측 **α=0.38242**(`[77,104,88]`), **차이 0.00000**, 프리뷰 예측 오차 0.00454. 두 단계 모두 `ffmpeg.json`의 `pass=true`(수정 전은 불일치 재현, 수정 후는 일치 확인).
+  - 계약 테스트 수정 전 `node --experimental-strip-types --test --test-name-pattern='legacy partial chroma-key' scripts/studio-contract.test.ts` → **0 pass / 1 fail**(actual 0.28/0.08 vs expected 0.25/0.12), 수정 후 같은 명령 → **1 pass / 0 fail**.
+- **검증** (Haswell 4 logical cores Intel i5-4460, FFmpeg 7.1.5, Node v22.23.5, Rust/Cargo 1.100.0; `verification/environment.txt`):
+  - `npm test` → **176 passed / 0 failed**(`verification/npm-test.log`).
+  - `npx tsc --noEmit` → 통과, 출력 0바이트(`verification/tsc.log`).
+  - `npm run build` → 통과(`index-BP2bcjVe.js` 498.97 kB / gzip 158.23 kB, `verification/npm-build.log`).
+  - `cargo test --offline -j 2 studio` → **46 passed / 0 failed / 25 ignored**(`verification/cargo-test-studio.log`; 신규 FFmpeg 증거 테스트 1건은 ignored). 별도로 `FULLMOON_CHROMA_PHASE=pre-fix|post-fix cargo test --offline -j 2 chroma_key_legacy_defaults_ffmpeg_evidence -- --ignored` → 각각 **1 passed / 0 failed**(`pre-fix/ffmpeg-evidence.log`, `post-fix/ffmpeg-evidence.log`).
+  - `git diff --check` 통과. 테스트용 Vite/Chromium은 사용하지 않았고 실행한 Cargo·rustc·FFmpeg·ffprobe 잔여 프로세스 0개 확인. 이번 run의 scratch 디렉터리는 테스트 종료 시 정리됐다. `release/client-1231-rc`·메인 저장소·타 레인·Opus·push·프로덕션 무접촉. 로컬 커밋 1건 후 clean 유지.
+- **한계(정직)**:
+  - FFmpeg 실측은 640×360 고체 `#C0FFC0` 이미지 1클립(1초)의 중앙 내부 픽셀 1개 조건이다. 텍스처·경계·3×3 이웃 평균·키 색상별 민감도와 4K 캔버스는 별도 실측하지 않았다.
+  - 프리뷰 예측은 실제 Chromium 렌더 픽셀이 아니라 `chromaKeyMatrix()`/`CHROMA_SQUARE_TABLE`/`chromaKeyRamp()`를 고체 픽셀에 적용한 TS 수식 값이며, 실제 FFmpeg H.264 디코드 프레임의 알파와 비교했다. UI 조작 E2E는 이번 범위가 아니다.
+  - 수정은 누락/NaN 크로마 필드의 기본값 정합성에 한정된다. 사용자가 명시적으로 저장한 0.28/0.08 등 유효 값은 의도대로 유지한다.
+
+
+### 실결함 수정: 프레임 경계 밖 트림 인점이 프리뷰(영상 1프레임·오디오 위상)와 FFmpeg 내보내기에서 어긋나던 문제 (2027-01-01)
+
+- **원인**:
+  - Rust `align_source_start_to_frame()`는 비디오 에셋을 쓰는 미디어 클립의 인점을 30fps 기준 ceil 프레임 경계로 올린 뒤 `-ss`용 0.1ms 가드만 뺀 값을 사용한다. FFmpeg 정확 탐색은 요청 시각 이상의 첫 프레임(PTS ≥ 요청)에서 시작하므로, `sourceStart=0.05`인 30fps 클립은 프레임 2(0.066667s, `-ss 0.0665667`)부터 내보낸다.
+  - 반면 수정 전 TS `previewSourceTarget()`과 `PreviewAudio`는 원본 `clip.sourceStart=0.05`를 그대로 썼다. Chromium `<video>`는 `currentTime` 이하의 마지막 프레임을 보여줘 프레임 1(0.033333s)에 멈췄고, `<audio>`는 0.05s에서 시작했다. Inspector의 `원본 시작` 0.05초 스텝이나 프레임 경계 밖 플레이헤드에서 분할하면 프리뷰와 내보내기가 영상 1프레임·오디오 약 16.5ms 어긋났다.
+  - `normalizeProject()`가 에셋 `fps`를 정수로 반올림해 29.97/23.976 같은 NTSC 프레임레이트를 30/24로 바꾸는 문제도 있었다. 그러면 TS 프리뷰의 ceil 그리드가 Rust/FFmpeg의 실제 fps 그리드와 달라진다.
+- **수정(TS/UI 프로덕션 코드만 변경, Rust 프로덕션 무변경 + 계약/증거 테스트 추가)**:
+  - `launcher/src/studio/model.ts`에 Rust와 같은 ceil 그리드의 `alignSourceStartToFrame()`과 비디오 미디어 클립에만 적용하는 `previewClipSourceStart()`를 추가했다. `previewSourceTarget()`은 이 정렬된 인점에서 시작하고 기존 프리즈 전용 마지막 프레임 clamp는 유지한다. 오디오·이미지 클립은 원래 `sourceStart`를 보존한다.
+  - Chromium은 미디어 `currentTime`을 마이크로초 단위로 자르고 그 이하 마지막 프레임을 표시하므로, 정확히 `2/30=66666.67µs`로 시크하면 66666µs가 되어 프레임 1이 보인다. `previewSeekTime()`은 목표 프레임 안쪽으로 1.5µs만 더해(`previewSeekTime(2/30)=0.066668`) 프레임 2를 표시하게 한다.
+  - `launcher/src/screens/StudioPreview.tsx`의 영상 시크는 `previewSeekTime(decision.syncTarget)`을, `PreviewAudio`는 `previewClipSourceStart(clip, asset) + sourceAt`을 사용하도록 바꾸고 `asset` 메타데이터를 전달한다.
+  - `normalizeProject()`는 에셋 `fps`의 소수 값을 보존해 29.97/23.976에서도 Rust 그리드와 일치시킨다. 계약 테스트 `E3: off-grid trim in-point aligns preview video/audio with the FFmpeg export frame grid`와 Rust ignored 증거 테스트 `trim_frame_align_ffmpeg_evidence`를 추가했다.
+- **재현·실측** (`/mnt/ssd120/evidence/fullmoon-studio/trim-frame-align/`, `comparison.json`·`SHA256SUMS` 포함):
+  - 픽스처: 480×270@30·2초 H.264 lossless 영상. 각 프레임 luma를 `Y=16+3*N`으로 번호화했고(프레임 1 RGB `[3,3,3]`, 프레임 2 `[7,7,7]`), 원본 0.5초에 1kHz 톤 버스트를 넣었다. 프로젝트는 640×360@30, 클립 1개 `sourceStart=0.05`, duration 1초이며 headless Chromium 160.0.8195.19로 실제 Vite Studio UI를 조작해 `<video>`/`<audio>` 상태를 읽었다.
+  - 수정 전(`pre-fix/browser.json`, `pre-fix/ffmpeg.json`): 브라우저 `<video>` `currentTime=0.05`·RGB `[3,3,3]` → **프레임 1 표시**, `<audio>` `currentTime=0.05`. 실제 FFmpeg `render_core()` 렌더는 `plannedInputSeekSec=0.0665667`, 첫 프레임 `[2,3,4,5]`, 톤 시작 `0.43354s`였고 프리뷰 예상 톤 `0.45s`와 비교해 **프레임 델타 −1**, **오디오 위상 +0.01646s**였다(`ffmpeg.json pass=true`는 불일치 재현 확인).
+  - 수정 후(`post-fix/browser.json`, `post-fix/ffmpeg.json`): 브라우저 `<video>` `currentTime=0.066668`·RGB `[7,7,7]` → **프레임 2 표시**, `<audio>` `currentTime=0.066666`, 오류 0. FFmpeg도 첫 프레임 `[2,3,4,5]`, 톤 `0.43354s`로 동일했고 TS 모델 예상 톤 `0.43333s`와 **프레임 델타 0**, **오디오 위상 −0.000208s**, `modelAlignedWithExport=true`, `pass=true`였다.
+  - 계약 테스트는 수정 전 `node --experimental-strip-types --test --test-name-pattern='off-grid trim in-point' scripts/studio-contract.test.ts` → **0 pass / 1 fail**(`alignSourceStartToFrame` 미존재), 수정 후 같은 명령 → **1 pass / 0 fail**. Rust 증거 테스트는 `FULLMOON_TRIM_FRAME_PHASE=pre-fix|post-fix`로 각각 실제 FFmpeg 렌더 후 **1 passed / 0 failed**.
+- **검증** (Haswell 4 logical cores Intel i5-4460, FFmpeg 7.1.5, Node v22.23.5, Rust/Cargo 1.100.0, Chromium 160.0.8195.19; `verification/environment.txt`):
+  - `npm test` → **177 passed / 0 failed**(`verification/npm-test.log`).
+  - `npx tsc --noEmit` → 통과, 출력 0바이트(`verification/tsc.log`).
+  - `npm run build` → 통과(`index-Dm2WuabF.js` 499.39 kB / gzip 158.35 kB, `verification/npm-build.log`).
+  - `cargo test --offline -j 2 studio` → **46 passed / 0 failed / 26 ignored**(`verification/cargo-test-studio.log`; 신규 FFmpeg 증거 테스트 1건은 ignored). 별도로 `FULLMOON_TRIM_FRAME_PHASE=pre-fix|post-fix cargo test --offline -j 2 trim_frame_align_ffmpeg_evidence -- --ignored` → 각각 **1 passed / 0 failed**(`pre-fix/ffmpeg-evidence.log`, `post-fix/ffmpeg-evidence.log`).
+  - `git diff --check` 통과. 테스트용 Vite는 lane 전용 포트 5957에서 실행 후 스크립트 트랩으로 종료했고 headless Chromium도 즉시 종료되어 잔여 프로세스 0개·포트 닫힘을 확인했다. 실행한 Cargo·rustc·FFmpeg·ffprobe 잔여 프로세스도 0개이며 scratch 디렉터리는 테스트 종료 시 정리됐다. `release/client-1231-rc`·메인 저장소·타 레인·Opus·push·프로덕션 무접촉. 로컬 커밋 1건 후 clean 유지.
+- **한계(정직)**:
+  - 실제 실측은 640×360@30 단일 클립의 정지 스크럽 1조건이며 Chromium 160과 FFmpeg 7.1.5에 한정된다. 재생 중 연속 시크·속도 변경·역재생·다중 트랙 조합과 23.976/29.97의 실제 FFmpeg 렌더는 별도 실측하지 않았다(소수 fps 보존은 계약 테스트로 검증).
+  - 프리뷰 오디오는 같은 ceil 그리드에서 시작하지만 컨테이너/시크 양자화로 실측 톤 위상차가 −0.208ms 남는다(허용치 3ms). 샘플 단위 완전 일치는 아니다.
+  - 프로젝트 출력 fps 그리드나 타임라인 썸네일 생성 방식은 바꾸지 않았다. 수정 범위는 클립 인점의 프리뷰 정렬, Chromium 마이크로초 시크 보정, 에셋 소수 fps 보존이다.
+
+### 실결함 수정: 로컬 MP4 내보내기 프리셋이 프로젝트 해상도·fps·비율 대신 1080p60 16:9로 강제 변환하던 문제 (2027-01-01)
+
+- **원인**:
+  - `EXPORT_PRESETS`의 `local` 항목이 `1920×1080 · 60fps · 16:9`로 고정돼 있었고, `presetToRenderRequest()`가 클론한 프로젝트의 `width/height/fps/aspect`를 그 값으로 덮어썼다. `ExportDialog`의 해상도/fps 표시도 같은 고정 테이블 값을 읽었다.
+  - UI 문구(`studio.presetLocalDesc`: "현재 프로젝트 설정으로 고화질 MP4를 만들어요.")와 달리 1080×1920@30 9:16 프로젝트에서 "로컬 MP4"를 내보내면 TS 요청과 실제 FFmpeg 출력이 1920×1080@60 16:9가 되어, 9:16 프리뷰와 내보내기 구도가 어긋났다.
+- **수정(TS/UI 프로덕션만 변경, Rust 프로덕션 무변경 + ignored FFmpeg 증거 테스트 추가)**:
+  - `launcher/src/studio/model.ts`에 `resolveExportPreset(project, presetId)`를 추가했다. `local`만 프로젝트의 `width/height/fps/aspect`를 상속한 새 프리셋 객체를 돌려주고, YouTube 1080p/4K·Shorts·Discord·Clip SNS 프리셋은 기존 고정 규격을 그대로 유지한다. `EXPORT_PRESETS` 테이블은 변형하지 않는다.
+  - `presetToRenderRequest()`가 이 해석 결과를 쓰도록 바꿔 `StudioRenderRequest`의 `width/height/fps`와 `project.*`가 같은 프로젝트 설정으로 채워지게 했다. `local`은 `backgroundBlur` 강제 적용이 없다(기존과 동일).
+  - `ExportDialog`(`launcher/src/screens/ClipStudio.tsx`)가 표시용 해상도/fps/비율도 `resolveExportPreset(project, presetId)`로 계산해, 다이얼로그에 보이는 값과 실제 요청·출력이 일치한다.
+  - 계약 테스트 `E4: local export preset inherits the live project resolution, fps and aspect`와 Rust ignored 증거 테스트 `local_preset_project_settings_ffmpeg_evidence`를 추가했다.
+- **재현·실측** (`/mnt/ssd120/evidence/fullmoon-studio/local-preset-project-settings/`, `comparison.json`·`SHA256SUMS` 포함):
+  - 픽스처는 1080×1920@30 2초 H.264+AAC(`testsrc2`+`sine`), 프로젝트는 1080×1920·30fps·9:16에 1초 미디어 클립 1개다. `make-request.mjs`가 실제 TS `presetToRenderRequest(project, "local", undefined, dest)`로 요청을 만들고, Rust가 그 JSON을 `StudioRenderRequest`로 역직렬화해 `render_core()`로 실제 FFmpeg 렌더를 수행한다.
+  - 수정 전(`pre-fix/model.json`, `pre-fix/ffmpeg.json`): 라이브 프로젝트 **1080×1920@30 9:16** → TS 요청 **1920×1080@60 16:9**(`requestMatchesLiveProject=false`) → 실제 FFmpeg 출력 **1920×1080 · r_frame_rate=60/1 · avg_frame_rate=60/1 · DAR=16:9 · libx264 · 190,099 bytes**(`outputMatchesLiveProject=false`; `pass=true`는 불일치 재현 확인).
+  - 수정 후(`post-fix/model.json`, `post-fix/ffmpeg.json`): TS 요청 **1080×1920@30 9:16**, 실제 FFmpeg 출력 **1080×1920 · r_frame_rate=30/1 · avg_frame_rate=30/1 · DAR=9:16 · libx264 · 529,826 bytes**(`requestMatchesLiveProject=true`, `outputMatchesRequest=true`, `outputMatchesLiveProject=true`, `pass=true`).
+  - 계약 테스트는 수정 전 `node --experimental-strip-types --test --test-name-pattern='local export preset inherits' scripts/studio-contract.test.ts` → **0 pass / 1 fail**(`model.resolveExportPreset is not a function`), 수정 후 같은 명령 → **1 pass / 0 fail**(`post-fix/contract-test.log`). 같은 테스트에서 기존 고정 프리셋(YouTube 1080p60·Shorts 9:16·Discord 8MB) 규격 유지와 원본 프로젝트 비변형도 확인한다.
+  - Rust 증거 테스트는 `FULLMOON_LOCAL_PRESET_PHASE=pre-fix|post-fix cargo test --offline -j 2 local_preset_project_settings_ffmpeg_evidence -- --ignored`로 각각 실제 FFmpeg 렌더 후 **1 passed / 0 failed**(`pre-fix/ffmpeg-evidence.log`, `post-fix/ffmpeg-evidence.log`).
+- **검증** (Haswell 4 logical cores Intel i5-4460, FFmpeg 7.1.5, Node v22.23.5, Rust/Cargo 1.100.0; `verification/environment.txt`):
+  - `npm test` → **178 passed / 0 failed**(`verification/npm-test.log`).
+  - `npx tsc --noEmit` → 통과, 출력 0바이트(`verification/tsc.log`).
+  - `npm run build` → 통과(`index-YVqd0ImV.js` 499.49 kB / gzip 158.39 kB, `verification/npm-build.log`).
+  - `cargo test --offline -j 2 studio` → **46 passed / 0 failed / 27 ignored**(`verification/cargo-test-studio.log`; 신규 FFmpeg 증거 테스트 1건은 ignored).
+  - `git diff --check` 통과. 테스트용 Vite/Chromium은 기동하지 않았고 Cargo·rustc·FFmpeg·ffprobe 잔여 프로세스도 0개다. `release/client-1231-rc`·메인 저장소·타 레인·Opus·push·프로덕션 무접촉. 로컬 커밋 1건 후 clean 유지.
+- **한계(정직)**:
+  - 실측은 1080×1920@30 9:16 프로젝트 1조건(1초 클립, H.264)이며 FFmpeg 7.1.5에 한정된다. 임의 해상도·fps(예: 29.97, 4:3, 1:1)나 4K/장시간 로컬 내보내기, HEVC/AV1 코덱의 로컬 프리셋 실렌더는 별도로 실측하지 않았다(고정 프리셋 회귀는 계약 테스트로만 확인).
+  - 브라우저 UI에서 ExportDialog를 열어 해상도 표시를 읽는 E2E는 수행하지 않았고, 다이얼로그 표시값과 요청의 연결은 계약 테스트(`const preset = resolveExportPreset(project, presetId);` 포함)로 검증했다.
+  - 프로젝트 파일이 수동 편집돼 `width/height`가 홀수이거나 320 미만·7680 초과, `fps`가 15~60 밖인 경우 `local` 프리셋은 프로젝트 값을 그대로 보내므로 Rust `render_core()`가 기존 검증 오류로 거부한다(값 보정은 이번 수정 범위 밖).
+
+### 실결함 수정: 무음 클립 라이브러리 소스가 프리뷰에서 음악 베드를 거짓 더킹하던 문제 (2027-01-01)
+
+- **원인**:
+  - 클립 라이브러리 인덱스의 `Clip`에는 오디오 스트림 메타데이터가 없다. 고급 편집 진입 시 `createProjectFromClip()`이 소스 자산을 `hasAudio: true`로 하드코딩하므로, 오디오가 전혀 없는 OBS/게임 클립도 프리뷰 믹스에서 "보이스"로 취급됐다. 같은 시각에 Auto ducking 음악 베드가 있으면 `audioMixAt()`이 베드 게인을 **0.28**로 떨어뜨리고 `PreviewStage`는 무음 비디오용 `<audio>`까지 마운트했다.
+  - 반대로 네이티브 내보내기 `resolve_project_media()`는 `probe_media()`로 파일을 다시 조사해 `has_audio=false`를 얻고, `build_audio_node()`/오디오 트랙 루프에서 그 입력을 아예 건너뛴다. 즉 프리뷰는 베드를 더킹하고 FFmpeg 출력은 더킹하지 않는 불일치가 발생했다.
+  - `StudioPreview`의 기존 `studio_peaks` 호출은 이미 같은 파일을 ffprobe하고, 무음이면 `{buckets: [], channels: 0, peak: 0}`을 돌려주지만, 그 결과를 `asset.hasAudio` 판정에 반영하지 않았다.
+- **수정(TS/UI 프로덕션만 변경, Rust 프로덕션 로직 무변경 + ignored FFmpeg 증거 테스트 추가)**:
+  - `launcher/src/studio/model.ts`: `audioProbeHasStream(result)`와 `applySilentAssetAudio(assets, silent)`를 추가했다. 전자는 `channels === 0 && buckets.length === 0`일 때만 `false`(스트림 없음), `channels > 0`일 때 `true`, 불완전/MockCore 페이로드에서는 `null`(선언값 보수 유지)을 돌려준다. 후자는 `hasAudio:false, channels:0` 오버레이 맵을 만들며 저장 프로젝트의 자산 객체는 변경하지 않는다.
+  - `launcher/src/screens/StudioPreview.tsx`: 기존 `studio_peaks` 응답을 `audioProbeHasStream()`으로 판정해 `silentAssets`와 `previewSilenceCache`(재마운트 시 `previewPeakCache` 히트로 무음 판정을 잃지 않도록)에 기록하고, `effectiveAssets`를 `audioMixAt()`, `projectHasAudio()`, `AudioMeter`, `PreviewStage`(`<audio>` 마운트 포함)에 전달한다. 추가 ffprobe 호출은 없다. 선택한 무음 자산은 프리뷰 믹스/미터에서 빠지고 더킹 판정에서도 제외된다.
+  - `launcher/scripts/studio-contract.test.ts`: `E3: silent clip-library source does not duck the preview mix after studio_peaks` 계약 테스트를 추가했다. 프로브 페이로드 판정, 원본 자산 비변형, 무음 소스 제외·베드 게인 0.28→1.0, 실제 오디오 스트림 유지, `StudioPreview` 배선 문자열을 검증한다.
+  - `launcher/src-tauri/src/studio.rs`: `clip_source_silent_ducking_ffmpeg_evidence`(ignored) 추가. TS가 실제 `createProjectFromClip()`+`presetToRenderRequest()`로 만든 요청을 Rust가 역직렬화하고, 실제 `probe_media()`/`peaks_for()`와 `render_core()` FFmpeg 렌더로 베드 구간 피크를 측정해 TS 프리뷰 계약과 대조한다.
+- **재현·실측** (`/mnt/ssd120/evidence/fullmoon-studio/clip-source-silent-ducking/`, `comparison.json`·`SHA256SUMS` 포함):
+  - 픽스처: `silent-clip.mp4`(320×320@30 2초 H.264, 오디오 스트림 0개, `-an`)와 `tone-bed.wav`(48 kHz stereo 2초 440 Hz, 피크 0.3). 프로젝트는 `createProjectFromClip("silent-clip")` 뒤 베드 자산+오디오 트랙 클립(`ducking:true, normalize:false, volume:1`), 캔버스는 4코어 부하를 줄이기 위해 640×360@30으로 낮췄다(오디오 라우팅과 무관).
+  - 수정 전 TS(`pre-fix/model.json`): 소스 자산 `hasAudio:true` → 프리뷰 믹스에 소스 게인 1과 베드 **0.28**이 함께 존재(`rawPhantomDuck=true`), 리컨사일 API 없음.
+  - 수정 전 계약 테스트(`pre-fix/contract-test.log`): `node --experimental-strip-types --test --test-name-pattern='silent clip-library source' scripts/studio-contract.test.ts` → **0 passed / 1 failed**(`model.audioProbeHasStream is not a function`). 수정 후 같은 명령 → **1 passed / 0 failed**(`post-fix/contract-test.log`).
+  - 실제 FFmpeg(`pre-fix/ffmpeg.json`, `post-fix/ffmpeg.json`): 두 phase 모두 `probe_media.hasAudio=false`, `peaks_for` = `buckets:[], channels:0, peak:0.0`, 필터그래프에 무음 입력 `[0:a]` **0회**, 베드 `[1:a]` **1회**, `volume=0.2800:enable='` 더킹 **0회**로 렌더됐다. 0.5초 구간 베드 피크는 **0.305403 (-10.30 dB)**로 unity(0.3)와 일치하며, 더킹됐다면 약 **0.084**였을 값과 명확히 구분된다. 렌더 출력은 640×360@30 H.264 2.0초·**199,170 bytes**(양 phase 동일).
+  - 수정 후 TS(`post-fix/model.json`): `audioProbeHasStream({buckets:[],channels:0})=false` → `applySilentAssetAudio`가 소스 자산을 `hasAudio:false, channels:0`으로 오버레이(저장 자산은 `hasAudio:true` 유지) → 프리뷰 베드 게인 **1.0**, 소스 믹스 항목 없음(`reconciledUnducks=true`, `reconciledRemovesVoice=true`), FFmpeg 출력과 일치한다.
+  - Rust 증거 테스트는 `FULLMOON_SILENT_DUCK_PHASE=pre-fix|post-fix cargo test --offline -j 2 clip_source_silent_ducking_ffmpeg_evidence -- --ignored`로 각각 **1 passed / 0 failed**(`pre-fix/ffmpeg-evidence.log`, `post-fix/ffmpeg-evidence.log`). pre-fix는 "프리뷰 0.28 더킹 vs FFmpeg unity" 불일치를 재현하고, post-fix는 "프리뷰 unity vs FFmpeg unity" 일치를 확인한다.
+- **검증** (Haswell 4 logical cores Intel i5-4460, FFmpeg 7.1.5, Node v22.23.5, Rust/Cargo 1.100.0; `verification/environment.txt`):
+  - `npm test` → **179 passed / 0 failed**(`verification/npm-test.log`).
+  - `npx tsc --noEmit` → 통과, 출력 0바이트(`verification/tsc.log`).
+  - `npm run build` → 통과(`index-DxSS0KMF.js` **500.02 kB / gzip 158.60 kB**, `verification/npm-build.log`).
+  - `cargo test --offline -j 2 studio` → **46 passed / 0 failed / 28 ignored**(`verification/cargo-test-studio.log`; 신규 FFmpeg 증거 테스트 1건은 ignored).
+  - `git diff --check` 통과. 테스트용 Vite/Chromium은 기동하지 않았고 Cargo·rustc·FFmpeg·ffprobe 잔여 프로세스도 0개다. `release/client-1231-rc`·메인 저장소·타 레인·Opus·push·프로덕션 무접촉. 로컬 커밋 1건 후 clean 유지.
+- **한계(정직)**:
+  - 실측은 2초 합성 무음 H.264 + 440 Hz 스테레오 베드 1조건(640×360@30)이며 실제 OBS 리플레이 파일·5.1/7.1·HE-AAC·장시간 타임라인·다중 무음 보이스는 별도로 측정하지 않았다.
+  - 오디오 믹스 일치 실측이며 픽셀 비교는 이번 수정의 대상이 아니다. 브라우저 UI에서 고급 편집 버튼을 눌러 미터를 읽는 E2E는 수행하지 않았고, 모델 계약 테스트와 `StudioPreview` 배선 단언, 실제 TS 빌드 요청을 사용한 Rust FFmpeg 렌더로 검증했다.
+  - 수정은 추가 ffprobe 호출을 만들지 않고 기존 `studio_peaks` 응답을 재사용한다. 이 응답이 도착하기 전(또는 IPC가 실패한 경우)에는 보수적으로 선언된 `hasAudio:true`가 유지되므로 짧은 순간 기존 더킹이 보일 수 있다. MockCore/불완전 페이로드는 무음 판정을 하지 않는다.
+
+### 실결함 수정: 엔드 트림·인스펙터 길이 입력이 미래 키프레임을 절단점으로 clamp해 남은 애니메이션과 컷 프레임 값을 바꾸던 문제 (2027-01-01)
+
+- **원인**:
+  - `trimClip(project, clipId, "end", t)`와 인스펙터의 길이 입력(`updateClip(project, clipId, { duration })`)은 `clip.duration`만 줄이고 `clip.keyframes`를 절단점 기준으로 다시 만들지 않았다. 이어서 `normalizeProject()`가 모든 키프레임 `at`을 새 `duration`으로 clamp하고 같은 시각의 키프레임을 나중 값으로 덮어쓴다.
+  - 4초 클립(linear `0s=0.3 → 2s=0.9 → 4s=0.3`)을 3초로 엔드 트림하면 4초 키프레임이 3초로 clamp돼 `2s..4s` 구간이 `2s..3s`로 압축됐다. 트림 **전** 2.5초 프레임은 scale 0.75, 3.0초는 0.60이었는데 트림 **후**에는 0.60과 0.30이 돼 남아 있던 구간 전체의 애니메이션이 달라졌다. 프리뷰 `transformAt()`과 FFmpeg `keyframe_value_expr()`가 같은 키프레임 목록을 쓰므로 내보내기도 같은 왜곡 곡선을 렌더했다.
+  - 정확히 기존 키프레임 위(2초)를 자르면 더 심각했다. 4초 키프레임이 2초로 clamp되며 normalize의 동시각 dedupe가 **먼저 있던 0.9 키프레임(`k1`)을 나중 0.3 키프레임(`k2`)으로 덮어써** 컷 프레임 값이 0.9 → 0.3으로 바뀌고 id까지 바뀌었다.
+  - 직전 `kf-head-trim` 수정에서 "엔드 트림은 기존 normalizeProject()의 duration clamp 동작을 그대로 둔다"고 기록한 한계가 정확히 이 결함이다.
+- **수정(`launcher/src/studio/model.ts` + 계약 테스트 + Rust ignored 증거 테스트; Rust 프로덕션 코드 무변경)**:
+  - `remapEndKeyframes(keyframes, duration)`를 추가했다. 새 `duration`에 정확히 있는 키프레임(1 ms 허용오차)은 값·id·easing을 보존한 채 경계에 두고 그 뒤만 버린다. 키프레임 사이를 자르면 `findKeyframeAt()`/`sampleKeyframeAt()`으로 절단점 값을 샘플링하고 구간의 outgoing easing을 유지한 새 경계 키프레임을 `at = duration`에 만든다. 그래야 `normalizeProject()`의 clamp가 더 이상 곡선을 압축하지 않는다. 키프레임 없음·이미 duration 이내·엔드 **확장** 시에는 목록을 건드리지 않아, 삭제된 꼬리 키프레임이 확장으로 되살아나거나 불필요한 경계 키가 생기지 않는다.
+  - `trimClip(..., "end", ...)`는 `syncClipSpanToDuration()` 뒤에 `remapEndKeyframes()`를 호출한다. `updateClip()`의 duration 패치는 이전 duration과 키프레임 목록을 patch 적용 전에 캡처해, 키프레임을 명시적으로 교체하지 않았고 실제 duration이 바뀐 경우에만 같은 remap을 적용한다. 같은 duration을 다시 적용하는 no-op(그리고 `syncClipSpanToDuration()`이 duration을 되돌린 경우)은 곡선을 재작성하지 않는다.
+  - 계약 테스트 `E3: end trimming a keyframed clip preserves the curve and cut-frame value`를 추가하고, 기존 헤드 트림 테스트 끝의 낡은 엔드 트림 clamp 기대를 제거했다. 선형 구간 전 구간(0~3초)의 scale·posX 일치, 정확한 키프레임 경계(id·값 보존), ease-in-out 절단점 샘플(0.6)과 easing 유지, 인스펙터 `duration` 입력 동치, 동일 duration 재적용 no-op, 엔드 확장 시 키프레임 유지를 단언한다.
+  - 실제 FFmpeg 증거 테스트 `keyframe_end_trim_parity_evidence`(ignored)를 추가했다. TS 모델이 생성한 `reference.project.json`과 `trimmed.project.json`을 `render_core()`로 각각 H.264/libx264 렌더하고, 같은 타임라인 프레임(2.0/2.2/2.5/2.8/2.9667초)의 초록 사각형 bounding box와 컨테이너 길이를 비교한다. 공용 테스트 헬퍼 `rgb_frame_from_mp4()`의 디코드에도 `-threads 2 -filter_threads 1`을 지정해 저스레드 정책을 따랐다.
+- **재현·실측** (`/mnt/ssd120/evidence/fullmoon-studio/kf-end-trim/`, `comparison.json`·`SHA256SUMS` 포함):
+  - 픽스처: 320×320 단색 `#22C55E` PNG(`fixtures/keyframe-square.png`), 640×360@30·16:9·4초 이미지 클립 1개, linear 키프레임 `0s=0.3 / 2s=0.9 / 4s=0.3`, `youtube-1080p60` 프리셋 요청을 640×360@30·3,500 kbps로 스케일다운한 실제 `render_core()` 렌더.
+  - 모델 수정 전(`pre-fix/model.json`): 엔드 트림 키프레임 `[k0@0=0.3, k1@2=0.9, k2@3=0.3]`. 샘플 scale은 2.2초 **0.78**(참조 0.84), 2.5초 **0.60**(0.75), 2.8초 **0.42**(0.66), 3.0초 **0.30**(0.60)로 `maxTrimVsReferenceScaleDelta=0.3`. 2초 경계 트림은 `[k0@0=0.3, k2@2=0.3]`로 `k1`을 잃고 컷 값이 0.9 → 0.3. ease-in-out 절단점도 0.6 → 0.3. 인스펙터 `updateClip({duration:3})`도 동일하게 왜곡됐다.
+  - 모델 수정 후(`post-fix/model.json`): 엔드 트림 키프레임 `[k0@0=0.3, k1@2=0.9, <신규>@3=0.6]`(경계 easing linear, id `k0`·`k1` 보존). 샘플 scale 2.0~3.0초 전부 참조와 동일(0.90/0.84/0.75/0.66/0.63/0.61/0.60), `maxTrimVsReferenceScaleDelta=0`·`trimmedMatchesInspector=true`. 2초 경계 트림은 `[k0@0=0.3, k1@2=0.9]`로 값·id 보존. ease-in-out 절단점 0.6 일치, 경계 easing `ease-in-out` 유지, 부분 구간 중간 최대 편차 0.0576(아래 한계 참조). 엔드 확장 시 키프레임 목록 불변.
+  - 계약 테스트 수정 전(`pre-fix/contract-test.log`): `node --experimental-strip-types --test --test-name-pattern='end trimming a keyframed clip' scripts/studio-contract.test.ts` → **0 passed / 1 failed**(기대 `[0.3,0.9,0.6]` vs 실제 `[0.3,0.9,0.3]`). 수정 후 같은 명령 → **1 passed / 0 failed**, 관련 인스펙터 duration 테스트 포함 실행(`post-fix/contract-test.log`) → **2 passed / 0 failed**.
+  - 실제 FFmpeg 수정 전(`pre-fix/ffmpeg.json`, `kf-end-trim-pre-fix.mp4`, `kf-end-trim-reference.mp4`): 초록 박스 폭이 참조 **323 / 302 / 268 / 237 / 220 px**(2.0/2.2/2.5/2.8/2.9667초)인데 엔드 트림은 **323 / 280 / 216 / 150 / 114 px**로 가속 수축했다. `maxWidthDeltaPx=106`, `maxHeightDeltaPx=103`, `referenceWidthSpanPx=103` vs `trimmedWidthSpanPx=209`, `pass=true`(불일치 재현). 두 출력 길이는 참조 4.0초·트림 3.0초, 640×360@30·`libx264`·gpu=false·ffprobe `h264` 1스트림, 크기 26,257 / 21,082 bytes다.
+  - 실제 FFmpeg 수정 후(`post-fix/ffmpeg.json`, `kf-end-trim-post-fix.mp4`, `kf-end-trim-reference.mp4`): 참조·트림 모두 **323 / 302 / 268 / 237 / 220 px**로 프레임별 완전 일치(`maxWidthDeltaPx=0`, `maxHeightDeltaPx=0`, `referenceWidthSpanPx=103`, `trimmedWidthSpanPx=103`, `pass=true`). 길이 4.0초/3.0초, 크기 26,257 / 20,636 bytes.
+  - Rust 증거 테스트는 `FULLMOON_KF_END_TRIM_PHASE=pre-fix|post-fix cargo test --offline -j 2 keyframe_end_trim_parity_evidence -- --ignored`로 각각 **1 passed / 0 failed**(`pre-fix/ffmpeg-evidence.log`, `post-fix/ffmpeg-evidence.log`). pre-fix는 "같은 타임라인 프레임의 참조 vs 트림 106 px 불일치"를 재현하고, post-fix는 5프레임 전부 0 px 일치를 확인한다.
+- **검증** (Haswell 4 logical cores Intel i5-4460, FFmpeg 7.1.5, Node v22.23.5, Rust/Cargo 1.100.0; `verification/environment.txt`):
+  - `npm test` → **180 passed / 0 failed**(`verification/npm-test.log`, 직전 179건 + 신규 계약 테스트 1건).
+  - `npx tsc --noEmit` → 통과, 출력 0바이트(`verification/tsc.log`).
+  - `npm run build` → 통과(`index-R3UfwwgH.js` **500.62 kB / gzip 158.76 kB**, `verification/npm-build.log`).
+  - `cargo test --offline -j 2 studio` → **46 passed / 0 failed / 29 ignored**(`verification/cargo-test-studio.log`; 신규 FFmpeg 증거 테스트 1건은 ignored, 직전 28 ignored + 신규 1건).
+  - `git diff --check` 통과. 테스트용 Vite/Chromium은 기동하지 않았고 Cargo·rustc·FFmpeg·ffprobe 잔여 프로세스 0개, scratch 디렉터리 정리 확인. `release/client-1231-rc`·메인 저장소·타 레인·push·프로덕션 무접촉. 로컬 커밋 1건 후 clean 유지.
+- **한계(정직)**:
+  - linear 구간은 절단 후에도 전 구간 수학적으로 동일하다. 반면 ease-in-out 구간 중간을 자르면 부분 smoothstep을 키프레임 두 개(easing은 `linear`/`ease-in-out`만 존재)로 정확히 표현할 수 없어, 새 경계 키프레임에 절단점 값과 같은 easing 종류를 넣되 중간 곡선은 원래 부분 곡선과 약간 달라진다(본 실측 최대 0.0576, 이전 clamp는 0.3264). 절단점·양 끝값은 정확하다. 스키마에 추가 easing을 도입하지 않는 한 해결되지 않는다.
+  - 실제 FFmpeg 픽셀 실측은 `scale` 키프레임 축(정사각 이미지 bounding box)과 linear 곡선, 2.0~2.9667초 5프레임이다. `posX/posY/rotation/opacity`와 ease-in-out 곡선은 같은 `remapEndKeyframes()`/`sampleKeyframeAt()` 경로를 쓰지만 각 축·easing을 개별 FFmpeg 렌더로 실측하지는 않았고 TS 모델 계약 테스트로 검증했다.
+  - UI에서 트림 핸들을 마우스로 드래그하거나 인스펙터 숫자 입력을 타이핑하는 E2E가 아니라 실제 TS `trimClip()`·`updateClip()` 함수 호출과 그 결과 프로젝트의 실제 FFmpeg 렌더다. 미디어 클립의 sourceSpan/freeze 결합 엔드 트림은 기존 `inspector duration edits keep source span and freeze consistent` 계약 테스트로 함께 확인했다.
+
+### 실결함 수정: 키프레임 추가가 클립 페이드/전환 opacity를 키프레임에 baking하던 문제 (2027-01-01)
+
+- **원인**:
+  - `addKeyframeAt(project, clipId, at)`가 새 키프레임 값을 `transformAt(clip, local)`에서 샘플링했다. `transformAt()`은 키프레임 곡선 opacity에 clip-level `transitionAlpha()`(명시적 `fadeIn`/`fadeOut`, overlap auto-crossfade, one-click `transitionDuration`)를 곱해 반환한다. 따라서 빈 키프레임 배열에서 0.5초에 키를 추가하면 4초 클립(`opacity=1`, `fadeIn=1`, `fadeOut=1`)의 중간 키프레임 opacity가 **0.5**로 저장됐고, 이후 `transformAt()`과 Rust FFmpeg `clip_fades()`가 같은 페이드를 다시 곱해 1초 프레임 opacity가 0.5가 아니라 0.25가 됐다.
+  - 기존 키프레임 곡선이 있을 때도 `addKeyframeAt()`이 `transformAt()`을 재사용해 같은 페이드를 baking했고, `makeKeyframe()` 기본 `ease-in-out`이 구간의 `linear` easing을 덮어써 키를 추가하기만 해도 곡선 모양이 바뀌었다. 빈 배열 경로의 중간 키도 `transformAt()`을 사용했다.
+- **수정(TS 프로덕션 코드만 변경, Rust 프로덕션 무변경 + 계약/증거 테스트 추가)**:
+  - `launcher/src/studio/model.ts`의 `addKeyframeAt()`이 클립 기본 transform(`posX/posY/scale/rotation/opacity`)을 직접 사용하고, 기존 키프레임이 있으면 이미 fade/transition을 제외한 `sampleKeyframeAt()` 결과를 사용하도록 바꿨다. `sampleKeyframeAt()`의 outgoing easing을 새 키프레임에 복사해 선형 구간 중간에 키를 넣어도 구간이 ease-in-out으로 바뀌지 않는다. 중복 시각 no-op·잠금·비유한 시각 거부 계약은 유지했다.
+  - `launcher/scripts/studio-contract.test.ts`에 `E3: adding a keyframe does not bake clip fades or transitions into its opacity`를 추가했다. 빈 키프레임 + fadeIn/fadeOut, 기존 선형 키프레임 곡선 + fade, transition/auto-crossfade 조합에서 키 추가 전후 `transformAt()` opacity 곡선이 일치하고 새 키프레임 opacity가 fade-free인지 검증한다.
+  - `launcher/src-tauri/src/studio.rs`에 ignored 실제 FFmpeg 증거 테스트 `keyframe_add_fade_parity_evidence`와 `mean_green_in_rect()`를 추가했다. TS 모델이 만든 no-keyframe 참조 프로젝트와 `addKeyframeAt(..., 0.5)` 적용 프로젝트를 `render_core()`로 640×360@30 H.264 렌더한 뒤 0.5/1.0/2.0/3.5초 프레임의 초록 채널 평균을 비교한다.
+- **재현·실측** (`/mnt/ssd120/evidence/fullmoon-studio/kf-add-fade/`, `comparison.json`·`SHA256SUMS` 포함):
+  - 픽스처: 320×320 단색 `#22C55E` PNG 1개. 프로젝트는 640×360@30, 4초 이미지 클립 1개, `opacity=1`, `fadeIn=1`, `fadeOut=1`, 키프레임 없음. `addKeyframeAt(..., 0.5)` 결과를 실제 TS `transformAt()`과 Rust `render_core()` FFmpeg 렌더로 실측했다.
+  - 모델 수정 전(`pre-fix/model.json`): `addKeyframeAt(..., 0.5)` 후 키프레임 `[{at:0,opacity:1},{at:0.5,opacity:0.5},{at:4,opacity:1}]`. opacity 곡선은 0.25초 **0.1875**(참조 0.25), 0.5초 **0.25**(0.5), 0.75초 **0.380466**(0.75), 1초 **0.527697**(1), 2초 **0.696793**(1), 3초 **0.900875**(1)로 이중 적용됐다(`maxOpacityDelta=0.472303`). 기존 키프레임 곡선 경우 새 키 opacity가 **0.2375**(fade-free 0.475)로 저장되고 `easing`이 `linear`→`ease-in-out`으로 바뀌었으며 `maxOpacityDelta=0.270262`. transition/auto-crossfade 경우 `maxOpacityDelta=0.377843`.
+  - 계약 테스트 수정 전(`pre-fix/contract-test.log`): `node --experimental-strip-types --test --test-name-pattern='adding a keyframe does not bake clip fades' scripts/studio-contract.test.ts` → **0 passed / 1 failed** (`new keyframes must store the clip/keyframe opacity without the fade envelope`). 수정 후 같은 명령(`post-fix/contract-test.log`) → **1 passed / 0 failed**.
+  - 실제 FFmpeg 수정 전(`pre-fix/ffmpeg.json`, `kf-add-fade-pre-fix.mp4`, `kf-add-fade-reference.mp4`): 0.5/1.0/2.0/3.5초 초록 채널 평균이 참조 **102/196/196/102**인데 added는 **57/107/140/100**으로 `maxGreenDelta=89.0`(0.5초 45, 1초 89, 2초 56). 두 출력 모두 4.0초, 640×360@30, `h264`, 크기 참조 20,152 bytes / added 26,565 bytes, `pass=true`(불일치 재현).
+  - 실제 FFmpeg 수정 후(`post-fix/ffmpeg.json`, `kf-add-fade-post-fix.mp4`, `kf-add-fade-reference.mp4`): 참조·added 모두 **102/196/196/102**로 `maxGreenDelta=0.0`, `referenceGreenSpan=94.0`, `addedGreenSpan=94.0`, `pass=true`. 키프레임 추가 후 필터 그래프는 flat keyframe(`aa=1.0000`)과 동일 페이드 `fade=t=in:st=0:.../fade=t=out:st=3:...`만 남아 픽셀 일치한다.
+  - Rust 증거 테스트는 `FULLMOON_KF_ADD_FADE_PHASE=pre-fix|post-fix cargo test --offline -j 2 keyframe_add_fade_parity_evidence -- --ignored`로 각각 **1 passed / 0 failed**(`pre-fix/ffmpeg-evidence.log`, `post-fix/ffmpeg-evidence.log`).
+- **검증** (Haswell 4 logical cores Intel i5-4460, FFmpeg 7.1.5, Node v22.16.0, Rust/Cargo 1.100.0; `verification/environment.txt`):
+  - `npm test` → **181 passed / 0 failed**(`verification/npm-test.log`, 직전 180건 + 신규 계약 테스트 1건).
+  - `npx tsc --noEmit` → 통과, 출력 0바이트(`verification/tsc.log`).
+  - `npm run build` → 통과(`index-BOvA-f11.js` **500.58 kB / gzip 158.78 kB**, `verification/npm-build.log`).
+  - `cargo test --offline -j 2 studio` → **46 passed / 0 failed / 30 ignored**(`verification/cargo-test-studio.log`; 신규 FFmpeg 증거 테스트 1건은 ignored, 직전 29 ignored + 신규 1건).
+  - `git diff --check` 통과. 테스트용 Vite/Chromium은 기동하지 않았고 Cargo·rustc·FFmpeg·ffprobe 잔여 프로세스 0개 확인. `release/client-1231-rc`·메인 저장소·타 레인·push·프로덕션 무접촉. 로컬 커밋 1건 후 clean 유지.
+- **한계(정직)**:
+  - 이 결함은 **키프레임 추가** 시 이미 존재하는 클립 페이드/전환을 키프레임 값에 baking하던 문제다. 키프레임을 먼저 만든 뒤 클립 fade를 켜는 정상 동작은 `transitionAlpha()`가 렌더 시 별도로 곱해지며 변경하지 않았다.
+  - 실제 FFmpeg 픽셀 증거는 opacity 축(초록 채널 평균), `fadeIn/fadeOut`, flat keyframe 추가 시나리오 1종·4프레임이다. `posX/posY/scale/rotation`은 같은 `baseTransform` 경로를 사용하고 기존 키프레임 곡선·linear easing 보존·transition/auto-crossfade는 TS 계약 테스트로 검증했다. ease-in-out 구간 중간에 키를 추가하면 기존 스키마(`linear`/`ease-in-out`만 존재)에서 정확한 부분 곡선을 표현할 수 없어 새 키가 같은 easing 종류를 이어받되 중간 곡선은 원래 부분 smoothstep과 미세하게 달라질 수 있다(이번 수정의 초점인 fade baking과 별개).
+
+### 실결함 수정: 프리뷰 미디어가 클립 끝 40 ms를 먼저 얼려 최종 2프레임·테일 오디오가 FFmpeg 내보내기와 어긋나던 문제 (2027-01-02)
+
+- **원인**:
+  - Rust/FFmpeg 내보내기는 미디어 클립을 `source_span` 전체로 트림한다(`trim=start=0:duration=source_span`, `atrim=start=0:duration=source_span`). 2.0초 클립이면 1.9833~2.0초의 마지막 60fps 프레임 2장(118·119)과 마지막 40ms 오디오까지 출력한다.
+  - 반대로 TS 프리뷰의 `previewSourceTarget()`은 `Math.max(0, clip.sourceSpan - 0.04)`로 소스 시간을 40ms 먼저 clamp했고, `StudioPreview.tsx`의 `PreviewAudio`도 `clip.sourceSpan - 0.04`를 별도로 다시 구현해 `<video>`와 임베디드 `<audio>`가 함께 1.96초에 멈췄다. 60fps 2초 클립에서 1.9667초(프레임 118)와 1.9833초(프레임 119)는 프리뷰에서 재생되지 않았고, 타임라인 1.9833초에 멈춰도 프리뷰는 프레임 117을 보여줬다.
+- **수정(TS/UI 프로덕션만 변경, Rust 프로덕션 무변경 + ignored FFmpeg 증거 테스트 추가)**:
+  - `launcher/src/studio/model.ts`에 `PREVIEW_SOURCE_END_EPSILON = 0.0001`을 추가하고 `previewSourceTarget()`의 상한을 `sourceSpan - 0.04` → `sourceSpan - PREVIEW_SOURCE_END_EPSILON`으로 바꿨다. 정확히 EOF로 시크하지 않기 위한 0.1ms 가드만 남기고(60fps 프레임의 0.6%로 마지막 프레임 안쪽), `sourceSpan <= 0.0001 && freeze > 0.002`인 프리즈 전용 EOF clamp는 기존대로 `lastFrameTimestamp()`로 유지한다.
+  - `launcher/src/screens/StudioPreview.tsx`의 `PreviewAudio`가 자체 0.04초 clamp를 버리고 `<video>`와 같은 `previewSourceTarget(clip, localTime, asset)`를 쓰도록 바꿨다(asset prop 타입에 `durationSec` 추가, 미사용 `previewClipSourceStart` import 제거). 이제 프리뷰 영상과 임베디드 오디오가 같은 목표 시간을 공유한다.
+  - 계약 테스트 `E3: preview keeps the exporter's final 40 ms instead of clamping at sourceSpan - 0.04`와 Rust ignored 증거 테스트 `preview_tail_source_clamp_ffmpeg_evidence`(`FULLMOON_PREVIEW_TAIL_PHASE=pre-fix|post-fix`)를 추가했다.
+- **재현·실측** (`/mnt/ssd120/evidence/fullmoon-studio/preview-tail-source-clamp/`, `comparison.json`·`SHA256SUMS` 포함):
+  - 픽스처: 480×270@60·2초 H.264 CRF0+AAC. 프레임 0~117 초록, **프레임 118·119 빨강**, 880Hz 톤은 소스 1.98초부터 2.0초까지만. 프로젝트는 640×360@60 16:9, 클립 1개(`sourceStart=0`, `sourceSpan=2`, `speed=1`, `freeze=0`).
+  - 수정 전(`pre-fix/model.json`, `pre-fix/browser.json`, `pre-fix/ffmpeg.json`): 타임라인 1.9833초(프레임 119)에서 TS `previewSourceTarget=1.96`, `previewClampsSource=0.0233333초(23.33ms)`, 모델 표시 프레임 117. 실제 headless Chromium 160.0.8195.19(실 Vite mock-core Studio UI, 119회 다음 프레임 스텝)에서 `<video>.currentTime=1.960001`·중앙 픽셀 RGB `[0,255,2]` **초록**, `<audio>.currentTime=1.96`, 오류 0. 같은 프로젝트를 Rust `render_core()` + FFmpeg 7.1.5로 렌더하면 필터 그래프는 `trim=start=0:duration=2.0000`·`atrim=start=0:duration=2.0000`, 출력 프레임 117 초록/118 빨강/119 빨강, 테일 톤 구간(1.982~1.998초) 피크 0.4505로 **프리뷰는 초록, 내보내기는 빨강**(`previewAgreesWithExport=false`; `pass=true`는 불일치 재현 확인).
+  - 수정 후(`post-fix/model.json`, `post-fix/browser.json`, `post-fix/ffmpeg.json`): 같은 지점에서 TS `previewSourceTarget=1.9833333`, `previewClampsSource=0`, `previewSeekTime=1.9833348` → 모델 표시 프레임 **119**. 실제 브라우저 `<video>.currentTime=1.983334`·RGB `[254,0,0]` **빨강**, `<audio>.currentTime=1.983333`, 오류 0. 클립 끝 정확히 2.0초에서도 목표는 `1.9999`(0.1ms EOF 가드)로 마지막 프레임 119 안쪽이다. FFmpeg 출력은 수정 전과 동일(640×360@60 libx264 9,536 bytes, 118·119 빨강, 테일 톤 피크 0.4505)이며 이제 **프리뷰=내보내기**(`previewAgreesWithExport=true`).
+  - 계약 테스트는 수정 전 소스(base `985c88c`)에 새 테스트만 얹어 `node --experimental-strip-types --test --test-name-pattern='preview keeps the exporter' scripts/studio-contract.test.ts` → **0 pass / 1 fail**(`PREVIEW_SOURCE_END_EPSILON` undefined), 수정 후 같은 명령 → **1 pass / 0 fail**(`pre-fix/contract-test.log`, `post-fix/contract-test.log`).
+  - Rust 증거 테스트는 `FULLMOON_PREVIEW_TAIL_PHASE=pre-fix|post-fix CARGO_TARGET_DIR=... cargo test --offline -j 2 preview_tail_source_clamp_ffmpeg_evidence -- --ignored`로 각각 실제 FFmpeg 렌더 후 **1 passed / 0 failed**(`pre-fix/ffmpeg-evidence.log`, `post-fix/ffmpeg-evidence.log`).
+- **검증** (Haswell 4 logical cores Intel i5-4460, FFmpeg 7.1.5, Node v22.23.5, Rust/Cargo 1.100.0; `verification/environment.txt`):
+  - `npm test` → **182 passed / 0 failed**(`verification/npm-test.log`, 직전 181건 + 신규 계약 테스트 1건).
+  - `npx tsc --noEmit` → 통과, 출력 0바이트(`verification/tsc.log`).
+  - `npm run build` → 통과(`index-DaCVZjq6.js` **500.52 kB / gzip 158.76 kB**, `verification/npm-build.log`).
+  - `cargo test --offline -j 2 studio` → **46 passed / 0 failed / 31 ignored**(`verification/cargo-test-studio.log`; 신규 FFmpeg 증거 테스트 1건은 ignored, 직전 30 ignored + 1).
+  - `SHA256SUMS` **42/42 OK**. `git diff --check` 통과. 테스트용 Vite는 lane 전용 포트 5961에서 실행 후 스크립트 트랩으로 종료, headless Chromium도 즉시 종료되어 이번 작업에서 기동한 Vite/Chromium/FFmpeg/Cargo 프로세스는 0개·lane 포트는 닫힘 확인. `release/client-1231-rc`·메인 저장소·타 레인·push·프로덕션 무접촉. 로컬 커밋 1건 후 clean 유지.
+- **한계(정직)**:
+  - 실제 실측은 640×360@60 단일 클립의 **정지 프레임 스텝(프레임 119) 1조건**이며, headless Chromium 160(Vite mock-core)과 FFmpeg 7.1.5에 한정된다. 네이티브 WebKitGTK 창은 실행하지 않았다.
+  - mock-core 미디어 import는 픽스처의 실제 60fps와 달리 `fps: 30`으로 보고했다(`ui-project.json`). 이번 클립은 `sourceStart=0`이라 프레임 그리드 정렬 영향이 없고, 표시 픽셀(초록→빨강)을 직접 읽어 검증했다. 실제 네이티브 import의 60fps 메타데이터 경로는 이 증거의 범위 밖이다.
+  - 0.1ms EOF 가드는 의도적으로 남긴 값이다(60fps 프레임의 0.6%, 마지막 프레임 안쪽). `previewSeekTime()`의 1.5µs 마이크로초 보정 때문에 `<video>.currentTime(1.983334)`과 `<audio>.currentTime(1.983333)`은 약 1.5µs 다르다.
+  - 재생 중 연속 시크·속도 변경·역재생·다중 트랙 믹스와 23.976/29.97 실제 렌더는 이 clamp 수정에 대해 재실측하지 않았다.
+
+### 실결함 수정: 256개를 넘는 키프레임이 프리뷰에는 보이지만 FFmpeg 내보내기에서 잘리던 문제 (2027-01-02)
+
+- **원인**:
+  - Rust `normalize_project()`는 `clip.keyframes.truncate(256)`로 클립당 키프레임을 256개로 제한하지만, TS `normalizeProject()`와 `addKeyframeAt()`, Inspector의 Add 버튼에는 상한이 없었다. 그래서 사용자가 257번째 키프레임을 추가하면 `transformAt()`은 이를 포함해 프리뷰를 계산하지만, `render_core()`가 같은 프로젝트를 정규화하면서 257번째 이후 키프레임을 버려 FFmpeg 필터 그래프에서는 그 구간이 사라졌다.
+  - Rust의 `truncate(256)`이 clamp·sort·dedupe **이전**에 실행돼, 저장/임포트 파일에 257개 이상의 키프레임이 뒤섞여 있으면 시간순 뒤쪽의 정상 키프레임이 아니라 먼저 들어온 임의의 키프레임을 남기는 문제도 함께 있었다.
+- **수정(TS/Rust 프로덕션 + UI + 테스트)**:
+  - `launcher/src/studio/model.ts`: `MAX_KEYFRAMES_PER_CLIP = 256`을 추가하고, `normalizeProject()`에서 clamp·sort·dedupe 이후 `dedupedKeyframes.slice(0, MAX_KEYFRAMES_PER_CLIP)`로 상한을 적용했다. `addKeyframeAt()`은 상한에 도달하면 프로젝트를 변경하지 않고 `keyframeId: null`을 반환한다(기존 타임스탬프 재선택은 기존 키프레임 id를 그대로 반환). 상한에 걸린 추가는 Undo/Redo 스텝이나 dirty 변경을 만들지 않는다.
+  - `launcher/src/screens/StudioInspector.tsx`: 키프레임이 256개면 Add 버튼을 `disabled`로 막고, 툴팁과 상한 안내 문구를 표시한다. `launcher/src/i18n/en.ts`·`ko.ts`에 `keyframeLimitReached`/`keyframeLimitHint`를 동일하게 추가했다.
+  - `launcher/src-tauri/src/studio.rs`: `MAX_KEYFRAMES_PER_CLIP: usize = 256`을 두고 `normalize_project()`의 clamp·sort·dedupe 뒤에 truncate하도록 옮겨 TS와 같은 "시간순 앞 256개" 규칙을 보장한다. `keyframe_value_expr_with_var()` 주석도 이 상수를 사용하도록 정리했다.
+  - 계약 테스트 `E3: editor enforces the exporter's 256-keyframe limit in preview and Inspector`, Rust 단위 테스트 `normalize_project_applies_keyframe_cap_after_sort_clamp_and_dedupe`, ignored FFmpeg 증거 테스트 `keyframe_limit_parity_ffmpeg_evidence`(`FULLMOON_KF_LIMIT_PHASE=pre-fix|post-fix`)를 추가했다.
+- **재현·실측** (`/mnt/ssd120/evidence/fullmoon-studio/keyframe-limit-parity/`, `comparison.json`·`SHA256SUMS` 포함):
+  - 픽스처: 640×360 단색 초록 RGBA PNG, 프로젝트는 640×360@30 16:9·1.0초 이미지 클립 1개. 키프레임은 0~0.6초에 걸친 선형 opacity=1 키프레임 256개와 1.0초의 257번째 opacity=0 키프레임으로 구성했다. 두 단계 모두 같은 원본 257개 `seed.project.json`을 로드해 정규화한다. 감사 지점은 타임라인 0.9초(30fps 프레임 27).
+  - 수정 전(`pre-fix/model.json`, `pre-fix/browser.json`, `pre-fix/ffmpeg.json`): TS `normalizeProject()` 결과가 **257개**(257번째 유지, 마지막 at=1.0초), 0.9초 `transformAt()` opacity **0.25**. `addKeyframeAt()`은 256개 상태에서도 257번째를 추가(**256→257**, `keyframeId` 반환). 실제 headless Chromium(Vite mock-core, 프로젝트 대화상자로 실제 로드)에서도 Inspector 칩이 **257개**·Add 버튼 활성, 0.9초 프리뷰 레이어 계산 opacity **0.25**, Add 클릭 후 **258개**·오류 0. 같은 `seed.project.json`을 Rust `render_core()` + FFmpeg 7.1.5로 렌더하면 Rust 정규화가 256개로 줄여 정적 `colorchannelmixer=aa=1.0000` 그래프로 내보내고, 프레임 27 중앙 RGB는 `[0,252,0]`(초록)이다. TS 예상 green=63.75·FFmpeg green=252.0으로 **Δ188.25**, 최대 Δ230.75, **프리뷰=내보내기 불일치**(`previewAgreesWithExport=false`; `pass=true`는 불일치 재현 확인).
+  - 수정 후(`post-fix/model.json`, `post-fix/browser.json`, `post-fix/ffmpeg.json`): 같은 시드에서 TS 정규화가 **256개**(257번째 제거, 마지막 at=0.6초), 0.9초 opacity **1.0**. `addKeyframeAt()`은 256→256으로 거부(`keyframeId:null`, 프로젝트 객체 동일). 실제 브라우저에서도 Inspector 칩 **256개**·Add 버튼 `disabled=true`·한국어 상한 안내 표시, Add 클릭은 무시되어 256개 유지, 0.9초 프리뷰 레이어 opacity **1**, 오류 0. 같은 시드의 FFmpeg 출력 프레임 27 RGB `[0,252,0]`·green **252.0**으로 TS 예상 green **255.0**, **Δ3.0**(H.264/YUV 범위 오차), 최대 Δ3.0, **프리뷰=내보내기 일치**(`previewAgreesWithExport=true`). 출력은 양 단계 모두 640×360@30 H.264 libx264 30프레임 1.000초 4,310 bytes다.
+  - 계약 테스트는 수정 전 소스에 새 테스트만 얹어 `node --experimental-strip-types --test --test-name-pattern="editor enforces" scripts/studio-contract.test.ts` → **0 pass / 1 fail**(`model.MAX_KEYFRAMES_PER_CLIP` undefined), 수정 후 같은 명령 → **1 pass / 0 fail**(`pre-fix/contract-test.log`, `post-fix/contract-test.log`). Rust 증거 테스트는 `FULLMOON_KF_LIMIT_PHASE=pre-fix|post-fix CARGO_TARGET_DIR=... cargo test --offline -j 2 keyframe_limit_parity_ffmpeg_evidence -- --ignored`로 각각 실제 FFmpeg 렌더 후 **1 passed / 0 failed**(`pre-fix/ffmpeg-evidence.log`, `post-fix/ffmpeg-evidence.log`).
+- **검증** (Haswell 4 logical cores Intel i5-4460, FFmpeg 7.1.5, Node v22.16.0, Rust/Cargo 1.100.0; `verification/environment.txt`):
+  - `npm test` → **183 passed / 0 failed**(`verification/npm-test.log`, 직전 182건 + 신규 계약 테스트 1건).
+  - `npx tsc --noEmit` → 통과, 출력 0바이트(`verification/tsc.log`).
+  - `npm run build` → 통과(`dist/assets/index-Cz9SUi7y.js` **501.06 kB / gzip 158.93 kB**, `verification/npm-build.log`).
+  - `cargo test --offline -j 2 studio` → **47 passed / 0 failed / 32 ignored**(`verification/cargo-test-studio.log`; 신규 Rust 단위 테스트 1건 통과, 신규 FFmpeg 증거 테스트 1건은 ignored).
+  - `git diff --check` 통과. 테스트용 Vite는 lane 전용 포트 5962에서 실행 후 스크립트 트랩으로 종료, headless Chromium도 즉시 종료되어 잔여 Vite/Chromium/FFmpeg/Cargo 프로세스 0개·포트 닫힘 확인. `release/client-1231-rc`(`d5495a1`)·메인 저장소·타 레인·push·프로덕션 무접촉. 로컬 커밋 1건 후 clean 유지.
+- **한계(정직)**:
+  - 실제 미디어 실측은 640×360@30 이미지 클립 1개·1초·H.264(libx264), FFmpeg 7.1.5와 headless Chromium 1259(Vite mock-core) 1세션에 한정된다. 네이티브 WebKitGTK 창, 4K/장시간 타임라인, 다른 fps/코덱은 재실측하지 않았다.
+  - 브라우저 증거는 Inspector 칩 수·Add 버튼 disabled·툴팁/안내 문구와 프리뷰 레이어의 계산 opacity를 읽었고, 브라우저 캔버스 픽셀을 직접 측정하지는 않았다(FFmpeg 픽셀 측정은 별도).
+  - 상한 규칙은 clamp·sort·dedupe 후 **시간순 앞 256개 유지**다. 이미 257개 이상이 들어 있는 기존 저장 프로젝트를 열면 257번째 이후는 로드 시 잘린다. 수정 전 Rust는 정렬 전에 앞 256개를 잘라 시간순 뒤쪽의 정상 키프레임이 먼저 선택될 수 있었고, 이번 수정으로 그 불일치도 없앴다.
+  - 상한 상태에서도 이미 있는 타임스탬프를 재선택하면 기존 키프레임 id를 반환한다(새 편집이 아님). 키프레임을 하나 삭제하면 다시 추가할 수 있으며, 클립 분할은 양쪽 절반에 각각 최대 256개 상한을 독립 적용한다.
+  - 이번 변경은 키프레임 상한 경로만 실측했고 PiP 크롭/블렌드·오디오 더킹/노멀라이즈·다중 트랙 프리뷰/내보내기·프로젝트 저장/복구·범용 내보내기 프리셋의 다른 경로는 재감사하지 않았다.
+
+### 실결함 수정: 프리뷰 스테이지 레터박스 배경이 테마별 검정으로 남고 FFmpeg 내보내기 캔버스는 남색(#070B1A)이던 문제 (2027-01-02)
+
+- **원인**:
+  - Rust `RenderGraph::new()`는 영상 그래프의 캔버스를 항상 `color=c=0x070B1A`(RGB 7,11,26)로 만들고, contain-fit 클립은 그 위에 `force_original_aspect_ratio=decrease`로 축소 합성한다. 정사각/세로 클립의 필러박스나 투명 여백은 내보내기에서 `#070B1A` 남색으로 채워진다.
+  - 그런데 `.studio-shell` 프리뷰 스테이지 배경 토큰 `--studio-stage-void`는 라이트 테마 `#07080A`(RGB 7,8,10), 다크 테마 `#050608`(RGB 5,6,8)로 테마마다 다른 검정이었고, `.studio-stage`가 이 토큰을 `background: var(--studio-stage-void)`로 사용한다. 그래서 같은 16:9 프로젝트의 contain 클립 레터박스가 프리뷰와 내보내기에서 다른 색으로 보였다. 100×100 초록 PNG 1개(1초)를 16:9 스테이지에 contain으로 올리면 양쪽 바가 라이트 `[7,8,10]`, 다크 `[5,6,8]`로 보이지만 실제 FFmpeg 출력 바는 H.264/YUV 변환 후 `[6,10,25]`였다.
+  - 이 색은 `fadc60a`의 NLE UI 리디자인 때 `.studio-stage { background: #070B1A }`를 테마 토큰으로 바꾸면서 도입됐다. `--studio-stage-bg`(스테이지 바깥 모니터 서라운드)는 의도적으로 라이트/다크가 다르므로 건드리지 않고, 스테이지 내부(캔버스와 같은 면)의 void 색만 내보내기와 맞춰야 했다.
+- **수정(fix-first; `launcher/src/styles/studio.css` + 계약 테스트 + Rust ignored 증거 테스트)**:
+  - `.studio-shell`(라이트)과 `[data-theme="dark"] .studio-shell`의 `--studio-stage-void`를 모두 `#070B1A`로 통일하고, Rust `0x070B1A` 캔버스와 맞춰야 한다는 주석을 추가했다. `.studio-stage-scroll`의 `--studio-stage-bg`와 다른 테마 토큰·레이아웃은 변경하지 않았다. 영상 그래프·코덱·프리셋 동작은 바꾸지 않는다.
+  - 계약 테스트 `E3: preview stage void matches the exporter canvas color in both themes`를 추가했다. Rust 그래프의 `color=c=0x......` 캔버스 값을 실제로 읽어, `.studio-stage`가 `var(--studio-stage-void)`를 배경으로 쓰는지와 라이트·다크 토큰이 그 값과 같은지 단언한다. 하드코딩된 CSS 값이 아니라 Rust 캔버스와의 패리티를 잠근다.
+  - 실제 FFmpeg 증거 테스트 `stage_background_parity_ffmpeg_evidence`(ignored)를 추가했다. TS `project.json`(640×360@30·16:9·100×100 `#00FF00` PNG·contain·`backgroundBlur=false`)을 `render_core()`로 실제 H.264 렌더한 뒤, 헤드리스 Chromium이 측정한 라이트/다크 스테이지 PNG의 좌우 바 픽셀과 FFmpeg 프레임 0 픽셀을 비교한다. `FULLMOON_STAGE_BG_PHASE=pre-fix|post-fix`로 단계를 선택한다.
+- **재현·실측** (`/mnt/ssd120/evidence/fullmoon-studio/stage-background-parity/`, `comparison.json`·`SHA256SUMS` 포함):
+  - 픽스처: `fixtures/green-square-100.png` 100×100 `#00FF00` 불투명 PNG(355 bytes, `make-fixture.sh`로 생성, sha256 `5a471553…b4b683`). 프로젝트는 640×360@30 16:9·이미지 클립 1개(1초)·`fit=contain`·`backgroundBlur=false`.
+  - 수정 전(`pre-fix/browser.json`, `pre-fix/light-stage.png`, `pre-fix/dark-stage.png`, `pre-fix/ffmpeg.json`): 실제 headless Chromium(Vite mock-core, 새 빈 프로젝트에 파일 업로드·타임라인 추가, 프로젝트 대화상자 경유, 오류 0)에서 스테이지 760×428·이미지 `objectFit=contain`·초록 이미지 경계 `x=167..592, y=2..425`. 좌우 바 평균 RGB는 라이트 `[7,8,10]`, 다크 `[5,6,8]`이고 중앙 초록은 `[0,254,0]`였다. 화면의 computed background도 각각 `rgb(7, 8, 10)`/`rgb(5, 6, 8)`. 같은 프로젝트의 FFmpeg 출력(640×360@30 libx264 1.000초, 4,404 bytes) 좌우 바는 `[6,10,25]`(내보내기 캔버스 `#070B1A`의 YUV/H.264 오차)로, 프리뷰-내보내기 최대 채널 차이 **17**(라이트 15, 다크 17)였다(`previewAgreesWithExport=false`; `pass=true`는 불일치 재현 확인). 계약 테스트는 수정 전 소스에 새 테스트만 얹어 **0 pass / 1 fail**(`light stage void must match #070b1a: actual #07080a`).
+  - 수정 후(`post-fix/browser.json`, `post-fix/light-stage.png`, `post-fix/dark-stage.png`, `post-fix/ffmpeg.json`): 같은 UI 경로에서 computed stage background와 좌우 바 평균이 라이트·다크 모두 `rgb(7, 11, 26)`/`[7,11,26]`으로 정확히 `#070B1A`가 됐다. 중앙 초록 `[0,254,0]`, 이미지 경계·스테이지 크기·스크롤 서라운드(라이트 `[26,27,31]`, 다크 `[13,14,17]`)는 그대로다. FFmpeg 그래프는 `color=c=0x070B1A:s=640x360:r=30:d=1.000`·`force_original_aspect_ratio=decrease`를 유지하고 출력 바는 `[6,10,25]`로 동일하다. 프리뷰-내보내기 최대 채널 차이 **1.0**(코덱/픽셀 범위 오차), 스테이지 바 RGB vs `#070B1A` 토큰 차이 **0**으로 `previewAgreesWithExport=true`. 계약 테스트 수정 후 **1 pass / 0 fail**(`post-fix/contract-test.log`), Rust 증거 테스트 pre/post 각각 **1 passed / 0 failed**(`pre-fix/ffmpeg-evidence.log`, `post-fix/ffmpeg-evidence.log`).
+- **검증** (Haswell 4 logical cores Intel i5-4460, FFmpeg 7.1.5, Node v22.16.0, Rust/Cargo 1.100.0; `verification/environment.txt`):
+  - `npm test` → **184 passed / 0 failed**(`verification/npm-test.log`, 직전 183건 + 신규 계약 테스트 1건).
+  - `npx tsc --noEmit` → 통과, 출력 0바이트(`verification/tsc.log`).
+  - `npm run build` → 통과(`dist/assets/index-CXvD2ZEv.js` **501.06 kB / gzip 158.93 kB**, `dist/assets/index-BdzJB_3w.css` 148.44 kB, `verification/npm-build.log`).
+  - `cargo test --offline -j 2 studio` → **47 passed / 0 failed / 33 ignored**(`verification/cargo-test-studio.log`; 신규 FFmpeg 증거 테스트 1건은 ignored).
+  - `git diff --check` 통과. 테스트용 Vite는 lane 전용 포트 5963에서 실행 후 스크립트 트랩으로 종료, headless Chromium도 즉시 종료되어 잔여 Vite/Chromium/FFmpeg/Cargo 프로세스 0개·포트 닫힘 확인. `release/client-1231-rc`(`d5495a1`)·메인 저장소·타 레인·push·프로덕션 무접촉. 로컬 커밋 1건 후 clean 유지.
+- **한계(정직)**:
+  - 실제 실측은 640×360@30 16:9·100×100 불투명 초록 PNG 1클립·정지 프레임 0(1초 클립) 조건이며, FFmpeg 7.1.5와 headless Chromium 1259(Vite mock-core) 1세션에 한정된다. 브라우저 UI는 새 빈 프로젝트 기본값(1920×1080@60)에서 업로드했고, Rust 렌더는 `project.json`의 640×360@30으로 수행했다. 스테이지 void 색은 해상도·fps와 무관한 토큰이라 색 패리티 비교에는 영향이 없지만 동일 해상도에서의 픽셀 비교는 아니다. 네이티브 WebKitGTK 창·4K·장시간 타임라인·다른 코덱은 재실측하지 않았다.
+  - H.264/YUV 4:2:0 변환 때문에 FFmpeg 바 `[6,10,25]`와 UI 토큰 `[7,11,26]` 사이에는 채널당 1의 오차가 남는다. 이번 수정은 캔버스 배경색 패리티만 다루며, 투명 PNG/알파 WebM·MOV의 알파 합성 경로, 다중 트랙 레터박스, PiP 크롭/블렌드·오디오 더킹/노멀라이즈는 재감사하지 않았다.
+  - `--studio-stage-void`는 이제 라이트/다크 동일값이다. 스테이지 바깥 서라운드(`--studio-stage-bg`)는 테마별로 유지되므로 테마 전환 시 UI 크롬은 바뀌지만 스테이지 내부 캔버스 면은 내보내기와 같은 색으로 고정된다.
+
+### 실결함 수정: 클립 속도 변경이 키프레임을 새 타임라인에 재매핑하지 않아 애니메이션이 평탄화되던 문제 (2027-01-02)
+
+- **원인**:
+  - 키프레임 `at`은 클립 시작 기준 타임라인 초 단위인데 `changeClipSpeed()`는 `clip.speed`와 `clip.duration = sourceSpan / speed + freeze`만 바꾸고 `clip.keyframes`를 그대로 두었다.
+  - 타임라인은 10초 1× 미디어 클립(키프레임 0초 scale 0.3 → 5초 0.9 → 10초 0.3, linear)을 2×로 바꾸면 duration 5초가 되지만 키프레임은 `[0,5,10]`로 남는다. 이어지는 `normalizeProject()`가 10초 키를 5초로 clamp하고 같은 시각 dedupe에서 나중 0.3이 내부 피크 0.9를 덮어써, **프리뷰와 FFmpeg 내보내기 모두 0.3s→0.9s→0.3s 곡선이 상수 0.3으로 평탄화**됐다. 0.5×로 바꾸면 duration 20초가 되지만 애니메이션은 5초에 끝나고 15초 동안 마지막 값 0.3이 유지됐다.
+- **수정(TS 모델만 변경, Rust 프로덕션/FFmpeg 그래프 무변경 + ignored FFmpeg 증거 테스트 추가)**:
+  - `launcher/src/studio/model.ts`에 `remapKeyframesForSpeed(keyframes, oldBase, newBase, newDuration)`를 추가했다. `base = sourceSpan / speed`(프리즈 앞 실제 재생 길이) 기준으로 소스 구간 안의 키프레임은 `at * newBase / oldBase`로 같은 소스 순간을 유지하고, 프리즈 홀드 구간(`at > oldBase`)의 키프레임은 `newBase + (at - oldBase)`로 소스 끝 기준 실시간 오프셋을 유지한다. 키프레임 id·값·easing은 보존하고 정렬 후 `normalizeProject()`가 기존 clamp/dedupe를 수행한다.
+  - `changeClipSpeed()`는 변경 전후 `oldBase/newBase`를 계산해 새 duration을 확정하기 전에 이 함수를 적용한다. speed 1×→2×의 10초 예시는 `[0, 2.5, 5]`, 2×→0.5×는 `[0, 10, 20]`이 되고, 10초 소스 + 2초 프리즈 클립을 2×로 바꾸면 `[0, 2.5, 5, 7]`(duration 7초)이 된다.
+  - 계약 테스트 `E3: changing clip speed remaps keyframes to the new clip timeline instead of flattening them`과 Rust ignored 증거 테스트 `speed_keyframe_remap_parity_evidence`(`FULLMOON_SPEED_KF_PHASE=pre-fix|post-fix`)를 추가했다.
+- **재현·실측** (`/mnt/ssd120/evidence/fullmoon-studio/speed-keyframe-remap/`, `comparison.json`·`SHA256SUMS` 포함):
+  - 픽스처: 640×360@30 10초 H.264, 중앙 100×100 `#00FF00` 사각형(8,593 bytes). 프로젝트는 640×360@30 16:9 미디어 클립 1개(sourceStart 0, sourceSpan 10, speed 1, freeze 0), linear 키프레임 `0s scale 0.3 / 5s 0.9 / 10s 0.3`.
+  - 수정 전(`pre-fix/model.json`, `pre-fix/ffmpeg.json`, `pre-fix/speed-kf-pre-fix.mp4`): 모델은 `duration=5`, 키프레임 `[k0@0=0.3, k2@5=0.3]`으로 내부 k1@2.5=0.9가 사라졌고 0~5초 샘플이 전부 0.3이었다. 실제 FFmpeg 렌더의 초록 박스 폭은 참조 10초 클립의 같은 소스 순간(1/3/5/7/9초)에서 **42 / 67 / 91 / 67 / 42 px**인데 2× 출력은 **30 / 30 / 30 / 30 / 30 px**로 완전히 평탄화됐다(`maxWidthDeltaPx=61`, `maxHeightDeltaPx=60`, `referenceWidthSpanPx=49` vs `speedWidthSpanPx=0`, 출력 길이 10.0초/5.0초, 크기 68,532/12,732 bytes, `pass=true`는 불일치 재현 확인).
+  - 수정 후(`post-fix/model.json`, `post-fix/ffmpeg.json`, `post-fix/speed-kf-post-fix.mp4`): 모델 키프레임은 `[k0@0=0.3, k1@2.5=0.9, k2@5=0.3]`, 0/1.25/2.5/3.75/5초 샘플은 `0.3 / 0.6 / 0.9 / 0.6 / 0.3`. 실제 FFmpeg 렌더의 초록 박스 폭도 참조와 프레임별 완전 일치(**42 / 67 / 91 / 67 / 42 px**, `maxWidthDeltaPx=0`, `maxHeightDeltaPx=0`, `speedWidthSpanPx=49`, 출력 640×360@30·`libx264`·gpu=false·길이 5.0초·38,619 bytes)로 곡선이 보존됐다.
+  - Rust 증거 테스트는 `FULLMOON_SPEED_KF_PHASE=pre-fix|post-fix cargo test --offline -j 2 speed_keyframe_remap_parity_evidence -- --ignored --nocapture`로 각각 **1 passed / 0 failed**(`pre-fix/ffmpeg-evidence.log`, `post-fix/ffmpeg-evidence.log`). 계약 테스트는 수정 전 `pre-fix/contract-test.log` **0 pass / 1 fail**(실제 `[k0@0=0.3, k2@5=0.3]` vs 기대 `[k0@0=0.3, k1@2.5=0.9, k2@5=0.3]`), 수정 후 `post-fix/contract-test.log` **1 pass / 0 failed**.
+- **검증** (Haswell 4 logical cores Intel i5-4460, FFmpeg 7.1.5, Node v22.23.5, Rust/Cargo 1.100.0; `verification/environment.txt`):
+  - `npm test` → **185 passed / 0 failed**(`verification/npm-test.log`, 직전 184건 + 신규 계약 테스트 1건).
+  - `npx tsc --noEmit` → 통과, 출력 0바이트(`verification/tsc.log`).
+  - `npm run build` → 통과(`dist/assets/index-DekG1hSO.js` **501.34 kB / gzip 159.01 kB**, `verification/npm-build.log`).
+  - `cargo test --offline -j 2 studio` → **47 passed / 0 failed / 34 ignored**(`verification/cargo-test-studio.log`; 신규 FFmpeg 증거 테스트 1건은 ignored).
+  - `git diff --check` 통과. 이번 변경은 모델·계약 테스트·ignored 증거 테스트뿐이며 UI/Vite/Chromium은 기동하지 않았다. 테스트용 FFmpeg/Cargo 잔여 프로세스 0개 확인. `release/client-1231-rc`·메인 저장소·타 레인·push·프로덕션 무접촉. 로컬 커밋 1건 후 clean 유지.
+- **한계(정직)**:
+  - 실제 FFmpeg 실측은 640×360@30 미디어 클립 1개, linear `scale` 키프레임 2개 구간, 1×→2× 속도 변경과 대응 소스 시점 5프레임이다. `posX/posY/rotation/opacity`, ease-in-out 곡선, 오디오 클립, 프리즈 홀드 구간은 같은 `remapKeyframesForSpeed()`와 모델 계약 테스트로 검증했고 각 축·easing·프리즈 조합을 개별 FFmpeg 렌더로 실측하지는 않았다.
+  - 연속 속도 변경(2×→4×, 1×→0.25×), 키프레임이 소스 구간과 프리즈 경계를 걸친 경우, 프로젝트 저장·복구 왕복은 같은 순수 함수 경로와 계약 테스트 일부로만 확인했다. UI Inspector 슬라이더/프리셋을 실제 포인터로 조작하거나 headless Chromium 픽셀을 측정하지는 않았다.
+  - 속도 변경은 키프레임 시각만 재매핑한다. 클립 길이 변경에 따라 auto-crossfade는 `normalizeProject()`의 기존 인접 클립 overlap 재계산을 따르며, 이번 실측에는 인접 클립·전환이 없는 단일 클립만 포함했다.
+
+### 실결함 수정: 오디오 더킹 게이트가 FFmpeg 프레임 단위로 지연돼 프리뷰와 내보내기 경계가 어긋나던 문제 (2027-01-02)
+
+- **원인**:
+  - 프리뷰 `audioMixAt()`/`clipAudioGain()`은 보이스 클립이 활성인 정확한 타임라인 순간(`time >= voice.start && time < voice.end`)에 더킹 클립 게인을 0.28로 즉시 전환한다. 48 kHz 샘플 격자로 보면 voice가 1.0~2.0초일 때 첫 더킹 샘플은 **48000**(1.0초), 마지막 더킹 샘플은 **95999**(1.999979초), 96000(2.0초)부터 다시 unity다.
+  - Rust 내보내기 `RenderGraph::finalize()`는 이 창을 `volume=0.2800:enable='gte(t,1.0000)*lt(t,2.0000)'`로 적용했다. FFmpeg의 `volume` 필터 timeline `enable`은 오디오 프레임마다 한 번만 평가되며, `build_audio_node()`의 `aresample=48000,aformat=...` 뒤 프레임 크기는 4096 샘플(85.33ms)이었다. 경계를 포함한 프레임이 통째로 이전 상태로 처리돼 더킹 시작과 해제가 다음 프레임 경계로 밀렸다. 또한 `adelay`가 만든 프레임 PTS는 경계에서 `t`가 1 ulp 아래(0.9999999999999999)로 계산돼 `gte(t,1.0)`도 경계 샘플을 놓칠 수 있었다.
+  - 직전 기록의 "voice 경계에서 최대 오디오 프레임 1개(≈21ms) 계단"이라는 한계 서술은 실제보다 낙관적이었다. 이 그래프에서는 프레임이 4096 샘플(85.33ms)이라 지연이 최대 한 프레임(≈85ms)까지 커질 수 있고, 실측에서는 시작이 **+24.0ms(1152 샘플)**, 해제가 **+48.0ms(2304 샘플)** 늦었다.
+- **수정(fix-first, Rust 내보내기 그래프 + 계약/증거 테스트)**:
+  - `launcher/src-tauri/src/studio.rs`: `finalize()`의 더킹 래퍼를 `volume=0.2800:enable='...'`에서 `aeval=exprs='val(0)*if(gte(n,...)*lt(n,...),0.2800,1)|val(1)*...':c=stereo,aformat=sample_fmts=fltp:channel_layouts=stereo`로 바꿨다. `aeval`의 `n`은 `adelay` 이후 클립 라벨의 전역 48 kHz 샘플 인덱스이므로 프레임 크기·PTS 반올림과 무관하다.
+  - `audio_duck_enable()`(타임라인 `t` 식)을 `audio_duck_sample(seconds) = ceil(max(0, seconds) * 48000 - 1e-6)` + `audio_duck_exprs(windows)`로 교체했다. 시작은 첫 포함 샘플(`gte(n,startSample)`), 끝은 첫 제외 샘플(`lt(n,endSample)`)로 프리뷰의 반개구간 `[start, end)` 계약과 48 kHz 샘플 격자에서 정확히 일치한다. 정적 `volume={gain}`, normalize, `afade`, `adelay`, `amix`, 4× soft-knee limiter 경로는 그대로다.
+  - 기존 Rust 단위/증거 테스트의 그래프 기대값을 새 `aeval` 식으로 갱신했고, 비-ignored Rust 단위 테스트 `audio_duck_windows_use_exact_48khz_sample_indices`, TS 계약 테스트 `E3: ducking boundaries match the preview sample grid instead of FFmpeg's frame gate`, ignored FFmpeg 증거 테스트 `audio_ducking_boundary_parity_evidence`(`FULLMOON_AUDIO_DUCK_PHASE=pre-fix|post-fix`)를 추가했다.
+- **재현·실측** (`/mnt/ssd120/evidence/fullmoon-studio/audio-ducking-boundary/`, `comparison.json`·`SHA256SUMS` 포함):
+  - 픽스처: 48 kHz stereo PCM WAV 2개. 베드 `bed-440.wav` = 4.0초 `0.25*cos(2π·440t)`(1.0/2.0초에서 피크), 보이스 `voice-2200.wav` = 1.0초 `0.02*cos(2π·2200t)`. TS가 `createBlankProject()`+`mediaClipFromAsset()`+`addClip()`+`normalizeProject()`로 만든 실제 요청을 Rust가 역직렬화해 `render_core()`로 640×360@30 H.264/AAC 렌더했다.
+  - TS 프리뷰(`model.json`, `audioMixAt()`): 0.999979초(unity) → 1.0초(**0.28**) → 1.999979초(**0.28**) → 2.0초(unity). 경계 판정 4건 모두 true.
+  - 수정 전(`pre-fix/ffmpeg.json`, `audio-duck-pre-fix.mp4` 89,615 bytes / reference 89,612 bytes): 그래프 `volume=0.2800:enable='gte(t,1.0000)*lt(t,2.0000)'`, 디코드 PCM 192,512프레임. 첫 더킹 샘플 **49152 (1.024초, +1152 샘플/+24.0ms)**, 마지막 더킹 샘플 **98303 (2.047979초, end 오차 +2304 샘플/+48.0ms)**. 베드 감쇠(최소자승)는 0.95~1.0초 **0.0002**, 1.0~1.05초 **0.3715**(구간 절반만 더킹), 1.5~1.6초 **0.7169**, 2.0~2.05초 **0.6857**(해제 지연). `pass=true`는 불일치 재현 확인.
+  - 수정 후(`post-fix/ffmpeg.json`, `audio-duck-post-fix.mp4` 89,424 bytes / reference 89,612 bytes): 그래프 `aeval=exprs='val(0)*if(gte(n,48000)*lt(n,96000),0.2800,1)|val(1)*if(gte(n,48000)*lt(n,96000),0.2800,1)':c=stereo,...`. 첫 더킹 샘플 **48000 (1.000초, 오차 0)**, 마지막 더킹 샘플 **95999 (1.999979초, 오차 0)**. 감쇠는 0.95~1.0초 **0.0068**, 1.0~1.05초 **0.7186**, 1.5~1.6초 **0.7155**, 1.95~2.0초 **0.7171**, 2.0~2.05초 **-0.0033**로 프리뷰 계약과 샘플 경계·레벨 모두 일치(중간 구간 감쇠 -10.92 dB, 계약 -11.06 dB, AAC 손실 오차 범위).
+  - 계약 테스트는 수정 전 `pre-fix/contract-test.log` **0 pass / 1 fail**, 수정 후 `post-fix/contract-test.log` **1 pass / 0 fail**. Rust 증거 테스트는 `FULLMOON_AUDIO_DUCK_PHASE=pre-fix|post-fix cargo test --offline -j 2 audio_ducking_boundary_parity_evidence -- --ignored`로 각각 **1 passed / 0 failed**(`pre-fix/ffmpeg-evidence.log`, `post-fix/ffmpeg-evidence.log`).
+- **검증** (Haswell 4 logical cores Intel i5-4460, FFmpeg 7.1.5, Node v22.23.5, Rust/Cargo 1.100.0; `verification/environment.txt`):
+  - `npm test` → **186 passed / 0 failed**(`verification/npm-test.log`, 직전 185건 + 신규 계약 테스트 1건).
+  - `npx tsc --noEmit` → 통과, 출력 0바이트(`verification/tsc.log`).
+  - `npm run build` → 통과(`dist/assets/index-DekG1hSO.js` **501.34 kB / gzip 159.01 kB**, `verification/npm-build.log`).
+  - `cargo test --offline -j 2 studio` → **48 passed / 0 failed / 35 ignored**(`verification/cargo-test-studio.log`; 직전 47 passed/34 ignored + 신규 비-ignored 테스트 1건, 신규 ignored 증거 테스트 1건).
+  - `git diff --check` 통과. Cargo·rustc·FFmpeg·ffprobe 잔여 프로세스 0개 확인. `release/client-1231-rc`(`d5495a15f93718896fb76d0906112365c840ef1c`)·메인 저장소·타 레인·push·프로덕션 무접촉. 로컬 커밋 1건 후 worktree clean.
+- **한계(정직)**:
+  - 실제 FFmpeg 실측은 48 kHz stereo WAV 2클립(4초 베드 + 1초 보이스), 640×360@30 H.264/AAC 1조건이다. 다중 보이스 창·겹침, 다른 샘플레이트 소재(48 kHz로 리샘플됨), 긴 타임라인, `atempo`·프리즈·분할 세그먼트와 조합된 더킹 경계는 같은 `audio_duck_sample()`/`audio_duck_exprs()` 경로와 Rust 단위 테스트로만 검증했다.
+  - 프리뷰는 연속 시간 `audioMixAt()` 계약이고 내보내기는 48 kHz 샘플 격자로 해석하므로, 샘플 사이(≤1/48000초 = 20.8µs)에 걸친 voice 시작/끝은 첫 샘플로 올림된다. 실제 프리뷰 UI는 애니메이션 프레임마다 `audioMixAt()`을 다시 계산해 GainNode/`el.volume`에 반영하므로(기존 동작), UI 청취 경계 정밀도는 모델 계약보다 거칠 수 있다. AAC 인코딩/디코딩 손실은 남지만 이번 측정에서는 샘플 경계가 정확히 보존됐다.
+  - `aeval`은 샘플 단위로 식을 평가하므로 더킹 클립마다 48 kHz에서 부가 연산이 든다. 단일 스레드 600초 stereo 톤 기준 `aeval` **4.70초** vs 기존 `volume` **0.36초**(`-threads 1 -filter_threads 1`, 같은 호스트)로 약 1.2% 실시간 비용이며, 4× limiter `aeval`(192 kHz)에 비하면 훨씬 작다. 다중 트랙·긴 타임라인·저사양 기기에서의 처리량 영향은 별도 실측하지 않았다.
+  - 이번 수정은 더킹 게이트의 시간 정밀도만 다룬다. normalize(피크 기반), `afade` 페이드 커브, 4× soft-knee limiter, AAC true-peak 트림의 레벨/시간 계약은 변경하지 않았고 재감사하지도 않았다.
+
+### 실결함 수정: 2ms 이하 오디오 페이드·자동 크로스페이드가 내보내기에서 사라지던 문제 (2027-01-02)
+
+- **작업 범위/기준**: `/mnt/ssd120/lane-fullmoon-studio`, `feat/clips-studio`, 시작 HEAD **`0867c62a1959bc985e597b3214c4e1a1bb2d5fad`**. `release/client-1231-rc` **`d5495a15f93718896fb76d0906112365c840ef1c`** 불변. 오디오 페이드 패리티 결함 **1건**만 수정하며, 로컬 커밋 1건으로 마감한다(push 없음). 최종 커밋·refs·clean 여부는 아래 증거의 `verification/commit.txt`, `verification/final-audit.json`에 기록한다.
+- **실결함/원인**:
+  - `model.ts`의 `transitionAlpha()` → `clipAudioGain()`은 길이가 양수인 모든 명시적 페이드와 자동 겹침 페이드를 곱한다. 반면 Rust `RenderGraph::build_audio_node()`는 **`fade_in > 0.002` / `fade_out > 0.002`**일 때만 `afade`를 생성했다.
+  - 따라서 유효한 1ms 페이드인·2ms 페이드아웃이 내보내기에서는 하드 컷이 됐다. UI 슬라이더의 0.05초 스텝과 무관하게, 스냅을 끈 클립 위치 편집/불러온 프로젝트의 **1ms 겹침**도 자동 크로스페이드로 정규화되므로 실제 타임라인에서 재현된다. 같은 위상 신호 두 개의 겹침은 프리뷰 합산 게인 1 대신 내보내기 게인 2가 되어 순간 피크가 생겼다.
+  - 단순히 조건만 `>0`으로 바꾸면 기존 `d={:.4}`가 아주 짧은 양수 길이를 `d=0`으로 반올림할 수 있고 소재 샘플레이트에 따라 시간→샘플 변환도 달라진다.
+- **수정**:
+  - `studio.rs`: 오디오의 48kHz/stereo 변환을 페이드 **앞**으로 이동한다. `audio_fade_samples()`로 경계를 가장 가까운 48kHz 샘플에 반올림하고, 모든 양수 길이에 `afade=t=in:ss=0:ns=N` / `afade=t=out:ss=S:ns=N`을 생성한다. 양수 `N`은 최소 1샘플로 보장하며, 길이 0에는 페이드를 생성하지 않는다.
+  - `model.ts`: 기존 연속 시간 게인 정책은 유지하며, 짧은 양수 페이드/내보내기 샘플 양자화 계약을 주석으로 명시했다. 비디오 알파 페이드 임계값, normalize/ducking/limiter/AAC 트림 정책은 변경하지 않았다.
+  - `studio-contract.test.ts`: 1/96000초·1/48000초·1ms·2ms·50ms 명시적 페이드와 길이 0, 1ms 자동 겹침의 프리뷰 게인 및 네이티브 그래프 연결을 검증한다. 수정 전 **0 pass / 1 fail**, 수정 후 **1 pass / 0 fail**.
+  - Rust 비-ignored 회귀 테스트 `positive_audio_fades_have_no_two_millisecond_dead_zone`: 위 경계값 + 0.75초 중첩 페이드의 그래프, 1ms 자동 크로스페이드, 고정 샘플레이트 변환 순서를 검사한다. 수정 전 **0 passed / 1 failed**, 수정 후 `studio` 전체 테스트에서 통과. 기존 2초 크로스페이드 그래프 단언도 동등한 `ss`/`ns` 표기로 갱신했다.
+- **실제 FFmpeg 전후 실측**: `/mnt/ssd120/evidence/fullmoon-studio/audio-short-fade/` (`README.md`, `comparison.json`, `SHA256SUMS`).
+  - 외부 음원 없이 1kHz/피크 0.2의 합성 stereo float WAV(8/48/96kHz)를 생성했다. 실제 TS 모델의 `createBlankProject()`·`addClip()`·`normalizeProject()`·`presetToRenderRequest()`로 요청을 만들고, **모든 48kHz 샘플의 `audioMixAt()` 결과**로 기준 PCM을 생성했다. Rust는 동일 요청을 역직렬화하여 네이티브 오디오 그래프 PCM과 실제 `render_core()`의 640×360@30 H.264/AAC MP4를 각각 렌더했다.
+  - 측정값은 페이드/겹침 구간의 기준 신호 대비 RMSE(선형 진폭)이며, 각 행은 해당 조건의 구간 중 최대값이다.
+
+  | 조건 | 수정 전 PCM RMSE | 수정 후 PCM RMSE | 수정 전 AAC RMSE | 수정 후 AAC RMSE |
+  | --- | ---: | ---: | ---: | ---: |
+  | 48kHz 명시적 1ms in / 2ms out | 0.085565109 | 0.000023921 | 0.085025971 | 0.000311410 |
+  | 48kHz 자동 1ms 크로스페이드 | 0.141296700 | 0.000002283 | 0.140198780 | 0.000235031 |
+  | 8kHz 명시적 1ms in / 2ms out | 0.085564322 | 0.000134493 | 0.085025971 | 0.000311349 |
+  | 96kHz 명시적 1ms in / 2ms out | 0.085566258 | 0.000024013 | 0.085025971 | 0.000311410 |
+  | 48kHz 50ms 대조군 | 0.000001322 | 0.000001322 | 0.000272511 | 0.000272511 |
+
+  - 전후 프리뷰 기준 PCM이 모두 동일함을 확인했다. `compare-evidence.py`는 짧은 페이드의 수정 후 PCM RMSE <0.001, AAC RMSE <0.005 및 PCM 오차 100배 이상 감소를 단언한다. **50ms 대조군의 내보내기 PCM은 전후 바이트 단위 동일**하다.
+  - `audio_short_fade_parity_evidence`는 전후 각각 **1 passed / 0 failed**. `pre-fix`의 pass는 패리티 성공이 아니라 **불일치 재현 성공**이다. 필터·PCM·MP4·ffprobe·로그·기준/최종 소스를 함께 보존했다.
+  - 별도로 기존 `audio_crossfade_render_evidence`를 새 증거 하위 디렉터리에서 재실행: **1 passed / 0 failed**, 2초 크로스페이드 최대 진폭 오차 **0.000000534**(허용 0.012). 이전 증거는 덮어쓰지 않았다.
+- **필수 검증** (Haswell, Node v22.23.5, Rust/Cargo 1.100.0, FFmpeg 7.1.5; 상세 환경/명령은 `verification/`):
+  - `npm test` → **187 passed / 0 failed**.
+  - `npx tsc --noEmit` → **통과**, 로그 0바이트.
+  - `npm run build` → **통과** (`index-DekG1hSO.js` 501.34 kB / gzip 159.01 kB; 기존 500kB 청크 경고는 남음).
+  - `cargo test --offline -j 2 studio` → **49 passed / 0 failed / 36 ignored**. ignored FFmpeg 테스트 중 신규 전후 실측과 기존 2초 크로스페이드는 위와 같이 별도 실행했다. 기존 dead-code 경고 3건은 남는다.
+  - `git diff --check` 및 증거 `SHA256SUMS` 검증 통과. 시작 시 경쟁 빌드가 없는 상태에서 레인별 offline Cargo 캐시를 재사용하고 빌드를 순차 실행했다. 클라우드 샌드박스 생성·외부 소스 다운로드·push·프로덕션·타 레인 소스 변경 없음.
+- **한계(정직)**:
+  - 실제 실측은 위 5조건의 stereo 합성 신호다. 44.1kHz, 다중 트랙 장시간, speed/freeze 조합, normalize/ducking 조합, 실제 브라우저/장치 청취는 이번 측정에서 재감사하지 않았다. 기존 비-ignored 관련 회귀 테스트는 전체 실행했다.
+  - 1샘플 미만·길이 0·페이드인/아웃 중첩은 모델/그래프 단위 테스트로만 확인했다. 프리뷰 모델은 연속 시간이고 내보내기는 가장 가까운 48kHz 샘플(20.8µs)에 양자화되며 양수 길이에는 최소 1샘플을 적용한다. 실제 프리뷰 GainNode 갱신은 기존대로 애니메이션 프레임 단위다.
+  - 리샘플링과 AAC 손실로 작은 수치 오차는 남는다. 변경한 것은 **오디오 페이드**뿐이며, 비디오 `fade_suffix()`의 짧은 페이드 임계값은 의도적으로 유지했다.
+
+### 실결함 수정: 2ms 이하 비디오 알파 페이드가 내보내기에서 사라져 첫 프레임·짧은 자동 겹침이 불투명해지던 문제 (2027-01-02)
+
+- **ea6 수확 / 작업 기준·보호 ref**:
+  - 시작 HEAD **`93c1ea65b94d6e88cee39fd8c339250a02bdcd58`**(`ea6`, 짧은 오디오 페이드 48kHz 그리드 보존)이 로컬 `feat/clips-studio`와 GitHub 동명 브랜치에 이미 동일하게 반영돼 있음을 `git ls-remote --heads origin ...`으로 읽기 전용 확인했다. 기존 ea6 증거 `audio-short-fade/SHA256SUMS` **134개 전부 통과**, 기존 증거·커밋 무변경.
+  - 작업 트리 `/mnt/ssd120/lane-fullmoon-studio`, `feat/clips-studio`에서 실제 결함 **1건**만 수정한다. 로컬 `release/client-1231-rc` **`d5495a15f93718896fb76d0906112365c840ef1c`** 불변. GitHub release는 작업 시작부터 **`465c0e8062dde14d79f9e079c0a48f6e1805ff02`**로 로컬과 달랐으며, 조회만 하고 어느 ref도 맞추거나 변경하지 않았다.
+  - 로컬 커밋 1건으로 마감하며 push·운영 배포 없음. 최종 commit/parent·clean·로컬/원격 refs는 아래 증거의 `verification/commit.txt`, `verification/final-audit.json`, `verification/github-heads-*.txt`에 기록한다.
+- **실결함 / 수정**:
+  - 프리뷰 `transitionAlpha()` → `transformAt()`은 모든 양수 페이드에 알파를 곱하지만, Rust `RenderGraph::fade_suffix()`는 **`fade_in > 0.002` / `fade_out > 0.002`**만 방출했다. 따라서 1ms 페이드인 시작 프레임은 모델 알파 0인데 출력은 불투명이었고, 1ms 자동 겹침도 들어오는 클립이 겹침 시작 프레임에서 바로 불투명해졌다.
+  - 두 조건을 `>0`으로 변경했다. FFmpeg duration의 마이크로초 격자에 맞춰 `st`/`d`를 소수 6자리로 출력하고, 양수 길이는 최소 **1µs**로 보장한다. 단순 조건 변경만으로 아주 작은 양수가 `d=0`으로 반올림되어 기본 25프레임 페이드가 되는 문제도 막는다. 길이 0은 기존 하드 컷 유지.
+  - 변경 프로덕션 경로는 **비디오 알파 페이드 방출 함수 1개**뿐이다. 오디오의 48kHz `ss`/`ns`, normalize/ducking/limiter/AAC 트림, TS 모델·UI 무변경. 기존 2초 페이드 그래프 단언은 동등한 소수 6자리 표기로 갱신했다.
+  - TS 계약 테스트와 Rust 비-ignored `positive_visual_fades_have_no_two_millisecond_dead_zone`를 추가했다. 1ns·10µs·1ms·2ms·50ms, 0 길이, 1ms 자동 겹침, 페이드인/아웃 중첩을 검사한다. 수정 전 TS **0 pass / 1 fail**, Rust **0 passed / 1 failed** → 수정 후 각각 **1 passed / 0 failed**.
+- **실제 FFmpeg 전후 실측**: `/mnt/ssd120/evidence/fullmoon-studio/video-short-fade/` (`README.md`, `make-evidence.mjs`, `comparison.json`, `SHA256SUMS`).
+  - 외부 미디어 없이 합성 초록·빨강·캔버스색 640×360@30 H.264 픽스처를 생성했다. 실제 TS 프로젝트·`presetToRenderRequest()`를 사용하고 `visualClipsAt()` + `transformAt()`의 알파 합성을 기준으로 삼았다. 네이티브 `render_core()` MP4·필터 그래프·ffprobe를 저장하고 **정수 프레임 인덱스**로 디코딩해 중앙 RGB 평균을 비교했다. 아래는 샘플 프레임 중 최대 RGB 채널 오차(0~255)다.
+
+  | 조건 | 수정 전 | 수정 후 |
+  | --- | ---: | ---: |
+  | 명시적 1ms 페이드인(2ms 페이드아웃도 설정) | 241 | 3 |
+  | 명시적 10µs 페이드인 | 241 | 3 |
+  | 명시적 1ns 페이드인(내보내기 최소 1µs) | 241 | 3 |
+  | 1ms 자동 겹침의 들어오는 첫 프레임 | 245 | 2 |
+  | 길이 0 대조군 | 3 | 3 |
+  | 프레임 격자에 맞는 100ms 대조군 | 3 | 3 |
+
+  - 신규 ignored `video_short_fade_parity_evidence`: 원래 프로덕션 함수로 수정 전 **1 passed / 0 failed**(불일치 재현 성공), 수정 후 **1 passed / 0 failed**(전 6조건 RGB 허용 오차 ≤5). 전후 모델 오라클 동일, 0ms·100ms 대조군의 전체 디코딩 RGB 프레임도 **바이트 단위 동일**(`comparison.json`).
+  - ea6의 기존 오디오 실측 5조건(48/8/96kHz 명시적 페이드, 1ms 자동 겹침, 50ms 대조군)을 **격리된 증거 경로**에서 다시 실행해 **1 passed / 0 failed**. 출력 48kHz PCM 5개가 ea6 증거와 **바이트 단위 동일**(`verification/ea6-pcm-unchanged.json`), 최대 PCM RMSE **0.000134493**, 최대 디코딩 AAC RMSE **0.000311411**. 원본 ea6 증거는 다시 SHA 검증했다.
+  - 기존 2초 비주얼 자동 크로스페이드 실측도 격리 경로에서 **1 passed / 0 failed**, 최대 알파 오차 **0.00828730**(`long-crossfade-regression/auto-crossfade-video-short-fixed.json`).
+- **전체 검증 / 신규 회귀 0건** (Haswell, FFmpeg 7.1.5, Node v22.23.5, Rust/Cargo 1.100.0; `verification/environment.txt`, `verification/gates.txt`):
+  - `npm test` → **188 passed / 0 failed**.
+  - `npx tsc --noEmit` → **통과**, 로그 0바이트.
+  - `npm run build` → **통과**, `index-DekG1hSO.js` **501.34 kB / gzip 159.01 kB**(ea6와 동일). 기존 500kB 청크 경고 유지.
+  - `cargo test --offline -j 2 studio` → **50 passed / 0 failed / 37 ignored**. 위 신규/기존 FFmpeg ignored 테스트들은 별도 실행했다. 기존 dead-code 경고 3건 유지.
+  - `git diff --check`, 전후 비교 스크립트 통과. **상태 문서 갱신 전 SHA256SUMS 178개 전부 검증**, 커밋·최종 감사 파일 추가 뒤 manifest 재생성·재검증한다. 실행 로그는 자기 해시를 피하도록 증거 디렉터리 옆 `video-short-fade.SHA256SUMS-*.log`에 둔다.
+  - 레인별 offline Cargo 캐시를 순차·저우선순위(`-j 2`)로 재사용했다. 샌드박스 생성/소스 업로드·외부 소스 다운로드 없음. 초기 진단 실패로 남은 본 테스트 전용 scratch 디렉터리는 정리했다. 브라우저·개발 서버·push·운영 배포·타 레인 소스 수정 없음.
+- **한계 / 남겨 둔 기존 차이(정직)**:
+  - 초기 50ms 대조군에서 FFmpeg의 기존 duration→프레임 양자화 차이도 관측됐다(모델 대비 최대 채널 오차 **78.33334**). 이는 이번 **≤2ms 방출 누락** 수정과 별개이며 고치지 않았다. 전후 디코딩 프레임은 바이트 단위 동일함을 확인했고 `exploratory-50ms/`, `comparison.json`에 원래 로그·측정값을 보존했다. “회귀 0건”은 이 기존 차이까지 해결했다는 뜻이 아니다.
+  - 실제 브라우저/장치 프리뷰 E2E, 다른 FPS, 장시간/다중 트랙, 블러 배경·텍스트·스티커 픽셀 행렬은 측정하지 않았다. 공통 방출 함수를 사용하지만 이번 실측은 비디오 합성 픽스처 + 모델 계약이다.
+  - 2ms 페이드아웃은 그래프/모델 계약으로만 검사했고, 최종 실측은 짧은 페이드인과 자동 겹침의 들어오는 첫 프레임을 검증한다. 자동 겹침의 나가는 클립을 캔버스색으로 둬 기존 소스 EOF 프레임 반올림과 들어오는 알파를 분리했다. 첫 시도에서 마지막 내보내기 프레임을 벗어난 샘플링 실패는 `pre-fix/harness-initial.log`에 남겼다. 소스 EOF 반올림 자체는 수정하지 않았다.
+  - 양수 sub-µs 페이드는 1µs에 양자화되고 임의 sub-frame 시작점은 기존 PTS/프레임 격자 제약을 따른다. 이번 결과를 모든 연속 시간 페이드의 완전한 프레임 패리티로 확대 해석하지 않는다.
+
+### 실결함 수정: 50ms 비디오 페이드의 프레임 수 반올림이 프리뷰의 연속 시간 알파와 달라지던 문제 (2027-01-02)
+
+- **da8c38c 수확 / 범위·refs**:
+  - 시작 clean HEAD **`da8c38c675900466a49cdb78079112a4aa05b82f`**, `/mnt/ssd120/lane-fullmoon-studio`, `feat/clips-studio`. 직전 `video-short-fade/SHA256SUMS` **188개 전부 통과**로 수확을 확인했다. GitHub는 읽기 전용 조회 시 feature **`93c1ea65b94d6e88cee39fd8c339250a02bdcd58`**여서 `da8c38c`까지 원격 반영됐다고 주장하지 않는다. 이번 작업도 **push·운영 배포 없음**.
+  - 로컬 `release/client-1231-rc` **`d5495a15f93718896fb76d0906112365c840ef1c`** 불변. 작업 시작부터 별도 값인 GitHub release **`465c0e8062dde14d79f9e079c0a48f6e1805ff02`**도 조회만 했다. refs·commit/parent·clean·로컬 커밋 1건은 아래 `verification/final-audit.json`과 `commit.txt`에 최종 기록한다.
+- **실결함 / 수정**:
+  - TS `transitionAlpha()`는 초 단위로 페이드인·아웃을 계산해 곱하지만, FFmpeg `fade`는 램프 길이를 정수 프레임 수로 양자화한다. **30fps의 50ms는 1.5프레임인데 2프레임 램프가 되어**, 두 번째 출력 프레임 알파가 모델의 **2/3** 대신 **1/2**가 됐다. 마지막 부분 페이드아웃과 자동 겹침도 같은 이유로 달랐다. 직전 da8c38c에서 기록한 미해결 50ms 차이를 이번 **실결함 1건**으로 수정했다.
+  - `RenderGraph::fade_suffix()`가 기존 키프레임 불투명도 경로와 같은 **`sendcmd` → 이름 있는 `colorchannelmixer` 알파 승수**를 생성하도록 변경했다. `setpts` 뒤 실제 타임라인 프레임 `frame / fps`에서 모델과 동일한 연속 시간 곱셈식을 계산한다. 키프레임 opacity와 블러 배경의 0.82는 별도 승수로 유지한다. 미디어·이미지·배경·텍스트/스티커의 공통 호출부는 명령 파일 쓰기 오류를 `Result`로 전파한다.
+  - 각 프레임 값의 명령 시각은 직전 프레임과의 중간점으로 두어 소수점 반올림 때문에 다음 프레임으로 밀리지 않게 한다. 페이드 구간과 끝 경계만 샘플링하고 겹치는 구간은 정렬 집합으로 합친다. 따라서 10시간 클립도 60fps·양끝 5초 페이드에서 **최대 604개 명령**으로 제한되며, 중첩 페이드인/아웃은 덮어쓰기 대신 곱한다.
+  - 길이 0은 명령 없는 기존 하드 컷, 1ns 등 양수 짧은 페이드는 실제 첫/다음 프레임의 알파를 직접 샘플링한다. FFmpeg `fade d=0` 경로 자체가 없어져 직전의 최소 1µs 보정은 더 이상 필요 없다. **오디오 48kHz 그리드·`build_audio_node()`·TS 모델·프리뷰 UI·normalize/ducking/limiter 무변경**(`verification/unchanged-paths.json`).
+  - 신규 TS 계약 테스트는 수정 전 **0 pass / 1 fail**, 수정 후 **1 pass / 0 fail**(직전 짧은 비디오 페이드 계약도 함께 실행하면 **2 pass / 0 fail**). 신규 Rust 프레임 그리드 테스트는 수정 전 **0 passed / 1 failed**, 수정 후 통과. 30/60fps·0.2/0.21초 시작점의 명령을 실제 PTS에서 재생해 검사한다. 별도 신규 Rust 테스트는 10시간 클립의 파일 크기 상한·파일 쓰기 실패 전파를 검사한다. 기존 짧은 페이드·2초 크로스페이드 테스트도 문자열 표기 대신 실제 명령 알파를 검사하도록 갱신했다.
+- **실제 FFmpeg 전후 실측**: `/mnt/ssd120/evidence/fullmoon-studio/visual-fade-frame-grid/` (`README.md`, `make-evidence.mjs`, `comparison.json`, `SHA256SUMS`).
+  - 외부 미디어 없이 합성 초록/빨강 640×360@60 H.264와 PNG를 만들고, 실제 TS 프로젝트·`presetToRenderRequest()`를 사용했다. `visualClipsAt()` + `transformAt()`/`transitionAlpha()`의 합성을 기준으로, 네이티브 **`render_core()`**의 30/60fps MP4를 FFmpeg로 디코딩해 **12조건의 완전한 출력 프레임 253개씩**을 정수 인덱스로 비교했다(타임라인 끝을 걸치는 불완전 프레임 제외). 기준은 #070B1A 위 RGB 합성이며 허용 채널 오차는 5다. 그래프뿐 아니라 새로 생성한 `.cmd` 파일도 조건별로 저장했다.
+
+  | 조건 | 수정 전 최대 RGB 채널 오차 | 수정 후 |
+  | --- | ---: | ---: |
+  | 명시적 50ms / 30fps | 78.333333 | 3.000000 |
+  | 명시적 75ms / 30fps | 24.111111 | 3.000000 |
+  | 0.21초 시작점의 50ms / 30fps | 29.533333 | 3.000000 |
+  | 200ms 클립에 150ms 페이드인/아웃 중첩 | 40.777778 | 2.444445 |
+  | 50ms 자동 겹침 | 136.222223 | 3.000000 |
+  | 원클릭 50ms fade 전환 | 78.333333 | 3.000000 |
+  | 키프레임 불투명도 × 50ms 페이드 | 61.288889 | 3.533334 |
+  | PNG 이미지의 50ms 페이드 | 81.333334 | 2.333334 |
+  | 블러 배경의 0.82 알파 × 50ms 페이드 | 66.613334 | 1.680000 |
+  | 대조군: 50ms/60fps, 0ms/30fps, 100ms/30fps | 각각 3.000000 | 각각 3.000000 |
+
+  - 신규 ignored `visual_fade_frame_grid_parity_evidence`는 원래 프로덕션 코드로 수정 전 **1 passed / 0 failed**(비대조군 불일치 재현), 수정 후 **1 passed / 0 failed**(전 12조건 허용 오차 이내). 전후 **모델 오라클 동일**, 대조군 3개의 전체 디코딩 RGB 프레임은 **바이트 단위 동일**(`comparison.json`).
+  - 직전 da8c38c의 짧은 비디오 페이드 6조건도 격리된 증거 경로에서 **1 passed / 0 failed**, 최대 RGB 오차 **3**. ea6의 짧은 오디오 5조건(48/8/96kHz 명시적 페이드·1ms 자동 겹침·50ms 대조군)은 **1 passed / 0 failed**, **48kHz PCM 5개가 원본과 바이트 단위 동일**, 최대 PCM RMSE **0.000134493**, 디코딩 AAC RMSE **0.000311411**. 원본 증거는 각각 SHA 188개/134개를 다시 검증해 무변경을 확인했다.
+  - 기존 **2초 텍스트 자동 크로스페이드** 실측도 격리 경로에서 **1 passed / 0 failed**, 최대 알파 오차 **0.005524862**. 기존 증거·출력 목적지는 덮어쓰지 않았다(`regressions/`, `long-crossfade-regression/`).
+- **전체 검증 / 신규 회귀 0건** (`verification/environment.txt`, `gates.txt`; Haswell, FFmpeg 7.1.5, Node v22.23.5, Rust/Cargo 1.100.0):
+  - `npm test` → **189 passed / 0 failed**.
+  - `npx tsc --noEmit` → **통과**, 로그 0바이트.
+  - `npm run build` → **통과**, `index-DekG1hSO.js` **501.34 kB / gzip 159.01 kB**, 이전과 동일. 기존 500kB 청크 경고 유지.
+  - `cargo test --offline -j 2 studio` → **52 passed / 0 failed / 38 ignored**. 신규/기존 FFmpeg ignored 테스트는 위처럼 별도 실행했다. 기존 dead-code 경고 3건 유지.
+  - `git diff --check`와 전후 비교 스크립트 통과. **상태 문서 갱신 전 증거 SHA256SUMS 288개 전부 통과**. 상태 문서·commit·최종 감사 파일 추가 뒤 manifest 재생성·재검증한다. 해시 검증 로그는 자기 해시를 피하도록 증거 디렉터리 옆 `visual-fade-frame-grid.SHA256SUMS-*.log`에 둔다.
+  - 레인별 offline 캐시·`-j 2`·저우선순위 순차 빌드/테스트를 사용했다. 다른 레인의 독립 작업이 있어 호스트 독점이라고 주장하지 않는다. 클라우드 샌드박스 생성·소스/비밀 업로드·외부 소스 다운로드·개발 서버·운영 배포·push·타 레인 소스 수정 없음. 실패한 신규 red 테스트의 전용 scratch는 정리했다.
+- **한계 / 진단 기록(정직)**:
+  - 첫 블러 배경 픽스처가 이미지의 기본 Ken Burns 키프레임을 유지해 scale/position을 덮어쓰고 전경이 측정 영역을 가렸다. 초기 결과와 요청·그래프·영상은 `initial-fixture-diagnostic/`에 보존했다. 해당 키를 명시적으로 비운 뒤 **전후 12조건을 모두 재실행**했으며 최종 행렬에는 예외나 완화된 허용 오차가 없다.
+  - 실제 브라우저/장치 청취·재생 E2E, 임의 FPS, speed/freeze 조합, 소스 EOF 프레임 반올림, 장시간 다중 트랙 성능은 이번 실측 대상이 아니다. 10시간 테스트는 명령 파일 크기 검사이지 10시간 영상 처리량 측정이 아니다.
+  - 50ms 픽셀 행렬은 미디어·이미지·배경이며, 텍스트/스티커는 같은 방출 함수와 네이티브 계약·기존 2초 텍스트 크로스페이드 실측으로 확인했다. 새 50ms 글리프 래스터 행렬은 수행하지 않았다. 기존 PTS/enable 경계와 키프레임 opacity의 1800샘플 상한은 변경하지 않았다. 알파 소수 6자리·8-bit 색 변환/인코딩 잔여 오차는 남는다.
+
+### 실결함 수정: 짧은 소스 구간의 속도 변경·EOF 반올림으로 프리즈 영상까지 사라지던 문제 (2027-01-02)
+
+- **이전 시각 페이드 수확 / GitHub·보호 ref 확인**:
+  - 시작 HEAD **`a0c5961bc5a336f87d1fbfaca0138ec076e817c3`**(출력 프레임 그리드 정합)과 그 선행 **`da8c38c675900466a49cdb78079112a4aa05b82f`**(sub-2ms 시각 페이드 보존)을 확인했다. 작업 시작·마감 전 `git ls-remote`에서 GitHub `feat/clips-studio`가 **a0c5961**로 동일하며, da8c38c도 그 조상임을 읽기 전용 확인했다. 이전 `video-short-fade/SHA256SUMS` **188개**, `visual-fade-frame-grid/SHA256SUMS` **299개**를 시작·검증 후 각각 재검증해 모두 통과했다. 기존 두 증거 묶음 무변경.
+  - `/mnt/ssd120/lane-fullmoon-studio`, `feat/clips-studio`에서 **실제 결함 1건**만 수정했다. 로컬 `release/client-1231-rc` **`d5495a15f93718896fb76d0906112365c840ef1c`** 불변. GitHub release는 시작부터 별도 SHA **`465c0e8062dde14d79f9e079c0a48f6e1805ff02`**였으며, 어느 ref도 동기화·수정하지 않는다.
+  - 로컬 커밋 1건으로 마감하며 **push·운영 배포 없음**. 최종 commit/parent·clean·로컬/원격 refs는 아래 증거의 `verification/commit.txt`, `verification/final-audit.json`, `verification/github-heads-*.txt`에 남긴다.
+- **실결함 / 최종 수정**:
+  - 프리뷰 `previewSourceTarget()`은 짧은 양수 소스 구간의 마지막 영상을 프리즈 동안 유지한다. 반면 기존 Rust 그래프는 `trim → setpts/speed → fps → tpad` 순서라, **60fps 소스 50ms / 4× / 400ms 프리즈 / 24·30fps 출력**에서 `fps`의 EOF 반올림으로 프레임이 **0개**가 됐다. 뒤의 `tpad`는 복제할 프레임이 없어 프리즈 전체도 캔버스색으로 내보냈다.
+  - 최종 그래프는 **`소스 trim → tpad(stop_duration=clip_duration×speed) → setpts/speed → fps → clip_duration trim`**이다. 실제 선택 소스의 마지막 디코드 프레임을 **소스 시간**에서 먼저 보존하고, 최종 `trim`으로 요청 길이를 유지한다. 무한 패딩이 아닌 유한 안전 여유이며, 소스 trim 뒤에 복제하므로 out-point 이후 원본 프레임을 더 소비하지 않는다.
+  - 메타데이터 기반 `video_tail_hold_seconds()`는 이 일반 EOF 보존 경로에 흡수했다. 기존 오디오 overhang 단위 테스트는 offset·속도·누락된 video duration을 포함한 **16개 렌더 그래프 조합**으로 바꿨다. 기존 실제 audio-overhang 렌더도 전체 studio suite에서 재통과했다.
+  - 새 Rust 비-ignored `source_eof_padding_precedes_fps_and_covers_the_clip`는 소스 5/30/60fps × 출력 24/30/60fps × 0.25/1/2/4× **36조합**에서 padding 위치·소스 시간 환산·최종 trim을 검사한다. TS 계약 테스트도 추가했다. 수정 전 TS **0 pass / 1 fail**, Rust **0 passed / 1 failed** → 최종 전체 실행에서 모두 통과.
+  - 이미지·프리즈 전용 경로와 프리뷰/UI·프로젝트 정규화·소스 seek 정합·오디오 처리·시각 페이드 명령·opacity 함수는 무변경이다(`verification/unchanged-paths.json`). JS/CSS 빌드 산출물 **7개도 기존과 바이트 동일**하다(`dist-identical.log`).
+- **실제 FFmpeg 전후 실측**: `/mnt/ssd120/evidence/fullmoon-studio/source-eof-frame/` (`README.md`, `make-evidence.mjs`, `comparison.json`, `SHA256SUMS`).
+  - 외부 미디어 없이 합성 640×360 H.264 5/30/60fps를 생성했다. 선택 구간은 빨강, 이후 구간은 초록으로 구분했다. 실제 TS 프로젝트·`presetToRenderRequest()`·`previewSourceTarget()`·알파 모델을 oracle로 삼고, 프로덕션 `render_core()` MP4·그래프·명령 파일·ffprobe를 저장했다. **정수 출력 프레임 인덱스**의 중앙 RGB 평균을 비교했다. 아래는 RGB 최대 채널 오차(0~255), 허용치는 전후 동일한 **5**다.
+
+  | 조건 | 수정 전 | 수정 후 |
+  | --- | ---: | ---: |
+  | 50ms 소스 / 4× / 30fps / 400ms 프리즈 | 249 | 3 |
+  | 동일 소스 / 4× / 24fps | 249 | 3 |
+  | 100ms 소스 in-point 오프셋 / 4× / 30fps | 249 | 3 |
+  | 블러 배경 / 작은 전경을 중앙 측정 영역 밖으로 이동 | 204.36 | 1 |
+  | 50ms 시각 페이드 결합 / 4× / 30fps | 249 | 3 |
+  | 60fps 출력·2× 짧은 소스·1×·0.25×·5fps 소스·프리즈 없음·프리즈 전용, 7조건 | 3 | 3 |
+
+  - 총 **12조건**, 수정 전 불일치 **5건 → 수정 후 0건**. 신규 ignored `source_eof_frame_parity_evidence`는 pre-fix에서 실제 차이 재현, post-fix에서 12조건 전부 일치를 요구하며 각각 **1 passed / 0 failed**. 전후 oracle·샘플 수·대조군을 비교하는 `compare-evidence.py`도 통과했다.
+  - 이전 **출력 프레임 격자 시각 페이드 12조건**, **sub-2ms 시각 페이드 6조건**, **48kHz 짧은 오디오 페이드 5조건**, **프리즈 전용**, **2초 자동 크로스페이드** FFmpeg 회귀를 신규 `regressions/` 아래에서 격리 재실행해 모두 통과했다. 기존 목적지·이전 증거는 덮어쓰지 않았다.
+- **전체 검증 / 신규 회귀 0건** (`verification/environment.txt`, `gates.txt`; 최종 게이트 2027-01-02 23:03~23:05 KST, Haswell, FFmpeg 7.1.5, Node v22.23.5, Rust/Cargo 1.100.0):
+  - `npm test` → **190 passed / 0 failed**.
+  - `npx tsc --noEmit` → **통과**, 로그 0바이트.
+  - `npm run build` → **통과**, `index-DekG1hSO.js` **501.34 kB / gzip 159.01 kB**, 기존 산출물과 동일. 기존 500kB 청크 경고 유지.
+  - `cargo test --offline -j 2 studio` → **53 passed / 0 failed / 39 ignored**. 관련 ignored FFmpeg 테스트 6개는 위처럼 별도 실행했다. 기존 dead-code 경고 3건 유지.
+  - `git diff --check`·전후 비교·기존 두 SHA manifest 재검증 통과. **상태 문서 갱신 전 신규 증거 SHA256SUMS 422개 전부 통과**. 상태 문서·commit·최종 감사 파일 추가 후 manifest를 재생성·재검증한다. 해시 검증 로그/receipt는 자기 해시를 피하도록 증거 디렉터리 옆 `source-eof-frame.SHA256SUMS-*.log/json`에 둔다.
+  - 레인별 워밍 캐시·offline·`-j 2`·저우선순위 순차 실행을 사용했다. 호스트 독점을 주장하지 않는다. 클라우드 샌드박스 생성·소스/비밀 업로드·외부 소스 다운로드·개발 서버·push·운영 배포·타 레인 소스 수정 없음. 실패한 신규 red 테스트의 전용 scratch를 정리했다.
+- **한계 / 폐기한 초기안(정직)**:
+  - 첫 후보인 `trim → setpts → tpad → fps`도 실제 검증에서 실패했다. FFmpeg 7.1.5의 `setpts` 뒤 frame-rate metadata가 **60/1 → 1/0**이 되어 duration 기반 `tpad`가 복제하지 않는 것을 `showinfo`로 확인했다. 초기 요청·그래프·영상·실패 결과·진단 로그를 `initial-pad-after-setpts-diagnostic/`에 보존했고, 최종 수정은 `tpad`를 **setpts 앞으로** 옮긴 뒤 12조건과 전체 게이트를 다시 실행한 것이다. 허용 오차나 oracle을 완화하지 않았다.
+  - 이번 실측은 **완전한 출력 프레임**과 균일색 선택 소스의 EOF/프리즈 보존이다. 실제 브라우저 재생·seek E2E, VFR, 비영점 소스 start_time, 서로 다른 FPS에서 움직이는 영상의 프레임 선택 정합, 임의 FPS·부분 마지막 프레임/전역 PTS 경계, 장시간 성능은 이번에 재감사하지 않았다. 기존 전역 PTS/enable 경계와 키프레임 opacity 샘플 상한은 변경하지 않았다. 색 변환·8-bit H.264 잔여 오차는 남는다.

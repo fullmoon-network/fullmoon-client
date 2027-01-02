@@ -7,6 +7,7 @@ import {
   CAPTION_PRESETS,
   COLOR_PRESETS,
   MAX_FREEZE,
+  MAX_KEYFRAMES_PER_CLIP,
   MIN_CLIP_SEC,
   SPEED_PRESETS,
   STICKER_COLORS,
@@ -311,6 +312,8 @@ export function StudioInspector(props: StudioInspectorProps) {
                   size="sm"
                   variant="soft"
                   icon="plus"
+                  disabled={clip.keyframes.length >= MAX_KEYFRAMES_PER_CLIP}
+                  title={clip.keyframes.length >= MAX_KEYFRAMES_PER_CLIP ? t("studio.keyframeLimitHint") : undefined}
                   onClick={() => {
                     const id = onAddKeyframe(clip.id, playheadClock.get());
                     if (id) setKeyframeId(id);
@@ -361,6 +364,9 @@ export function StudioInspector(props: StudioInspectorProps) {
                   )}
                   <p className="studio-hint">{t("studio.keyframeHint")}</p>
                 </>
+              )}
+              {clip.keyframes.length >= MAX_KEYFRAMES_PER_CLIP && (
+                <p className="studio-hint">{t("studio.keyframeLimitReached")}</p>
               )}
             </Section>
 

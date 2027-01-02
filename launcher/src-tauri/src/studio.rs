@@ -7,7 +7,7 @@
 //! two-pass H.264 and atomic destination writes.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     ffi::OsString,
     path::{Path, PathBuf},
     process::Stdio,
@@ -39,6 +39,10 @@ use crate::{
 /// Matches `KEYFRAME_TIME_EPSILON` in `launcher/src/studio/model.ts`:
 /// keyframes closer than 1 ms are one edit point, never two graph segments.
 const KEYFRAME_TIME_EPSILON: f64 = 0.001;
+/// Matches `MAX_KEYFRAMES_PER_CLIP` in `launcher/src/studio/model.ts`: the
+/// editor caps a clip at 256 keyframes, so export must trim the same
+/// chronological list after clamp, sort and dedupe.
+const MAX_KEYFRAMES_PER_CLIP: usize = 256;
 /// Matches `MAX_AUTO_CROSSFADE` in `launcher/src/studio/model.ts`: the editor
 /// caps overlap crossfades at 2s, so FFmpeg must not recompute a longer fade
 /// from a longer overlap when the export request is normalized again.
@@ -877,7 +881,6 @@ fn normalize_project(project: &mut StudioProject) {
             clip.opacity = clamp(clip.opacity, 0.0, 1.0);
             clip.transition_duration = clamp(clip.transition_duration, 0.0, 5.0);
             clip.crossfade = clamp(clip.crossfade, 0.0, MAX_AUTO_CROSSFADE);
-            clip.keyframes.truncate(256);
             for kf in &mut clip.keyframes {
                 kf.at = clamp(kf.at, 0.0, clip.duration);
                 kf.pos_x = clamp(kf.pos_x, -4.0, 4.0);
@@ -904,6 +907,7 @@ fn normalize_project(project: &mut StudioProject) {
                 deduped_keyframes.push(keyframe);
             }
             clip.keyframes = deduped_keyframes;
+            clip.keyframes.truncate(MAX_KEYFRAMES_PER_CLIP);
             if clip.text.is_none() && clip.kind == StudioClipKind::Text {
                 clip.text = Some(StudioText::default());
             }
@@ -1490,7 +1494,12 @@ fn extension_kind(path: &Path) -> Option<(String, StudioAssetKind)> {
 #[derive(Debug, Clone)]
 struct MediaProbe {
     kind: StudioAssetKind,
+    /// Container duration (the longest stream). Used for clip/source bounds.
     duration_sec: f64,
+    /// Video stream duration when ffprobe reports one; 0 when there is no
+    /// video stream. Freeze-only clips use this so a longer audio stream in
+    /// the same container cannot push the held-frame seek past video EOF.
+    video_duration_sec: f64,
     width: u32,
     height: u32,
     fps: f64,
@@ -1498,19 +1507,22 @@ struct MediaProbe {
     channels: u32,
 }
 
-/// Video extensions include container formats that can legally hold audio-only
-/// files (for example an HE-AAC `.mp4`). Once ffprobe has seen the real
-/// streams, route a video-container file with audio and no video stream to the
-/// audio inspector/track instead of trying to build a missing video layer.
+/// Extensions can legally hold the other kind of stream: an HE-AAC audio-only
+/// `.mp4` and a video-only recording saved with an audio extension (`.m4a`,
+/// `.ogg`) are both real files. Once ffprobe has seen the real streams,
+/// reclassify in both directions so an audio-only MP4 routes to the audio
+/// inspector/track instead of a missing video layer, and a silent recording
+/// never stays audio-typed (which would make the exporter request `[i:a]`
+/// from a file that has no audio stream).
 fn effective_asset_kind(
     kind: StudioAssetKind,
     has_video: bool,
     has_audio: bool,
 ) -> StudioAssetKind {
-    if kind == StudioAssetKind::Video && !has_video && has_audio {
-        StudioAssetKind::Audio
-    } else {
-        kind
+    match (kind, has_video, has_audio) {
+        (StudioAssetKind::Video, false, true) => StudioAssetKind::Audio,
+        (StudioAssetKind::Audio, true, false) => StudioAssetKind::Video,
+        _ => kind,
     }
 }
 
@@ -1632,6 +1644,7 @@ async fn probe_media_inner(
     let mut has_video = false;
     let mut channels = 0u32;
     let mut stream_duration = 0.0f64;
+    let mut video_duration_sec = 0.0f64;
     for stream in &streams {
         let codec_type = stream["codec_type"].as_str().unwrap_or("");
         if codec_type == "video" {
@@ -1643,6 +1656,14 @@ async fn probe_media_inner(
                 let r = stream["r_frame_rate"].as_str().unwrap_or("");
                 let parsed = parse_rate(avg);
                 fps = if parsed > 0.0 { parsed } else { parse_rate(r) };
+                if let Some(d) = stream["duration"]
+                    .as_str()
+                    .and_then(|value| value.parse::<f64>().ok())
+                {
+                    if d.is_finite() && d > 0.0 {
+                        video_duration_sec = d;
+                    }
+                }
             }
         }
         if codec_type == "audio" {
@@ -1671,6 +1692,7 @@ async fn probe_media_inner(
     match kind {
         StudioAssetKind::Image => {
             duration = 5.0;
+            video_duration_sec = 0.0;
             fps = 0.0;
             has_audio = false;
             channels = 0;
@@ -1678,10 +1700,17 @@ async fn probe_media_inner(
         StudioAssetKind::Audio => {
             width = 0;
             height = 0;
+            video_duration_sec = 0.0;
             fps = 0.0;
-            has_audio = true;
+            // `has_audio` keeps the ffprobe stream truth: a video-only file
+            // labelled audio by a stale project must not claim an audio
+            // stream, or export would reference `[i:a]` and fail to bind.
         }
-        StudioAssetKind::Video => {}
+        StudioAssetKind::Video => {
+            if video_duration_sec <= 0.0 {
+                video_duration_sec = duration;
+            }
+        }
     }
     if duration <= 0.0 {
         return Err(Error::Invalid(format!(
@@ -1692,6 +1721,7 @@ async fn probe_media_inner(
     Ok(MediaProbe {
         kind,
         duration_sec: duration,
+        video_duration_sec,
         width,
         height,
         fps: if fps.is_finite() { fps } else { 0.0 },
@@ -2456,6 +2486,8 @@ struct ResolvedMedia {
     path: PathBuf,
     kind: StudioAssetKind,
     duration_sec: f64,
+    /// Video stream duration from ffprobe (container duration fallback).
+    video_duration_sec: f64,
     /// Native video frame rate from ffprobe. Media clip in-points are snapped
     /// to this grid so FFmpeg's accurate seek starts audio and video on the
     /// same source frame instead of leaving audio up to one frame ahead.
@@ -2668,45 +2700,69 @@ fn keyframe_value_expr_with_var(
         }
         unique.push(keyframe);
     }
-    let mut sorted = unique;
-    if sorted.len() > 48 {
-        let step = (sorted.len() / 48).max(1);
-        let mut reduced: Vec<&StudioKeyframe> = sorted.iter().step_by(step).copied().collect();
-        if reduced.last().map(|k| k.id.as_str()) != sorted.last().map(|k| k.id.as_str()) {
-            reduced.push(sorted[sorted.len() - 1]);
-        }
-        sorted = reduced;
-    }
+    let sorted = unique;
     if sorted.len() == 1 {
         return format!("{:.6}", field(sorted[0]));
     }
-    let mut expr = format!("{:.6}", field(sorted[sorted.len() - 1]));
-    for index in (0..sorted.len() - 1).rev() {
-        let a = sorted[index];
-        let b = sorted[index + 1];
-        let ga = clip_start + a.at.max(0.0);
-        let gb = clip_start + b.at.max(0.0);
-        let va = field(a);
-        let vb = field(b);
-        if gb - ga < 0.0001 {
-            // Keep the already-built later segment: replacing `expr` with `vb`
-            // silently erased every keyframe after a duplicate timestamp.
-            continue;
-        }
-        let p = format!("(({time_var}-{ga:.4})/{:.4})", gb - ga);
-        let eased = if a.easing == StudioEasing::EaseInOut {
-            format!("(({p})*({p})*(3-2*({p})))")
-        } else {
-            p
-        };
-        let segment = format!("({va:.6}+({:.6})*{eased})", vb - va);
-        expr = format!("if(lt({time_var},{gb:.4}),{segment},{expr})");
-    }
-    let first = field(sorted[0]);
+    // Build a balanced search tree over the interpolation segments instead of
+    // a linear if() chain. FFmpeg's expression parser rejects deeply nested
+    // expressions, while the editor allows MAX_KEYFRAMES_PER_CLIP keyframes;
+    // dropping or thinning keyframes makes export visibly diverge from
+    // transformAt(). A balanced tree keeps O(log n) nesting and preserves
+    // every segment.
+    let expr = keyframe_expr_tree(&sorted, 0, sorted.len() - 1, field, clip_start, time_var);
+    let first_at = clip_start + sorted[0].at.max(0.0);
+    let last_at = clip_start + sorted[sorted.len() - 1].at.max(0.0);
     format!(
-        "if(lt({time_var},{:.4}),{first:.6},{expr})",
-        clip_start + sorted[0].at.max(0.0)
+        "if(lt({time_var},{first_at:.4}),{:.6},if(lt({time_var},{last_at:.4}),{expr},{:.6}))",
+        field(sorted[0]),
+        field(sorted[sorted.len() - 1])
     )
+}
+
+fn keyframe_segment_expr(
+    a: &StudioKeyframe,
+    b: &StudioKeyframe,
+    field: fn(&StudioKeyframe) -> f64,
+    clip_start: f64,
+    time_var: &str,
+) -> String {
+    let ga = clip_start + a.at.max(0.0);
+    let gb = clip_start + b.at.max(0.0);
+    let span = (gb - ga).max(0.0001);
+    let va = field(a);
+    let vb = field(b);
+    let p = format!("(({time_var}-{ga:.4})/{span:.4})");
+    let eased = if a.easing == StudioEasing::EaseInOut {
+        format!("(({p})*({p})*(3-2*({p})))")
+    } else {
+        p
+    };
+    format!("({va:.6}+({:.6})*{eased})", vb - va)
+}
+
+fn keyframe_expr_tree(
+    keyframes: &[&StudioKeyframe],
+    lo: usize,
+    hi: usize,
+    field: fn(&StudioKeyframe) -> f64,
+    clip_start: f64,
+    time_var: &str,
+) -> String {
+    if hi - lo == 1 {
+        return keyframe_segment_expr(
+            keyframes[lo],
+            keyframes[lo + 1],
+            field,
+            clip_start,
+            time_var,
+        );
+    }
+    let mid = lo + (hi - lo) / 2;
+    let split = clip_start + keyframes[mid].at.max(0.0);
+    let left = keyframe_expr_tree(keyframes, lo, mid, field, clip_start, time_var);
+    let right = keyframe_expr_tree(keyframes, mid, hi, field, clip_start, time_var);
+    format!("if(lt({time_var},{split:.4}),{left},{right})")
 }
 
 fn keyframe_value_expr(
@@ -3247,6 +3303,15 @@ fn atempo_prime_sec(speed: f64) -> f64 {
     windows * ATEMPO_HALF_WINDOW_SEC
 }
 
+/// `adelay` defaults to whole milliseconds, which quantizes a clip start by
+/// up to 24 samples at 48 kHz. Emit an explicit sample count so contiguous
+/// split segments land on the audio sample grid instead of overlapping (a
+/// peak-doubling pop) or leaving silent holes at the seam.
+fn audio_delay_samples_arg(seconds: f64) -> Option<String> {
+    let samples = (seconds.max(0.0) * 48_000.0).round() as u64;
+    (samples > 0).then(|| format!("{samples}S:all=1"))
+}
+
 /// FFmpeg's accurate `-ss` seek keeps the first video frame whose PTS is at or
 /// after the requested time. Snap the clip in-point to that frame so video and
 /// audio consume the same source instant. A 0.1 ms guard keeps container
@@ -3282,13 +3347,51 @@ fn render_clip_timing(clip: &StudioClip, asset: &ResolvedMedia) -> ClipSourceTim
     clip_source_timing(clip, asset, align_to_video)
 }
 
+/// Timestamp of the last frame a constant-frame-rate video of `duration` and
+/// `fps` can expose. Used by freeze-only clips whose `source_start` points at
+/// the exclusive source end: seeking there can land past EOF, most visibly
+/// below 20 fps where the 50 ms end guard spans more than a whole frame.
+fn last_video_frame_time(duration: f64, fps: f64) -> f64 {
+    if !duration.is_finite() || duration <= 0.0 {
+        return 0.0;
+    }
+    if fps.is_finite() && fps > 0.0 {
+        let frames = ((duration * fps) + 1e-3).floor().max(1.0);
+        ((frames - 1.0) / fps).max(0.0)
+    } else {
+        (duration - 0.1).max(0.0)
+    }
+}
+
 fn clip_source_timing(
     clip: &StudioClip,
     asset: &ResolvedMedia,
     align_to_video: bool,
 ) -> ClipSourceTiming {
     let (requested_start, source_span) = effective_source_range(clip, asset);
-    let source_start = if align_to_video {
+    let freeze_only = clip.source_span <= 0.0001
+        && clip.freeze > 0.002
+        && clip.duration <= clip.freeze + 0.06;
+    let source_start = if freeze_only {
+        // A head trim that consumed the whole source leaves `source_start`
+        // at the exclusive source end. Clamp the held frame to the last
+        // decodable frame so export never seeks past EOF and renders only the
+        // canvas; higher frame rates keep the same frame as before.
+        let video_duration = if asset.video_duration_sec > 0.0 {
+            asset.video_duration_sec
+        } else {
+            asset.duration_sec
+        };
+        let clamped = clip
+            .source_start
+            .min(last_video_frame_time(video_duration, asset.fps));
+        if align_to_video {
+            align_source_start_to_frame(clamped, asset.fps)
+                .min((asset.duration_sec - 0.001).max(0.0))
+        } else {
+            clamped
+        }
+    } else if align_to_video {
         align_source_start_to_frame(requested_start, asset.fps)
             .min((asset.duration_sec - 0.001).max(0.0))
     } else {
@@ -3349,6 +3452,13 @@ fn effective_source_range(clip: &StudioClip, asset: &ResolvedMedia) -> (f64, f64
         remaining.min(30.0)
     };
     (start, span)
+}
+
+/// Nearest sample on the fixed 48 kHz audio mix grid. Positive fade lengths
+/// are separately floored to one sample, so a sub-sample fade never becomes an
+/// invalid `afade` with ns=0. Zero-length fades are not emitted at all.
+fn audio_fade_samples(seconds: f64) -> u64 {
+    (seconds.max(0.0) * 48_000.0).round() as u64
 }
 
 /// One mixed audio clip after its clip-local chain has been emitted.
@@ -3621,23 +3731,66 @@ impl<'a> RenderGraph<'a> {
         )
     }
 
-    fn fade_suffix(&self, clip: &StudioClip, siblings: &[StudioClip]) -> String {
+    fn fade_suffix(&mut self, clip: &StudioClip, siblings: &[StudioClip]) -> Result<String> {
         let (fade_in, fade_out) = clip_fades(clip, siblings);
-        let mut out = String::new();
-        if fade_in > 0.002 {
-            out.push_str(&format!(
-                ",fade=t=in:st={:.4}:d={:.4}:alpha=1",
-                clip.start, fade_in
-            ));
+        if fade_in <= 0.0 && fade_out <= 0.0 {
+            return Ok(String::new());
         }
-        if fade_out > 0.002 {
-            out.push_str(&format!(
-                ",fade=t=out:st={:.4}:d={:.4}:alpha=1",
+        // FFmpeg's fade filter rounds duration to an integer frame count:
+        // 50ms at 30fps becomes two frames, not the preview's continuous ramp.
+        // Sample transitionAlpha() on the actual *timeline* frame grid after
+        // setpts, independently of keyframed opacity and background alpha.
+        let alpha_at = |time: f64| {
+            let local = time - clip.start;
+            let mut alpha = 1.0;
+            if fade_in > 0.0 {
+                alpha *= (local / fade_in).clamp(0.0, 1.0);
+            }
+            if fade_out > 0.0 {
+                alpha *= ((clip.duration - local) / fade_out).clamp(0.0, 1.0);
+            }
+            alpha
+        };
+        let fps = self.fps as f64;
+        let first_frame = (clip.start * fps).floor().max(0.0) as u64;
+        let initial = alpha_at(first_frame as f64 / fps);
+        let mut frames = BTreeSet::new();
+        let mut sample_range = |start: f64, end: f64| {
+            let first = ((start * fps).floor().max(0.0) as u64).max(first_frame + 1);
+            let last = (end * fps).ceil().max(0.0) as u64;
+            frames.extend(first..=last);
+        };
+        // Include the first frame after each ramp to restore unity/zero. Only
+        // the fading ranges need commands (<= 2 * (5s * fps + 2)), even on a
+        // multi-hour clip. A set deduplicates overlapping in/out envelopes;
+        // their gains multiply, just as they do in transitionAlpha().
+        if fade_in > 0.0 {
+            sample_range(clip.start, clip.start + fade_in);
+        }
+        if fade_out > 0.0 {
+            sample_range(
                 clip.start + clip.duration - fade_out,
-                fade_out
+                clip.start + clip.duration,
+            );
+        }
+        let instance = self.label("fade");
+        let file_name = format!("{instance}.cmd");
+        let mut commands = String::new();
+        for frame in frames {
+            let time = frame as f64 / fps;
+            // sendcmd applies entries on the first PTS at/after their time.
+            // Midpoints avoid decimal rounding deferring a value by one frame.
+            let command_time = (frame as f64 - 0.5) / fps;
+            commands.push_str(&format!(
+                "{command_time:.6} colorchannelmixer@{instance} aa {:.6};\n",
+                alpha_at(time)
             ));
         }
-        out
+        std::fs::write(self.job_dir.join(&file_name), commands)
+            .map_err(|e| Error::Invalid(format!("could not write visual fade curve: {e}")))?;
+        Ok(format!(
+            ",sendcmd=f={file_name},colorchannelmixer@{instance}=aa={initial:.6}"
+        ))
     }
 
     fn build_audio_node(
@@ -3690,25 +3843,30 @@ impl<'a> RenderGraph<'a> {
             gain *= normalize_gain_for_peak(asset.peak);
         }
         chain.push_str(&format!(",volume={gain:.4}"));
-        // Preview `clipAudioGain()` consumes the same clip envelope as
-        // visuals, so auto-crossfade and one-click transitions ramp the
-        // preview and FFmpeg audio chains together.
+        // Apply every positive envelope, just like `clipAudioGain()`; a 2ms
+        // cutoff silently discarded short explicit fades and auto-overlaps.
+        // Convert before sample-count afade so source rates (8/44.1/96 kHz,
+        // etc.) cannot change the length. Integer samples also avoid rounding
+        // tiny positive durations to d=0 in a four-decimal time string.
+        chain.push_str(",aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo");
         let (fade_in, fade_out) = clip_fades(clip, siblings);
         let fade_in = fade_in.min(clip_duration);
         let fade_out = fade_out.min(clip_duration);
-        if fade_in > 0.002 {
-            chain.push_str(&format!(",afade=t=in:st=0:d={fade_in:.4}"));
-        }
-        if fade_out > 0.002 {
+        if fade_in > 0.0 {
             chain.push_str(&format!(
-                ",afade=t=out:st={:.4}:d={fade_out:.4}",
-                clip_duration - fade_out
+                ",afade=t=in:ss=0:ns={}",
+                audio_fade_samples(fade_in).max(1)
             ));
         }
-        chain.push_str(",aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo");
-        let delay = (clip.start.max(0.0) * 1000.0).round() as u64;
-        if delay > 0 {
-            chain.push_str(&format!(",adelay={delay}:all=1"));
+        if fade_out > 0.0 {
+            chain.push_str(&format!(
+                ",afade=t=out:ss={}:ns={}",
+                audio_fade_samples(clip_duration - fade_out),
+                audio_fade_samples(fade_out).max(1)
+            ));
+        }
+        if let Some(delay) = audio_delay_samples_arg(clip.start) {
+            chain.push_str(&format!(",adelay={delay}"));
         }
         let label = self.label("a");
         self.parts.push(format!("{chain}[{label}]"));
@@ -3867,17 +4025,16 @@ impl<'a> RenderGraph<'a> {
                     self.fps
                 )
             } else {
-                let mut chain = format!(
-                    "[{input_index}:v]trim=start=0:duration={source_span:.4},setpts=(PTS-STARTPTS)/{speed:.4},fps={}",
+                // fps can round a short retimed source down to zero frames;
+                // padding afterwards cannot recover the lost picture. Clone
+                // before setpts too: it clears the frame-rate metadata tpad
+                // needs to turn stop_duration into frames. Pad in source time,
+                // then let the downstream trim bound the finite safety hold.
+                let source_pad = clip_duration * speed;
+                format!(
+                    "[{input_index}:v]trim=start=0:duration={source_span:.4},tpad=stop_mode=clone:stop_duration={source_pad:.4},setpts=(PTS-STARTPTS)/{speed:.4},fps={}",
                     self.fps
-                );
-                if clip.freeze > 0.002 {
-                    chain.push_str(&format!(
-                        ",tpad=stop_mode=clone:stop_duration={:.4}",
-                        clip.freeze.min(30.0)
-                    ));
-                }
-                chain
+                )
             };
             chain.push_str(&format!(
                 ",trim=duration={clip_duration:.4},setpts=PTS-STARTPTS,format=rgba"
@@ -3906,6 +4063,7 @@ impl<'a> RenderGraph<'a> {
                 .max(1.0) as u32;
             let blur_w = (self.width as f64 * BG_BLUR_ZOOM).round().max(1.0) as u32;
             let blur_h = (self.height as f64 * BG_BLUR_ZOOM).round().max(1.0) as u32;
+            let fades = self.fade_suffix(clip, siblings)?;
             let bg_chain = format!(
                 "[{bg_raw}]scale={}:{}:force_original_aspect_ratio=increase,crop={}:{},boxblur={}:2,eq=saturation=1.15,format=rgba,colorchannelmixer=aa=0.8200,setpts=PTS+{:.4}/TB{}",
                 blur_w,
@@ -3914,7 +4072,7 @@ impl<'a> RenderGraph<'a> {
                 self.height,
                 blur_radius,
                 clip.start,
-                self.fade_suffix(clip, siblings)
+                fades
             );
             let bg_layer = self.label("bglayer");
             self.parts.push(format!("{bg_chain}[{bg_layer}]"));
@@ -4030,7 +4188,7 @@ impl<'a> RenderGraph<'a> {
             push(grade.trim_start_matches(',').to_string());
         }
         push("setsar=1".into());
-        let fades = self.fade_suffix(clip, siblings);
+        let fades = self.fade_suffix(clip, siblings)?;
         if !fades.is_empty() {
             for item in fades.trim_start_matches(',').split(',') {
                 push(item.to_string());
@@ -4261,7 +4419,7 @@ impl<'a> RenderGraph<'a> {
             push("unpremultiply=inplace=1".into());
         }
         push("setsar=1".into());
-        let fades = self.fade_suffix(clip, siblings);
+        let fades = self.fade_suffix(clip, siblings)?;
         if !fades.is_empty() {
             for item in fades.trim_start_matches(',').split(',') {
                 push(item.to_string());
@@ -4314,9 +4472,9 @@ impl<'a> RenderGraph<'a> {
                 }
                 let ducked = self.label("duck");
                 self.parts.push(format!(
-                    "[{}]volume={AUDIO_DUCKING_GAIN:.4}:enable='{}'[{}]",
+                    "[{}]aeval=exprs='{}':c=stereo,aformat=sample_fmts=fltp:channel_layouts=stereo[{}]",
                     entry.label,
-                    audio_duck_enable(&windows),
+                    audio_duck_exprs(&windows),
                     ducked
                 ));
                 labels.push(ducked);
@@ -4383,13 +4541,33 @@ fn intersect_audio_windows(voice: &[(f64, f64)], start: f64, end: f64) -> Vec<(f
         .collect()
 }
 
-/// FFmpeg timeline expression for a ducking clip's `volume` `enable` option.
-fn audio_duck_enable(windows: &[(f64, f64)]) -> String {
-    windows
+/// First 48 kHz sample at or after `seconds`, clamped at zero. A tiny guard
+/// keeps exact sample-grid timestamps inclusive despite binary floating point
+/// (`1.0 * 48000.0` can land just above the integer).
+fn audio_duck_sample(seconds: f64) -> u64 {
+    (seconds.max(0.0) * 48_000.0 - 1e-6).ceil() as u64
+}
+
+/// Per-sample `aeval` gain expressions for a ducking clip, matching
+/// `audioMixAt()`'s `time >= start && time < end` contract on the 48 kHz
+/// sample grid. FFmpeg's `volume` `enable` timeline gate is evaluated once per
+/// audio filter frame (here 1024-4096 samples after `aformat`), so the export
+/// stepped late by up to one whole frame; `adelay` also leaves its frame PTS
+/// one ulp below the boundary, which broke `gte(t,...)`. `aeval`'s `n` is the
+/// global output sample index of the (already delayed) clip label, so integer
+/// sample comparison puts the 0.28 step on the exact sample the preview uses.
+fn audio_duck_exprs(windows: &[(f64, f64)]) -> String {
+    let condition = windows
         .iter()
-        .map(|(start, end)| format!("gte(t,{start:.4})*lt(t,{end:.4})"))
+        .map(|(start, end)| {
+            let first = audio_duck_sample(*start);
+            let after_last = audio_duck_sample(*end);
+            format!("gte(n,{first})*lt(n,{after_last})")
+        })
         .collect::<Vec<_>>()
-        .join("+")
+        .join("+");
+    let gain = format!("if({condition},{AUDIO_DUCKING_GAIN:.4},1)");
+    format!("val(0)*{gain}|val(1)*{gain}")
 }
 
 // ── plan assembly ────────────────────────────────────────────
@@ -4460,13 +4638,28 @@ fn build_render_plan_with_audio(
                         )));
                     };
                     let timing = render_clip_timing(clip, asset);
+                    // A legacy/restored project can hold a silent recording
+                    // (or any video/image) as an audio-kind clip. Keep its
+                    // picture on visual tracks and only open an input when the
+                    // clip actually contributes picture or audio.
+                    let is_image = asset.kind == StudioAssetKind::Image;
+                    let has_picture = !audio_only && asset.kind != StudioAssetKind::Audio;
+                    let has_audio = asset.has_audio && clip.volume > 0.0001;
+                    if !has_picture && !has_audio {
+                        continue;
+                    }
                     let input_index = graph.add_input(RenderInput {
                         path: asset.path.clone(),
-                        image: false,
-                        start_sec: Some(timing.input_start()),
+                        image: is_image,
+                        start_sec: if is_image { None } else { Some(timing.input_start()) },
                         image_duration: clip.duration + 0.5,
                     });
-                    graph.build_audio_node(input_index, clip, asset, &track.clips, timing);
+                    if has_picture {
+                        graph.build_media_layer(input_index, clip, asset, &track.clips, timing)?;
+                    }
+                    if has_audio {
+                        graph.build_audio_node(input_index, clip, asset, &track.clips, timing);
+                    }
                 }
                 StudioClipKind::Media | StudioClipKind::Image => {
                     let Some(asset_id) = clip.asset_id.as_deref() else {
@@ -4483,7 +4676,9 @@ fn build_render_plan_with_audio(
                     };
                     let is_image = asset.kind == StudioAssetKind::Image
                         || clip.kind == StudioClipKind::Image;
-                    let has_clip_audio = clip.kind == StudioClipKind::Media && asset.has_audio;
+                    let has_clip_audio = clip.kind == StudioClipKind::Media
+                        && asset.has_audio
+                        && clip.volume > 0.0001;
                     if audio_only {
                         if !has_clip_audio || clip.volume <= 0.0001 {
                             continue;
@@ -4534,6 +4729,12 @@ fn build_render_plan_with_audio(
                     clip.id
                 )));
             };
+            // A silent recording or muted clip contributes no audio. Skip its
+            // input entirely so FFmpeg never opens a stream the graph cannot
+            // reference (and can never be mis-addressed as `[i:a]`).
+            if !asset.has_audio || clip.volume <= 0.0001 {
+                continue;
+            }
             let timing = render_clip_timing(clip, asset);
             let input_index = graph.add_input(RenderInput {
                 path: asset.path.clone(),
@@ -5476,6 +5677,7 @@ async fn resolve_project_media(
                 path,
                 kind: probe.kind,
                 duration_sec: probe.duration_sec,
+                video_duration_sec: probe.video_duration_sec,
                 fps: probe.fps,
                 has_audio: probe.has_audio,
                 peak,
@@ -6434,6 +6636,16 @@ mod tests {
             effective_asset_kind(StudioAssetKind::Audio, false, true),
             StudioAssetKind::Audio
         );
+        // Symmetric reclassification: a video-only recording stored with an
+        // audio extension/kind is a silent video, never an audio asset.
+        assert_eq!(
+            effective_asset_kind(StudioAssetKind::Audio, true, false),
+            StudioAssetKind::Video
+        );
+        assert_eq!(
+            effective_asset_kind(StudioAssetKind::Audio, true, true),
+            StudioAssetKind::Audio
+        );
         assert_eq!(
             effective_asset_kind(StudioAssetKind::Image, false, false),
             StudioAssetKind::Image
@@ -6512,6 +6724,41 @@ mod tests {
     }
 
     #[test]
+    fn editor_limit_keyframes_emit_one_search_branch_per_keyframe() {
+        let keyframes: Vec<StudioKeyframe> = (0..256)
+            .map(|index| {
+                keyframe(
+                    &format!("limit-{index:03}"),
+                    index as f64 / 30.0,
+                    if index % 2 == 0 { -1.0 } else { 1.0 },
+                    0.0,
+                    1.0,
+                    0.0,
+                    if index % 3 == 0 { 0.5 } else { 1.0 },
+                    if index % 2 == 0 {
+                        StudioEasing::Linear
+                    } else {
+                        StudioEasing::EaseInOut
+                    },
+                )
+            })
+            .collect();
+        let expr = keyframe_value_expr_with_var(
+            &keyframes,
+            |keyframe| keyframe.pos_x,
+            0.0,
+            0.0,
+            "t",
+        );
+        // 254 interval splits plus the two clamp guards cover all 256 samples.
+        // The old 48-sample thinning produced only 50 branches here.
+        assert_eq!(expr.matches("if(lt(").count(), keyframes.len());
+        assert!(expr.len() < 40_000, "dense expression grew to {} bytes", expr.len());
+        assert!(expr.contains("((t-0.0000)/0.0333)"), "first dense interval missing");
+        assert!(expr.contains("((t-8.4667)/0.0333)"), "final dense interval missing");
+    }
+
+    #[test]
     fn opacity_keyframes_apply_to_their_sampled_frame_not_the_next_one() {
         let job = scratch_dir("opacity-frame-sync");
         let mut project = base_project("opacity_frame_sync", 640, 360, 30);
@@ -6536,6 +6783,7 @@ mod tests {
                 kind: StudioAssetKind::Video,
                 fps: 30.0,
                 duration_sec: 0.5,
+                video_duration_sec: 0.5,
                 has_audio: false,
                 peak: 0.0,
             },
@@ -6629,6 +6877,256 @@ mod tests {
             normalized.iter().map(|k| k.id.as_str()).collect::<Vec<_>>(),
             vec!["k0", "k2", "k3"],
             "the later keyframe at a duplicated timestamp wins"
+        );
+    }
+
+    #[test]
+    fn normalize_project_applies_keyframe_cap_after_sort_clamp_and_dedupe() {
+        // 258 raw keyframes: an out-of-range tail is placed first to prove the
+        // old pre-sort truncate kept it; 255 in-range keyframes and a pair of
+        // duplicates at the midpoint of a gap survive clamp/sort/dedupe, then
+        // the cap must keep the 256 earliest canonical keyframes (the later
+        // duplicate wins its timestamp).
+        let duplicate_at = (100.5 * 0.6) / 254.0;
+        let mut frames = vec![keyframe(
+            "over-range-tail",
+            99.0,
+            0.0,
+            0.0,
+            1.0,
+            0.0,
+            0.0,
+            StudioEasing::Linear,
+        )];
+        frames.extend((0..255).map(|index| {
+            keyframe(
+                &format!("in-{index:03}"),
+                (index as f64 * 0.6) / 254.0,
+                0.0,
+                0.0,
+                1.0,
+                0.0,
+                1.0,
+                StudioEasing::Linear,
+            )
+        }));
+        frames.push(keyframe(
+            "duplicate-early",
+            duplicate_at,
+            0.0,
+            0.0,
+            1.0,
+            0.0,
+            0.5,
+            StudioEasing::Linear,
+        ));
+        frames.push(keyframe(
+            "duplicate-late",
+            duplicate_at,
+            0.0,
+            0.0,
+            1.0,
+            0.0,
+            0.25,
+            StudioEasing::Linear,
+        ));
+
+        let mut project = base_project("kf_cap", 640, 360, 30);
+        let mut clip = image_clip("cap-clip", "asset", 0.0, 1.0);
+        clip.keyframes = frames;
+        project.tracks.push(StudioTrack {
+            id: "track".into(),
+            kind: StudioTrackKind::Video,
+            name: "Video".into(),
+            clips: vec![clip],
+            ..StudioTrack::default()
+        });
+        normalize_project(&mut project);
+        let normalized = &project.tracks[0].clips[0].keyframes;
+        assert_eq!(normalized.len(), MAX_KEYFRAMES_PER_CLIP);
+        assert!(!normalized.iter().any(|k| k.id == "over-range-tail"));
+        let duplicate = normalized
+            .iter()
+            .find(|k| (k.at - duplicate_at).abs() < 1e-9)
+            .expect("tie timestamp survives dedupe");
+        assert_eq!(duplicate.id, "duplicate-late");
+        assert_eq!(duplicate.opacity, 0.25);
+        assert!(normalized.windows(2).all(|pair| pair[0].at <= pair[1].at));
+        assert!(normalized.last().unwrap().at <= 0.6 + 1e-9);
+    }
+
+    /// The editor accepts up to 256 keyframes per clip and previews every
+    /// segment through `transformAt()`. Export used to thin curves down to 48
+    /// samples, which erased dense position spikes on odd keyframes. Exercise
+    /// the production FFmpeg path with 96 per-frame position keyframes and
+    /// compare the rendered green box centre against the preview value.
+    #[tokio::test]
+    async fn dense_position_keyframes_keep_every_segment_in_ffmpeg_export() {
+        const WIDTH: u32 = 320;
+        const HEIGHT: u32 = 320;
+        const FPS: u32 = 30;
+        const KEYFRAMES: usize = 96;
+        const SCALE: f64 = 0.25;
+
+        let root = scratch_dir("dense-keyframe-root");
+        let fixtures = scratch_dir("dense-keyframe-fixtures");
+        let outputs = scratch_dir("dense-keyframe-outputs");
+        std::fs::create_dir_all(&fixtures).unwrap();
+        std::fs::create_dir_all(&outputs).unwrap();
+        let image = fixtures.join("dense-keyframe-dot.png");
+        ensure_solid_png(&image, "0x00FF00", 32, 32);
+        let assets = imported_assets(&root, &fixtures, &["dense-keyframe-dot.png"]).await;
+        let asset = asset_by_name(&assets, "dense-keyframe-dot.png");
+
+        let mut clip = image_clip("dense-keyframes", &asset.id, 0.0, 3.2);
+        clip.scale = SCALE;
+        clip.fit = StudioFit::Contain;
+        clip.pos_x = 0.0;
+        clip.pos_y = 0.0;
+        clip.keyframes = (0..KEYFRAMES)
+            .map(|index| {
+                // Place every keyframe on an exact 30 fps frame boundary. Odd
+                // frames jump to +0.85, so a 2:1 thinning pass erases them.
+                let pos_x = if index % 2 == 0 { -0.85 } else { 0.85 };
+                keyframe(
+                    &format!("dense-k{index:02}"),
+                    index as f64 / f64::from(FPS),
+                    pos_x,
+                    0.0,
+                    SCALE,
+                    0.0,
+                    1.0,
+                    StudioEasing::Linear,
+                )
+            })
+            .collect();
+
+        let mut project = base_project("dense-keyframes", WIDTH, HEIGHT, FPS);
+        project.assets = assets.to_vec();
+        project.tracks.push(StudioTrack {
+            id: "dense-track".into(),
+            kind: StudioTrackKind::Video,
+            name: "Video".into(),
+            clips: vec![clip.clone()],
+            ..StudioTrack::default()
+        });
+        normalize_project(&mut project);
+
+        let destination = outputs.join("dense-position-keyframes.mp4");
+        let req = StudioRenderRequest {
+            project,
+            preset: "local".into(),
+            codec: StudioCodec::H264,
+            width: WIDTH,
+            height: HEIGHT,
+            fps: FPS,
+            cap_mb: None,
+            bitrate_kbps: 3_500,
+            destination: Some(destination.to_string_lossy().into_owned()),
+        };
+        let result = render_core(&req, &root, |_| {}).await.unwrap();
+        let graph = std::fs::read_to_string(&result.filter_graph_path).unwrap();
+        let probe = ffprobe_info(&destination);
+        let layer_w = round_even(f64::from(WIDTH) * SCALE) as f64;
+        let mut checks = Vec::new();
+        let mut max_center_delta = 0.0_f64;
+        let mut all_boxes_found = true;
+        for frame in [31u32, 63u32] {
+            let time = f64::from(frame) / f64::from(FPS);
+            let preview_pos_x = keyframe_value_at(
+                &clip.keyframes,
+                |keyframe| keyframe.pos_x,
+                clip.pos_x,
+                time,
+            );
+            let expected_center_x = (f64::from(WIDTH) - layer_w) / 2.0
+                + preview_pos_x * f64::from(WIDTH) * 0.43
+                + layer_w / 2.0;
+            let frame_rgb = rgb_frame_from_mp4(&destination, frame, WIDTH, HEIGHT);
+            let mut min_x = WIDTH;
+            let mut min_y = HEIGHT;
+            let mut max_x = 0u32;
+            let mut max_y = 0u32;
+            let mut green_pixels = 0usize;
+            for y in 0..HEIGHT {
+                for x in 0..WIDTH {
+                    let offset = ((y * WIDTH + x) * 3) as usize;
+                    let (r, g, b) = (
+                        frame_rgb[offset],
+                        frame_rgb[offset + 1],
+                        frame_rgb[offset + 2],
+                    );
+                    if g > 140 && g > r.saturating_add(60) && g > b.saturating_add(60) {
+                        green_pixels += 1;
+                        min_x = min_x.min(x);
+                        min_y = min_y.min(y);
+                        max_x = max_x.max(x);
+                        max_y = max_y.max(y);
+                    }
+                }
+            }
+            let bbox = (green_pixels > 0).then_some([min_x, min_y, max_x, max_y]);
+            let actual_center_x = bbox.map(|box_| (f64::from(box_[0]) + f64::from(box_[2])) / 2.0);
+            let delta = actual_center_x
+                .map(|actual| (actual - expected_center_x).abs())
+                .unwrap_or(f64::INFINITY);
+            if actual_center_x.is_none() {
+                all_boxes_found = false;
+            }
+            max_center_delta = max_center_delta.max(delta);
+            checks.push(serde_json::json!({
+                "frame": frame,
+                "time": time,
+                "previewPosX": preview_pos_x,
+                "expectedCenterX": expected_center_x,
+                "actualCenterX": actual_center_x,
+                "centerDeltaPx": delta.is_finite().then_some(delta),
+                "greenPixels": green_pixels,
+                "greenBBox": bbox,
+            }));
+        }
+        let pass = all_boxes_found && max_center_delta <= 5.0;
+        let summary = serde_json::json!({
+            "purpose": "dense position keyframes stay identical in preview and FFmpeg export",
+            "fixture": "320x320 solid green 32x32 image, scale 0.25, 96 keyframes on 30 fps boundaries",
+            "keyframeCount": KEYFRAMES,
+            "checkedFrames": checks,
+            "maxCenterDeltaPx": max_center_delta.is_finite().then_some(max_center_delta),
+            "maxCenterDeltaAllowedPx": 5.0,
+            "filterGraphChars": graph.len(),
+            "filterGraphSha256": sha256_file(Path::new(&result.filter_graph_path)),
+            "outputSha256": sha256_file(&destination),
+            "sizeBytes": result.size_bytes,
+            "pass": pass,
+        });
+
+        if let Ok(tag) = std::env::var("FULLMOON_STUDIO_EVIDENCE_TAG") {
+            let evidence = evidence_dir().join("dense-keyframes").join(tag);
+            std::fs::create_dir_all(&evidence).unwrap();
+            std::fs::write(
+                evidence.join("summary.json"),
+                serde_json::to_vec_pretty(&summary).unwrap(),
+            )
+            .unwrap();
+            let _ = std::fs::copy(&destination, evidence.join("output.mp4"));
+            let _ = std::fs::copy(&result.filter_graph_path, evidence.join("filter.txt"));
+            let _ = std::fs::copy(&image, evidence.join("fixture.png"));
+            let _ = std::fs::write(
+                evidence.join("output.ffprobe.json"),
+                serde_json::to_vec_pretty(&probe).unwrap(),
+            );
+            let _ = std::fs::write(
+                evidence.join("render-result.json"),
+                serde_json::to_vec_pretty(&result).unwrap(),
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&fixtures);
+        let _ = std::fs::remove_dir_all(&outputs);
+        assert!(
+            pass,
+            "dense keyframe export drifted from preview:\n{}",
+            serde_json::to_string_pretty(&summary).unwrap()
         );
     }
 
@@ -6739,6 +7237,16 @@ mod tests {
     }
 
     #[test]
+    fn audio_delay_uses_exact_48k_sample_counts() {
+        assert_eq!(audio_delay_samples_arg(0.0), None);
+        assert_eq!(audio_delay_samples_arg(-0.5), None);
+        assert_eq!(audio_delay_samples_arg(0.5005).as_deref(), Some("24024S:all=1"));
+        assert_eq!(audio_delay_samples_arg(1.0010).as_deref(), Some("48048S:all=1"));
+        assert_eq!(audio_delay_samples_arg(1.5015).as_deref(), Some("72072S:all=1"));
+        assert_eq!(audio_delay_samples_arg(2.0).as_deref(), Some("96000S:all=1"));
+    }
+
+    #[test]
     fn speed_clip_graph_aligns_video_in_point_and_primes_audio() {
         let job = scratch_dir("speed-align-graph");
         let mut clip = video_clip("speed", Some("vid"), 0.0, 2.0);
@@ -6762,6 +7270,7 @@ mod tests {
                 kind: StudioAssetKind::Video,
                 fps: 30.0,
                 duration_sec: 12.0,
+                video_duration_sec: 12.0,
                 has_audio: true,
                 peak: 0.0,
             },
@@ -6882,6 +7391,7 @@ mod tests {
                 kind: StudioAssetKind::Video,
                 fps: 30.0,
                 duration_sec: 4.0,
+                video_duration_sec: 4.0,
                 has_audio: true,
                 peak: 0.0,
             },
@@ -7200,6 +7710,27 @@ mod tests {
     }
 
     #[test]
+    fn audio_duck_windows_use_exact_48khz_sample_indices() {
+        // Exact grid: inclusive at the first sample of `start`, exclusive at
+        // the first sample of `end` — matching preview `time >= start &&
+        // time < end` without FFmpeg's frame-granular `volume` enable gate.
+        assert_eq!(audio_duck_sample(0.0), 0);
+        assert_eq!(audio_duck_sample(0.25), 12_000);
+        assert_eq!(audio_duck_sample(1.0), 48_000);
+        assert_eq!(audio_duck_sample(1.0000208333333334), 48_001);
+        // A timestamp just below a 48 kHz sample still maps to the first
+        // sample at or after it, so sub-sample offsets round up instead of
+        // shifting the whole duck window by one sample.
+        assert_eq!(audio_duck_sample(0.999999), 48_000);
+        assert_eq!(audio_duck_sample(1.999999), 96_000);
+        let exprs = audio_duck_exprs(&[(1.0, 2.0), (3.5, 4.25)]);
+        assert_eq!(
+            exprs,
+            "val(0)*if(gte(n,48000)*lt(n,96000)+gte(n,168000)*lt(n,204000),0.2800,1)|val(1)*if(gte(n,48000)*lt(n,96000)+gte(n,168000)*lt(n,204000),0.2800,1)"
+        );
+    }
+
+    #[test]
     fn audio_mix_contract_matches_preview_gain_model() {
         let job = scratch_dir("audio-contract-job");
         let mut bed = audio_clip("bed", "aud", 0.0, 8.0);
@@ -7235,6 +7766,7 @@ mod tests {
                 kind: StudioAssetKind::Audio,
                 fps: 0.0,
                 duration_sec: 8.0,
+                video_duration_sec: 8.0,
                 has_audio: true,
                 peak: 0.25,
             },
@@ -7243,15 +7775,16 @@ mod tests {
         let script = &plan.script;
         // Non-ducking audible clips: normal 0.5..1.5, voice-a 2..4, voice-b 3..5.
         // voice-a/voice-b merge to 2..5, the 0.0001 clip at 6..7.5 is ignored,
-        // so both ducking clips (bed, music) share the same enable expression.
-        let enable = "volume=0.2800:enable='gte(t,0.5000)*lt(t,1.5000)+gte(t,2.0000)*lt(t,5.0000)'";
+        // so both ducking clips (bed, music) share the same sample-window
+        // `aeval` expression. 0.5/1.5/2.0/5.0s land exactly on 48 kHz samples.
+        let duck = "aeval=exprs='val(0)*if(gte(n,24000)*lt(n,72000)+gte(n,96000)*lt(n,240000),0.2800,1)|val(1)*if(gte(n,24000)*lt(n,72000)+gte(n,96000)*lt(n,240000),0.2800,1)':c=stereo,aformat=sample_fmts=fltp:channel_layouts=stereo";
         assert_eq!(
-            script.matches(enable).count(),
+            script.matches(duck).count(),
             2,
             "ducking clips should share the merged voice windows:\n{script}"
         );
         assert!(
-            !script.contains("gte(t,6.0000)"),
+            !script.contains("gte(n,288000)"),
             "a clip at volume 0.0001 must not duck anything:\n{script}"
         );
         assert!(script.contains("volume=0.5000"), "bed base gain stays 0.5:\n{script}");
@@ -7295,6 +7828,86 @@ mod tests {
     }
 
     #[test]
+    fn positive_audio_fades_have_no_two_millisecond_dead_zone() {
+        let job = scratch_dir("short-audio-fade-unit");
+        let resolved = HashMap::from([(
+            "aud".into(),
+            ResolvedMedia {
+                path: PathBuf::from("/tmp/aud.wav"),
+                kind: StudioAssetKind::Audio,
+                fps: 0.0,
+                duration_sec: 8.0,
+                video_duration_sec: 0.0,
+                has_audio: true,
+                peak: 0.2,
+            },
+        )]);
+        let mut project = base_project("short-audio-fade", 640, 360, 30);
+        project.auto_crossfade = false;
+        for fade in [
+            0.0,
+            1.0 / 96_000.0,
+            1.0 / 48_000.0,
+            0.001,
+            0.002,
+            0.05,
+            0.75,
+        ] {
+            let mut clip = audio_clip("a", "aud", 0.25, 1.0);
+            clip.fade_in = fade;
+            clip.fade_out = fade;
+            project.tracks = vec![StudioTrack {
+                id: "audio".into(),
+                kind: StudioTrackKind::Audio,
+                name: "Audio".into(),
+                clips: vec![clip],
+                ..StudioTrack::default()
+            }];
+            normalize_project(&mut project);
+            let plan = build_render_plan_with_audio(
+                &project, &resolved, &job, 640, 360, 30, 1.25, true, 1.0,
+            )
+            .unwrap();
+            if fade == 0.0 {
+                assert!(
+                    !plan.script.contains("afade="),
+                    "zero fade must remain a hard edge"
+                );
+            } else {
+                let count = (fade * 48_000.0_f64).round().max(1.0) as u64;
+                let out_start = ((1.0 - fade) * 48_000.0_f64).round() as u64;
+                assert_eq!(
+                    plan.script.matches("afade=").count(),
+                    2,
+                    "fade={fade}: {}",
+                    plan.script
+                );
+                assert!(plan.script.contains(&format!("afade=t=in:ss=0:ns={count}")));
+                assert!(plan
+                    .script
+                    .contains(&format!("afade=t=out:ss={out_start}:ns={count}")));
+                assert!(
+                    plan.script.find("aresample=48000").unwrap()
+                        < plan.script.find("afade=").unwrap()
+                );
+            }
+        }
+        project.auto_crossfade = true;
+        project.tracks[0].clips = vec![
+            audio_clip("a", "aud", 0.25, 1.0),
+            audio_clip("b", "aud", 1.249, 1.0),
+        ];
+        normalize_project(&mut project);
+        let plan =
+            build_render_plan_with_audio(&project, &resolved, &job, 640, 360, 30, 2.249, true, 1.0)
+                .unwrap();
+        assert_eq!(plan.script.matches("afade=").count(), 2);
+        assert!(plan.script.contains("afade=t=out:ss=47952:ns=48"));
+        assert!(plan.script.contains("afade=t=in:ss=0:ns=48"));
+        std::fs::remove_dir_all(job).unwrap();
+    }
+
+    #[test]
     fn overlapping_audio_clips_use_preview_auto_crossfade() {
         let job = scratch_dir("audio-crossfade-unit");
         let mut audio_a = audio_clip("audio-a", "aud", 0.0, 4.0);
@@ -7322,6 +7935,7 @@ mod tests {
                 kind: StudioAssetKind::Audio,
                 fps: 0.0,
                 duration_sec: 8.0,
+                video_duration_sec: 8.0,
                 has_audio: true,
                 peak: 0.5,
             },
@@ -7334,11 +7948,11 @@ mod tests {
             "both sides of the 2s audio auto-crossfade need fades:\n{script}"
         );
         assert!(
-            script.contains("afade=t=out:st=2.0000:d=2.0000"),
+            script.contains("afade=t=out:ss=96000:ns=96000"),
             "the outgoing audio clip must fade over its 2s overlap:\n{script}"
         );
         assert!(
-            script.contains("afade=t=in:st=0:d=2.0000"),
+            script.contains("afade=t=in:ss=0:ns=96000"),
             "the incoming audio clip must fade in over the same 2s overlap:\n{script}"
         );
         let _ = std::fs::remove_dir_all(&job);
@@ -7372,6 +7986,7 @@ mod tests {
                 kind: StudioAssetKind::Video,
                 fps: 30.0,
                 duration_sec: 30.0,
+                video_duration_sec: 30.0,
                 has_audio: true,
                 peak: 0.25,
             },
@@ -7394,6 +8009,120 @@ mod tests {
     }
 
     #[test]
+    fn freeze_only_clip_seeks_to_last_frame_at_source_end() {
+        let resolved = ResolvedMedia {
+            path: PathBuf::from("/tmp/freeze-eof.mp4"),
+            kind: StudioAssetKind::Video,
+            duration_sec: 2.0,
+            video_duration_sec: 2.0,
+            fps: 15.0,
+            has_audio: false,
+            peak: 0.0,
+        };
+        let mut clip = video_clip("hold", Some("vid"), 0.0, 1.5);
+        clip.source_start = 2.0;
+        clip.source_span = 0.0;
+        clip.freeze = 1.5;
+        let timing = render_clip_timing(&clip, &resolved);
+        let last_frame = 29.0 / 15.0;
+        assert!(
+            timing.input_start() <= last_frame + 1e-9,
+            "15 fps freeze-only input must not seek past the last frame: {} > {last_frame}",
+            timing.input_start()
+        );
+        assert!(
+            timing.input_start() >= last_frame - 0.01,
+            "15 fps freeze-only input should land on the last frame, got {}",
+            timing.input_start()
+        );
+
+        // Freeze-only holds that still sit inside the source keep their
+        // requested in-point (frame-aligned), unchanged by the EOF guard.
+        clip.source_start = 1.0;
+        let mid = render_clip_timing(&clip, &resolved);
+        assert!(
+            (mid.input_start() - 1.0).abs() < 0.01,
+            "mid-source freeze-only clip must keep its in-point, got {}",
+            mid.input_start()
+        );
+
+        // 30 fps clips keep the exact same last-frame seek as before.
+        let mut fast = resolved.clone();
+        fast.fps = 30.0;
+        clip.source_start = 2.0;
+        let timing = render_clip_timing(&clip, &fast);
+        assert!(
+            (timing.input_start() - (59.0 / 30.0 - 0.0001)).abs() < 1e-9,
+            "30 fps last frame changed: {}",
+            timing.input_start()
+        );
+
+        // A container whose audio stream outlives the video stream reports
+        // the longer container duration. The held frame must follow the video
+        // stream duration (last video frame), not the container tail.
+        let mut overhang = resolved;
+        overhang.duration_sec = 30.0;
+        overhang.video_duration_sec = 2.0;
+        overhang.fps = 60.0;
+        clip.source_start = 2.0;
+        let timing = render_clip_timing(&clip, &overhang);
+        assert!(
+            timing.input_start() <= 119.0 / 60.0 + 1e-9,
+            "audio overhang pushed the held frame past video EOF: {}",
+            timing.input_start()
+        );
+        assert!(
+            (timing.input_start() - (119.0 / 60.0 - 0.0001)).abs() < 1e-6,
+            "60 fps video-stream last frame changed: {}",
+            timing.input_start()
+        );
+    }
+
+    #[test]
+    fn video_tail_hold_tracks_audio_overhang_and_speed() {
+        let job = scratch_dir("video-tail-hold");
+        for (source_start, source_span, video_duration) in [
+            (0.0, 2.1, 2.0),
+            (0.5, 1.6, 2.0),
+            (0.0, 2.0, 2.0),
+            (0.0, 2.1, 0.0),
+        ] {
+            for speed in [0.25, 1.0, 2.0, 4.0] {
+                let mut clip = video_clip("tail", Some("vid"), 0.0, source_span / speed);
+                clip.source_start = source_start;
+                clip.source_span = source_span;
+                clip.speed = speed;
+                let mut project = base_project("tail", 640, 360, 30);
+                project.tracks.push(StudioTrack {
+                    id: "video".into(),
+                    kind: StudioTrackKind::Video,
+                    clips: vec![clip.clone()],
+                    ..StudioTrack::default()
+                });
+                let resolved = HashMap::from([(
+                    "vid".into(),
+                    ResolvedMedia {
+                        path: PathBuf::from("/tmp/audio-overhang.mp4"),
+                        kind: StudioAssetKind::Video,
+                        duration_sec: 2.1,
+                        video_duration_sec: video_duration,
+                        fps: 30.0,
+                        has_audio: true,
+                        peak: 0.0,
+                    },
+                )]);
+                let plan =
+                    build_render_plan(&project, &resolved, &job, 640, 360, 30, clip.duration)
+                        .unwrap();
+                assert!(plan.script.contains(&format!(
+                    "tpad=stop_mode=clone:stop_duration={:.4},setpts=(PTS-STARTPTS)/{speed:.4},fps=30,trim=duration={:.4}",
+                    clip.duration * speed, clip.duration)), "{}", plan.script);
+            }
+        }
+        std::fs::remove_dir_all(job).unwrap();
+    }
+
+    #[test]
     fn tiny_positive_source_span_and_legacy_zero_are_distinguished() {
         let job = scratch_dir("freeze-span-contract");
         let mut resolved = HashMap::new();
@@ -7404,6 +8133,7 @@ mod tests {
                 kind: StudioAssetKind::Video,
                 fps: 30.0,
                 duration_sec: 30.0,
+                video_duration_sec: 30.0,
                 has_audio: true,
                 peak: 0.25,
             },
@@ -7554,6 +8284,7 @@ mod tests {
                 kind: StudioAssetKind::Video,
                 fps: 30.0,
                 duration_sec: 6.0,
+                video_duration_sec: 6.0,
                 has_audio: true,
                 peak: 0.5,
             },
@@ -7565,6 +8296,7 @@ mod tests {
                 kind: StudioAssetKind::Image,
                 fps: 0.0,
                 duration_sec: 5.0,
+                video_duration_sec: 5.0,
                 has_audio: false,
                 peak: 0.0,
             },
@@ -7576,6 +8308,7 @@ mod tests {
                 kind: StudioAssetKind::Audio,
                 fps: 0.0,
                 duration_sec: 8.0,
+                video_duration_sec: 8.0,
                 has_audio: true,
                 peak: 0.5,
             },
@@ -7605,7 +8338,7 @@ mod tests {
             // Deterministic audio contract: voice (0.5..3.5) ducks every
             // ducking clip, normalize uses the shared 0.5-peak -> 1.76x gain,
             // and the master soft-knee aeval limiter replaces alimiter.
-            "volume=0.2800:enable='gte(t,0.5000)*lt(t,3.5000)'",
+            "aeval=exprs='val(0)*if(gte(n,24000)*lt(n,168000),0.2800,1)|val(1)*if(gte(n,24000)*lt(n,168000),0.2800,1)':c=stereo",
             "volume=1.7600",
             "aeval=exprs='",
             "atempo=1.2500",
@@ -7673,14 +8406,27 @@ mod tests {
         let resolved = HashMap::new();
         let plan = build_render_plan(&project, &resolved, &job, 640, 1000, 30, 5.0).unwrap();
         let script = &plan.script;
-        assert!(
-            script.contains("fade=t=in:st=1.0000:d=2.0000"),
-            "caption-b fade-in diverged from preview:\n{script}"
-        );
-        assert!(
-            script.contains("fade=t=out:st=2.0000:d=2.0000"),
-            "caption-a fade-out diverged from preview:\n{script}"
-        );
+        let fades: Vec<&str> = script
+            .split(';')
+            .filter(|part| part.contains("sendcmd=f=fade"))
+            .map(|part| {
+                part.split("sendcmd=f=")
+                    .nth(1)
+                    .unwrap()
+                    .split('[')
+                    .next()
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(fades.len(), 2, "both caption edges need a fade curve");
+        for time in [1.5, 3.5] {
+            let mut values: Vec<f64> = fades
+                .iter()
+                .map(|tail| scheduled_visual_fade_at(&format!("sendcmd=f={tail}"), &job, time))
+                .collect();
+            values.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            assert_eq!(values, vec![0.25, 1.0], "2s envelope at {time}s");
+        }
         assert!(
             !script.contains("d=3.0000"),
             "overlap length must not override the 2s crossfade cap:\n{script}"
@@ -7699,6 +8445,7 @@ mod tests {
                 kind: StudioAssetKind::Video,
                 fps: 30.0,
                 duration_sec: 6.0,
+                video_duration_sec: 6.0,
                 has_audio: false,
                 peak: 0.0,
             },
@@ -7995,6 +8742,7 @@ mod tests {
                 kind: StudioAssetKind::Image,
                 fps: 0.0,
                 duration_sec: 5.0,
+                video_duration_sec: 5.0,
                 has_audio: false,
                 peak: 0.0,
             },
@@ -8332,7 +9080,12 @@ mod tests {
         assert!(status.success(), "alpha fixture failed for {}", path.display());
     }
 
-    fn rgb_at_from_mp4(path: &Path, at: &str, x: u32, y: u32) -> [u8; 3] {
+    fn try_rgb_at_from_mp4(
+        path: &Path,
+        at: &str,
+        x: u32,
+        y: u32,
+    ) -> std::result::Result<[u8; 3], String> {
         let crop = format!("format=rgb24,crop=1:1:{x}:{y}");
         let output = std::process::Command::new("ffmpeg")
             .args(["-hide_banner", "-loglevel", "error", "-ss", at, "-i"])
@@ -8341,10 +9094,27 @@ mod tests {
                 "-frames:v", "1", "-vf", &crop, "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
             ])
             .output()
-            .expect("ffmpeg pixel sample failed to start");
-        assert!(output.status.success(), "ffmpeg pixel sample failed for {}", path.display());
-        assert_eq!(output.stdout.len(), 3, "expected one packed RGB pixel");
-        [output.stdout[0], output.stdout[1], output.stdout[2]]
+            .map_err(|e| format!("ffmpeg pixel sample failed to start: {e}"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "ffmpeg pixel sample failed for {} at {at}s: {}",
+                path.display(),
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+        if output.stdout.len() != 3 {
+            return Err(format!(
+                "expected one packed RGB pixel at {at}s for {}, got {} bytes",
+                path.display(),
+                output.stdout.len()
+            ));
+        }
+        Ok([output.stdout[0], output.stdout[1], output.stdout[2]])
+    }
+
+    fn rgb_at_from_mp4(path: &Path, at: &str, x: u32, y: u32) -> [u8; 3] {
+        try_rgb_at_from_mp4(path, at, x, y)
+            .unwrap_or_else(|error| panic!("ffmpeg pixel sample failed for {}: {error}", path.display()))
     }
 
     fn ffprobe_info(path: &Path) -> serde_json::Value {
@@ -8421,6 +9191,82 @@ mod tests {
         }
         if peak > 0.0 {
             20.0 * peak.log10()
+        } else {
+            -120.0
+        }
+    }
+
+    /// Decode a rendered MP4 to interleaved 48 kHz stereo f32 samples so the
+    /// regression can compare sample placement rather than clamped loudness.
+    fn ffmpeg_decode_stereo_f32(path: &Path) -> Vec<f32> {
+        let output = std::process::Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-i"])
+            .arg(path)
+            .args([
+                "-vn",
+                "-ac",
+                "2",
+                "-ar",
+                "48000",
+                "-f",
+                "f32le",
+                "-acodec",
+                "pcm_f32le",
+                "-",
+            ])
+            .output()
+            .expect("ffmpeg stereo float decode failed to start");
+        assert!(
+            output.status.success(),
+            "ffmpeg stereo float decode failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output
+            .stdout
+            .chunks_exact(4)
+            .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+            .collect()
+    }
+
+    fn stereo_window_peak(samples: &[f32], center: f64, half_width: f64) -> f64 {
+        let frames = samples.len() / 2;
+        let start = ((center - half_width).max(0.0) * 48_000.0).floor() as usize;
+        let end = (((center + half_width).max(0.0) * 48_000.0).ceil() as usize).min(frames);
+        let mut peak = 0.0_f64;
+        for frame in start..end {
+            for channel in 0..2 {
+                peak = peak.max((samples[frame * 2 + channel] as f64).abs());
+            }
+        }
+        peak
+    }
+
+    fn stereo_window_rms_diff(
+        reference: &[f32],
+        candidate: &[f32],
+        center: f64,
+        half_width: f64,
+    ) -> f64 {
+        let frames = (reference.len() / 2).min(candidate.len() / 2);
+        let start = ((center - half_width).max(0.0) * 48_000.0).floor() as usize;
+        let end = (((center + half_width).max(0.0) * 48_000.0).ceil() as usize).min(frames);
+        if end <= start {
+            return 0.0;
+        }
+        let mut sum = 0.0_f64;
+        for frame in start..end {
+            for channel in 0..2 {
+                let index = frame * 2 + channel;
+                let delta = reference[index] as f64 - candidate[index] as f64;
+                sum += delta * delta;
+            }
+        }
+        (sum / ((end - start) * 2) as f64).sqrt()
+    }
+
+    fn linear_to_db(level: f64) -> f64 {
+        if level > 0.0 && level.is_finite() {
+            20.0 * level.log10()
         } else {
             -120.0
         }
@@ -8905,6 +9751,1333 @@ mod tests {
         (flashes, beeps)
     }
 
+    /// Contiguous split clips used to round their timeline starts to whole
+    /// milliseconds in `build_audio_node()`. At 48 kHz that moves a seam by up
+    /// to 24 samples: adjacent segments overlap (doubling the tone peak) or
+    /// leave silent holes. Render an unsplit reference and four contiguous
+    /// split clips through the production export path, then compare decoded
+    /// stereo PCM so the seam placement is measured sample-by-sample.
+    #[tokio::test]
+    async fn split_audio_segments_keep_sample_exact_seams() {
+        let root = scratch_dir("split-audio-delay-root");
+        let fixtures = scratch_dir("split-audio-delay-fixtures");
+        let outputs = scratch_dir("split-audio-delay-outputs");
+        let source = fixtures.join("tone-2k.wav");
+        let fixture = std::process::Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-nostdin",
+                "-y",
+                "-threads",
+                "1",
+                "-filter_threads",
+                "1",
+                "-f",
+                "lavfi",
+                "-i",
+                "aevalsrc=exprs='0.3*sin(2*PI*2000*t)|0.3*sin(2*PI*2000*t)':s=48000:d=2.1",
+                "-c:a",
+                "pcm_s16le",
+                "-ar",
+                "48000",
+                "-ac",
+                "2",
+            ])
+            .arg(&source)
+            .output()
+            .expect("split-audio fixture ffmpeg failed to start");
+        assert!(
+            fixture.status.success(),
+            "split-audio fixture generation failed: {}",
+            String::from_utf8_lossy(&fixture.stderr)
+        );
+
+        let assets = imported_assets(&root, &fixtures, &["tone-2k.wav"]).await;
+        let asset_id = assets[0].id.clone();
+        let project_for = |id: &str, segments: &[(f64, f64)]| {
+            let mut track = StudioTrack {
+                id: "t-audio".into(),
+                kind: StudioTrackKind::Audio,
+                name: "Audio".into(),
+                ..StudioTrack::default()
+            };
+            for (index, (start, duration)) in segments.iter().enumerate() {
+                let mut clip = audio_clip(
+                    &format!("seg{index}"),
+                    &asset_id,
+                    *start,
+                    *duration,
+                );
+                clip.source_start = *start;
+                clip.source_span = *duration;
+                clip.volume = 1.0;
+                clip.normalize = false;
+                clip.ducking = false;
+                clip.fade_in = 0.0;
+                clip.fade_out = 0.0;
+                clip.crossfade = 0.0;
+                clip.transition = StudioTransition::None;
+                track.clips.push(clip);
+            }
+            let mut project = base_project(id, 640, 360, 30);
+            project.assets = assets.clone();
+            project.tracks.push(track);
+            normalize_project(&mut project);
+            project
+        };
+        let reference = project_for("split-audio-reference", &[(0.0, 2.002)]);
+        // 0.5 ms = 24 samples at 48 kHz. The integer-ms `adelay` path rounds
+        // 0.5005s -> 500ms (-24 samples), 1.0010s -> 1001ms and 1.5015s ->
+        // 1502ms (+24 samples), leaving one 24-sample overlap and two
+        // 24-sample gaps at the seams.
+        let segments = [
+            (0.0, 0.5005),
+            (0.5005, 0.5005),
+            (1.0010, 0.5005),
+            (1.5015, 0.5005),
+        ];
+        let split = project_for("split-audio-split", &segments);
+
+        let make_request = |project: StudioProject, name: &str| {
+            let destination = outputs.join(format!("{name}.mp4"));
+            let request = StudioRenderRequest {
+                project,
+                preset: "local".into(),
+                codec: StudioCodec::H264,
+                width: 640,
+                height: 360,
+                fps: 30,
+                cap_mb: None,
+                bitrate_kbps: 2_000,
+                destination: Some(destination.to_string_lossy().into_owned()),
+            };
+            (destination, request)
+        };
+        let (reference_destination, reference_request) = make_request(reference, "reference");
+        let (split_destination, split_request) = make_request(split, "split");
+        let reference_result = render_core(&reference_request, &root, |_| {})
+            .await
+            .expect("split-audio reference render failed");
+        let split_result = render_core(&split_request, &root, |_| {})
+            .await
+            .expect("split-audio split render failed");
+        let reference_filter =
+            std::fs::read_to_string(&reference_result.filter_graph_path).unwrap();
+        let split_filter = std::fs::read_to_string(&split_result.filter_graph_path).unwrap();
+
+        let reference_samples = ffmpeg_decode_stereo_f32(&reference_destination);
+        let split_samples = ffmpeg_decode_stereo_f32(&split_destination);
+        let reference_frames = reference_samples.len() / 2;
+        let split_frames = split_samples.len() / 2;
+        let common = reference_samples.len().min(split_samples.len());
+        let mut max_abs_diff = 0.0_f64;
+        let mut sum_sq = 0.0_f64;
+        for index in 0..common {
+            let delta = reference_samples[index] as f64 - split_samples[index] as f64;
+            max_abs_diff = max_abs_diff.max(delta.abs());
+            sum_sq += delta * delta;
+        }
+        let rms_diff = if common > 0 {
+            (sum_sq / common as f64).sqrt()
+        } else {
+            f64::NAN
+        };
+        let global_reference_peak = reference_samples
+            .iter()
+            .fold(0.0_f64, |peak, sample| peak.max((*sample as f64).abs()));
+        let global_split_peak = split_samples
+            .iter()
+            .fold(0.0_f64, |peak, sample| peak.max((*sample as f64).abs()));
+
+        let seam_half_width = 0.0015_f64;
+        let mut seam_rows = Vec::new();
+        let mut max_seam_peak_delta_db = 0.0_f64;
+        let mut max_seam_rms_diff = 0.0_f64;
+        for seam in [0.5005_f64, 1.0010, 1.5015] {
+            let reference_peak = stereo_window_peak(&reference_samples, seam, seam_half_width);
+            let split_peak = stereo_window_peak(&split_samples, seam, seam_half_width);
+            let peak_delta_db =
+                (linear_to_db(split_peak) - linear_to_db(reference_peak)).abs();
+            let seam_rms =
+                stereo_window_rms_diff(&reference_samples, &split_samples, seam, seam_half_width);
+            max_seam_peak_delta_db = max_seam_peak_delta_db.max(peak_delta_db);
+            max_seam_rms_diff = max_seam_rms_diff.max(seam_rms);
+            seam_rows.push(serde_json::json!({
+                "time": seam,
+                "referencePeak": reference_peak,
+                "splitPeak": split_peak,
+                "referencePeakDb": linear_to_db(reference_peak),
+                "splitPeakDb": linear_to_db(split_peak),
+                "peakDeltaDb": peak_delta_db,
+                "rmsDiff": seam_rms,
+            }));
+        }
+
+        let reference_probe = ffprobe_info(&reference_destination);
+        let split_probe = ffprobe_info(&split_destination);
+        let stream_summary = |probe: &serde_json::Value| -> serde_json::Value {
+            let streams = probe["streams"].as_array().cloned().unwrap_or_default();
+            let video = streams.iter().find(|stream| stream["codec_type"] == "video");
+            let audio = streams.iter().find(|stream| stream["codec_type"] == "audio");
+            serde_json::json!({
+                "videoCodec": video.map(|stream| stream["codec_name"].clone()),
+                "audioCodec": audio.map(|stream| stream["codec_name"].clone()),
+                "audioChannels": audio.map(|stream| stream["channels"].clone()),
+                "audioSampleRate": audio.map(|stream| stream["sample_rate"].clone()),
+                "formatDuration": probe["format"]["duration"].clone(),
+            })
+        };
+        let reference_streams = stream_summary(&reference_probe);
+        let split_streams = stream_summary(&split_probe);
+        let parse_duration = |probe: &serde_json::Value| -> f64 {
+            probe["format"]["duration"]
+                .as_str()
+                .and_then(|raw| raw.parse::<f64>().ok())
+                .unwrap_or(f64::NAN)
+        };
+        let format_duration_delta =
+            (parse_duration(&reference_probe) - parse_duration(&split_probe)).abs();
+        let frame_delta = (reference_frames as i64 - split_frames as i64).abs();
+        let streams_match = reference_streams["videoCodec"] == "h264"
+            && split_streams["videoCodec"] == "h264"
+            && reference_streams["audioCodec"] == "aac"
+            && split_streams["audioCodec"] == "aac"
+            && format_duration_delta <= 0.005;
+
+        let max_abs_diff_allowed = 0.02_f64;
+        let rms_diff_allowed = 0.005_f64;
+        let max_seam_peak_delta_allowed = 1.0_f64;
+        let max_seam_rms_diff_allowed = 0.01_f64;
+        let max_frame_delta_allowed = 480_i64;
+        let pass = streams_match
+            && max_abs_diff <= max_abs_diff_allowed
+            && rms_diff <= rms_diff_allowed
+            && max_seam_peak_delta_db <= max_seam_peak_delta_allowed
+            && max_seam_rms_diff <= max_seam_rms_diff_allowed
+            && frame_delta <= max_frame_delta_allowed;
+
+        let split_delay_lines = split_filter
+            .lines()
+            .filter(|line| line.contains("adelay="))
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        let summary = serde_json::json!({
+            "at": now_iso(),
+            "purpose": "sample-exact placement of contiguous split audio clips",
+            "fixture": {
+                "path": source.to_string_lossy(),
+                "toneHz": 2000.0,
+                "amplitude": 0.3,
+                "sampleRate": 48000,
+                "channels": 2,
+            },
+            "segments": segments.iter().enumerate().map(|(index, (start, duration))| {
+                serde_json::json!({
+                    "id": format!("seg{index}"),
+                    "timelineStart": start,
+                    "duration": duration,
+                    "startSamples": (start * 48000.0).round() as u64,
+                    "startMs": start * 1000.0,
+                    "roundedDelayMs": (start * 1000.0).round() as u64,
+                })
+            }).collect::<Vec<_>>(),
+            "graph": {
+                "referenceDelays": reference_filter
+                    .lines()
+                    .filter(|line| line.contains("adelay="))
+                    .collect::<Vec<_>>(),
+                "splitDelays": split_delay_lines,
+            },
+            "streams": {
+                "reference": reference_streams,
+                "split": split_streams,
+                "formatDurationDelta": format_duration_delta,
+                "decodedFrames": {
+                    "reference": reference_frames,
+                    "split": split_frames,
+                    "delta": frame_delta,
+                },
+                "match": streams_match,
+            },
+            "measurement": {
+                "maxAbsDiff": max_abs_diff,
+                "rmsDiff": rms_diff,
+                "globalReferencePeak": global_reference_peak,
+                "globalSplitPeak": global_split_peak,
+                "globalReferencePeakDb": linear_to_db(global_reference_peak),
+                "globalSplitPeakDb": linear_to_db(global_split_peak),
+                "globalPeakDeltaDb": (linear_to_db(global_split_peak) - linear_to_db(global_reference_peak)).abs(),
+                "seamWindowHalfWidth": seam_half_width,
+                "seams": seam_rows,
+                "maxSeamPeakDeltaDb": max_seam_peak_delta_db,
+                "maxSeamRmsDiff": max_seam_rms_diff,
+                "referenceAudioTrim": reference_result.audio_trim,
+                "splitAudioTrim": split_result.audio_trim,
+            },
+            "tolerances": {
+                "maxAbsDiff": max_abs_diff_allowed,
+                "rmsDiff": rms_diff_allowed,
+                "maxSeamPeakDeltaDb": max_seam_peak_delta_allowed,
+                "maxSeamRmsDiff": max_seam_rms_diff_allowed,
+                "maxFrameDelta": max_frame_delta_allowed,
+                "maxFormatDurationDelta": 0.005,
+            },
+            "pass": pass,
+        });
+
+        if let Ok(tag) = std::env::var("FULLMOON_STUDIO_EVIDENCE_TAG") {
+            let evidence = evidence_dir().join("split-audio-delay").join(tag);
+            std::fs::create_dir_all(&evidence).unwrap();
+            std::fs::copy(&reference_destination, evidence.join("reference.mp4")).unwrap();
+            std::fs::copy(&split_destination, evidence.join("split.mp4")).unwrap();
+            std::fs::copy(&source, evidence.join("tone-2k.wav")).unwrap();
+            std::fs::write(evidence.join("reference.filter.txt"), &reference_filter).unwrap();
+            std::fs::write(evidence.join("split.filter.txt"), &split_filter).unwrap();
+            std::fs::write(
+                evidence.join("reference.ffprobe.json"),
+                serde_json::to_vec_pretty(&reference_probe).unwrap(),
+            )
+            .unwrap();
+            std::fs::write(
+                evidence.join("split.ffprobe.json"),
+                serde_json::to_vec_pretty(&split_probe).unwrap(),
+            )
+            .unwrap();
+            std::fs::write(
+                evidence.join("reference.render-result.json"),
+                serde_json::to_vec_pretty(&reference_result).unwrap(),
+            )
+            .unwrap();
+            std::fs::write(
+                evidence.join("split.render-result.json"),
+                serde_json::to_vec_pretty(&split_result).unwrap(),
+            )
+            .unwrap();
+            std::fs::write(
+                evidence.join("summary.json"),
+                serde_json::to_vec_pretty(&summary).unwrap(),
+            )
+            .unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&fixtures);
+        let _ = std::fs::remove_dir_all(&outputs);
+
+        eprintln!(
+            "split audio delay regression: maxAbsDiff={:.4} rmsDiff={:.5} maxSeamPeakDeltaDb={:.2} maxSeamRmsDiff={:.5} frameDelta={} referencePeak={:.2}dB splitPeak={:.2}dB",
+            max_abs_diff,
+            rms_diff,
+            max_seam_peak_delta_db,
+            max_seam_rms_diff,
+            frame_delta,
+            linear_to_db(global_reference_peak),
+            linear_to_db(global_split_peak)
+        );
+        assert!(
+            pass,
+            "split audio seams diverged from the unsplit reference:\n{}",
+            serde_json::to_string_pretty(&summary).unwrap()
+        );
+        // Lock the fixed graph to sample-domain delays: 0.5005s = 24024
+        // samples, 1.0010s = 48048 samples, 1.5015s = 72072 samples.
+        assert!(
+            split_filter.contains("adelay=24024S:all=1")
+                && split_filter.contains("adelay=48048S:all=1")
+                && split_filter.contains("adelay=72072S:all=1"),
+            "split audio graph did not use sample-accurate delays:\n{split_filter}"
+        );
+    }
+
+
+    /// A silent recording (a video clip with no audio stream) can enter a
+    /// project labelled as an audio asset: the browser importer reclassifies
+    /// 0×0 video metadata to audio, and restored/legacy `.fmproj` files can
+    /// carry a stale `kind`. Export must derive audio presence from the actual
+    /// FFmpeg probe instead of trusting that label. Mixing such a clip with a
+    /// real audio clip used to emit `[i:a]` for the silent input, so both the
+    /// AAC true-peak probe and the export filter graph failed with
+    /// "Stream specifier ':a' ... matches no streams".
+    #[tokio::test]
+    async fn silent_video_mixed_with_audio_clip_exports_full_audio_stream() {
+        let root = scratch_dir("mixed-silent-root");
+        let fixtures = scratch_dir("mixed-silent-fixtures");
+        let outputs = scratch_dir("mixed-silent-outputs");
+        std::fs::create_dir_all(&fixtures).unwrap();
+        std::fs::create_dir_all(&outputs).unwrap();
+        let silent = fixtures.join("silent-recording.mp4");
+        let tone = fixtures.join("tone-440.wav");
+        let make_fixture = |path: &Path, args: &[&str]| {
+            let output = std::process::Command::new("ffmpeg")
+                .args([
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-nostdin",
+                    "-y",
+                    "-threads",
+                    "1",
+                    "-filter_threads",
+                    "1",
+                ])
+                .args(args)
+                .arg(path)
+                .output()
+                .expect("fixture ffmpeg failed to start");
+            assert!(
+                output.status.success(),
+                "fixture {} failed: {}",
+                path.display(),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        make_fixture(
+            &silent,
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=s=320x320:r=30:d=2",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+            ],
+        );
+        make_fixture(
+            &tone,
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                "aevalsrc=exprs='0.3*sin(2*PI*440*t)|0.3*sin(2*PI*440*t)':s=48000:d=2",
+                "-c:a",
+                "pcm_s16le",
+                "-ar",
+                "48000",
+                "-ac",
+                "2",
+            ],
+        );
+
+        let assets = imported_assets(&root, &fixtures, &["silent-recording.mp4", "tone-440.wav"]).await;
+        let silent_asset = asset_by_name(&assets, "silent-recording.mp4").clone();
+        let tone_asset = asset_by_name(&assets, "tone-440.wav").clone();
+        assert!(!silent_asset.has_audio, "silent fixture must have no audio stream");
+
+        // What the exporter learns when the file is probed through a stale
+        // `kind: audio` label (pre-fix this reports has_audio = true).
+        let settings = clips::load_settings().await;
+        let forced_probe = probe_media(&settings, &silent, StudioAssetKind::Audio).await;
+        let (forced_kind, forced_has_audio, forced_error) = match &forced_probe {
+            Ok(probe) => (
+                Some(format!("{:?}", probe.kind).to_lowercase()),
+                Some(probe.has_audio),
+                None,
+            ),
+            Err(error) => (None, None, Some(error.to_string())),
+        };
+        let probe_reports_silent_video = matches!(
+            &forced_probe,
+            Ok(probe) if probe.kind == StudioAssetKind::Video && !probe.has_audio
+        );
+
+        // Stale project metadata: the silent recording is labelled audio with
+        // has_audio = true, exactly like a restored pre-fix project.
+        let mut stale_assets = assets.clone();
+        for asset in &mut stale_assets {
+            if asset.id == silent_asset.id {
+                asset.kind = StudioAssetKind::Audio;
+                asset.has_audio = true;
+            }
+        }
+        let clip = |id: &str, kind: StudioClipKind, asset: &str, start: f64, duration: f64| StudioClip {
+            id: id.into(),
+            kind,
+            asset_id: Some(asset.into()),
+            name: id.into(),
+            start,
+            duration,
+            source_start: 0.0,
+            source_span: duration,
+            volume: 1.0,
+            ..StudioClip::default()
+        };
+        let track = |id: &str, kind: StudioTrackKind, clips: Vec<StudioClip>| StudioTrack {
+            id: id.into(),
+            kind,
+            name: id.into(),
+            clips,
+            ..StudioTrack::default()
+        };
+
+        // Case A: the silent recording sits on the video track while the music
+        // clip sits on the audio track (2.0s silent picture, 2.0s tone).
+        let mut project_a = base_project("mixed-silent-video-track", 320, 320, 30);
+        project_a.assets = stale_assets.clone();
+        project_a.tracks = vec![
+            track(
+                "video",
+                StudioTrackKind::Video,
+                vec![clip(
+                    "silent",
+                    StudioClipKind::Media,
+                    &silent_asset.id,
+                    0.0,
+                    2.0,
+                )],
+            ),
+            track(
+                "audio",
+                StudioTrackKind::Audio,
+                vec![clip(
+                    "tone",
+                    StudioClipKind::Audio,
+                    &tone_asset.id,
+                    2.0,
+                    2.0,
+                )],
+            ),
+        ];
+        normalize_project(&mut project_a);
+
+        // Case B: the silent recording was dropped on the audio track next to
+        // the music clip (legacy media-on-audio-track shape).
+        let mut project_b = base_project("mixed-silent-audio-track", 320, 320, 30);
+        project_b.assets = stale_assets;
+        project_b.tracks = vec![track(
+            "audio",
+            StudioTrackKind::Audio,
+            vec![
+                clip(
+                    "silent-on-audio",
+                    StudioClipKind::Audio,
+                    &silent_asset.id,
+                    0.0,
+                    2.0,
+                ),
+                clip("tone", StudioClipKind::Audio, &tone_asset.id, 2.0, 2.0),
+            ],
+        )];
+        normalize_project(&mut project_b);
+
+        let request = |project: StudioProject, name: &str| {
+            let destination = outputs.join(format!("{name}.mp4"));
+            let request = StudioRenderRequest {
+                project,
+                preset: "local".into(),
+                codec: StudioCodec::H264,
+                width: 320,
+                height: 320,
+                fps: 30,
+                cap_mb: None,
+                bitrate_kbps: 600,
+                destination: Some(destination.to_string_lossy().into_owned()),
+            };
+            (destination, request)
+        };
+        let (dest_a, req_a) = request(project_a, "mixed-video-track");
+        let (dest_b, req_b) = request(project_b, "mixed-audio-track");
+        let resolved_a = resolve_project_media(&root, &req_a.project, &settings).await;
+        let silent_resolved = resolved_a
+            .as_ref()
+            .ok()
+            .and_then(|map| map.get(&silent_asset.id))
+            .map(|asset| {
+                serde_json::json!({
+                    "kind": format!("{:?}", asset.kind).to_lowercase(),
+                    "hasAudio": asset.has_audio,
+                })
+            });
+        let result_a = render_core(&req_a, &root, |_| {}).await;
+        let result_b = render_core(&req_b, &root, |_| {}).await;
+
+        let expected_total = 4.0_f64;
+        fn inspect_case(
+            name: &str,
+            result: &Result<StudioRenderResult>,
+            destination: &Path,
+            expected_total: f64,
+            expected_audio_refs: &[&str],
+            forbidden_audio_refs: &[&str],
+        ) -> (serde_json::Value, bool) {
+            let Ok(rendered) = result else {
+                return (
+                    serde_json::json!({
+                        "case": name,
+                        "pass": false,
+                        "error": result.as_ref().err().map(|error| error.to_string()),
+                    }),
+                    false,
+                );
+            };
+            let probe = ffprobe_info(destination);
+            let streams = probe["streams"].as_array().cloned().unwrap_or_default();
+            let video = streams.iter().find(|stream| stream["codec_type"] == "video");
+            let audio = streams.iter().find(|stream| stream["codec_type"] == "audio");
+            let parse_seconds = |value: &serde_json::Value| {
+                value
+                    .as_str()
+                    .and_then(|raw| raw.parse::<f64>().ok())
+                    .unwrap_or(f64::NAN)
+            };
+            let video_duration = video.map(|stream| parse_seconds(&stream["duration"]));
+            let audio_duration = audio.map(|stream| parse_seconds(&stream["duration"]));
+            let video_codec = video.and_then(|stream| stream["codec_name"].as_str()).unwrap_or("");
+            let audio_codec = audio.and_then(|stream| stream["codec_name"].as_str()).unwrap_or("");
+            let audio_channels = audio.and_then(|stream| stream["channels"].as_u64());
+            let audio_sample_rate = audio
+                .and_then(|stream| stream["sample_rate"].as_str())
+                .unwrap_or("");
+            let graph = std::fs::read_to_string(&rendered.filter_graph_path).unwrap_or_default();
+            let graph_audio_refs = (0..4)
+                .map(|index| format!("[{index}:a]"))
+                .filter(|token| graph.contains(token.as_str()))
+                .collect::<Vec<_>>();
+            let samples = ffmpeg_decode_stereo_f32(destination);
+            let decoded_frames = samples.len() / 2;
+            let silent_window_peak = stereo_window_peak(&samples, 1.0, 0.45);
+            let tone_window_peak = stereo_window_peak(&samples, 3.0, 0.45);
+            let video_ok = video_duration.is_some_and(|d| (d - expected_total).abs() <= 0.12);
+            let audio_ok = audio_duration.is_some_and(|d| (d - expected_total).abs() <= 0.12);
+            let streams_ok = video_codec == "h264"
+                && audio_codec == "aac"
+                && audio_channels == Some(2)
+                && audio_sample_rate == "48000";
+            let graph_ok = expected_audio_refs
+                .iter()
+                .all(|token| graph.contains(token))
+                && forbidden_audio_refs
+                    .iter()
+                    .all(|token| !graph.contains(token));
+            let audio_windows_ok = silent_window_peak <= 0.005 && tone_window_peak >= 0.05;
+            let pass = video_ok && audio_ok && streams_ok && graph_ok && audio_windows_ok;
+            (
+                serde_json::json!({
+                    "case": name,
+                    "pass": pass,
+                    "videoCodec": video_codec,
+                    "audioCodec": audio_codec,
+                    "audioChannels": audio_channels,
+                    "audioSampleRate": audio_sample_rate,
+                    "videoDuration": video_duration,
+                    "audioDuration": audio_duration,
+                    "decodedAudioFrames": decoded_frames,
+                    "silentWindowPeak": silent_window_peak,
+                    "silentWindowPeakDb": linear_to_db(silent_window_peak),
+                    "toneWindowPeak": tone_window_peak,
+                    "toneWindowPeakDb": linear_to_db(tone_window_peak),
+                    "graphAudioRefs": graph_audio_refs,
+                    "expectedAudioRefs": expected_audio_refs,
+                    "forbiddenAudioRefs": forbidden_audio_refs,
+                    "audioTrim": rendered.audio_trim,
+                    "checks": {
+                        "videoDuration": video_ok,
+                        "audioDuration": audio_ok,
+                        "streams": streams_ok,
+                        "graph": graph_ok,
+                        "audioWindows": audio_windows_ok,
+                    },
+                    "error": serde_json::Value::Null,
+                }),
+                pass,
+            )
+        }
+
+        // Case A keeps the silent input for its picture, so the tone is input
+        // 1 and `[0:a]` must never be referenced. Case B skips the silent
+        // audio-track clip entirely, so the tone becomes input 0 and `[1:a]`
+        // must not exist.
+        let (case_a, pass_a) = inspect_case(
+            "video-track-silent",
+            &result_a,
+            &dest_a,
+            expected_total,
+            &["[1:a]"],
+            &["[0:a]"],
+        );
+        let (case_b, pass_b) = inspect_case(
+            "audio-track-silent",
+            &result_b,
+            &dest_b,
+            expected_total,
+            &["[0:a]"],
+            &["[1:a]"],
+        );
+        let pass = probe_reports_silent_video && pass_a && pass_b;
+        let summary = serde_json::json!({
+            "at": now_iso(),
+            "purpose": "silent recording (no audio stream) mixed with an audio-bearing clip must export a full-length audio stream",
+            "fixture": {
+                "silentRecording": "silent-recording.mp4",
+                "tone": "tone-440.wav",
+                "silentDurationSec": 2.0,
+                "toneDurationSec": 2.0,
+                "expectedTimelineSec": expected_total,
+            },
+            "staleAssetProbe": {
+                "declaredKind": "audio",
+                "kind": forced_kind,
+                "hasAudio": forced_has_audio,
+                "reportsSilentVideo": probe_reports_silent_video,
+                "error": forced_error,
+            },
+            "resolvedSilentAsset": silent_resolved,
+            "cases": [case_a, case_b],
+            "pass": pass,
+        });
+
+        if let Ok(tag) = std::env::var("FULLMOON_STUDIO_EVIDENCE_TAG") {
+            let evidence = evidence_dir().join("mixed-silent-audio").join(tag);
+            std::fs::create_dir_all(&evidence).unwrap();
+            std::fs::write(
+                evidence.join("summary.json"),
+                serde_json::to_vec_pretty(&summary).unwrap(),
+            )
+            .unwrap();
+            for (name, destination, result, request) in [
+                ("video-track-silent", &dest_a, &result_a, &req_a),
+                ("audio-track-silent", &dest_b, &result_b, &req_b),
+            ] {
+                match result {
+                    Ok(rendered) => {
+                        if destination.is_file() {
+                            std::fs::copy(destination, evidence.join(format!("{name}.mp4"))).unwrap();
+                            std::fs::write(
+                                evidence.join(format!("{name}.ffprobe.json")),
+                                serde_json::to_vec_pretty(&ffprobe_info(destination)).unwrap(),
+                            )
+                            .unwrap();
+                        }
+                        std::fs::write(
+                            evidence.join(format!("{name}.render-result.json")),
+                            serde_json::to_vec_pretty(rendered).unwrap(),
+                        )
+                        .unwrap();
+                        if let Ok(graph) = std::fs::read_to_string(&rendered.filter_graph_path) {
+                            std::fs::write(evidence.join(format!("{name}.filter.txt")), graph).unwrap();
+                        }
+                    }
+                    Err(error) => {
+                        std::fs::write(evidence.join(format!("{name}.error.txt")), error.to_string())
+                            .unwrap();
+                        // Capture the audio-only probes graph that the failing
+                        // AAC true-peak pass tried to bind.
+                        if let Ok(resolved) =
+                            resolve_project_media(&root, &request.project, &settings).await
+                        {
+                            if let Ok(plan) = build_render_plan_with_audio(
+                                &request.project,
+                                &resolved,
+                                &outputs,
+                                320,
+                                320,
+                                30,
+                                expected_total,
+                                true,
+                                1.0,
+                            ) {
+                                std::fs::write(
+                                    evidence.join(format!("{name}.probe-filter.txt")),
+                                    plan.script,
+                                )
+                                .unwrap();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&fixtures);
+        let _ = std::fs::remove_dir_all(&outputs);
+
+        eprintln!(
+            "mixed silent recording export: probeSilent={probe_reports_silent_video} caseA={pass_a} caseB={pass_b} pass={pass}"
+        );
+        assert!(
+            pass,
+            "silent recording mixed with an audio clip failed to export:\n{}",
+            serde_json::to_string_pretty(&summary).unwrap()
+        );
+    }
+
+    /// Trimming the head of a clip into its tail freeze leaves a freeze-only
+    /// clip (`sourceSpan = 0`, `sourceStart` at the source end). Export must
+    /// keep holding the last decodable source frame regardless of frame rate.
+    /// For <20 fps sources the 50 ms end guard was rounded up onto or past the
+    /// last frame, so the input seek landed beyond EOF and FFmpeg rendered only
+    /// the dark canvas instead of the frozen picture.
+    #[tokio::test]
+    async fn freeze_only_head_trim_keeps_held_frame_for_low_fps_sources() {
+        let root = scratch_dir("freeze-eof-root");
+        let fixtures = scratch_dir("freeze-eof-fixtures");
+        let outputs = scratch_dir("freeze-eof-outputs");
+        std::fs::create_dir_all(&fixtures).unwrap();
+        std::fs::create_dir_all(&outputs).unwrap();
+        let source = fixtures.join("freeze-eof-15fps.mp4");
+        // 2 s at 15 fps: red for the first second, green for the last. The
+        // final decodable frame (1.9333 s) is green; the timeline canvas is
+        // dark navy, so a missing layer cannot pass as a held frame.
+        let fixture = std::process::Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-nostdin",
+                "-y",
+                "-threads",
+                "1",
+                "-filter_threads",
+                "1",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=red:s=640x360:r=15:d=2,hue=h='mod(floor(t),3)*120'",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000:duration=2",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-ar",
+                "48000",
+                "-ac",
+                "2",
+                "-shortest",
+            ])
+            .arg(&source)
+            .output()
+            .expect("freeze fixture ffmpeg failed to start");
+        assert!(
+            fixture.status.success(),
+            "could not create freeze fixture: {}",
+            String::from_utf8_lossy(&fixture.stderr)
+        );
+
+        let assets = imported_assets(&root, &fixtures, &["freeze-eof-15fps.mp4"]).await;
+        let asset = asset_by_name(&assets, "freeze-eof-15fps.mp4").clone();
+        assert!(
+            (asset.fps - 15.0).abs() < 0.5,
+            "fixture must be 15 fps, got {}",
+            asset.fps
+        );
+        let frame_count = ((asset.duration_sec * asset.fps) + 1e-3).floor().max(1.0);
+        let last_frame_time = ((frame_count - 1.0) / asset.fps).max(0.0);
+        let sample_at = (last_frame_time - 0.001).max(0.0);
+        let expected_rgb = rgb_at_from_mp4(&source, &format!("{sample_at:.4}"), 320, 180);
+
+        // Exact state produced by trimClip(project, id, "start", ...) 2 s into
+        // a tail freeze: the head trim consumed the remaining source frames,
+        // sourceStart stops at the real source end, and the remaining clip is
+        // one continuous freeze hold.
+        let clip = StudioClip {
+            id: "hold".into(),
+            kind: StudioClipKind::Media,
+            asset_id: Some(asset.id.clone()),
+            name: "hold".into(),
+            start: 0.0,
+            duration: 1.5,
+            source_start: asset.duration_sec,
+            source_span: 0.0,
+            freeze: 1.5,
+            volume: 1.0,
+            ..StudioClip::default()
+        };
+        let mut project = base_project("freeze-eof", 640, 360, 30);
+        project.assets = assets;
+        project.tracks.push(StudioTrack {
+            id: "video".into(),
+            kind: StudioTrackKind::Video,
+            name: "Video".into(),
+            clips: vec![clip],
+            ..StudioTrack::default()
+        });
+        normalize_project(&mut project);
+        // Use the production resolver (ffprobe -> MediaProbe -> ResolvedMedia)
+        // so the recorded seek matches the graph `render_core()` builds.
+        let settings = clips::load_settings().await;
+        let resolved_map = resolve_project_media(&root, &project, &settings)
+            .await
+            .expect("freeze fixture must resolve");
+        let resolved_clip = &project
+            .tracks
+            .iter()
+            .find(|track| track.id == "video")
+            .unwrap()
+            .clips[0];
+        let planned_input_start =
+            render_clip_timing(resolved_clip, resolved_map.get(&asset.id).unwrap()).input_start();
+        let destination = outputs.join("freeze-eof.mp4");
+        let request = StudioRenderRequest {
+            project,
+            preset: "local".into(),
+            codec: StudioCodec::H264,
+            width: 640,
+            height: 360,
+            fps: 30,
+            cap_mb: None,
+            bitrate_kbps: 1500,
+            destination: Some(destination.to_string_lossy().into_owned()),
+        };
+        let render = render_core(&request, &root, |_| {}).await;
+
+        let mut summary = serde_json::json!({
+            "at": now_iso(),
+            "purpose": "head-trimmed tail freeze must hold the last decodable source frame at low fps",
+            "clip": {
+                "sourceStart": asset.duration_sec,
+                "sourceSpan": 0.0,
+                "freeze": 1.5,
+                "duration": 1.5,
+            },
+            "fixture": {
+                "file": "freeze-eof-15fps.mp4",
+                "fps": asset.fps,
+                "durationSec": asset.duration_sec,
+                "frameCount": frame_count,
+                "lastFrameTime": last_frame_time,
+                "expectedRgb": expected_rgb,
+                "canvasRgb": [7, 11, 26],
+                "sha256": sha256_file(&source),
+            },
+            "plannedInputStart": planned_input_start,
+            "pass": false,
+        });
+
+        let mut pass = false;
+        if let Ok(rendered) = &render {
+            let graph = std::fs::read_to_string(&rendered.filter_graph_path).unwrap_or_default();
+            let probe = ffprobe_info(&destination);
+            let streams = probe["streams"].as_array().cloned().unwrap_or_default();
+            let video = streams.iter().find(|stream| stream["codec_type"] == "video");
+            let audio = streams.iter().find(|stream| stream["codec_type"] == "audio");
+            let parse_seconds = |value: &serde_json::Value| {
+                value
+                    .as_str()
+                    .and_then(|raw| raw.parse::<f64>().ok())
+                    .unwrap_or(f64::NAN)
+            };
+            let video_duration = video.map(|stream| parse_seconds(&stream["duration"]));
+            let audio_duration = audio.map(|stream| parse_seconds(&stream["duration"]));
+            let video_codec = video.and_then(|stream| stream["codec_name"].as_str()).unwrap_or("");
+            let audio_codec = audio.and_then(|stream| stream["codec_name"].as_str()).unwrap_or("");
+            let audio_channels = audio.and_then(|stream| stream["channels"].as_u64());
+            let audio_sample_rate = audio
+                .and_then(|stream| stream["sample_rate"].as_str())
+                .unwrap_or("");
+            let rgb_at_025 = rgb_at_from_mp4(&destination, "0.25", 320, 180);
+            let rgb_at_100 = rgb_at_from_mp4(&destination, "1.00", 320, 180);
+            let audio_peak_db = ffmpeg_decoded_peak_db(&destination);
+            let near_expected = |rgb: [u8; 3]| {
+                rgb.iter()
+                    .zip(expected_rgb.iter())
+                    .all(|(a, b)| (*a as i32 - *b as i32).abs() <= 24)
+            };
+            let not_canvas = |rgb: [u8; 3]| {
+                (rgb[0] as i32 - 6).abs() > 12
+                    || (rgb[1] as i32 - 10).abs() > 12
+                    || (rgb[2] as i32 - 25).abs() > 12
+            };
+            let graph_freezes = graph.contains("trim=end_frame=1")
+                && graph.contains("tpad=stop_mode=clone");
+            let graph_silence = graph.contains("anullsrc=");
+            let streams_ok = video_codec == "h264"
+                && audio_codec == "aac"
+                && audio_channels == Some(2)
+                && audio_sample_rate == "48000";
+            let durations_ok = video_duration.is_some_and(|d| (d - 1.5).abs() <= 0.12)
+                && audio_duration.is_some_and(|d| (d - 1.5).abs() <= 0.12);
+            let frame_ok = near_expected(rgb_at_025)
+                && near_expected(rgb_at_100)
+                && not_canvas(rgb_at_025)
+                && not_canvas(rgb_at_100);
+            let audio_silent = audio_peak_db <= -60.0;
+            pass = graph_freezes
+                && graph_silence
+                && streams_ok
+                && durations_ok
+                && frame_ok
+                && audio_silent;
+            summary["pass"] = serde_json::json!(pass);
+            summary["render"] = serde_json::json!({
+                "videoCodec": video_codec,
+                "audioCodec": audio_codec,
+                "audioChannels": audio_channels,
+                "audioSampleRate": audio_sample_rate,
+                "videoDuration": video_duration,
+                "audioDuration": audio_duration,
+                "rgbAt025": rgb_at_025,
+                "rgbAt100": rgb_at_100,
+                "audioPeakDb": audio_peak_db,
+                "audioTrim": rendered.audio_trim,
+                "graphFreezes": graph_freezes,
+                "graphSilence": graph_silence,
+                "outputSha256": sha256_file(&destination),
+                "checks": {
+                    "streams": streams_ok,
+                    "durations": durations_ok,
+                    "frames": frame_ok,
+                    "audioSilent": audio_silent,
+                },
+            });
+            summary["filterGraphSha256"] =
+                serde_json::json!(sha256_file(Path::new(&rendered.filter_graph_path)));
+        } else {
+            summary["error"] = serde_json::json!(render.as_ref().err().map(|e| e.to_string()));
+        }
+
+        if let Ok(tag) = std::env::var("FULLMOON_STUDIO_EVIDENCE_TAG") {
+            let evidence = evidence_dir().join("freeze-eof-tail-trim").join(tag);
+            std::fs::create_dir_all(&evidence).unwrap();
+            std::fs::write(
+                evidence.join("summary.json"),
+                serde_json::to_vec_pretty(&summary).unwrap(),
+            )
+            .unwrap();
+            if let Ok(rendered) = &render {
+                let _ = std::fs::copy(&rendered.filter_graph_path, evidence.join("filter.txt"));
+                let _ = std::fs::write(
+                    evidence.join("source.ffprobe.json"),
+                    serde_json::to_vec_pretty(&ffprobe_info(&source)).unwrap(),
+                );
+                if destination.is_file() {
+                    let _ = std::fs::copy(&destination, evidence.join("freeze-eof.mp4"));
+                    let _ = std::fs::write(
+                        evidence.join("output.ffprobe.json"),
+                        serde_json::to_vec_pretty(&ffprobe_info(&destination)).unwrap(),
+                    );
+                }
+                let _ = std::fs::write(
+                    evidence.join("render-result.json"),
+                    serde_json::to_vec_pretty(rendered).unwrap(),
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&fixtures);
+        let _ = std::fs::remove_dir_all(&outputs);
+        eprintln!(
+            "freeze-only low-fps export: plannedInputStart={planned_input_start:.4} lastFrame={last_frame_time:.4} pass={pass}"
+        );
+        assert!(
+            pass,
+            "freeze-only clip lost its held frame:\n{}",
+            serde_json::to_string_pretty(&summary).unwrap()
+        );
+    }
+
+    /// A container can report a longer duration than its video stream when
+    /// the audio track runs past the final video frame (common with recorder
+    /// tails). Media clips use the container duration, so export must clone
+    /// the last video frame across that audio-only tail instead of ending the
+    /// layer early and exposing the dark canvas.
+    #[tokio::test]
+    async fn audio_overhang_media_clip_holds_last_video_frame() {
+        let root = scratch_dir("audio-overhang-root");
+        let fixtures = scratch_dir("audio-overhang-fixtures");
+        let outputs = scratch_dir("audio-overhang-outputs");
+        std::fs::create_dir_all(&fixtures).unwrap();
+        std::fs::create_dir_all(&outputs).unwrap();
+        let source = fixtures.join("audio-overhang.mp4");
+        let fixture = std::process::Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-nostdin",
+                "-y",
+                "-threads",
+                "1",
+                "-filter_threads",
+                "1",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=0x00FF00:s=640x360:r=30:d=2,format=yuv420p",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000:duration=2.1",
+                "-map",
+                "0:v",
+                "-map",
+                "1:a",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "128k",
+                "-ar",
+                "48000",
+                "-ac",
+                "2",
+            ])
+            .arg(&source)
+            .output()
+            .expect("audio-overhang fixture ffmpeg failed to start");
+        assert!(
+            fixture.status.success(),
+            "could not create audio-overhang fixture: {}",
+            String::from_utf8_lossy(&fixture.stderr)
+        );
+
+        let fixture_probe = ffprobe_info(&source);
+        let parse_seconds = |value: &serde_json::Value| {
+            value
+                .as_str()
+                .and_then(|raw| raw.parse::<f64>().ok())
+        };
+        let fixture_streams = fixture_probe["streams"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let fixture_video = fixture_streams
+            .iter()
+            .find(|stream| stream["codec_type"] == "video")
+            .expect("fixture has no video stream");
+        let fixture_audio = fixture_streams
+            .iter()
+            .find(|stream| stream["codec_type"] == "audio")
+            .expect("fixture has no audio stream");
+        let fixture_video_duration = parse_seconds(&fixture_video["duration"])
+            .expect("fixture video stream has no duration");
+        let fixture_audio_duration = parse_seconds(&fixture_audio["duration"])
+            .expect("fixture audio stream has no duration");
+        assert!(
+            (fixture_video_duration - 2.0).abs() <= 0.02,
+            "fixture video must end at 2.0s, got {fixture_video_duration}"
+        );
+        assert!(
+            (fixture_audio_duration - 2.1).abs() <= 0.02,
+            "fixture audio must outlive video by 0.1s, got {fixture_audio_duration}"
+        );
+
+        let assets = imported_assets(&root, &fixtures, &["audio-overhang.mp4"]).await;
+        let asset = asset_by_name(&assets, "audio-overhang.mp4").clone();
+        assert!(
+            (asset.fps - 30.0).abs() < 0.5,
+            "fixture must be 30 fps, got {}",
+            asset.fps
+        );
+        let mut clip = video_clip("overhang", Some(&asset.id), 0.0, asset.duration_sec);
+        clip.source_start = 0.0;
+        clip.source_span = asset.duration_sec;
+        clip.volume = 1.0;
+        let mut project = base_project("audio-overhang", 640, 360, 30);
+        project.assets = assets;
+        project.tracks.push(StudioTrack {
+            id: "video".into(),
+            kind: StudioTrackKind::Video,
+            name: "Video".into(),
+            clips: vec![clip],
+            ..StudioTrack::default()
+        });
+        normalize_project(&mut project);
+
+        // Use the production resolver (ffprobe -> MediaProbe -> ResolvedMedia)
+        // so container and video-stream durations match the export graph.
+        let settings = clips::load_settings().await;
+        let resolved_map = resolve_project_media(&root, &project, &settings)
+            .await
+            .expect("audio-overhang fixture must resolve");
+        let resolved = resolved_map.get(&asset.id).unwrap();
+        let resolved_clip = &project.tracks[0].clips[0];
+        let planned_input_start = render_clip_timing(resolved_clip, resolved).input_start();
+        let clip_summary = serde_json::json!({
+            "sourceStart": resolved_clip.source_start,
+            "sourceSpan": resolved_clip.source_span,
+            "duration": resolved_clip.duration,
+            "speed": resolved_clip.speed,
+            "freeze": resolved_clip.freeze,
+        });
+        let expected_rgb = rgb_at_from_mp4(&source, "1.95", 320, 180);
+        let destination = outputs.join("audio-overhang.mp4");
+        let request = StudioRenderRequest {
+            project,
+            preset: "local".into(),
+            codec: StudioCodec::H264,
+            width: 640,
+            height: 360,
+            fps: 30,
+            cap_mb: None,
+            bitrate_kbps: 1500,
+            destination: Some(destination.to_string_lossy().into_owned()),
+        };
+        let started = Instant::now();
+        let render = render_core(&request, &root, |_| {}).await;
+        let render_wall_ms = started.elapsed().as_secs_f64() * 1000.0;
+
+        let mut summary = serde_json::json!({
+            "at": now_iso(),
+            "purpose": "media clips whose audio track outlives the video stream must hold the last decodable video frame instead of exposing canvas",
+            "clip": clip_summary,
+            "fixture": {
+                "file": "audio-overhang.mp4",
+                "fps": asset.fps,
+                "containerDurationSec": resolved.duration_sec,
+                "videoDurationSec": resolved.video_duration_sec,
+                "videoStreamDurationSec": fixture_video_duration,
+                "audioStreamDurationSec": fixture_audio_duration,
+                "expectedRgb": expected_rgb,
+                "canvasRgb": [7, 11, 26],
+                "sha256": sha256_file(&source),
+            },
+            "plannedInputStart": planned_input_start,
+            "renderWallMs": render_wall_ms,
+            "pass": false,
+        });
+
+        let mut pass = false;
+        if let Ok(rendered) = &render {
+            let graph = std::fs::read_to_string(&rendered.filter_graph_path).unwrap_or_default();
+            let probe = ffprobe_info(&destination);
+            let streams = probe["streams"].as_array().cloned().unwrap_or_default();
+            let video = streams.iter().find(|stream| stream["codec_type"] == "video");
+            let audio = streams.iter().find(|stream| stream["codec_type"] == "audio");
+            let video_duration = video.and_then(|stream| parse_seconds(&stream["duration"]));
+            let audio_duration = audio.and_then(|stream| parse_seconds(&stream["duration"]));
+            let video_frames = video
+                .and_then(|stream| stream["nb_frames"].as_str())
+                .and_then(|raw| raw.parse::<u64>().ok());
+            let video_codec = video
+                .and_then(|stream| stream["codec_name"].as_str())
+                .unwrap_or("");
+            let audio_codec = audio
+                .and_then(|stream| stream["codec_name"].as_str())
+                .unwrap_or("");
+            let audio_channels = audio.and_then(|stream| stream["channels"].as_u64());
+            let audio_sample_rate = audio
+                .and_then(|stream| stream["sample_rate"].as_str())
+                .unwrap_or("");
+            let rgb_at_195 = try_rgb_at_from_mp4(&destination, "1.95", 320, 180).ok();
+            let rgb_at_202 = try_rgb_at_from_mp4(&destination, "2.02", 320, 180).ok();
+            let rgb_at_205 = try_rgb_at_from_mp4(&destination, "2.05", 320, 180).ok();
+            let tail_audio_peak_db = ffmpeg_segment_peak_db(&destination, 2.0, 0.1);
+            let near_expected = |rgb: [u8; 3]| {
+                rgb.iter()
+                    .zip(expected_rgb.iter())
+                    .all(|(a, b)| (*a as i32 - *b as i32).abs() <= 24)
+            };
+            let not_canvas = |rgb: [u8; 3]| {
+                (rgb[0] as i32 - 6).abs() > 12
+                    || (rgb[1] as i32 - 10).abs() > 12
+                    || (rgb[2] as i32 - 25).abs() > 12
+            };
+            let frame_ok = rgb_at_195.is_some_and(|rgb| near_expected(rgb) && not_canvas(rgb))
+                && rgb_at_202.is_some_and(|rgb| near_expected(rgb) && not_canvas(rgb))
+                && rgb_at_205.is_some_and(|rgb| near_expected(rgb) && not_canvas(rgb));
+            let graph_tail_hold = graph.contains("tpad=stop_mode=clone:stop_duration=");
+            let streams_ok = video_codec == "h264"
+                && audio_codec == "aac"
+                && audio_channels == Some(2)
+                && audio_sample_rate == "48000";
+            let durations_ok = video_duration
+                .is_some_and(|d| (d - resolved.duration_sec).abs() <= 0.08)
+                && audio_duration.is_some_and(|d| (d - resolved.duration_sec).abs() <= 0.08);
+            let audio_tail_ok = tail_audio_peak_db.is_finite() && tail_audio_peak_db > -60.0;
+            let expected_frames = (resolved.duration_sec * 30.0).round() as u64;
+            let frame_count_ok =
+                video_frames.is_some_and(|frames| frames >= expected_frames.saturating_sub(1));
+            pass = frame_ok
+                && graph_tail_hold
+                && streams_ok
+                && durations_ok
+                && audio_tail_ok
+                && frame_count_ok;
+            summary["render"] = serde_json::json!({
+                "videoCodec": video_codec,
+                "audioCodec": audio_codec,
+                "audioChannels": audio_channels,
+                "audioSampleRate": audio_sample_rate,
+                "videoDuration": video_duration,
+                "audioDuration": audio_duration,
+                "videoFrames": video_frames,
+                "expectedFrames": expected_frames,
+                "rgbAt195": rgb_at_195,
+                "rgbAt202": rgb_at_202,
+                "rgbAt205": rgb_at_205,
+                "tailAudioPeakDb": tail_audio_peak_db.is_finite().then_some(tail_audio_peak_db),
+                "renderWallMs": render_wall_ms,
+                "outputSha256": sha256_file(&destination),
+                "graphTailHold": graph_tail_hold,
+                "checks": {
+                    "streams": streams_ok,
+                    "durations": durations_ok,
+                    "frames": frame_ok,
+                    "frameCount": frame_count_ok,
+                    "audioTail": audio_tail_ok,
+                    "graphTailHold": graph_tail_hold,
+                },
+            });
+            summary["filterGraphSha256"] =
+                serde_json::json!(sha256_file(Path::new(&rendered.filter_graph_path)));
+        } else {
+            summary["error"] = serde_json::json!(render.as_ref().err().map(|e| e.to_string()));
+        }
+        summary["pass"] = serde_json::json!(pass);
+
+        if let Ok(tag) = std::env::var("FULLMOON_STUDIO_EVIDENCE_TAG") {
+            let evidence = evidence_dir().join("audio-overhang-tail-hold").join(tag);
+            std::fs::create_dir_all(&evidence).unwrap();
+            std::fs::write(
+                evidence.join("summary.json"),
+                serde_json::to_vec_pretty(&summary).unwrap(),
+            )
+            .unwrap();
+            if let Ok(rendered) = &render {
+                let _ = std::fs::copy(&rendered.filter_graph_path, evidence.join("filter.txt"));
+                let _ = std::fs::write(
+                    evidence.join("source.ffprobe.json"),
+                    serde_json::to_vec_pretty(&fixture_probe).unwrap(),
+                );
+                let _ = std::fs::copy(&source, evidence.join("fixture.mp4"));
+                if destination.is_file() {
+                    let _ = std::fs::copy(&destination, evidence.join("output.mp4"));
+                    let _ = std::fs::write(
+                        evidence.join("output.ffprobe.json"),
+                        serde_json::to_vec_pretty(&ffprobe_info(&destination)).unwrap(),
+                    );
+                }
+                let _ = std::fs::write(
+                    evidence.join("render-result.json"),
+                    serde_json::to_vec_pretty(rendered).unwrap(),
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&fixtures);
+        let _ = std::fs::remove_dir_all(&outputs);
+        eprintln!(
+            "audio-overhang tail hold: container={:.4}s video={:.4}s rgb202={} rgb205={} graphTailHold={} pass={}",
+            resolved.duration_sec,
+            resolved.video_duration_sec,
+            summary["render"]["rgbAt202"],
+            summary["render"]["rgbAt205"],
+            summary["render"]["graphTailHold"],
+            pass
+        );
+        assert!(
+            pass,
+            "audio overhang stripped the held video frame:\n{}",
+            serde_json::to_string_pretty(&summary).unwrap()
+        );
+    }
+
     #[tokio::test]
     async fn multisegment_trim_speed_crossfade_keeps_av_in_sync() {
         let root = scratch_dir("av-sync-regression-root");
@@ -9236,6 +11409,7 @@ mod tests {
                 kind: StudioAssetKind::Video,
                 fps: 30.0,
                 duration_sec: 0.5,
+                video_duration_sec: 0.5,
                 has_audio: false,
                 peak: 0.0,
             },
@@ -9633,7 +11807,7 @@ mod tests {
             "format=gbrap16",
             "premultiply=inplace=1",
             "unpremultiply=inplace=1",
-            "volume=0.2800:enable='gte(t,0.2500)*lt(t,4.4000)'",
+            "aeval=exprs='val(0)*if(gte(n,12000)*lt(n,211200),0.2800,1)|val(1)*if(gte(n,12000)*lt(n,211200),0.2800,1)':c=stereo",
             "volume=3.0000",
             "volume=4.0000",
             "aeval=exprs='",
@@ -9911,7 +12085,7 @@ mod tests {
                 "audioTrim": result.audio_trim,
                 "hasAudioTrim": has_audio_trim,
                 "limiterOversampleRate": AUDIO_LIMITER_OVERSAMPLE_RATE,
-                "hasDuckEnable": graph.contains("volume=0.2800:enable='"),
+                "hasDuckEnable": graph.contains("if(gte(n,"),
                 "hasSidechain": graph.contains("sidechaincompress="),
                 "hasDynaudnorm": graph.contains("dynaudnorm="),
                 "sizeBytes": result.size_bytes,
@@ -10820,7 +12994,16 @@ mod tests {
     ) -> Vec<u8> {
         let filter = format!("select=eq(n\\,{frame_index})");
         let output = std::process::Command::new("ffmpeg")
-            .args(["-hide_banner", "-loglevel", "error", "-i"])
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-threads",
+                "2",
+                "-filter_threads",
+                "1",
+                "-i",
+            ])
             .arg(path)
             .args([
                 "-vf",
@@ -10864,6 +13047,26 @@ mod tests {
                     + f64::from(data[i + 1])
                     + f64::from(data[i + 2]))
                     / 3.0;
+                count += 1;
+            }
+        }
+        sum / count.max(1) as f64
+    }
+
+    fn mean_green_in_rect(
+        data: &[u8],
+        width: usize,
+        x0: usize,
+        y0: usize,
+        x1: usize,
+        y1: usize,
+    ) -> f64 {
+        let mut sum = 0.0_f64;
+        let mut count = 0usize;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let i = (y * width + x) * 3;
+                sum += f64::from(data[i + 1]);
                 count += 1;
             }
         }
@@ -11274,6 +13477,7 @@ mod tests {
                 kind: StudioAssetKind::Audio,
                 fps: 0.0,
                 duration_sec: 8.0,
+                video_duration_sec: 8.0,
                 has_audio: true,
                 peak: 0.25,
             },
@@ -11285,6 +13489,7 @@ mod tests {
                 kind: StudioAssetKind::Audio,
                 fps: 0.0,
                 duration_sec: 8.0,
+                video_duration_sec: 8.0,
                 has_audio: true,
                 peak: 0.25,
             },
@@ -11301,8 +13506,8 @@ mod tests {
         let graph_uses_preview_crossfade = afade_count == 2
             && plan
                 .script
-                .contains("afade=t=out:st=2.0000:d=2.0000")
-            && plan.script.contains("afade=t=in:st=0:d=2.0000");
+                .contains("afade=t=out:ss=96000:ns=96000")
+            && plan.script.contains("afade=t=in:ss=0:ns=96000");
 
         let wav_path = outputs.join(format!("audio-crossfade-{phase}.wav"));
         let render = std::process::Command::new("ffmpeg")
@@ -11512,6 +13717,7 @@ mod tests {
                 kind: StudioAssetKind::Video,
                 fps: 30.0,
                 duration_sec: 30.0,
+                video_duration_sec: 30.0,
                 has_audio: true,
                 peak: 0.5,
             },
@@ -11769,8 +13975,8 @@ mod tests {
 
         let graph_path = outputs.join(format!("{name}.filter.txt"));
         let graph = std::fs::read_to_string(&graph_path).unwrap();
-        let graph_uses_preview_2s = graph.contains("fade=t=in:st=1.0000:d=2.0000")
-            && graph.contains("fade=t=out:st=2.0000:d=2.0000");
+        let graph_uses_preview_2s = graph.matches("sendcmd=f=fade").count() == 2
+            && !graph.contains(",fade=t=");
 
         // 30 fps: frame 60 = 2.0 s, frame 75 = 2.5 s, frame 90 = 3.0 s.
         let mut samples = Vec::new();
@@ -13429,6 +15635,7 @@ mod tests {
                 kind: StudioAssetKind::Video,
                 fps: 30.0,
                 duration_sec: 6.0,
+                video_duration_sec: 6.0,
                 has_audio: true,
                 peak: 0.125,
             },
@@ -13574,6 +15781,1215 @@ mod tests {
         assert!(
             pass,
             "split render diverged from the unsplit reference: maxMeanAbsRgbDiff={max_mean_abs_diff:.3}, maxChannelDiff={max_channel_diff}, maxSeamMeanAbsRgbDiff={max_seam_mean_abs_diff:.3}, maxAudioDiffDb={max_audio_diff_db:.2}\n{split_script}"
+        );
+    }
+
+    fn mean_rgb_in_region(
+        frame: &[u8],
+        width: u32,
+        height: u32,
+        x0: f64,
+        x1: f64,
+        y0: f64,
+        y1: f64,
+    ) -> [f64; 3] {
+        let ax = (x0 * f64::from(width)).floor().max(0.0) as u32;
+        let bx = (x1 * f64::from(width)).ceil().min(f64::from(width)) as u32;
+        let ay = (y0 * f64::from(height)).floor().max(0.0) as u32;
+        let by = (y1 * f64::from(height)).ceil().min(f64::from(height)) as u32;
+        let mut sum = [0.0_f64; 3];
+        let mut count = 0.0_f64;
+        for y in ay..by {
+            for x in ax..bx {
+                let i = ((y * width + x) * 3) as usize;
+                for channel in 0..3 {
+                    sum[channel] += f64::from(frame[i + channel]);
+                }
+                count += 1.0;
+            }
+        }
+        let n = count.max(1.0);
+        [sum[0] / n, sum[1] / n, sum[2] / n]
+    }
+
+    fn rgb_saturation(rgb: [f64; 3]) -> f64 {
+        let max = rgb[0].max(rgb[1]).max(rgb[2]);
+        let min = rgb[0].min(rgb[1]).min(rgb[2]);
+        if max <= 0.0 { 0.0 } else { (max - min) / max }
+    }
+
+    fn max_channel_delta(a: [f64; 3], b: [f64; 3]) -> f64 {
+        (0..3).map(|i| (a[i] - b[i]).abs()).fold(0.0_f64, f64::max)
+    }
+
+    fn browser_rgb(value: &serde_json::Value, section: &str, region: &str, channel: usize) -> f64 {
+        value[section][region]["rgb"][channel]
+            .as_f64()
+            .unwrap_or_else(|| panic!("browser.json missing {section}.{region}.rgb[{channel}]"))
+    }
+
+    fn browser_triplet(value: &serde_json::Value, section: &str, region: &str) -> [f64; 3] {
+        [
+            browser_rgb(value, section, region, 0),
+            browser_rgb(value, section, region, 1),
+            browser_rgb(value, section, region, 2),
+        ]
+    }
+
+    /// Real FFmpeg evidence for the 16:9 background-blur preview mismatch.
+    /// TS `presetToRenderRequest()` + Rust `build_media_layer()` blur the
+    /// pillarbox bars on every canvas (the 16:9 1280x720 formula is already
+    /// locked by `background_blur_normalizes_zoom_and_radius_to_canvas`), while
+    /// the preview used to gate `.studio-layer-bg` behind `shorts &&`. Renders
+    /// the exact TS project through `render_core()` and compares the exported
+    /// pillarbox bars with the pixels the headless-Chromium probe measured in
+    /// the real 16:9 preview stage. Before the fix the preview bars stay at the
+    /// stage void while the export is blurred; after the fix both match.
+    #[tokio::test]
+    #[ignore = "runs a real FFmpeg 16:9 background-blur render and compares it with the browser preview evidence"]
+    async fn background_blur_16x9_preview_parity_evidence() {
+        let phase = std::env::var("FULLMOON_BLUR_16X9_PHASE").unwrap_or_else(|_| "post-fix".into());
+        assert!(
+            phase == "pre-fix" || phase == "post-fix",
+            "FULLMOON_BLUR_16X9_PHASE must be pre-fix or post-fix, got {phase}"
+        );
+        let evidence = evidence_dir().join("blur-16x9-parity");
+        let fixture_dir = evidence.join("fixtures");
+        let fixture = fixture_dir.join("blur-square-stripes.png");
+        assert!(fixture.is_file(), "missing fixture {}", fixture.display());
+        let project_text = std::fs::read_to_string(evidence.join("project.json"))
+            .expect("blur-16x9-parity/project.json missing; run make-project.mjs first");
+        let project: StudioProject =
+            serde_json::from_str(&project_text).expect("project.json must parse as StudioProject");
+        assert_eq!(project.aspect, "16:9");
+        assert_eq!((project.width, project.height), (640, 360));
+        let browser_path = evidence.join(&phase).join("browser.json");
+        let browser: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(&browser_path)
+                .unwrap_or_else(|error| panic!("could not read {}: {error}", browser_path.display())),
+        )
+        .expect("browser.json must parse");
+
+        let out_dir = evidence.join(&phase);
+        let root = scratch_dir("blur-16x9-evidence");
+        let assets = imported_assets(&root, &fixture_dir, &["blur-square-stripes.png"]).await;
+        let imported_id = assets[0].id.clone();
+        let mut imported = project.clone();
+        imported.assets = assets;
+        for track in &mut imported.tracks {
+            for clip in &mut track.clips {
+                if clip.asset_id.is_some() {
+                    clip.asset_id = Some(imported_id.clone());
+                }
+            }
+        }
+        let name = format!("blur-16x9-{phase}");
+        let destination = out_dir.join(format!("{name}.mp4"));
+        let _ = std::fs::remove_file(&destination);
+        let req = StudioRenderRequest {
+            project: imported,
+            preset: "youtube-1080p60".into(),
+            codec: StudioCodec::H264,
+            width: 640,
+            height: 360,
+            fps: 30,
+            cap_mb: None,
+            bitrate_kbps: 3_500,
+            destination: Some(destination.to_string_lossy().into_owned()),
+        };
+        let mut log = Vec::new();
+        let result = run_evidence_render(&root, &out_dir, &name, &req, &mut log).await;
+        let graph_path = out_dir.join(format!("{name}.filter.txt"));
+        let graph = std::fs::read_to_string(&graph_path).unwrap_or_default();
+        // 640x360 canvas -> 1.16x cover crop 742x418, short side 360 -> boxblur 8:2.
+        let blur_chain = "scale=742:417:force_original_aspect_ratio=increase,crop=640:360,boxblur=8:2,eq=saturation=1.15";
+        let blur_chain_alt = "scale=742:418:force_original_aspect_ratio=increase,crop=640:360,boxblur=8:2,eq=saturation=1.15";
+        assert!(
+            graph.contains(blur_chain) || graph.contains(blur_chain_alt),
+            "16:9 export graph lost the background blur chain:\n{graph}"
+        );
+        assert!(
+            graph.contains("overlay=format=gbrp:x=0:y=0") && graph.contains("colorchannelmixer=aa=0.8200"),
+            "16:9 export graph lost the 0.82 blurred background overlay:\n{graph}"
+        );
+
+        // Frame 0 matches the browser probe's playhead (t=0, scale keyframe 1.0).
+        let frame = rgb_frame_from_mp4(&destination, 0, 640, 360);
+        let ff_left = mean_rgb_in_region(&frame, 640, 360, 0.07, 0.17, 0.35, 0.65);
+        let ff_right = mean_rgb_in_region(&frame, 640, 360, 0.84, 0.96, 0.35, 0.65);
+        let ff_center = mean_rgb_in_region(&frame, 640, 360, 0.46, 0.54, 0.35, 0.65);
+
+        let preview_left = browser_triplet(&browser, "afterBlur", "leftBar");
+        let preview_right = browser_triplet(&browser, "afterBlur", "rightBar");
+        let preview_center = browser_triplet(&browser, "afterBlur", "center");
+        let preview_off_left = browser_triplet(&browser, "beforeBlur", "leftBar");
+        let bg_count = browser["afterBlur"]["bgCount"].as_u64().unwrap_or(0);
+        let toggle_checked = browser["afterBlur"]["blurToggle"]["checked"]
+            .as_str()
+            .unwrap_or("false")
+            == "true";
+        let preview_errors = browser["errors"].as_array().map(|errors| errors.len()).unwrap_or(0);
+
+        let preview_bar_is_void = preview_left.iter().cloned().fold(0.0_f64, f64::max) <= 20.0;
+        let export_bar_is_blurred = ff_left.iter().cloned().fold(0.0_f64, f64::max) >= 40.0
+            && rgb_saturation(ff_left) >= 0.25;
+        let left_delta = max_channel_delta(ff_left, preview_left);
+        let right_delta = max_channel_delta(ff_right, preview_right);
+        let center_delta = max_channel_delta(ff_center, preview_center);
+        let off_delta = max_channel_delta(ff_left, preview_off_left);
+        // Toggling blur on must change nothing in the pre-fix preview (the gate
+        // drops the layer) and must repaint the bars after the fix.
+        let toggle_delta = max_channel_delta(preview_left, preview_off_left);
+        let parallax_match = left_delta <= 25.0 && right_delta <= 25.0 && center_delta <= 25.0;
+
+        let pass = preview_errors == 0
+            && toggle_checked
+            && export_bar_is_blurred
+            && if phase == "pre-fix" {
+                bg_count == 0
+                    && preview_bar_is_void
+                    && toggle_delta <= 2.0
+                    && left_delta >= 40.0
+                    && right_delta >= 40.0
+            } else {
+                bg_count >= 1 && !preview_bar_is_void && toggle_delta >= 40.0 && parallax_match
+            };
+
+        let summary = serde_json::json!({
+            "at": now_iso(),
+            "phase": phase,
+            "purpose": "16:9 background blur: preview must mount the blurred background bar that FFmpeg exports",
+            "fixture": fixture.to_string_lossy(),
+            "canvas": [640, 360],
+            "fps": 30,
+            "browserReport": browser_path.to_string_lossy(),
+            "filterGraph": graph_path.to_string_lossy(),
+            "output": {
+                "path": destination.to_string_lossy(),
+                "sizeBytes": result.size_bytes,
+                "encoder": result.encoder,
+                "videoWidth": result.width,
+                "videoHeight": result.height,
+            },
+            "preview": {
+                "bgCount": bg_count,
+                "blurToggleChecked": toggle_checked,
+                "leftBar": preview_left,
+                "rightBar": preview_right,
+                "center": preview_center,
+                "blurOffLeftBar": preview_off_left,
+                "leftBarIsStageVoid": preview_bar_is_void,
+                "errors": preview_errors,
+            },
+            "export": {
+                "blurLine": graph.lines().find(|line| line.contains("boxblur=")).unwrap_or("").trim(),
+                "leftBar": ff_left,
+                "rightBar": ff_right,
+                "center": ff_center,
+                "leftBarSaturation": rgb_saturation(ff_left),
+                "leftBarIsBlurred": export_bar_is_blurred,
+            },
+            "delta": {
+                "previewVsExportLeftBar": left_delta,
+                "previewVsExportRightBar": right_delta,
+                "previewVsExportCenter": center_delta,
+                "previewBlurOffVsExportLeftBar": off_delta,
+                "previewToggleOnVsOffLeftBar": toggle_delta,
+            },
+            "tolerances": {
+                "postFixPreviewExportMaxChannelDelta": 25.0,
+                "preFixExpectedMinLeftBarDelta": 40.0,
+                "preFixToggleDelta": 2.0,
+                "postFixToggleDelta": 40.0,
+            },
+            "renderLog": log,
+            "pass": pass,
+        });
+        std::fs::write(
+            out_dir.join("ffmpeg.json"),
+            serde_json::to_vec_pretty(&summary).unwrap(),
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(
+            pass,
+            "16:9 blur preview/export parity failed for phase {phase}: bgCount={bg_count}, previewLeft={preview_left:?}, exportLeft={ff_left:?}, leftDelta={left_delta:.1}, rightDelta={right_delta:.1}, centerDelta={center_delta:.1}\n{graph}"
+        );
+    }
+
+    fn green_bbox(frame: &[u8], width: u32, height: u32) -> Option<(u32, u32, u32, u32)> {
+        let mut min_x = width;
+        let mut max_x = 0u32;
+        let mut min_y = height;
+        let mut max_y = 0u32;
+        let mut found = false;
+        for y in 0..height {
+            for x in 0..width {
+                let i = ((y * width + x) * 3) as usize;
+                let (r, g, b) = (frame[i], frame[i + 1], frame[i + 2]);
+                if g > 120 && g > r + 40 && g > b + 40 {
+                    found = true;
+                    min_x = min_x.min(x);
+                    max_x = max_x.max(x);
+                    min_y = min_y.min(y);
+                    max_y = max_y.max(y);
+                }
+            }
+        }
+        found.then_some((min_x, min_y, max_x, max_y))
+    }
+
+    /// Real FFmpeg evidence for the head-trim keyframe desync: `trimClip(...,
+    /// "start", t)` is the same cut as `splitClipAt(t)` with the left half
+    /// discarded, so the remaining animation must stay anchored to the same
+    /// timeline/source moments. The pre-fix model left keyframe offsets
+    /// untouched, so the export's keyframed scale slid later against the
+    /// footage and keyframes beyond the new duration collapsed onto the last
+    /// frame (the animation flattened). Renders the TS `reference` project and
+    /// the TS head-trimmed project through `render_core()` and compares the
+    /// green-square bounding box at the same timeline frames.
+    #[tokio::test]
+    #[ignore = "runs real FFmpeg renders of a keyframed clip before/after a head trim"]
+    async fn keyframe_head_trim_parity_evidence() {
+        let phase = std::env::var("FULLMOON_KF_TRIM_PHASE").unwrap_or_else(|_| "post-fix".into());
+        assert!(
+            phase == "pre-fix" || phase == "post-fix",
+            "FULLMOON_KF_TRIM_PHASE must be pre-fix or post-fix, got {phase}"
+        );
+        let evidence = evidence_dir().join("kf-head-trim");
+        let fixture_dir = evidence.join("fixtures");
+        let fixture = fixture_dir.join("keyframe-square.png");
+        assert!(fixture.is_file(), "missing fixture {}", fixture.display());
+        let read_project = |path: &Path| -> StudioProject {
+            let text = std::fs::read_to_string(path)
+                .unwrap_or_else(|error| panic!("could not read {}: {error}", path.display()));
+            serde_json::from_str(&text)
+                .unwrap_or_else(|error| panic!("could not parse {}: {error}", path.display()))
+        };
+        let reference = read_project(&evidence.join("reference.project.json"));
+        let trimmed = read_project(&evidence.join(&phase).join("trimmed.project.json"));
+        let out_dir = evidence.join(&phase);
+
+        let root = scratch_dir("kf-head-trim-evidence");
+        let assets = imported_assets(&root, &fixture_dir, &["keyframe-square.png"]).await;
+        let imported_id = assets[0].id.clone();
+        let prepare = |source: &StudioProject| -> StudioProject {
+            let mut project = source.clone();
+            project.assets = assets.clone();
+            for track in &mut project.tracks {
+                for clip in &mut track.clips {
+                    if clip.asset_id.is_some() {
+                        clip.asset_id = Some(imported_id.clone());
+                    }
+                }
+            }
+            project
+        };
+        let reference = prepare(&reference);
+        let trimmed = prepare(&trimmed);
+
+        let mut log = Vec::new();
+        let reference_mp4 = out_dir.join("kf-head-trim-reference.mp4");
+        let _ = std::fs::remove_file(&reference_mp4);
+        let reference_req = StudioRenderRequest {
+            project: reference.clone(),
+            preset: "youtube-1080p60".into(),
+            codec: StudioCodec::H264,
+            width: 640,
+            height: 360,
+            fps: 30,
+            cap_mb: None,
+            bitrate_kbps: 3_500,
+            destination: Some(reference_mp4.to_string_lossy().into_owned()),
+        };
+        let reference_result = run_evidence_render(
+            &root,
+            &out_dir,
+            "kf-head-trim-reference",
+            &reference_req,
+            &mut log,
+        )
+        .await;
+        assert_eq!((reference_result.width, reference_result.height), (640, 360));
+
+        let trimmed_name = format!("kf-head-trim-{phase}");
+        let trimmed_mp4 = out_dir.join(format!("{trimmed_name}.mp4"));
+        let _ = std::fs::remove_file(&trimmed_mp4);
+        let trimmed_req = StudioRenderRequest {
+            project: trimmed.clone(),
+            preset: "youtube-1080p60".into(),
+            codec: StudioCodec::H264,
+            width: 640,
+            height: 360,
+            fps: 30,
+            cap_mb: None,
+            bitrate_kbps: 3_500,
+            destination: Some(trimmed_mp4.to_string_lossy().into_owned()),
+        };
+        let trimmed_result = run_evidence_render(
+            &root,
+            &out_dir,
+            &trimmed_name,
+            &trimmed_req,
+            &mut log,
+        )
+        .await;
+        assert_eq!((trimmed_result.width, trimmed_result.height), (640, 360));
+
+        let frames = [(60u32, 2.0_f64), (75, 2.5), (90, 3.0), (105, 3.5)];
+        let mut rows = Vec::new();
+        let mut max_width_delta = 0i64;
+        let mut max_height_delta = 0i64;
+        let mut min_trimmed_width = u32::MAX;
+        let mut max_trimmed_width = 0u32;
+        for (frame_index, time) in frames {
+            let reference_frame = rgb_frame_from_mp4(&reference_mp4, frame_index, 640, 360);
+            let trimmed_frame = rgb_frame_from_mp4(&trimmed_mp4, frame_index, 640, 360);
+            let reference_box = green_bbox(&reference_frame, 640, 360)
+                .unwrap_or_else(|| panic!("reference frame {frame_index} lost the green clip"));
+            let trimmed_box = green_bbox(&trimmed_frame, 640, 360)
+                .unwrap_or_else(|| panic!("trimmed frame {frame_index} lost the green clip"));
+            let width = |b: (u32, u32, u32, u32)| (b.2 - b.0 + 1) as i64;
+            let height = |b: (u32, u32, u32, u32)| (b.3 - b.1 + 1) as i64;
+            let width_delta = (width(trimmed_box) - width(reference_box)).abs();
+            let height_delta = (height(trimmed_box) - height(reference_box)).abs();
+            max_width_delta = max_width_delta.max(width_delta);
+            max_height_delta = max_height_delta.max(height_delta);
+            min_trimmed_width = min_trimmed_width.min(width(trimmed_box) as u32);
+            max_trimmed_width = max_trimmed_width.max(width(trimmed_box) as u32);
+            rows.push(serde_json::json!({
+                "time": time,
+                "frame": frame_index,
+                "referenceBbox": [reference_box.0, reference_box.1, reference_box.2, reference_box.3],
+                "referenceWidth": width(reference_box),
+                "trimmedBbox": [trimmed_box.0, trimmed_box.1, trimmed_box.2, trimmed_box.3],
+                "trimmedWidth": width(trimmed_box),
+                "widthDelta": width_delta,
+                "heightDelta": height_delta,
+            }));
+        }
+        let first_ref = rows[0]["referenceWidth"].as_i64().unwrap();
+        let last_ref = rows[rows.len() - 1]["referenceWidth"].as_i64().unwrap();
+        let reference_width_span = first_ref - last_ref;
+        let trimmed_span = i64::from(max_trimmed_width) - i64::from(min_trimmed_width);
+
+        // Pre-fix the trim flattened the animation (every sampled frame the
+        // same small 0.30 box) and lost ~220px against the reference. Post-fix
+        // the trimmed clip follows the reference scale curve within a frame.
+        let pass = if phase == "pre-fix" {
+            max_width_delta >= 50 && trimmed_span <= 6 && reference_width_span >= 50
+        } else {
+            max_width_delta <= 6 && max_height_delta <= 6 && trimmed_span >= 50
+        };
+
+        let summary = serde_json::json!({
+            "at": now_iso(),
+            "phase": phase,
+            "purpose": "head trim keeps keyframe animation anchored to the same footage/timeline moments",
+            "fixture": fixture.to_string_lossy(),
+            "canvas": [640, 360],
+            "fps": 30,
+            "referenceProject": evidence.join("reference.project.json").to_string_lossy(),
+            "trimmedProject": evidence.join(&phase).join("trimmed.project.json").to_string_lossy(),
+            "outputs": {
+                "reference": reference_mp4.to_string_lossy(),
+                "trimmed": trimmed_mp4.to_string_lossy(),
+            },
+            "measurement": {
+                "frames": rows,
+                "maxWidthDeltaPx": max_width_delta,
+                "maxHeightDeltaPx": max_height_delta,
+                "referenceWidthSpanPx": reference_width_span,
+                "trimmedWidthSpanPx": trimmed_span,
+            },
+            "tolerances": {
+                "postFixMaxWidthDeltaPx": 6,
+                "postFixMaxHeightDeltaPx": 6,
+                "preFixExpectedMinWidthDeltaPx": 50,
+            },
+            "renderLog": log,
+            "pass": pass,
+        });
+        std::fs::write(
+            out_dir.join("ffmpeg.json"),
+            serde_json::to_vec_pretty(&summary).unwrap(),
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(
+            pass,
+            "head-trim keyframe parity failed for phase {phase}: maxWidthDelta={max_width_delta}px, maxHeightDelta={max_height_delta}px, referenceWidthSpan={reference_width_span}, trimmedWidthSpan={trimmed_span}\n{}",
+            serde_json::to_string_pretty(&rows).unwrap()
+        );
+    }
+
+    /// Real FFmpeg evidence for the end-trim keyframe clamp: `trimClip(...,
+    /// "end", t)` must leave every surviving frame's animation unchanged and
+    /// pin the value that was on screen at the new out-point. The pre-fix model
+    /// left the future keyframe in the list and `normalize_project()` clamped
+    /// it onto the new duration, so the surviving [2s..3s] span was rebuilt
+    /// from the 4s endpoint: frames after 2s drifted and the last frame showed
+    /// 0.3 instead of 0.6. Renders the TS reference project and the TS
+    /// end-trimmed project through `render_core()` and compares the
+    /// green-square bounding box on the same timeline frames.
+    #[tokio::test]
+    #[ignore = "runs real FFmpeg renders of a keyframed clip before/after an end trim"]
+    async fn keyframe_end_trim_parity_evidence() {
+        let phase =
+            std::env::var("FULLMOON_KF_END_TRIM_PHASE").unwrap_or_else(|_| "post-fix".into());
+        assert!(
+            phase == "pre-fix" || phase == "post-fix",
+            "FULLMOON_KF_END_TRIM_PHASE must be pre-fix or post-fix, got {phase}"
+        );
+        let evidence = evidence_dir().join("kf-end-trim");
+        let fixture_dir = evidence.join("fixtures");
+        let fixture = fixture_dir.join("keyframe-square.png");
+        assert!(fixture.is_file(), "missing fixture {}", fixture.display());
+        let read_project = |path: &Path| -> StudioProject {
+            let text = std::fs::read_to_string(path)
+                .unwrap_or_else(|error| panic!("could not read {}: {error}", path.display()));
+            serde_json::from_str(&text)
+                .unwrap_or_else(|error| panic!("could not parse {}: {error}", path.display()))
+        };
+        let reference = read_project(&evidence.join("reference.project.json"));
+        let trimmed = read_project(&evidence.join(&phase).join("trimmed.project.json"));
+        let out_dir = evidence.join(&phase);
+
+        let root = scratch_dir("kf-end-trim-evidence");
+        let assets = imported_assets(&root, &fixture_dir, &["keyframe-square.png"]).await;
+        let imported_id = assets[0].id.clone();
+        let prepare = |source: &StudioProject| -> StudioProject {
+            let mut project = source.clone();
+            project.assets = assets.clone();
+            for track in &mut project.tracks {
+                for clip in &mut track.clips {
+                    if clip.asset_id.is_some() {
+                        clip.asset_id = Some(imported_id.clone());
+                    }
+                }
+            }
+            project
+        };
+        let reference = prepare(&reference);
+        let trimmed = prepare(&trimmed);
+
+        let mut log = Vec::new();
+        let reference_mp4 = out_dir.join("kf-end-trim-reference.mp4");
+        let _ = std::fs::remove_file(&reference_mp4);
+        let reference_req = StudioRenderRequest {
+            project: reference.clone(),
+            preset: "youtube-1080p60".into(),
+            codec: StudioCodec::H264,
+            width: 640,
+            height: 360,
+            fps: 30,
+            cap_mb: None,
+            bitrate_kbps: 3_500,
+            destination: Some(reference_mp4.to_string_lossy().into_owned()),
+        };
+        let reference_result = run_evidence_render(
+            &root,
+            &out_dir,
+            "kf-end-trim-reference",
+            &reference_req,
+            &mut log,
+        )
+        .await;
+        assert_eq!((reference_result.width, reference_result.height), (640, 360));
+
+        let trimmed_name = format!("kf-end-trim-{phase}");
+        let trimmed_mp4 = out_dir.join(format!("{trimmed_name}.mp4"));
+        let _ = std::fs::remove_file(&trimmed_mp4);
+        let trimmed_req = StudioRenderRequest {
+            project: trimmed.clone(),
+            preset: "youtube-1080p60".into(),
+            codec: StudioCodec::H264,
+            width: 640,
+            height: 360,
+            fps: 30,
+            cap_mb: None,
+            bitrate_kbps: 3_500,
+            destination: Some(trimmed_mp4.to_string_lossy().into_owned()),
+        };
+        let trimmed_result = run_evidence_render(
+            &root,
+            &out_dir,
+            &trimmed_name,
+            &trimmed_req,
+            &mut log,
+        )
+        .await;
+        assert_eq!((trimmed_result.width, trimmed_result.height), (640, 360));
+
+        // Timeline frames inside both clips. The 2.0s anchor is the interior
+        // keyframe; 2.2..2.9667s are the span that the pre-fix clamp rebuilt.
+        let frames = [
+            (60u32, 2.0_f64),
+            (66, 2.2),
+            (75, 2.5),
+            (84, 2.8),
+            (89, 2.9666667),
+        ];
+        let mut rows = Vec::new();
+        let mut max_width_delta = 0i64;
+        let mut max_height_delta = 0i64;
+        let mut min_trimmed_width = u32::MAX;
+        let mut max_trimmed_width = 0u32;
+        for (frame_index, time) in frames {
+            let reference_frame = rgb_frame_from_mp4(&reference_mp4, frame_index, 640, 360);
+            let trimmed_frame = rgb_frame_from_mp4(&trimmed_mp4, frame_index, 640, 360);
+            let reference_box = green_bbox(&reference_frame, 640, 360)
+                .unwrap_or_else(|| panic!("reference frame {frame_index} lost the green clip"));
+            let trimmed_box = green_bbox(&trimmed_frame, 640, 360)
+                .unwrap_or_else(|| panic!("trimmed frame {frame_index} lost the green clip"));
+            let width = |b: (u32, u32, u32, u32)| (b.2 - b.0 + 1) as i64;
+            let height = |b: (u32, u32, u32, u32)| (b.3 - b.1 + 1) as i64;
+            let width_delta = (width(trimmed_box) - width(reference_box)).abs();
+            let height_delta = (height(trimmed_box) - height(reference_box)).abs();
+            max_width_delta = max_width_delta.max(width_delta);
+            max_height_delta = max_height_delta.max(height_delta);
+            min_trimmed_width = min_trimmed_width.min(width(trimmed_box) as u32);
+            max_trimmed_width = max_trimmed_width.max(width(trimmed_box) as u32);
+            rows.push(serde_json::json!({
+                "time": time,
+                "frame": frame_index,
+                "referenceBbox": [reference_box.0, reference_box.1, reference_box.2, reference_box.3],
+                "referenceWidth": width(reference_box),
+                "trimmedBbox": [trimmed_box.0, trimmed_box.1, trimmed_box.2, trimmed_box.3],
+                "trimmedWidth": width(trimmed_box),
+                "widthDelta": width_delta,
+                "heightDelta": height_delta,
+            }));
+        }
+        let first_ref = rows[0]["referenceWidth"].as_i64().unwrap();
+        let last_ref = rows[rows.len() - 1]["referenceWidth"].as_i64().unwrap();
+        let reference_width_span = first_ref - last_ref;
+        let trimmed_span = i64::from(max_trimmed_width) - i64::from(min_trimmed_width);
+
+        let reference_probe = ffprobe_info(&reference_mp4);
+        let trimmed_probe = ffprobe_info(&trimmed_mp4);
+        let reference_duration = ffprobe_video_stream(&reference_probe)["duration"]
+            .as_str()
+            .and_then(|raw| raw.parse::<f64>().ok())
+            .unwrap_or(0.0);
+        let trimmed_duration = ffprobe_video_stream(&trimmed_probe)["duration"]
+            .as_str()
+            .and_then(|raw| raw.parse::<f64>().ok())
+            .unwrap_or(0.0);
+        let durations_match = (reference_duration - 4.0).abs() <= 0.05
+            && (trimmed_duration - 3.0).abs() <= 0.05;
+
+        // Pre-fix the 4s endpoint was clamped to 3s, so the tail span was
+        // compressed and drifted up to ~100px from the reference. Post-fix the
+        // trimmed render follows the reference curve within a frame.
+        let pass = if phase == "pre-fix" {
+            max_width_delta >= 40
+                && trimmed_span >= reference_width_span + 40
+                && reference_width_span >= 40
+                && durations_match
+        } else {
+            max_width_delta <= 6
+                && max_height_delta <= 6
+                && (trimmed_span - reference_width_span).abs() <= 6
+                && durations_match
+        };
+
+        let summary = serde_json::json!({
+            "at": now_iso(),
+            "phase": phase,
+            "purpose": "end trim preserves the keyframe curve and holds the value that was on screen at the new out-point instead of clamping the future keyframe onto the cut",
+            "fixture": fixture.to_string_lossy(),
+            "canvas": [640, 360],
+            "fps": 30,
+            "referenceProject": evidence.join("reference.project.json").to_string_lossy(),
+            "trimmedProject": evidence.join(&phase).join("trimmed.project.json").to_string_lossy(),
+            "outputs": {
+                "reference": reference_mp4.to_string_lossy(),
+                "trimmed": trimmed_mp4.to_string_lossy(),
+                "referenceSizeBytes": reference_result.size_bytes,
+                "trimmedSizeBytes": trimmed_result.size_bytes,
+                "referenceDurationSec": reference_duration,
+                "trimmedDurationSec": trimmed_duration,
+            },
+            "measurement": {
+                "frames": rows,
+                "maxWidthDeltaPx": max_width_delta,
+                "maxHeightDeltaPx": max_height_delta,
+                "referenceWidthSpanPx": reference_width_span,
+                "trimmedWidthSpanPx": trimmed_span,
+            },
+            "tolerances": {
+                "postFixMaxWidthDeltaPx": 6,
+                "postFixMaxHeightDeltaPx": 6,
+                "preFixExpectedMinWidthDeltaPx": 40,
+                "durationToleranceSec": 0.05,
+            },
+            "renderLog": log,
+            "pass": pass,
+        });
+        std::fs::write(
+            out_dir.join("ffmpeg.json"),
+            serde_json::to_vec_pretty(&summary).unwrap(),
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(
+            pass,
+            "end-trim keyframe parity failed for phase {phase}: maxWidthDelta={max_width_delta}px, maxHeightDelta={max_height_delta}px, referenceWidthSpan={reference_width_span}, trimmedWidthSpan={trimmed_span}, durations=({reference_duration:.3},{trimmed_duration:.3})\n{}",
+            serde_json::to_string_pretty(&rows).unwrap()
+        );
+    }
+
+    /// Real FFmpeg evidence for addKeyframeAt() fade baking: the TS model's
+    /// addKeyframeAt() samples transformAt(), which multiplies explicit fades,
+    /// transitions and overlap alpha into opacity. Adding a middle keyframe to
+    /// a 4s clip with 1s fade-in/out therefore stored opacity 0.5 at 0.5s and
+    /// transformAt() / FFmpeg multiplied that same 0.5 fade again. Renders the
+    /// TS no-keyframe reference and TS added-keyframe project through
+    /// `render_core()` and compares the green channel in the fixture center on
+    /// identical timeline frames.
+    #[tokio::test]
+    #[ignore = "runs real FFmpeg renders of a fade clip before/after adding a keyframe"]
+    async fn keyframe_add_fade_parity_evidence() {
+        let phase = std::env::var("FULLMOON_KF_ADD_FADE_PHASE")
+            .unwrap_or_else(|_| "post-fix".into());
+        assert!(
+            phase == "pre-fix" || phase == "post-fix",
+            "FULLMOON_KF_ADD_FADE_PHASE must be pre-fix or post-fix, got {phase}"
+        );
+        let evidence = evidence_dir().join("kf-add-fade");
+        let fixture_dir = evidence.join("fixtures");
+        let fixture = fixture_dir.join("keyframe-square.png");
+        assert!(fixture.is_file(), "missing fixture {}", fixture.display());
+        let read_project = |path: &Path| -> StudioProject {
+            let text = std::fs::read_to_string(path)
+                .unwrap_or_else(|error| panic!("could not read {}: {error}", path.display()));
+            serde_json::from_str(&text)
+                .unwrap_or_else(|error| panic!("could not parse {}: {error}", path.display()))
+        };
+        let reference = read_project(&evidence.join("reference.project.json"));
+        let added = read_project(&evidence.join(&phase).join("added.project.json"));
+        let out_dir = evidence.join(&phase);
+
+        let root = scratch_dir("kf-add-fade-evidence");
+        let assets = imported_assets(&root, &fixture_dir, &["keyframe-square.png"]).await;
+        let imported_id = assets[0].id.clone();
+        let prepare = |source: &StudioProject| -> StudioProject {
+            let mut project = source.clone();
+            project.assets = assets.clone();
+            for track in &mut project.tracks {
+                for clip in &mut track.clips {
+                    if clip.asset_id.is_some() {
+                        clip.asset_id = Some(imported_id.clone());
+                    }
+                }
+            }
+            project
+        };
+        let reference = prepare(&reference);
+        let added = prepare(&added);
+
+        let mut log = Vec::new();
+        let reference_mp4 = out_dir.join("kf-add-fade-reference.mp4");
+        let _ = std::fs::remove_file(&reference_mp4);
+        let reference_req = StudioRenderRequest {
+            project: reference.clone(),
+            preset: "youtube-1080p60".into(),
+            codec: StudioCodec::H264,
+            width: 640,
+            height: 360,
+            fps: 30,
+            cap_mb: None,
+            bitrate_kbps: 3_500,
+            destination: Some(reference_mp4.to_string_lossy().into_owned()),
+        };
+        let reference_result = run_evidence_render(
+            &root,
+            &out_dir,
+            "kf-add-fade-reference",
+            &reference_req,
+            &mut log,
+        )
+        .await;
+        assert_eq!((reference_result.width, reference_result.height), (640, 360));
+
+        let added_name = format!("kf-add-fade-{phase}");
+        let added_mp4 = out_dir.join(format!("{added_name}.mp4"));
+        let _ = std::fs::remove_file(&added_mp4);
+        let added_req = StudioRenderRequest {
+            project: added.clone(),
+            preset: "youtube-1080p60".into(),
+            codec: StudioCodec::H264,
+            width: 640,
+            height: 360,
+            fps: 30,
+            cap_mb: None,
+            bitrate_kbps: 3_500,
+            destination: Some(added_mp4.to_string_lossy().into_owned()),
+        };
+        let added_result = run_evidence_render(
+            &root,
+            &out_dir,
+            &added_name,
+            &added_req,
+            &mut log,
+        )
+        .await;
+        assert_eq!((added_result.width, added_result.height), (640, 360));
+
+        // Fixture is 320x320 #22C55E contained at 360x360 centered x=140..500.
+        // x=200..440/y=80..280 stays well inside the square through fades.
+        let frames = [(15u32, 0.5_f64), (30, 1.0), (60, 2.0), (105, 3.5)];
+        let mut rows = Vec::new();
+        let mut max_green_delta = 0.0_f64;
+        let mut min_reference_green = f64::INFINITY;
+        let mut max_reference_green = 0.0_f64;
+        let mut min_added_green = f64::INFINITY;
+        let mut max_added_green = 0.0_f64;
+        for (frame_index, time) in frames {
+            let reference_frame = rgb_frame_from_mp4(&reference_mp4, frame_index, 640, 360);
+            let added_frame = rgb_frame_from_mp4(&added_mp4, frame_index, 640, 360);
+            let reference_green = mean_green_in_rect(&reference_frame, 640, 200, 80, 440, 280);
+            let added_green = mean_green_in_rect(&added_frame, 640, 200, 80, 440, 280);
+            let delta = (added_green - reference_green).abs();
+            max_green_delta = max_green_delta.max(delta);
+            min_reference_green = min_reference_green.min(reference_green);
+            max_reference_green = max_reference_green.max(reference_green);
+            min_added_green = min_added_green.min(added_green);
+            max_added_green = max_added_green.max(added_green);
+            rows.push(serde_json::json!({
+                "time": time,
+                "frame": frame_index,
+                "referenceGreen": reference_green,
+                "addedGreen": added_green,
+                "greenDelta": delta,
+            }));
+        }
+
+        let reference_probe = ffprobe_info(&reference_mp4);
+        let added_probe = ffprobe_info(&added_mp4);
+        let reference_duration = ffprobe_video_stream(&reference_probe)["duration"]
+            .as_str()
+            .and_then(|raw| raw.parse::<f64>().ok())
+            .unwrap_or(0.0);
+        let added_duration = ffprobe_video_stream(&added_probe)["duration"]
+            .as_str()
+            .and_then(|raw| raw.parse::<f64>().ok())
+            .unwrap_or(0.0);
+        let durations_match = (reference_duration - 4.0).abs() <= 0.05
+            && (added_duration - 4.0).abs() <= 0.05;
+
+        // Pre-fix the baked fade double-applies (max ~120 green levels at 1s);
+        // post-fix flat keyframes leave the FFmpeg graph equivalent.
+        let pass = if phase == "pre-fix" {
+            max_green_delta >= 40.0 && durations_match
+        } else {
+            max_green_delta <= 8.0 && durations_match
+        };
+
+        let summary = serde_json::json!({
+            "at": now_iso(),
+            "phase": phase,
+            "purpose": "adding an interior keyframe must preserve the fade/transition opacity curve instead of baking the clip fade into the stored keyframe opacity",
+            "fixture": fixture.to_string_lossy(),
+            "canvas": [640, 360],
+            "fps": 30,
+            "referenceProject": evidence.join("reference.project.json").to_string_lossy(),
+            "addedProject": evidence.join(&phase).join("added.project.json").to_string_lossy(),
+            "outputs": {
+                "reference": reference_mp4.to_string_lossy(),
+                "added": added_mp4.to_string_lossy(),
+                "referenceSizeBytes": reference_result.size_bytes,
+                "addedSizeBytes": added_result.size_bytes,
+                "referenceDurationSec": reference_duration,
+                "addedDurationSec": added_duration,
+            },
+            "measurement": {
+                "frames": rows,
+                "maxGreenDelta": max_green_delta,
+                "referenceGreenSpan": max_reference_green - min_reference_green,
+                "addedGreenSpan": max_added_green - min_added_green,
+            },
+            "tolerances": {
+                "postFixMaxGreenDelta": 8.0,
+                "preFixExpectedMinGreenDelta": 40.0,
+                "durationToleranceSec": 0.05,
+            },
+            "renderLog": log,
+            "pass": pass,
+        });
+        std::fs::write(
+            out_dir.join("ffmpeg.json"),
+            serde_json::to_vec_pretty(&summary).unwrap(),
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(
+            pass,
+            "add-keyframe fade parity failed for phase {phase}: maxGreenDelta={max_green_delta:.2}, durations=({reference_duration:.3},{added_duration:.3})\n{}",
+            serde_json::to_string_pretty(&rows).unwrap()
+        );
+    }
+
+    /// Real FFmpeg evidence for the 256-keyframe editor/exporter limit.
+    /// The TS editor accepted a 257th keyframe and `transformAt()` previewed
+    /// it, while `render_core()` -> `normalize_project()` truncated the list to
+    /// 256 before building the filter graph. This project has 256 opacity=1
+    /// keyframes over 0..0.6 s plus a 257th opacity=0 keyframe at 1.0 s. The TS
+    /// preview at frame 27 (0.9 s) is therefore 0.25 opacity when the 257th
+    /// survives, while the truncated FFmpeg export stays at alpha 1.0.
+    #[tokio::test]
+    #[ignore = "runs real FFmpeg renders of a 257-keyframe clip at the editor limit"]
+    async fn keyframe_limit_parity_ffmpeg_evidence() {
+        let phase = std::env::var("FULLMOON_KF_LIMIT_PHASE")
+            .unwrap_or_else(|_| "post-fix".into());
+        assert!(
+            phase == "pre-fix" || phase == "post-fix",
+            "FULLMOON_KF_LIMIT_PHASE must be pre-fix or post-fix, got {phase}"
+        );
+        let evidence = evidence_dir().join("keyframe-limit-parity");
+        let fixture_dir = evidence.join("fixtures");
+        let fixture = fixture_dir.join("green.png");
+        assert!(fixture.is_file(), "missing fixture {}", fixture.display());
+        let out_dir = evidence.join(&phase);
+        // Both phases render the same raw 257-keyframe seed so Rust's own
+        // normalize_project() is what proves the post-fix cap.
+        let project_path = evidence.join("seed.project.json");
+        let model_path = out_dir.join("model.json");
+        let project_text = std::fs::read_to_string(&project_path)
+            .unwrap_or_else(|error| panic!("could not read {}: {error}", project_path.display()));
+        let mut project: StudioProject = serde_json::from_str(&project_text)
+            .unwrap_or_else(|error| panic!("could not parse {}: {error}", project_path.display()));
+        let model_text = std::fs::read_to_string(&model_path)
+            .unwrap_or_else(|error| panic!("could not read {}: {error}", model_path.display()));
+        let model: serde_json::Value = serde_json::from_str(&model_text)
+            .unwrap_or_else(|error| panic!("could not parse {}: {error}", model_path.display()));
+        let model_count = model["normalizedKeyframeCount"]
+            .as_u64()
+            .expect("model.json needs normalizedKeyframeCount");
+        assert_eq!((project.width, project.height, project.fps), (640, 360, 30));
+
+        let root = scratch_dir("keyframe-limit-evidence");
+        let assets = imported_assets(&root, &fixture_dir, &["green.png"]).await;
+        let imported_id = assets[0].id.clone();
+        project.assets = assets.clone();
+        for track in &mut project.tracks {
+            for clip in &mut track.clips {
+                if clip.asset_id.is_some() {
+                    clip.asset_id = Some(imported_id.clone());
+                }
+            }
+        }
+
+        let name = format!("keyframe-limit-{phase}");
+        let destination = out_dir.join(format!("{name}.mp4"));
+        let _ = std::fs::remove_file(&destination);
+        let req = StudioRenderRequest {
+            project,
+            preset: "youtube-1080p60".into(),
+            codec: StudioCodec::H264,
+            width: 640,
+            height: 360,
+            fps: 30,
+            cap_mb: None,
+            bitrate_kbps: 3_500,
+            destination: Some(destination.to_string_lossy().into_owned()),
+        };
+        let mut log = Vec::new();
+        let result = run_evidence_render(&root, &out_dir, &name, &req, &mut log).await;
+        assert_eq!((result.width, result.height, result.fps), (640, 360, 30));
+        assert!(
+            (result.duration_sec - 1.0).abs() <= 0.05,
+            "keyframe-limit render duration was {:.3}s, expected 1.0s",
+            result.duration_sec
+        );
+        let graph_path = out_dir.join(format!("{name}.filter.txt"));
+        let graph = std::fs::read_to_string(&graph_path).unwrap_or_default();
+
+        let samples = model["previewTailSamples"]
+            .as_array()
+            .expect("model.json needs previewTailSamples");
+        let mut rows = Vec::new();
+        let mut max_green_delta = 0.0_f64;
+        for sample in samples {
+            let frame = sample["frame"].as_u64().expect("sample frame") as u32;
+            let timeline_time = sample["timelineTime"].as_f64().expect("sample time");
+            let preview_opacity = sample["previewOpacity"].as_f64().expect("sample opacity");
+            let rgb = rgb_frame_from_mp4(&destination, frame, 640, 360);
+            let mean = mean_rgb_in_region(&rgb, 640, 360, 0.25, 0.75, 0.25, 0.75);
+            let export_green = mean[1];
+            let preview_green = preview_opacity * 255.0;
+            let delta = (export_green - preview_green).abs();
+            max_green_delta = max_green_delta.max(delta);
+            rows.push(serde_json::json!({
+                "frame": frame,
+                "timelineTime": timeline_time,
+                "previewOpacity": preview_opacity,
+                "previewGreen": preview_green,
+                "exportRgb": [mean[0], mean[1], mean[2]],
+                "exportGreen": export_green,
+                "greenDelta": delta,
+            }));
+        }
+
+        // Pre-fix the 257-keyframe TS model previews opacity ~0.25 at 0.9 s
+        // while the truncated Rust export renders opaque green; after the fix
+        // both sides hold the first 256 chronological keyframes (opacity 1).
+        let preview_agrees_with_export = max_green_delta <= 8.0;
+        let graph_is_static_opaque = graph.contains("colorchannelmixer=aa=1.0000")
+            && !graph.contains("sendcmd=");
+        let pass = if phase == "pre-fix" {
+            model_count == 257
+                && max_green_delta >= 80.0
+                && !preview_agrees_with_export
+                && graph_is_static_opaque
+        } else {
+            model_count == 256
+                && max_green_delta <= 8.0
+                && preview_agrees_with_export
+                && graph_is_static_opaque
+        };
+        let summary = serde_json::json!({
+            "at": now_iso(),
+            "phase": phase,
+            "purpose": "256-keyframe cap must trim the same chronological keyframes in the editor preview and the FFmpeg exporter",
+            "fixture": fixture.to_string_lossy(),
+            "canvas": [640, 360],
+            "fps": 30,
+            "project": project_path.to_string_lossy(),
+            "model": model_path.to_string_lossy(),
+            "modelNormalizedKeyframeCount": model_count,
+            "filterGraph": graph_path.to_string_lossy(),
+            "exportGraph": {
+                "staticOpaqueColorChannelMixer": graph_is_static_opaque,
+                "hasSendCmdOpacityCurve": graph.contains("sendcmd="),
+            },
+            "output": {
+                "path": destination.to_string_lossy(),
+                "sizeBytes": result.size_bytes,
+                "encoder": result.encoder,
+                "durationSec": result.duration_sec,
+                "videoWidth": result.width,
+                "videoHeight": result.height,
+                "fps": result.fps,
+            },
+            "measurement": {
+                "frames": rows,
+                "maxGreenDelta": max_green_delta,
+            },
+            "comparison": {
+                "previewAgreesWithExport": preview_agrees_with_export,
+                "phaseBehaviorReproduced": pass,
+            },
+            "tolerances": {
+                "postFixMaxGreenDelta": 8.0,
+                "preFixExpectedMinGreenDelta": 80.0,
+            },
+            "renderLog": log,
+            "pass": pass,
+        });
+        std::fs::write(
+            out_dir.join("ffmpeg.json"),
+            serde_json::to_vec_pretty(&summary).unwrap(),
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(
+            pass,
+            "keyframe-limit parity evidence failed for phase {phase}: modelCount={model_count}, maxGreenDelta={max_green_delta:.2}, staticOpaque={graph_is_static_opaque}\n{}",
+            serde_json::to_string_pretty(&rows).unwrap()
+        );
+    }
+
+    /// Real FFmpeg evidence for the preview stage / export canvas background
+    /// parity. Both the TS CSS probe and the Rust render use the same 100x100
+    /// contain-fitted green image on a 640x360 canvas; the pillarbox bars must
+    /// be the same #070B1A in both. Pre-fix the preview used theme-specific
+    /// near-black voids (#07080A light, #050608 dark) while the exporter used
+    /// #070B1A, so contain clips changed background colour on export.
+    #[tokio::test]
+    #[ignore = "runs a real FFmpeg render and compares it with the Chromium stage PNG"]
+    async fn stage_background_parity_ffmpeg_evidence() {
+        let phase = std::env::var("FULLMOON_STAGE_BG_PHASE")
+            .unwrap_or_else(|_| "post-fix".into());
+        assert!(
+            phase == "pre-fix" || phase == "post-fix",
+            "FULLMOON_STAGE_BG_PHASE must be pre-fix or post-fix, got {phase}"
+        );
+        let evidence = evidence_dir().join("stage-background-parity");
+        let fixture_dir = evidence.join("fixtures");
+        let fixture = fixture_dir.join("green-square-100.png");
+        assert!(fixture.is_file(), "missing fixture {}", fixture.display());
+        let project_path = evidence.join("project.json");
+        let project_text = std::fs::read_to_string(&project_path)
+            .unwrap_or_else(|error| panic!("could not read {}: {error}", project_path.display()));
+        let project: StudioProject =
+            serde_json::from_str(&project_text).expect("project.json must parse as StudioProject");
+        assert_eq!((project.width, project.height, project.fps), (640, 360, 30));
+        let clip = project
+            .tracks
+            .iter()
+            .flat_map(|track| track.clips.iter())
+            .find(|clip| clip.id == "green-square-clip")
+            .expect("green-square-clip missing");
+        assert_eq!(clip.fit, StudioFit::Contain);
+        assert!(!clip.background_blur);
+
+        let out_dir = evidence.join(&phase);
+        let browser_path = out_dir.join("browser.json");
+        let browser_text = std::fs::read_to_string(&browser_path)
+            .unwrap_or_else(|error| panic!("could not read {}: {error}", browser_path.display()));
+        let browser: serde_json::Value =
+            serde_json::from_str(&browser_text).expect("browser.json must parse");
+        let browser_errors = browser["errors"].as_array().map(Vec::len).unwrap_or(0);
+        assert_eq!(browser_errors, 0, "browser probe reported errors");
+        let browser_rgb = |theme: &str, region: &str| -> [f64; 3] {
+            let rgb = &browser["themes"][theme]["screenshot"][region]["rgb"];
+            [
+                rgb[0].as_f64().expect("browser rgb channel 0"),
+                rgb[1].as_f64().expect("browser rgb channel 1"),
+                rgb[2].as_f64().expect("browser rgb channel 2"),
+            ]
+        };
+        let preview_light_left = browser_rgb("light", "leftBar");
+        let preview_light_right = browser_rgb("light", "rightBar");
+        let preview_dark_left = browser_rgb("dark", "leftBar");
+        let preview_dark_right = browser_rgb("dark", "rightBar");
+        let preview_light_center = browser_rgb("light", "center");
+        let preview_dark_center = browser_rgb("dark", "center");
+
+        let root = scratch_dir("stage-background-evidence");
+        let assets = imported_assets(&root, &fixture_dir, &["green-square-100.png"]).await;
+        let imported_id = assets[0].id.clone();
+        let mut imported = project.clone();
+        imported.assets = assets;
+        for track in &mut imported.tracks {
+            for clip in &mut track.clips {
+                if clip.asset_id.is_some() {
+                    clip.asset_id = Some(imported_id.clone());
+                }
+            }
+        }
+        let name = format!("stage-background-{phase}");
+        let destination = out_dir.join(format!("{name}.mp4"));
+        let _ = std::fs::remove_file(&destination);
+        let req = StudioRenderRequest {
+            project: imported,
+            preset: "youtube-1080p60".into(),
+            codec: StudioCodec::H264,
+            width: 640,
+            height: 360,
+            fps: 30,
+            cap_mb: None,
+            bitrate_kbps: 3_500,
+            destination: Some(destination.to_string_lossy().into_owned()),
+        };
+        let mut log = Vec::new();
+        let result = run_evidence_render(&root, &out_dir, &name, &req, &mut log).await;
+        assert_eq!((result.width, result.height, result.fps), (640, 360, 30));
+        let graph_path = out_dir.join(format!("{name}.filter.txt"));
+        let graph = std::fs::read_to_string(&graph_path).unwrap_or_default();
+        assert!(
+            graph.contains("color=c=0x070B1A:s=640x360:r=30:d=1.000,format=gbrap[canvas0]"),
+            "export graph changed its canvas background:\n{graph}"
+        );
+        assert!(
+            graph.contains("force_original_aspect_ratio=decrease"),
+            "contain-fit image no longer letterboxes:\n{graph}"
+        );
+
+        let frame = rgb_frame_from_mp4(&destination, 0, 640, 360);
+        let ff_left = mean_rgb_in_region(&frame, 640, 360, 0.02, 0.20, 0.40, 0.60);
+        let ff_right = mean_rgb_in_region(&frame, 640, 360, 0.82, 0.98, 0.40, 0.60);
+        let ff_center = mean_rgb_in_region(&frame, 640, 360, 0.45, 0.55, 0.40, 0.60);
+        let export_canvas = [7.0, 11.0, 26.0];
+
+        let light_left_delta = max_channel_delta(ff_left, preview_light_left);
+        let light_right_delta = max_channel_delta(ff_right, preview_light_right);
+        let dark_left_delta = max_channel_delta(ff_left, preview_dark_left);
+        let dark_right_delta = max_channel_delta(ff_right, preview_dark_right);
+        let max_preview_export_delta = light_left_delta
+            .max(light_right_delta)
+            .max(dark_left_delta)
+            .max(dark_right_delta);
+        let export_left_is_canvas = max_channel_delta(ff_left, export_canvas) <= 4.0;
+        let export_right_is_canvas = max_channel_delta(ff_right, export_canvas) <= 4.0;
+        let green_center_ok = mean_rgb_in_region(&frame, 640, 360, 0.45, 0.55, 0.40, 0.60)[1] >= 245.0
+            && preview_light_center[1] >= 245.0
+            && preview_dark_center[1] >= 245.0;
+        let preview_agrees_with_export = max_preview_export_delta <= 3.0;
+        let phase_reproduced = if phase == "pre-fix" {
+            max_preview_export_delta >= 10.0
+        } else {
+            preview_agrees_with_export
+        };
+        let pass = export_left_is_canvas
+            && export_right_is_canvas
+            && green_center_ok
+            && phase_reproduced;
+
+        let summary = serde_json::json!({
+            "phase": phase,
+            "fixture": fixture.to_string_lossy(),
+            "project": project_path.to_string_lossy(),
+            "expectedCanvas": { "hex": "#070B1A", "rgb": export_canvas },
+            "filterGraph": graph_path.to_string_lossy(),
+            "output": {
+                "path": destination.to_string_lossy(),
+                "sizeBytes": result.size_bytes,
+                "encoder": result.encoder,
+                "durationSec": result.duration_sec,
+                "videoWidth": result.width,
+                "videoHeight": result.height,
+                "fps": result.fps,
+            },
+            "ffmpeg": {
+                "leftBarRgb": ff_left,
+                "rightBarRgb": ff_right,
+                "centerRgb": ff_center,
+                "leftBarMatchesCanvas": export_left_is_canvas,
+                "rightBarMatchesCanvas": export_right_is_canvas,
+            },
+            "preview": {
+                "light": {
+                    "leftBarRgb": preview_light_left,
+                    "rightBarRgb": preview_light_right,
+                    "centerRgb": preview_light_center,
+                },
+                "dark": {
+                    "leftBarRgb": preview_dark_left,
+                    "rightBarRgb": preview_dark_right,
+                    "centerRgb": preview_dark_center,
+                },
+            },
+            "comparison": {
+                "lightLeftBarDelta": light_left_delta,
+                "lightRightBarDelta": light_right_delta,
+                "darkLeftBarDelta": dark_left_delta,
+                "darkRightBarDelta": dark_right_delta,
+                "maxPreviewVsExportDelta": max_preview_export_delta,
+                "previewAgreesWithExport": preview_agrees_with_export,
+                "phaseBehaviorReproduced": phase_reproduced,
+                "greenCenterMatchesPreview": green_center_ok,
+            },
+            "tolerances": {
+                "postFixMaxPreviewVsExportDelta": 3.0,
+                "preFixExpectedMinPreviewVsExportDelta": 10.0,
+                "exportCanvasTolerance": 4.0,
+            },
+            "renderLog": log,
+            "pass": pass,
+        });
+        std::fs::write(
+            out_dir.join("ffmpeg.json"),
+            serde_json::to_vec_pretty(&summary).unwrap(),
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(
+            pass,
+            "stage background parity failed for phase {phase}: previewLight={preview_light_left:?}, previewDark={preview_dark_left:?}, exportLeft={ff_left:?}, exportRight={ff_right:?}, maxDelta={max_preview_export_delta:.2}, exportCanvasOk={}/{} , greenCenterOk={green_center_ok}\n{graph}",
+            export_left_is_canvas, export_right_is_canvas
         );
     }
 
@@ -13723,7 +17139,7 @@ mod tests {
                 "exportTrim": rendered.audio_trim,
                 "trimsMatch": (preview.audio_trim - rendered.audio_trim).abs() < 1e-12,
                 "probed": preview.probed,
-                "hasDuckEnable": graph.contains("volume=0.2800:enable='"),
+                "hasDuckEnable": graph.contains("if(gte(n,"),
                 "hasTransitionFadeOut": graph.contains("afade=t=out:"),
                 "truePeakDb": true_peak,
                 "audioCodec": audio_stream["codec_name"],
@@ -13788,4 +17204,2727 @@ mod tests {
             "auto-crossfade envelope must change the FFmpeg AAC trim, got {crossfade_delta_db:.3} dB"
         );
     }
+
+    async fn render_legacy_evidence_case(
+        root: &Path,
+        out_dir: &Path,
+        name: &str,
+        project: StudioProject,
+        log: &mut Vec<serde_json::Value>,
+    ) -> (StudioRenderResult, PathBuf) {
+        let mp4 = out_dir.join(format!("{name}.mp4"));
+        let _ = std::fs::remove_file(&mp4);
+        let req = StudioRenderRequest {
+            project,
+            preset: "local".into(),
+            codec: StudioCodec::H264,
+            width: 640,
+            height: 360,
+            fps: 30,
+            cap_mb: None,
+            bitrate_kbps: 1_500,
+            destination: Some(mp4.to_string_lossy().into_owned()),
+        };
+        let result = run_evidence_render(root, out_dir, name, &req, log).await;
+        assert_eq!((result.width, result.height), (640, 360));
+        (result, mp4)
+    }
+
+    /// Real FFmpeg evidence for the legacy clip effect defaults. A v0 project
+    /// written before blend/fit/colorPreset/transition/backgroundBlur/
+    /// normalize/ducking existed is decoded by the TS codec and by Rust. Rust
+    /// serde fills the absent keys with Normal/Contain/None/false, so the
+    /// FFmpeg render has no transition fade; pre-fix TS left them `undefined`,
+    /// and `transitionAlpha()` read `clip.transition !== "none"` as an active
+    /// transition, fading preview opacity and audio gain over the last 0.35 s.
+    /// Renders the explicit reference and the raw legacy JSON through
+    /// `render_core()`, samples the tail frames and audio level, and compares
+    /// them with the TS preview envelope recorded in `<phase>/model.json`.
+    /// Also replays the TS-encoded `.fmproj` saves through the native decoder:
+    /// pre-fix the invalid-enum save is rejected (`unknown variant`), post-fix
+    /// it clamps to the defaults, decodes and renders.
+    #[tokio::test]
+    #[ignore = "runs real FFmpeg renders of a legacy project and its TS-reencoded .fmproj saves"]
+    async fn legacy_clip_defaults_ffmpeg_evidence() {
+        let phase = std::env::var("FULLMOON_LEGACY_PHASE").unwrap_or_else(|_| "post-fix".into());
+        assert!(
+            phase == "pre-fix" || phase == "post-fix",
+            "FULLMOON_LEGACY_PHASE must be pre-fix or post-fix, got {phase}"
+        );
+        let evidence = evidence_dir().join("legacy-clip-defaults");
+        let fixture_dir = evidence.join("fixtures");
+        let out_dir = evidence.join(&phase);
+        let fixture = fixture_dir.join("legacy-green.png");
+        assert!(fixture.is_file(), "missing fixture {}", fixture.display());
+
+        let read_project = |path: &Path| -> StudioProject {
+            let text = std::fs::read_to_string(path)
+                .unwrap_or_else(|error| panic!("could not read {}: {error}", path.display()));
+            serde_json::from_str(&text)
+                .unwrap_or_else(|error| panic!("could not parse {}: {error}", path.display()))
+        };
+        let model: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(out_dir.join("model.json")).unwrap())
+                .unwrap();
+
+        let root = scratch_dir("legacy-clip-defaults-evidence");
+        let assets = imported_assets(
+            &root,
+            &fixture_dir,
+            &["legacy-green.png", "legacy-blue.png", "tone-4s.wav"],
+        )
+        .await;
+        let prepare = |source: &StudioProject| -> StudioProject {
+            let mut project = source.clone();
+            let names: HashMap<String, String> = source
+                .assets
+                .iter()
+                .map(|asset| (asset.id.clone(), asset.name.clone()))
+                .collect();
+            project.assets = assets.clone();
+            for track in &mut project.tracks {
+                for clip in &mut track.clips {
+                    if let Some(name) = clip.asset_id.as_deref().and_then(|id| names.get(id)) {
+                        if let Some(imported) = assets.iter().find(|asset| asset.name == *name) {
+                            clip.asset_id = Some(imported.id.clone());
+                        }
+                    }
+                }
+            }
+            project
+        };
+
+        let reference = prepare(&read_project(&evidence.join("reference.project.json")));
+        let legacy = prepare(&read_project(&out_dir.join("legacy.project.json")));
+
+        let mut log = Vec::new();
+        let (_, reference_mp4) = render_legacy_evidence_case(
+            &root,
+            &out_dir,
+            "legacy-clip-defaults-reference",
+            reference,
+            &mut log,
+        )
+        .await;
+        let (_, legacy_mp4) = render_legacy_evidence_case(
+            &root,
+            &out_dir,
+            "legacy-clip-defaults-legacy",
+            legacy,
+            &mut log,
+        )
+        .await;
+
+        let green_at = |path: &Path, frame: u32| -> f64 {
+            let rgb = rgb_frame_from_mp4(path, frame, 640, 360);
+            mean_rgb_in_region(&rgb, 640, 360, 0.44, 0.56, 0.40, 0.60)[1]
+        };
+        let samples = model["samples"].as_array().expect("model.json samples").clone();
+        let steady_frame = samples[0]["frame"].as_u64().unwrap() as u32;
+        let steady_legacy = green_at(&legacy_mp4, steady_frame);
+        let steady_reference = green_at(&reference_mp4, steady_frame);
+        assert!(
+            steady_legacy > 150.0,
+            "legacy export steady green {steady_legacy} is not the fixture colour"
+        );
+        let steady_peak = ffmpeg_segment_peak_db(&legacy_mp4, 0.95, 0.1);
+
+        let mut rows = Vec::new();
+        let mut max_video_mismatch = 0.0_f64;
+        let mut max_reference_delta = 0.0_f64;
+        let mut min_export_ratio = 1.0_f64;
+        let mut max_audio_mismatch_db = 0.0_f64;
+        let mut audio_windows = 0usize;
+        for sample in &samples {
+            let time = sample["time"].as_f64().unwrap();
+            let frame = sample["frame"].as_u64().unwrap() as u32;
+            let export_ratio = green_at(&legacy_mp4, frame) / steady_legacy;
+            let reference_ratio = green_at(&reference_mp4, frame) / steady_reference;
+            let preview_alpha = sample["previewAlpha"].as_f64().unwrap();
+            let video_mismatch = (preview_alpha - export_ratio).abs();
+            max_video_mismatch = max_video_mismatch.max(video_mismatch);
+            max_reference_delta = max_reference_delta.max((export_ratio - reference_ratio).abs());
+            min_export_ratio = min_export_ratio.min(export_ratio);
+            let mut audio_db_mismatch = None;
+            if (1.65..=1.95).contains(&time) {
+                let tail_peak = ffmpeg_segment_peak_db(&legacy_mp4, time - 0.05, 0.1);
+                let measured_db = tail_peak - steady_peak;
+                let preview_gain = sample["previewAudioGain"].as_f64().unwrap();
+                let preview_db = 20.0 * preview_gain.max(1e-6).log10();
+                let mismatch = (preview_db - measured_db).abs();
+                max_audio_mismatch_db = max_audio_mismatch_db.max(mismatch);
+                audio_windows += 1;
+                audio_db_mismatch = Some(mismatch);
+            }
+            rows.push(serde_json::json!({
+                "time": time,
+                "frame": frame,
+                "previewAlpha": preview_alpha,
+                "referenceAlpha": sample["referenceAlpha"].as_f64().unwrap(),
+                "exportOpacityRatio": export_ratio,
+                "referenceOpacityRatio": reference_ratio,
+                "videoMismatch": video_mismatch,
+                "previewAudioGain": sample["previewAudioGain"].as_f64().unwrap(),
+                "audioDbMismatch": audio_db_mismatch,
+            }));
+        }
+
+        // TS save -> native decode. `decode_project_file` runs the same serde
+        // defaults as the loader, so the missing-key save loads in both phases
+        // while the invalid-enum save only loads once TS clamps the strings.
+        let legacy_save = std::fs::read_to_string(out_dir.join("ts-reencoded-legacy.fmproj"))
+            .expect("ts-reencoded-legacy.fmproj");
+        let legacy_decode = decode_project_file(legacy_save.as_bytes());
+        let legacy_decode_ok = legacy_decode.is_ok();
+        let legacy_decode_fields = legacy_decode.as_ref().ok().map(|project| {
+            let clip = &project.tracks[0].clips[0];
+            serde_json::json!({
+                "blend": format!("{:?}", clip.blend),
+                "fit": format!("{:?}", clip.fit),
+                "colorPreset": format!("{:?}", clip.color_preset),
+                "transition": format!("{:?}", clip.transition),
+                "transitionDuration": clip.transition_duration,
+                "backgroundBlur": clip.background_blur,
+                "normalize": clip.normalize,
+                "ducking": clip.ducking,
+            })
+        });
+        let invalid_save = std::fs::read_to_string(out_dir.join("ts-reencoded-invalid.fmproj"))
+            .expect("ts-reencoded-invalid.fmproj");
+        let invalid_decode = decode_project_file(invalid_save.as_bytes());
+        let invalid_decode_ok = invalid_decode.is_ok();
+        let invalid_decode_error = invalid_decode
+            .as_ref()
+            .err()
+            .map(|error| format!("{}: {error}", error.code()));
+        let invalid_decode_fields = invalid_decode.as_ref().ok().map(|project| {
+            let clip = &project.tracks[0].clips[0];
+            serde_json::json!({
+                "blend": format!("{:?}", clip.blend),
+                "fit": format!("{:?}", clip.fit),
+                "colorPreset": format!("{:?}", clip.color_preset),
+                "transition": format!("{:?}", clip.transition),
+                "backgroundBlur": clip.background_blur,
+                "normalize": clip.normalize,
+                "ducking": clip.ducking,
+            })
+        });
+        let defaults_ok = legacy_decode_fields
+            .as_ref()
+            .map(|fields| {
+                fields["blend"] == "Normal"
+                    && fields["fit"] == "Contain"
+                    && fields["colorPreset"] == "None"
+                    && fields["transition"] == "None"
+                    && fields["backgroundBlur"] == false
+                    && fields["normalize"] == false
+                    && fields["ducking"] == false
+            })
+            .unwrap_or(false);
+        let invalid_defaults_ok = invalid_decode_fields
+            .as_ref()
+            .map(|fields| {
+                fields["blend"] == "Normal"
+                    && fields["fit"] == "Contain"
+                    && fields["colorPreset"] == "None"
+                    && fields["transition"] == "None"
+                    && fields["backgroundBlur"] == false
+                    && fields["normalize"] == false
+                    && fields["ducking"] == false
+            })
+            .unwrap_or(false);
+
+        let mut reencoded_cases = Vec::new();
+        let mut reencoded_pass = true;
+        match legacy_decode {
+            Ok(project) => {
+                let (_, mp4) = render_legacy_evidence_case(
+                    &root,
+                    &out_dir,
+                    "legacy-clip-defaults-reencoded-legacy",
+                    prepare(&project),
+                    &mut log,
+                )
+                .await;
+                let tail_ratio = green_at(&mp4, 59) / green_at(&mp4, 30);
+                reencoded_pass &= tail_ratio >= 0.97;
+                reencoded_cases.push(serde_json::json!({
+                    "case": "ts-reencoded-legacy.fmproj",
+                    "tailOpacityRatio": tail_ratio,
+                    "tailKeepsClipOpacity": tail_ratio >= 0.97,
+                }));
+            }
+            Err(_) => reencoded_pass = false,
+        }
+        match invalid_decode {
+            Ok(project) => {
+                let (_, mp4) = render_legacy_evidence_case(
+                    &root,
+                    &out_dir,
+                    "legacy-clip-defaults-reencoded-invalid",
+                    prepare(&project),
+                    &mut log,
+                )
+                .await;
+                let tail_ratio = green_at(&mp4, 59) / green_at(&mp4, 30);
+                reencoded_pass &= tail_ratio >= 0.97;
+                reencoded_cases.push(serde_json::json!({
+                    "case": "ts-reencoded-invalid.fmproj",
+                    "tailOpacityRatio": tail_ratio,
+                    "tailKeepsClipOpacity": tail_ratio >= 0.97,
+                }));
+            }
+            Err(_) => {}
+        }
+
+        let export_clean = min_export_ratio >= 0.97 && max_reference_delta <= 0.03;
+        let pass = if phase == "pre-fix" {
+            // Pre-fix: TS preview applies the ghost 0.35 s fade while the real
+            // FFmpeg export stays at full opacity/level, and the TS save of a
+            // project with unknown enum strings is a .fmproj the native
+            // decoder rejects.
+            export_clean
+                && max_video_mismatch >= 0.25
+                && max_audio_mismatch_db >= 5.0
+                && legacy_decode_ok
+                && defaults_ok
+                && !invalid_decode_ok
+                && reencoded_pass
+        } else {
+            export_clean
+                && max_video_mismatch <= 0.03
+                && max_audio_mismatch_db <= 1.5
+                && legacy_decode_ok
+                && defaults_ok
+                && invalid_decode_ok
+                && invalid_defaults_ok
+                && reencoded_pass
+        };
+
+        let summary = serde_json::json!({
+            "at": now_iso(),
+            "phase": phase,
+            "purpose": "legacy clip effect defaults: TS preview envelope must match the Rust serde defaults the FFmpeg export uses",
+            "model": out_dir.join("model.json").to_string_lossy(),
+            "outputs": {
+                "reference": reference_mp4.to_string_lossy(),
+                "legacy": legacy_mp4.to_string_lossy(),
+            },
+            "measurement": {
+                "steadyGreen": steady_legacy,
+                "steadyReferenceGreen": steady_reference,
+                "steadyPeakDb": steady_peak,
+                "frames": rows,
+                "maxVideoMismatch": max_video_mismatch,
+                "maxReferenceDelta": max_reference_delta,
+                "minExportOpacityRatio": min_export_ratio,
+                "maxAudioMismatchDb": max_audio_mismatch_db,
+                "audioWindows": audio_windows,
+            },
+            "nativeDecode": {
+                "tsReencodedLegacy": { "ok": legacy_decode_ok, "fields": legacy_decode_fields },
+                "tsReencodedInvalid": {
+                    "ok": invalid_decode_ok,
+                    "error": invalid_decode_error,
+                    "fields": invalid_decode_fields,
+                },
+                "reencodedRenderCases": reencoded_cases,
+            },
+            "tolerances": {
+                "postFixMaxVideoMismatch": 0.03,
+                "postFixMaxAudioMismatchDb": 1.5,
+                "preFixMinVideoMismatch": 0.25,
+                "preFixMinAudioMismatchDb": 5.0,
+                "minExportOpacityRatio": 0.97,
+            },
+            "renderLog": log,
+            "pass": pass,
+        });
+        std::fs::write(
+            out_dir.join("ffmpeg.json"),
+            serde_json::to_vec_pretty(&summary).unwrap(),
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(
+            pass,
+            "legacy clip defaults evidence failed for phase {phase}: minExportOpacity={min_export_ratio:.3}, maxVideoMismatch={max_video_mismatch:.3}, maxAudioMismatchDb={max_audio_mismatch_db:.2}, legacyDecode={legacy_decode_ok}, invalidDecode={invalid_decode_ok}, reencodedPass={reencoded_pass}\n{}",
+            serde_json::to_string_pretty(&rows).unwrap()
+        );
+    }
+
+    /// Real FFmpeg evidence for the legacy chroma-key default mismatch. A
+    /// project that persisted only `{enabled, color}` is decoded by Rust with
+    /// `StudioChromaKey::default()` (similarity 0.25, blend 0.12). Pre-fix TS
+    /// normalized the same file to 0.28/0.08, so the TS-normalized project
+    /// rendered with FFmpeg produced a visibly different keyed alpha than the
+    /// raw legacy document/native decoder path. This test renders opaque and
+    /// canvas references plus the raw and TS-normalized project through
+    /// `render_core()`, derives the measured alpha from the real H.264 frames,
+    /// and checks the TS preview prediction against each export.
+    #[tokio::test]
+    #[ignore = "runs real FFmpeg chroma-key renders and compares TS legacy defaults with native defaults"]
+    async fn chroma_key_legacy_defaults_ffmpeg_evidence() {
+        let phase = std::env::var("FULLMOON_CHROMA_PHASE").unwrap_or_else(|_| "post-fix".into());
+        assert!(
+            phase == "pre-fix" || phase == "post-fix",
+            "FULLMOON_CHROMA_PHASE must be pre-fix or post-fix, got {phase}"
+        );
+        let evidence = evidence_dir().join("chroma-legacy-defaults");
+        let fixture_dir = evidence.join("fixtures");
+        let out_dir = evidence.join(&phase);
+        for fixture in ["chroma-foreground.png", "chroma-transparent.png"] {
+            let path = fixture_dir.join(fixture);
+            assert!(path.is_file(), "missing fixture {}", path.display());
+        }
+
+        let model: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(out_dir.join("model.json")).unwrap())
+                .unwrap();
+
+        let root = scratch_dir("chroma-legacy-defaults-evidence");
+        let assets = imported_assets(
+            &root,
+            &fixture_dir,
+            &["chroma-foreground.png", "chroma-transparent.png"],
+        )
+        .await;
+
+        let read_project = |name: &str| -> StudioProject {
+            let path = out_dir.join(name);
+            let text = std::fs::read_to_string(&path)
+                .unwrap_or_else(|error| panic!("could not read {}: {error}", path.display()));
+            serde_json::from_str(&text)
+                .unwrap_or_else(|error| panic!("could not parse {}: {error}", path.display()))
+        };
+        let prepare = |source: &StudioProject| -> StudioProject {
+            let mut project = source.clone();
+            let names: HashMap<String, String> = source
+                .assets
+                .iter()
+                .map(|asset| (asset.id.clone(), asset.name.clone()))
+                .collect();
+            project.assets = assets.clone();
+            for track in &mut project.tracks {
+                for clip in &mut track.clips {
+                    if let Some(name) = clip.asset_id.as_deref().and_then(|id| names.get(id)) {
+                        if let Some(imported) = assets.iter().find(|asset| asset.name == *name) {
+                            clip.asset_id = Some(imported.id.clone());
+                        }
+                    }
+                }
+            }
+            project
+        };
+        // Native decode must keep Rust's canonical defaults in both phases.
+        let raw_bytes = std::fs::read(out_dir.join("raw.project.json")).unwrap();
+        let raw_project = decode_project_file(&raw_bytes).expect("native decode raw legacy project");
+        let native_key = raw_project
+            .tracks
+            .iter()
+            .flat_map(|track| track.clips.iter())
+            .find(|clip| clip.id == "clip-chroma")
+            .expect("clip-chroma")
+            .chroma_key
+            .clone();
+        let native_defaults_ok = !native_key.enabled
+            || ((native_key.similarity - 0.25).abs() < 1e-9
+                && (native_key.blend - 0.12).abs() < 1e-9);
+        assert!(
+            native_defaults_ok,
+            "native decoder did not apply 0.25/0.12, got {}/{}",
+            native_key.similarity, native_key.blend
+        );
+
+        let ts_project = read_project("ts-normalized.project.json");
+        let ts_key = ts_project
+            .tracks
+            .iter()
+            .flat_map(|track| track.clips.iter())
+            .find(|clip| clip.id == "clip-chroma")
+            .expect("clip-chroma")
+            .chroma_key
+            .clone();
+        let ts_similarity = ts_key.similarity;
+        let ts_blend = ts_key.blend;
+
+        let opaque_project = prepare(&read_project("opaque.project.json"));
+        let canvas_project = prepare(&read_project("canvas.project.json"));
+        let raw_prepared = prepare(&raw_project);
+        let ts_prepared = prepare(&ts_project);
+
+        let mut log = Vec::new();
+        let (_, opaque_mp4) = render_legacy_evidence_case(
+            &root,
+            &out_dir,
+            "chroma-legacy-defaults-opaque",
+            opaque_project,
+            &mut log,
+        )
+        .await;
+        let (_, canvas_mp4) = render_legacy_evidence_case(
+            &root,
+            &out_dir,
+            "chroma-legacy-defaults-canvas",
+            canvas_project,
+            &mut log,
+        )
+        .await;
+        let (_, raw_mp4) = render_legacy_evidence_case(
+            &root,
+            &out_dir,
+            "chroma-legacy-defaults-raw",
+            raw_prepared,
+            &mut log,
+        )
+        .await;
+        let (_, ts_mp4) = render_legacy_evidence_case(
+            &root,
+            &out_dir,
+            "chroma-legacy-defaults-ts-normalized",
+            ts_prepared,
+            &mut log,
+        )
+        .await;
+
+        let raw_filter = std::fs::read_to_string(
+            out_dir.join("chroma-legacy-defaults-raw.filter.txt"),
+        )
+        .expect("raw filter graph");
+        let ts_filter = std::fs::read_to_string(
+            out_dir.join("chroma-legacy-defaults-ts-normalized.filter.txt"),
+        )
+        .expect("ts filter graph");
+        let raw_key_filter = "chromakey=0x00FF00:0.2500:0.1200";
+        let expected_ts_filter = format!("chromakey=0x00FF00:{ts_similarity:.4}:{ts_blend:.4}");
+        assert!(
+            raw_filter.contains(raw_key_filter),
+            "raw legacy filter did not use Rust defaults:\n{raw_filter}"
+        );
+        assert!(
+            ts_filter.contains(&expected_ts_filter),
+            "TS-normalized filter {} did not match decoded key {expected_ts_filter}:\n{ts_filter}",
+            ts_filter
+        );
+
+        let center_rgb = |path: &Path| -> [f64; 3] {
+            let frame = rgb_frame_from_mp4(path, 15, 640, 360);
+            mean_rgb_in_region(&frame, 640, 360, 0.45, 0.55, 0.45, 0.55)
+        };
+        let opaque_rgb = center_rgb(&opaque_mp4);
+        let canvas_rgb = center_rgb(&canvas_mp4);
+        let raw_rgb = center_rgb(&raw_mp4);
+        let ts_rgb = center_rgb(&ts_mp4);
+
+        // P = alpha * opaque + (1 - alpha) * canvas; least-squares projection
+        // over all three channels removes H.264 RGB quantization noise.
+        let alpha_of = |p: [f64; 3]| -> f64 {
+            let mut num = 0.0_f64;
+            let mut den = 0.0_f64;
+            for channel in 0..3 {
+                let fg = opaque_rgb[channel] - canvas_rgb[channel];
+                num += (p[channel] - canvas_rgb[channel]) * fg;
+                den += fg * fg;
+            }
+            if den > 1e-6 { num / den } else { 0.0 }
+        };
+        let raw_alpha = alpha_of(raw_rgb);
+        let ts_alpha = alpha_of(ts_rgb);
+        let alpha_delta = (raw_alpha - ts_alpha).abs();
+
+        let predicted_ts_alpha = model["predictedAlpha"].as_f64().expect("predictedAlpha");
+        let canonical_alpha = model["canonicalPreviewAlpha"]
+            .as_f64()
+            .expect("canonicalPreviewAlpha");
+        let ts_preview_mismatch = (ts_alpha - predicted_ts_alpha).abs();
+        let rust_default_mismatch = (raw_alpha - canonical_alpha).abs();
+
+        let pass = if phase == "pre-fix" {
+            (ts_similarity - 0.28).abs() < 1e-9
+                && (ts_blend - 0.08).abs() < 1e-9
+                && alpha_delta >= 0.15
+                && ts_preview_mismatch <= 0.03
+                && rust_default_mismatch <= 0.03
+        } else {
+            (ts_similarity - 0.25).abs() < 1e-9
+                && (ts_blend - 0.12).abs() < 1e-9
+                && alpha_delta <= 0.02
+                && ts_preview_mismatch <= 0.03
+                && rust_default_mismatch <= 0.03
+        };
+
+        let summary = serde_json::json!({
+            "at": now_iso(),
+            "phase": phase,
+            "purpose": "legacy chroma-key partial block: TS decode/preview defaults must match Rust StudioChromaKey::default()/FFmpeg",
+            "model": out_dir.join("model.json").to_string_lossy(),
+            "outputs": {
+                "opaque": opaque_mp4.to_string_lossy(),
+                "canvas": canvas_mp4.to_string_lossy(),
+                "raw": raw_mp4.to_string_lossy(),
+                "tsNormalized": ts_mp4.to_string_lossy(),
+            },
+            "nativeDecode": {
+                "similarity": native_key.similarity,
+                "blend": native_key.blend,
+                "defaultsOk": native_defaults_ok,
+            },
+            "tsDecode": {
+                "similarity": ts_similarity,
+                "blend": ts_blend,
+                "usesRustDefaults": (ts_similarity - 0.25).abs() < 1e-9
+                    && (ts_blend - 0.12).abs() < 1e-9,
+            },
+            "filterGraph": {
+                "rawChroma": raw_key_filter,
+                "tsChroma": expected_ts_filter,
+                "rawHasRustDefaults": raw_filter.contains(raw_key_filter),
+                "tsHasDecodedValues": ts_filter.contains(&expected_ts_filter),
+            },
+            "measurement": {
+                "opaqueCenterRgb": opaque_rgb,
+                "canvasCenterRgb": canvas_rgb,
+                "rawCenterRgb": raw_rgb,
+                "tsCenterRgb": ts_rgb,
+                "rawAlpha": raw_alpha,
+                "tsAlpha": ts_alpha,
+                "alphaDelta": alpha_delta,
+                "predictedTsPreviewAlpha": predicted_ts_alpha,
+                "canonicalRustDefaultPreviewAlpha": canonical_alpha,
+                "tsPreviewMismatch": ts_preview_mismatch,
+                "rustDefaultMismatch": rust_default_mismatch,
+            },
+            "tolerances": {
+                "preFixMinAlphaDelta": 0.15,
+                "postFixMaxAlphaDelta": 0.02,
+                "maxPreviewMismatch": 0.03,
+            },
+            "renderLog": log,
+            "pass": pass,
+        });
+        std::fs::write(
+            out_dir.join("ffmpeg.json"),
+            serde_json::to_vec_pretty(&summary).unwrap(),
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(
+            pass,
+            "chroma legacy defaults evidence failed for phase {phase}: ts={ts_similarity}/{ts_blend}, alpha raw={raw_alpha:.4} ts={ts_alpha:.4} delta={alpha_delta:.4}, previewMismatch={ts_preview_mismatch:.4}, rustDefaultMismatch={rust_default_mismatch:.4}\n{}",
+            serde_json::to_string_pretty(&summary).unwrap()
+        );
+    }
+
+    /// Real-FFmpeg evidence for the non-frame-aligned trim in-point preview
+    /// mismatch. The TS project trims a 30 fps clip to `sourceStart = 0.05`
+    /// (the Inspector step is 0.05, and an off-grid split produces the same
+    /// shape). FFmpeg's accurate `-ss` seek keeps the first video frame whose
+    /// PTS is at or after the requested time, and Rust
+    /// `align_source_start_to_frame()` snaps the input seek to that ceil frame
+    /// grid (frame 2 = 0.066667 s) for the video layer and its paired audio.
+    /// The pre-fix TS preview sought the raw 0.05 s: Chromium presents the
+    /// last frame at or before currentTime (frame 1) and the preview `<audio>`
+    /// started one frame before the export. Renders the exact TS project
+    /// through `render_core()` over the luma-numbered fixture, measures the
+    /// exported first frames and tone onset, and compares them with the
+    /// headless-Chromium probe and the TS model targets.
+    #[tokio::test]
+    #[ignore = "runs a real FFmpeg trim-frame render and compares exported frames/audio with the browser preview evidence"]
+    async fn trim_frame_align_ffmpeg_evidence() {
+        let phase = std::env::var("FULLMOON_TRIM_FRAME_PHASE").unwrap_or_else(|_| "post-fix".into());
+        assert!(
+            phase == "pre-fix" || phase == "post-fix",
+            "FULLMOON_TRIM_FRAME_PHASE must be pre-fix or post-fix, got {phase}"
+        );
+        let evidence = evidence_dir().join("trim-frame-align");
+        let fixture_dir = evidence.join("fixtures");
+        let fixture = fixture_dir.join("numbered-30.mp4");
+        assert!(fixture.is_file(), "missing fixture {}", fixture.display());
+        let out_dir = evidence.join(&phase);
+        let read_json = |path: &Path| -> serde_json::Value {
+            let text = std::fs::read_to_string(path)
+                .unwrap_or_else(|error| panic!("could not read {}: {error}", path.display()));
+            serde_json::from_str(&text)
+                .unwrap_or_else(|error| panic!("could not parse {}: {error}", path.display()))
+        };
+        let model = read_json(&out_dir.join("model.json"));
+        let browser = read_json(&out_dir.join("browser.json"));
+        let project: StudioProject =
+            serde_json::from_str(&std::fs::read_to_string(evidence.join("project.json")).unwrap())
+                .expect("project.json must parse as StudioProject");
+        assert_eq!((project.width, project.height, project.fps), (640, 360, 30));
+
+        let root = scratch_dir("trim-frame-align-evidence");
+        let assets = imported_assets(&root, &fixture_dir, &["numbered-30.mp4"]).await;
+        let imported = asset_by_name(&assets, "numbered-30.mp4");
+        let mut imported_project = project.clone();
+        imported_project.assets = assets.clone();
+        for track in &mut imported_project.tracks {
+            for clip in &mut track.clips {
+                if clip.asset_id.is_some() {
+                    clip.asset_id = Some(imported.id.clone());
+                }
+            }
+        }
+        let (clip_source_start, clip_source_span, clip_duration) = {
+            let clip = imported_project
+                .tracks
+                .iter()
+                .flat_map(|track| track.clips.iter())
+                .find(|clip| clip.id == "offgrid")
+                .expect("offgrid clip");
+            (clip.source_start, clip.source_span, clip.duration)
+        };
+        // Rust snaps the input seek to frame 2 (2/30 s) minus the 0.1 ms
+        // accurate-seek guard; the preview aims inside frame 2 instead.
+        let aligned_start = align_source_start_to_frame(clip_source_start, imported.fps);
+        let frame_time = 2.0 / 30.0;
+        assert!(
+            (aligned_start - (frame_time - 0.0001)).abs() < 1e-9,
+            "30 fps ceil grid for 0.05 s must be frame 2 minus the -ss guard, got {aligned_start}"
+        );
+
+        // The planned input seek is the real `-ss` value FFmpeg receives.
+        let settings = clips::load_settings().await;
+        let resolved = resolve_project_media(&root, &imported_project, &settings)
+            .await
+            .expect("numbered fixture must resolve");
+        let plan_dir = root.join("plan");
+        std::fs::create_dir_all(&plan_dir).unwrap();
+        let planned = build_render_plan(&imported_project, &resolved, &plan_dir, 640, 360, 30, 1.0)
+            .expect("trim-frame plan");
+        let planned_input_seek = planned
+            .inputs
+            .first()
+            .and_then(|input| input.start_sec)
+            .expect("video input must carry an -ss seek");
+        assert!(
+            (planned_input_seek - aligned_start).abs() < 1e-6,
+            "planned -ss {} != aligned input seek {}",
+            planned_input_seek,
+            aligned_start
+        );
+
+        let name = format!("trim-frame-align-{phase}");
+        let destination = out_dir.join(format!("{name}.mp4"));
+        let _ = std::fs::remove_file(&destination);
+        let req = StudioRenderRequest {
+            project: imported_project,
+            preset: "youtube-1080p60".into(),
+            codec: StudioCodec::H264,
+            width: 640,
+            height: 360,
+            fps: 30,
+            cap_mb: None,
+            bitrate_kbps: 3_000,
+            destination: Some(destination.to_string_lossy().into_owned()),
+        };
+        let mut log = Vec::new();
+        let result = run_evidence_render(&root, &out_dir, &name, &req, &mut log).await;
+        let graph_path = out_dir.join(format!("{name}.filter.txt"));
+        let graph = std::fs::read_to_string(&graph_path).unwrap_or_default();
+        assert!(
+            graph.contains("trim=start=0:duration=1.0000") && graph.contains("fps=30"),
+            "unexpected trim/fps chain:\n{graph}"
+        );
+
+        // Frame index from the luma-coded fixture (Y = 16 + 3*N). Every pixel
+        // of a frame is identical, so the first Y byte carries the index.
+        let frame_index = |index: u32| -> i32 {
+            let filter = format!("select=eq(n\\,{index})");
+            let output = std::process::Command::new("ffmpeg")
+                .args(["-hide_banner", "-loglevel", "error", "-i"])
+                .arg(&destination)
+                .args(["-vf", &filter, "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "yuv420p", "-"])
+                .output()
+                .expect("ffmpeg frame sample failed to start");
+            assert!(output.status.success(), "ffmpeg frame sample failed at {index}");
+            assert_eq!(
+                output.stdout.len(),
+                640usize * 360usize * 3 / 2,
+                "unexpected decoded frame size at frame {index}"
+            );
+            let y = f64::from(output.stdout[(360 / 2) * 640 + 320]);
+            ((y - 16.0) / 3.0).round() as i32
+        };
+        let exported_frames: Vec<i32> = (0..4).map(frame_index).collect();
+        assert_eq!(
+            exported_frames,
+            vec![2, 3, 4, 5],
+            "export must start on the ceil source frame 2 and advance one frame per output frame"
+        );
+
+        // Tone onset: the fixture's 1 kHz burst starts at source t = 0.5 s, so
+        // a clip seeked to the aligned in-point delivers it at ~0.4333 s.
+        let audio = std::process::Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-i"])
+            .arg(&destination)
+            .args(["-f", "s16le", "-ac", "1", "-ar", "48000", "-"])
+            .output()
+            .expect("ffmpeg audio decode failed to start");
+        assert!(audio.status.success(), "ffmpeg audio decode failed");
+        let samples: Vec<i16> = audio
+            .stdout
+            .chunks_exact(2)
+            .map(|chunk| i16::from_le_bytes([chunk[0], chunk[1]]))
+            .collect();
+        let tone_idx = samples
+            .iter()
+            .position(|sample| sample.unsigned_abs() > 1500)
+            .expect("exported audio lost the 1 kHz tone burst");
+        let export_tone_sec = tone_idx as f64 / 48_000.0;
+        let expected_tone_sec = 0.5 - aligned_start;
+        assert!(
+            (export_tone_sec - expected_tone_sec).abs() < 0.005,
+            "export tone onset {export_tone_sec:.5} s is not at source 0.5 s minus aligned start ({expected_tone_sec:.5} s)"
+        );
+
+        let browser_preview = &browser["preview"];
+        let displayed_frame = browser_preview["displayedFrame"].as_i64().unwrap_or(-999);
+        let video_current_time = browser_preview["videoCurrentTime"].as_f64().unwrap_or(f64::NAN);
+        let audio_current_time = browser_preview["audioCurrentTime"].as_f64().unwrap_or(f64::NAN);
+        let preview_errors = browser["errors"].as_array().map(|errors| errors.len()).unwrap_or(0);
+        let model_preview_target = model["preview"]["videoTarget"].as_f64().unwrap_or(f64::NAN);
+        let model_audio_target = model["preview"]["audioTarget"].as_f64().unwrap_or(f64::NAN);
+        let model_aligned = model["preview"]["alignedFrameTime"].as_f64();
+        let frame_delta = displayed_frame - i64::from(exported_frames[0]);
+        let preview_tone_sec = 0.5 - model_audio_target;
+        let audio_phase_delta = preview_tone_sec - export_tone_sec;
+        let model_aligned_with_export =
+            model_aligned.map(|aligned| (model_preview_target - aligned).abs() < 1e-9).unwrap_or(false);
+
+        let pass = preview_errors == 0
+            && displayed_frame > 0
+            && (planned_input_seek - aligned_start).abs() < 1e-6
+            && exported_frames == vec![2, 3, 4, 5]
+            && (export_tone_sec - expected_tone_sec).abs() < 0.005
+            && if phase == "pre-fix" {
+                displayed_frame == 1
+                    && (video_current_time - 0.05).abs() < 1e-6
+                    && (audio_current_time - 0.05).abs() < 1e-6
+                    && (model_preview_target - 0.05).abs() < 1e-9
+                    && !model_aligned_with_export
+                    && frame_delta == -1
+                    && audio_phase_delta >= 0.01
+            } else {
+                displayed_frame == 2
+                    && video_current_time >= 2.0 / 30.0
+                    && video_current_time <= 2.0 / 30.0 + 1e-4
+                    && (video_current_time - model_preview_target).abs() < 1e-4
+                    && (audio_current_time - 2.0 / 30.0).abs() < 1e-6
+                    && (model_preview_target - 2.0 / 30.0).abs() < 1e-9
+                    && model_aligned_with_export
+                    && frame_delta == 0
+                    && audio_phase_delta.abs() <= 0.003
+            };
+
+        let summary = serde_json::json!({
+            "at": now_iso(),
+            "phase": phase,
+            "purpose": "non-frame-aligned trim in-point: preview video/audio must start on the same ceil frame grid as the FFmpeg export",
+            "fixture": fixture.to_string_lossy(),
+            "canvas": [640, 360],
+            "fps": 30,
+            "clip": {
+                "sourceStart": clip_source_start,
+                "sourceSpan": clip_source_span,
+                "duration": clip_duration,
+            },
+            "filterGraph": graph_path.to_string_lossy(),
+            "output": {
+                "path": destination.to_string_lossy(),
+                "sizeBytes": result.size_bytes,
+                "encoder": result.encoder,
+                "videoWidth": result.width,
+                "videoHeight": result.height,
+            },
+            "export": {
+                "plannedInputSeekSec": planned_input_seek,
+                "firstFrames": exported_frames,
+                "firstFrameIndex": exported_frames[0],
+                "toneOnsetSec": export_tone_sec,
+                "expectedToneOnsetSec": expected_tone_sec,
+            },
+            "preview": {
+                "displayedFrame": displayed_frame,
+                "videoCurrentTime": video_current_time,
+                "audioCurrentTime": audio_current_time,
+                "modelVideoTarget": model_preview_target,
+                "modelAudioTarget": model_audio_target,
+                "modelAlignedFrameTime": model_aligned,
+                "modelAlignedWithExport": model_aligned_with_export,
+                "errors": preview_errors,
+            },
+            "delta": {
+                "previewVsExportFrame": frame_delta,
+                "previewToneOutputSec": preview_tone_sec,
+                "previewVsExportTonePhaseSec": audio_phase_delta,
+            },
+            "tolerances": {
+                "inputSeekSec": 0.000001,
+                "exportToneOnsetSec": 0.005,
+                "postFixVideoCurrentTimeInsideFrameSec": 0.0001,
+                "postFixAudioPhaseSec": 0.003,
+                "preFixMinAudioPhaseSec": 0.01,
+            },
+            "renderLog": log,
+            "pass": pass,
+        });
+        std::fs::write(
+            out_dir.join("ffmpeg.json"),
+            serde_json::to_vec_pretty(&summary).unwrap(),
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(
+            pass,
+            "trim-frame alignment evidence failed for phase {phase}: {}",
+            serde_json::to_string_pretty(&summary).unwrap()
+        );
+    }
+
+    /// Real FFmpeg evidence for the preview tail source-clamp defect.
+    /// The exporter trims media to the full `source_span`
+    /// (`trim=start=0:duration=source_span` / `atrim=start=0:duration=...`),
+    /// but the pre-fix preview clamped both <video> and embedded <audio> at
+    /// `sourceSpan - 0.04`. On a 60 fps clip that froze the last two frames
+    /// (118 at 1.9667 s and 119 at 1.9833 s) and the final 40 ms of audio
+    /// while FFmpeg exported them. This test renders the exact TS project
+    /// through `render_core()`, measures the exported final frames/audio, and
+    /// compares them against the phase's model + headless-Chromium evidence.
+    #[tokio::test]
+    #[ignore = "runs a real FFmpeg tail render and compares exported frames/audio with browser preview evidence"]
+    async fn preview_tail_source_clamp_ffmpeg_evidence() {
+        let phase = std::env::var("FULLMOON_PREVIEW_TAIL_PHASE").unwrap_or_else(|_| "post-fix".into());
+        assert!(
+            phase == "pre-fix" || phase == "post-fix",
+            "FULLMOON_PREVIEW_TAIL_PHASE must be pre-fix or post-fix, got {phase}"
+        );
+        let evidence = evidence_dir().join("preview-tail-source-clamp");
+        let fixture_dir = evidence.join("fixtures");
+        let fixture = fixture_dir.join("tail-frame-60.mp4");
+        assert!(fixture.is_file(), "missing fixture {}", fixture.display());
+        let out_dir = evidence.join(&phase);
+        let read_json = |path: &Path| -> serde_json::Value {
+            let text = std::fs::read_to_string(path)
+                .unwrap_or_else(|error| panic!("could not read {}: {error}", path.display()));
+            serde_json::from_str(&text)
+                .unwrap_or_else(|error| panic!("could not parse {}: {error}", path.display()))
+        };
+        let model = read_json(&out_dir.join("model.json"));
+        let browser = read_json(&out_dir.join("browser.json"));
+        let project: StudioProject =
+            serde_json::from_str(&std::fs::read_to_string(evidence.join("project.json")).unwrap())
+                .expect("project.json must parse as StudioProject");
+        assert_eq!((project.width, project.height, project.fps), (640, 360, 60));
+
+        let root = scratch_dir("preview-tail-source-clamp-evidence");
+        let assets = imported_assets(&root, &fixture_dir, &["tail-frame-60.mp4"]).await;
+        let imported = asset_by_name(&assets, "tail-frame-60.mp4");
+        let mut imported_project = project.clone();
+        imported_project.assets = assets.clone();
+        for track in &mut imported_project.tracks {
+            for clip in &mut track.clips {
+                if clip.asset_id.is_some() {
+                    clip.asset_id = Some(imported.id.clone());
+                }
+            }
+        }
+        let (clip_source_start, clip_source_span, clip_duration, clip_speed) = {
+            let clip = imported_project
+                .tracks
+                .iter()
+                .flat_map(|track| track.clips.iter())
+                .find(|clip| clip.id == "tail-clip")
+                .expect("tail clip");
+            (clip.source_start, clip.source_span, clip.duration, clip.speed)
+        };
+        assert_eq!((clip_source_start, clip_source_span, clip_duration, clip_speed), (0.0, 2.0, 2.0, 1.0));
+
+        let name = format!("preview-tail-source-clamp-{phase}");
+        let destination = out_dir.join(format!("{name}.mp4"));
+        let _ = std::fs::remove_file(&destination);
+        let req = StudioRenderRequest {
+            project: imported_project,
+            preset: "youtube-1080p60".into(),
+            codec: StudioCodec::H264,
+            width: 640,
+            height: 360,
+            fps: 60,
+            cap_mb: None,
+            bitrate_kbps: 4_000,
+            destination: Some(destination.to_string_lossy().into_owned()),
+        };
+        let mut log = Vec::new();
+        let result = run_evidence_render(&root, &out_dir, &name, &req, &mut log).await;
+        let graph_path = out_dir.join(format!("{name}.filter.txt"));
+        let graph = std::fs::read_to_string(&graph_path).unwrap_or_default();
+
+        // The exporter must keep the full source span for both picture and sound.
+        let video_trim = "trim=start=0:duration=2.0000";
+        let audio_trim = "atrim=start=0:duration=2.0000";
+        assert!(
+            graph.contains(video_trim) && graph.contains(audio_trim),
+            "export graph lost the full 2 s trim:\n{graph}"
+        );
+
+        // The fixture is green through frame 117 and red on frames 118/119.
+        // `rgb_frame_from_mp4` indexes output frames directly (60 fps output).
+        let dominant = |frame: &[u8]| -> &'static str {
+            let rgb = mean_rgb_in_region(frame, 640, 360, 0.35, 0.65, 0.35, 0.65);
+            if rgb[0] > rgb[1] + 60.0 {
+                "red"
+            } else if rgb[1] > rgb[0] + 60.0 {
+                "green"
+            } else {
+                "other"
+            }
+        };
+        let frame_117 = dominant(&rgb_frame_from_mp4(&destination, 117, 640, 360));
+        let frame_118 = dominant(&rgb_frame_from_mp4(&destination, 118, 640, 360));
+        let frame_119 = dominant(&rgb_frame_from_mp4(&destination, 119, 640, 360));
+        // Fixture audio is silent before source t = 1.98 s, then an 880 Hz tone
+        // through 2.0 s. In the exported 2 s clip that is output 1.98..2.0 s.
+        let samples = ffmpeg_decode_stereo_f32(&destination);
+        let export_tail_peak = stereo_window_peak(&samples, 1.99, 0.008);
+        let export_early_peak = stereo_window_peak(&samples, 1.5, 0.02);
+        let export_audio_tail_audible = export_tail_peak > 0.15;
+        let export_audio_early_silent = export_early_peak < 0.01;
+
+        let browser_preview = &browser["preview"];
+        let displayed_color = browser_preview["displayedColor"].as_str().unwrap_or("unknown");
+        let displayed_rgb = browser_preview["videoRgb"].as_array();
+        let displayed_green = displayed_rgb
+            .map(|rgb| {
+                rgb[1].as_f64().unwrap_or(0.0) > 180.0 && rgb[0].as_f64().unwrap_or(255.0) < 80.0
+            })
+            .unwrap_or(false);
+        let displayed_red = displayed_rgb
+            .map(|rgb| {
+                rgb[0].as_f64().unwrap_or(0.0) > 180.0 && rgb[1].as_f64().unwrap_or(255.0) < 80.0
+            })
+            .unwrap_or(false);
+        let video_current_time = browser_preview["videoCurrentTime"].as_f64().unwrap_or(f64::NAN);
+        let audio_current_time = browser_preview["audioCurrentTime"].as_f64().unwrap_or(f64::NAN);
+        let preview_errors = browser["errors"].as_array().map(|errors| errors.len()).unwrap_or(0);
+        let model_tail_sample = model["samples"]
+            .as_array()
+            .and_then(|samples| {
+                samples
+                    .iter()
+                    .find(|sample| (sample["timelineTime"].as_f64().unwrap_or(-1.0) - 119.0 / 60.0).abs() < 1e-6)
+            })
+            .expect("model.json must include the 119/60 s tail sample");
+        let model_preview_target = model_tail_sample["previewTarget"]
+            .as_f64()
+            .unwrap_or(f64::NAN);
+        let model_tail_clamp = model_tail_sample["previewClampsSource"]
+            .as_f64()
+            .unwrap_or(f64::NAN);
+        let model_end_target = model["samples"]
+            .as_array()
+            .and_then(|samples| {
+                samples
+                    .iter()
+                    .find(|sample| (sample["timelineTime"].as_f64().unwrap_or(-1.0) - 2.0).abs() < 1e-9)
+            })
+            .and_then(|sample| sample["previewTarget"].as_f64())
+            .unwrap_or(f64::NAN);
+
+        let export_keeps_tail = frame_117 == "green"
+            && frame_118 == "red"
+            && frame_119 == "red"
+            && export_audio_tail_audible
+            && export_audio_early_silent;
+
+        let phase_behavior_reproduced = if phase == "pre-fix" {
+            // Pre-fix: both preview layers stop at 1.96 s (frame 117, green)
+            // while FFmpeg exports the red frames 118/119 and the 1.98 s tone.
+            (model_tail_clamp - 0.0233333333).abs() < 1e-6
+                && (model_preview_target - 1.96).abs() < 1e-6
+                && (video_current_time - 1.96).abs() < 1e-4
+                && (audio_current_time - 1.96).abs() < 1e-4
+                && displayed_color == "green"
+                && displayed_green
+                && export_keeps_tail
+        } else {
+            // Post-fix: preview follows the full span, lands on frame 119 (red)
+            // and audio reaches 1.9833 s; the model keeps only the 0.1 ms EOF guard.
+            model_tail_clamp <= 0.000100001
+                && (model_preview_target - 119.0 / 60.0).abs() < 1e-6
+                && (video_current_time - model_preview_target).abs() <= 0.0001
+                && video_current_time >= 119.0 / 60.0 - 1e-6
+                && (audio_current_time - model_preview_target).abs() <= 0.0002
+                && displayed_color == "red"
+                && displayed_red
+                && export_keeps_tail
+                && (model_end_target - 1.9999).abs() < 1e-6
+        };
+        // Honest cross-phase measure: does the preview show the exported red
+        // tail frame? Pre-fix this is false (green frame 117 vs red 118/119).
+        let preview_agrees_with_export = export_keeps_tail
+            && displayed_color == "red"
+            && displayed_red
+            && video_current_time >= 119.0 / 60.0 - 1e-4;
+        let pass = preview_errors == 0 && phase_behavior_reproduced;
+
+        let summary = serde_json::json!({
+            "at": now_iso(),
+            "phase": phase,
+            "purpose": "preview tail source clamp: preview must follow the exporter's full source_span instead of freezing 40 ms early",
+            "fixture": fixture.to_string_lossy(),
+            "canvas": [640, 360],
+            "fps": 60,
+            "clip": {
+                "sourceStart": clip_source_start,
+                "sourceSpan": clip_source_span,
+                "duration": clip_duration,
+                "speed": clip_speed,
+            },
+            "filterGraph": graph_path.to_string_lossy(),
+            "output": {
+                "path": destination.to_string_lossy(),
+                "sizeBytes": result.size_bytes,
+                "encoder": result.encoder,
+                "videoWidth": result.width,
+                "videoHeight": result.height,
+                "fps": result.fps,
+                "durationSec": result.duration_sec,
+            },
+            "export": {
+                "videoTrim": video_trim,
+                "audioTrim": audio_trim,
+                "frame117": frame_117,
+                "frame118": frame_118,
+                "frame119": frame_119,
+                "tailWindowPeak": export_tail_peak,
+                "earlyWindowPeak": export_early_peak,
+                "tailAudioAudible": export_audio_tail_audible,
+                "earlyAudioSilent": export_audio_early_silent,
+                "keepsTail": export_keeps_tail,
+            },
+            "preview": {
+                "displayedColor": displayed_color,
+                "videoRgb": displayed_rgb,
+                "videoCurrentTime": video_current_time,
+                "audioCurrentTime": audio_current_time,
+                "modelPreviewTarget": model_preview_target,
+                "modelTailClampAt119": model_tail_clamp,
+                "modelEndTargetAt2s": model_end_target,
+                "errors": preview_errors,
+            },
+            "comparison": {
+                "timelineTimeSec": 119.0 / 60.0,
+                "exportTailFrame": "red (frames 118, 119)",
+                "previewDisplayedColor": displayed_color,
+                "previewAgreesWithExport": preview_agrees_with_export,
+                "phaseBehaviorReproduced": phase_behavior_reproduced,
+            },
+            "renderLog": log,
+            "pass": pass,
+        });
+        std::fs::write(
+            out_dir.join("ffmpeg.json"),
+            serde_json::to_vec_pretty(&summary).unwrap(),
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(
+            pass,
+            "preview tail source-clamp evidence failed for phase {phase}: {}",
+            serde_json::to_string_pretty(&summary).unwrap()
+        );
+    }
+
+    /// The `local` export preset promises the live project settings. A 9:16
+    /// 30 fps project must not silently render as 16:9 60 fps. The TS model
+    /// writes its real `StudioRenderRequest`; this test deserializes that exact
+    /// request, imports the fixture into the Studio media registry, and runs
+    /// the production FFmpeg render path.
+    #[tokio::test]
+    #[ignore = "runs a real FFmpeg render and writes evidence"]
+    async fn local_preset_project_settings_ffmpeg_evidence() {
+        let evidence = evidence_dir().join("local-preset-project-settings");
+        let phase = std::env::var("FULLMOON_LOCAL_PRESET_PHASE").unwrap_or_else(|_| "post-fix".into());
+        assert!(
+            phase == "pre-fix" || phase == "post-fix",
+            "FULLMOON_LOCAL_PRESET_PHASE must be pre-fix or post-fix, got {phase}"
+        );
+        let out_dir = evidence.join(&phase);
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let fixtures = evidence.join("fixtures");
+        std::fs::create_dir_all(&fixtures).unwrap();
+        let fixture = fixtures.join("vertical-1080x1920-30.mp4");
+        if !fixture.is_file() {
+            let status = std::process::Command::new("ffmpeg")
+                .args([
+                    "-y", "-hide_banner", "-loglevel", "error", "-threads", "2",
+                    "-f", "lavfi", "-i", "testsrc2=s=1080x1920:r=30:d=2",
+                    "-f", "lavfi", "-i", "sine=frequency=660:sample_rate=48000:duration=2",
+                    "-c:v", "libx264", "-preset", "veryfast", "-crf", "28",
+                    "-pix_fmt", "yuv420p", "-threads", "2", "-c:a", "aac",
+                    "-b:a", "96k", "-shortest", "-movflags", "+faststart",
+                ])
+                .arg(&fixture)
+                .status()
+                .expect("failed to launch fixture ffmpeg");
+            assert!(status.success(), "failed to generate vertical fixture");
+        }
+
+        let request_path = std::env::var("FULLMOON_LOCAL_PRESET_REQUEST")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| out_dir.join("request.json"));
+        let raw = std::fs::read(&request_path).unwrap_or_else(|error| {
+            panic!(
+                "cannot read TS request {}: {error}; run make-request.mjs {phase} first",
+                request_path.display()
+            )
+        });
+        let mut req: StudioRenderRequest = serde_json::from_slice(&raw).unwrap_or_else(|error| {
+            panic!("invalid TS StudioRenderRequest {}: {error}", request_path.display())
+        });
+
+        let root = evidence.join(format!("render-root-{phase}"));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let assets = imported_assets(&root, &fixtures, &["vertical-1080x1920-30.mp4"]).await;
+        let imported = asset_by_name(&assets, "vertical-1080x1920-30.mp4").clone();
+        req.project.assets = assets;
+        for track in &mut req.project.tracks {
+            for clip in &mut track.clips {
+                if clip.asset_id.is_some() {
+                    clip.asset_id = Some(imported.id.clone());
+                }
+            }
+        }
+        let output_name = format!("local-preset-{phase}");
+        let destination = out_dir.join(format!("{output_name}.mp4"));
+        let _ = std::fs::remove_file(&destination);
+        req.destination = Some(destination.to_string_lossy().into_owned());
+
+        // presetToRenderRequest() rewrites the cloned project inside the
+        // request, so the untouched live project geometry must come from the
+        // model.json that make-request.mjs wrote next to the request.
+        let model_json_path = out_dir.join("model.json");
+        let model_json: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(&model_json_path).unwrap_or_else(|error| {
+                panic!(
+                    "cannot read {}: {error}; run make-request.mjs {phase} first",
+                    model_json_path.display()
+                )
+            }),
+        )
+        .expect("invalid model.json");
+        let live = &model_json["liveProject"];
+        let project_width = live["width"].as_u64().expect("liveProject.width") as u32;
+        let project_height = live["height"].as_u64().expect("liveProject.height") as u32;
+        let project_fps = live["fps"].as_u64().expect("liveProject.fps") as u32;
+        let project_aspect = live["aspect"]
+            .as_str()
+            .expect("liveProject.aspect")
+            .to_string();
+        let request_width = req.width;
+        let request_height = req.height;
+        let request_fps = req.fps;
+
+        let mut log = Vec::new();
+        let result = run_evidence_render(&root, &out_dir, &output_name, &req, &mut log).await;
+        let probe = ffprobe_info(&destination);
+        std::fs::write(
+            out_dir.join(format!("{output_name}.ffprobe.json")),
+            serde_json::to_vec_pretty(&probe).unwrap(),
+        )
+        .unwrap();
+        let video = ffprobe_video_stream(&probe);
+        let output_width = video["width"].as_u64().unwrap_or(0);
+        let output_height = video["height"].as_u64().unwrap_or(0);
+        let output_r_frame_rate = video["r_frame_rate"].as_str().unwrap_or("");
+        let output_avg_frame_rate = video["avg_frame_rate"].as_str().unwrap_or("");
+        let output_dar = video["display_aspect_ratio"].as_str().unwrap_or("");
+        let expected_fps = format!("{request_fps}/1");
+
+        let request_matches_project = request_width == project_width
+            && request_height == project_height
+            && request_fps == project_fps
+            && req.project.width == project_width
+            && req.project.height == project_height
+            && req.project.fps == project_fps
+            && req.project.aspect == project_aspect;
+        let output_matches_request = output_width == u64::from(request_width)
+            && output_height == u64::from(request_height)
+            && output_r_frame_rate == expected_fps
+            && output_avg_frame_rate == expected_fps;
+        let output_matches_project = output_width == u64::from(project_width)
+            && output_height == u64::from(project_height)
+            && output_r_frame_rate == format!("{project_fps}/1")
+            && output_avg_frame_rate == format!("{project_fps}/1")
+            && output_dar == if project_height > project_width { "9:16" } else { "16:9" };
+        // Pre-fix intentionally reproduces the mismatch; post-fix proves the
+        // TS request and the real FFmpeg output inherit the live project.
+        let pass = if phase == "pre-fix" {
+            !request_matches_project && output_matches_request && !output_matches_project
+        } else {
+            request_matches_project && output_matches_request && output_matches_project
+        };
+
+        let summary = serde_json::json!({
+            "at": now_iso(),
+            "phase": phase,
+            "purpose": "the local export preset must inherit the live project geometry instead of hard-coding 1920x1080@60 16:9",
+            "requestJson": request_path.to_string_lossy(),
+            "fixture": fixture.to_string_lossy(),
+            "liveProject": {
+                "width": project_width,
+                "height": project_height,
+                "fps": project_fps,
+                "aspect": project_aspect,
+            },
+            "tsRequest": {
+                "preset": req.preset,
+                "width": request_width,
+                "height": request_height,
+                "fps": request_fps,
+                "project": {
+                    "width": req.project.width,
+                    "height": req.project.height,
+                    "fps": req.project.fps,
+                    "aspect": req.project.aspect,
+                },
+            },
+            "output": {
+                "path": destination.to_string_lossy(),
+                "width": output_width,
+                "height": output_height,
+                "rFrameRate": output_r_frame_rate,
+                "avgFrameRate": output_avg_frame_rate,
+                "displayAspectRatio": output_dar,
+                "sizeBytes": result.size_bytes,
+                "encoder": result.encoder,
+                "durationSec": result.duration_sec,
+            },
+            "checks": {
+                "requestMatchesLiveProject": request_matches_project,
+                "outputMatchesRequest": output_matches_request,
+                "outputMatchesLiveProject": output_matches_project,
+            },
+            "renderLog": log,
+            "pass": pass,
+        });
+        std::fs::write(
+            out_dir.join("ffmpeg.json"),
+            serde_json::to_vec_pretty(&summary).unwrap(),
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(
+            pass,
+            "local preset evidence failed for phase {phase}: {}",
+            serde_json::to_string_pretty(&summary).unwrap()
+        );
+    }
+
+    /// A clip-library entry carries no stream metadata, so the TS project is
+    /// created with `hasAudio: true`. The native exporter re-probes the file
+    /// and never ducks for a silent recording, while the preview must wait for
+    /// `studio_peaks` to answer `buckets: [], channels: 0` before it removes
+    /// the phantom voice. This test runs that exact TS-built project through
+    /// `probe_media()`, `peaks_for()` and a real FFmpeg render and compares
+    /// the measured music-bed gain with the TS preview contract.
+    #[tokio::test]
+    #[ignore = "runs a real FFmpeg render and writes evidence"]
+    async fn clip_source_silent_ducking_ffmpeg_evidence() {
+        let evidence = evidence_dir().join("clip-source-silent-ducking");
+        let phase = std::env::var("FULLMOON_SILENT_DUCK_PHASE").unwrap_or_else(|_| "post-fix".into());
+        assert!(
+            phase == "pre-fix" || phase == "post-fix",
+            "FULLMOON_SILENT_DUCK_PHASE must be pre-fix or post-fix, got {phase}"
+        );
+        let out_dir = evidence.join(&phase);
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let fixtures = evidence.join("fixtures");
+        std::fs::create_dir_all(&fixtures).unwrap();
+        let silent = fixtures.join("silent-clip.mp4");
+        let bed = fixtures.join("tone-bed.wav");
+        let make_fixture = |path: &Path, args: &[&str]| {
+            let output = std::process::Command::new("ffmpeg")
+                .args([
+                    "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+                    "-threads", "1", "-filter_threads", "1",
+                ])
+                .args(args)
+                .arg(path)
+                .output()
+                .expect("fixture ffmpeg failed to start");
+            assert!(
+                output.status.success(),
+                "fixture {} failed: {}",
+                path.display(),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        if !silent.is_file() {
+            make_fixture(
+                &silent,
+                &[
+                    "-f", "lavfi", "-i", "testsrc2=s=320x320:r=30:d=2",
+                    "-c:v", "libx264", "-preset", "ultrafast",
+                    "-pix_fmt", "yuv420p", "-an",
+                ],
+            );
+        }
+        if !bed.is_file() {
+            make_fixture(
+                &bed,
+                &[
+                    "-f", "lavfi",
+                    "-i", "aevalsrc=exprs='0.3*sin(2*PI*440*t)|0.3*sin(2*PI*440*t)':s=48000:d=2",
+                    "-c:a", "pcm_s16le", "-ar", "48000", "-ac", "2",
+                ],
+            );
+        }
+
+        let request_path = std::env::var("FULLMOON_SILENT_DUCK_REQUEST")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| out_dir.join("request.json"));
+        let raw = std::fs::read(&request_path).unwrap_or_else(|error| {
+            panic!(
+                "cannot read TS request {}: {error}; run make-evidence.mjs {phase} first",
+                request_path.display()
+            )
+        });
+        let mut req: StudioRenderRequest = serde_json::from_slice(&raw).unwrap_or_else(|error| {
+            panic!("invalid TS StudioRenderRequest {}: {error}", request_path.display())
+        });
+        let model_path = out_dir.join("model.json");
+        let model_json: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(&model_path).unwrap_or_else(|error| {
+                panic!(
+                    "cannot read {}: {error}; run make-evidence.mjs {phase} first",
+                    model_path.display()
+                )
+            }),
+        )
+        .expect("invalid model.json");
+        let declared_source_has_audio = model_json["project"]["sourceAsset"]["hasAudio"]
+            .as_bool()
+            .expect("project.sourceAsset.hasAudio");
+        let preview_raw_bed_gain = model_json["preview"]["rawBedGain"]
+            .as_f64()
+            .expect("preview.rawBedGain");
+        let preview_reconciled_bed_gain = model_json["preview"]["reconciledBedGain"].as_f64();
+        let reconciled_unducks = model_json["checks"]["reconciledUnducks"].as_bool();
+
+        let root = evidence.join(format!("render-root-{phase}"));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let assets = imported_assets(&root, &fixtures, &["silent-clip.mp4", "tone-bed.wav"]).await;
+        let silent_asset = asset_by_name(&assets, "silent-clip.mp4").clone();
+        let bed_asset = asset_by_name(&assets, "tone-bed.wav").clone();
+        assert!(
+            !silent_asset.has_audio,
+            "ffprobe must report the silent clip as audio-less"
+        );
+        assert!(bed_asset.has_audio, "the tone bed must keep its audio stream");
+
+        // Replace the hard-coded clip-project asset with the real registry
+        // entry, then restore the clip-creation contract the TS model shipped:
+        // a clip-library source looks audio-bearing until it is probed.
+        let source_asset_id = model_json["project"]["sourceAsset"]["id"]
+            .as_str()
+            .expect("project.sourceAsset.id")
+            .to_string();
+        let mut declared_silent = silent_asset.clone();
+        declared_silent.has_audio = declared_source_has_audio;
+        let mut registry_assets = assets.clone();
+        for asset in &mut registry_assets {
+            if asset.id == silent_asset.id {
+                asset.has_audio = declared_source_has_audio;
+            }
+        }
+        req.project.assets = registry_assets;
+        for track in &mut req.project.tracks {
+            for clip in &mut track.clips {
+                if clip.asset_id.as_deref() == Some(source_asset_id.as_str()) {
+                    clip.asset_id = Some(silent_asset.id.clone());
+                } else if clip.asset_id.as_deref() == Some("asset-tone-bed") {
+                    clip.asset_id = Some(bed_asset.id.clone());
+                }
+            }
+        }
+
+        // The preview probe shape the TS side receives from `studio_peaks`.
+        let settings = clips::load_settings().await;
+        let probe = probe_media(&settings, &silent, StudioAssetKind::Video).await.unwrap();
+        let peaks = peaks_for(&root, &declared_silent).await.unwrap();
+        let probe_has_audio = probe.has_audio;
+        let peaks_buckets_empty = peaks.buckets.is_empty();
+        let peaks_channels = peaks.channels;
+        let peaks_peak = peaks.peak.unwrap_or(-1.0);
+
+        let output_name = format!("clip-source-silent-{phase}");
+        let destination = out_dir.join(format!("{output_name}.mp4"));
+        let _ = std::fs::remove_file(&destination);
+        req.destination = Some(destination.to_string_lossy().into_owned());
+
+        let mut log = Vec::new();
+        let result = run_evidence_render(&root, &out_dir, &output_name, &req, &mut log).await;
+        let graph = std::fs::read_to_string(out_dir.join(format!("{output_name}.filter.txt"))).unwrap();
+        let samples = ffmpeg_decode_stereo_f32(&destination);
+        let export_peak = stereo_window_peak(&samples, 0.5, 0.05);
+        let probe_info = ffprobe_info(&destination);
+        let video = ffprobe_video_stream(&probe_info);
+        let video_duration = video["duration"]
+            .as_str()
+            .and_then(|raw| raw.parse::<f64>().ok())
+            .unwrap_or(0.0);
+        let silent_input_audio_refs = graph.matches("[0:a]").count();
+        let bed_input_audio_refs = graph.matches("[1:a]").count();
+        let duck_enables = graph
+            .matches(&format!("if(gte(n,"))
+            .count();
+
+        // The tone bed peaks at 0.3. At unity through the shared limiter the
+        // export lands near 0.3; a 0.28 duck would land near 0.084.
+        let export_unducked = (export_peak - 0.3).abs() <= 0.02;
+        let export_was_not_ducked = export_peak > 0.2;
+        let silent_input_skipped = silent_input_audio_refs == 0 && bed_input_audio_refs == 1;
+        let duck_graph_absent = duck_enables == 0;
+        let probe_reports_silence = !probe_has_audio
+            && peaks_buckets_empty
+            && peaks_channels == 0
+            && peaks_peak.abs() <= 1e-9;
+        // Pre-fix the TS preview ducks (0.28) while FFmpeg never does (0.3).
+        // Post-fix the probe-backed preview agrees with FFmpeg at unity.
+        let preview_agrees_with_export = match preview_reconciled_bed_gain {
+            Some(gain) => (gain - 1.0).abs() <= 1e-9 && preview_agrees_with_export_peak(export_peak),
+            None => (preview_raw_bed_gain - 0.28).abs() <= 1e-9,
+        };
+        let pass = if phase == "pre-fix" {
+            declared_source_has_audio
+                && (preview_raw_bed_gain - 0.28).abs() <= 1e-9
+                && reconciled_unducks.is_none()
+                && probe_reports_silence
+                && export_was_not_ducked
+                && silent_input_skipped
+                && duck_graph_absent
+                && preview_agrees_with_export
+        } else {
+            declared_source_has_audio
+                && reconciled_unducks == Some(true)
+                && probe_reports_silence
+                && export_unducked
+                && silent_input_skipped
+                && duck_graph_absent
+                && preview_reconciled_bed_gain.is_some_and(|gain| (gain - 1.0).abs() <= 1e-9)
+                && preview_agrees_with_export
+        };
+
+        let summary = serde_json::json!({
+            "at": now_iso(),
+            "phase": phase,
+            "purpose": "silent clip-library source must not duck the preview music bed when FFmpeg never ducks it",
+            "fixture": {
+                "silentClip": silent.to_string_lossy(),
+                "bed": bed.to_string_lossy(),
+            },
+            "probe": {
+                "hasAudio": probe_has_audio,
+                "peaksBucketsEmpty": peaks_buckets_empty,
+                "peaksChannels": peaks_channels,
+                "peaksPeak": peaks_peak,
+                "reportsSilence": probe_reports_silence,
+            },
+            "tsPreview": {
+                "declaredSourceHasAudio": declared_source_has_audio,
+                "rawBedGain": preview_raw_bed_gain,
+                "reconciledBedGain": preview_reconciled_bed_gain,
+            },
+            "export": {
+                "path": destination.to_string_lossy(),
+                "sizeBytes": result.size_bytes,
+                "encoder": result.encoder,
+                "durationSec": result.duration_sec,
+                "videoDurationSec": video_duration,
+                "bedWindowPeak": export_peak,
+                "bedWindowPeakDb": linear_to_db(export_peak),
+                "expectedUnduckedPeak": 0.3,
+                "expectedDuckedPeak": 0.084,
+                "unduckedMatch": export_unducked,
+                "silentInputAudioRefs": silent_input_audio_refs,
+                "bedInputAudioRefs": bed_input_audio_refs,
+                "duckEnableCount": duck_enables,
+                "filterGraph": graph,
+            },
+            "checks": {
+                "probeReportsSilence": probe_reports_silence,
+                "exportNotDucked": export_was_not_ducked,
+                "exportUnduckedMatch": export_unducked,
+                "silentInputSkipped": silent_input_skipped,
+                "duckGraphAbsent": duck_graph_absent,
+                "previewAgreesWithExport": preview_agrees_with_export,
+            },
+            "renderLog": log,
+            "pass": pass,
+        });
+        std::fs::write(
+            out_dir.join("ffmpeg.json"),
+            serde_json::to_vec_pretty(&summary).unwrap(),
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(
+            pass,
+            "clip source silent ducking evidence failed for phase {phase}: {}",
+            serde_json::to_string_pretty(&summary).unwrap()
+        );
+    }
+
+    /// Real FFmpeg evidence for changeClipSpeed() keyframe remapping: changing
+    /// a 10s media clip from 1x to 2x halves its timeline duration to 5s, so
+    /// keyframes authored on the source timeline must land at 0/2.5/5s. The
+    /// pre-fix model left 0/5/10s in place, normalize_project() clamped 10s
+    /// onto 5s, and dedupe kept the endpoint 0.3 over the interior peak 0.9:
+    /// the exported animation flattened to a constant 0.3 instead of following
+    /// 0.3 -> 0.9 -> 0.3. Renders the TS reference project and the TS
+    /// speed-changed project through render_core() and compares the green
+    /// square bounding box at corresponding source moments.
+    #[tokio::test]
+    #[ignore = "runs real FFmpeg renders of a keyframed clip before/after a speed change"]
+    async fn speed_keyframe_remap_parity_evidence() {
+        let phase =
+            std::env::var("FULLMOON_SPEED_KF_PHASE").unwrap_or_else(|_| "post-fix".into());
+        assert!(
+            phase == "pre-fix" || phase == "post-fix",
+            "FULLMOON_SPEED_KF_PHASE must be pre-fix or post-fix, got {phase}"
+        );
+        let evidence = evidence_dir().join("speed-keyframe-remap");
+        let fixture_dir = evidence.join("fixtures");
+        let fixture = fixture_dir.join("green-square-10s.mp4");
+        assert!(fixture.is_file(), "missing fixture {}", fixture.display());
+        let read_project = |path: &Path| -> StudioProject {
+            let text = std::fs::read_to_string(path)
+                .unwrap_or_else(|error| panic!("could not read {}: {error}", path.display()));
+            serde_json::from_str(&text)
+                .unwrap_or_else(|error| panic!("could not parse {}: {error}", path.display()))
+        };
+        let reference = read_project(&evidence.join("reference.project.json"));
+        let sped = read_project(&evidence.join(&phase).join("speed.project.json"));
+        let out_dir = evidence.join(&phase);
+
+        let root = scratch_dir("speed-kf-evidence");
+        let assets = imported_assets(&root, &fixture_dir, &["green-square-10s.mp4"]).await;
+        let imported_id = assets[0].id.clone();
+        let prepare = |source: &StudioProject| -> StudioProject {
+            let mut project = source.clone();
+            project.assets = assets.clone();
+            for track in &mut project.tracks {
+                for clip in &mut track.clips {
+                    if clip.asset_id.is_some() {
+                        clip.asset_id = Some(imported_id.clone());
+                    }
+                }
+            }
+            project
+        };
+        let reference = prepare(&reference);
+        let sped = prepare(&sped);
+
+        let mut log = Vec::new();
+        let reference_mp4 = out_dir.join("speed-kf-reference.mp4");
+        let _ = std::fs::remove_file(&reference_mp4);
+        let reference_req = StudioRenderRequest {
+            project: reference.clone(),
+            preset: "youtube-1080p60".into(),
+            codec: StudioCodec::H264,
+            width: 640,
+            height: 360,
+            fps: 30,
+            cap_mb: None,
+            bitrate_kbps: 3_500,
+            destination: Some(reference_mp4.to_string_lossy().into_owned()),
+        };
+        let reference_result = run_evidence_render(
+            &root,
+            &out_dir,
+            "speed-kf-reference",
+            &reference_req,
+            &mut log,
+        )
+        .await;
+        assert_eq!((reference_result.width, reference_result.height), (640, 360));
+
+        let sped_name = format!("speed-kf-{phase}");
+        let sped_mp4 = out_dir.join(format!("{sped_name}.mp4"));
+        let _ = std::fs::remove_file(&sped_mp4);
+        let sped_req = StudioRenderRequest {
+            project: sped.clone(),
+            preset: "youtube-1080p60".into(),
+            codec: StudioCodec::H264,
+            width: 640,
+            height: 360,
+            fps: 30,
+            cap_mb: None,
+            bitrate_kbps: 3_500,
+            destination: Some(sped_mp4.to_string_lossy().into_owned()),
+        };
+        let sped_result = run_evidence_render(
+            &root,
+            &out_dir,
+            &sped_name,
+            &sped_req,
+            &mut log,
+        )
+        .await;
+        assert_eq!((sped_result.width, sped_result.height), (640, 360));
+
+        // (source time, reference frame, 2x-speed frame) at 30 fps. Source
+        // times 1/3/5/7/9s become 0.5/1.5/2.5/3.5/4.5s on the 2x timeline.
+        let frames = [
+            (1.0_f64, 30u32, 15u32),
+            (3.0, 90, 45),
+            (5.0, 150, 75),
+            (7.0, 210, 105),
+            (9.0, 270, 135),
+        ];
+        let mut rows = Vec::new();
+        let mut max_width_delta = 0i64;
+        let mut max_height_delta = 0i64;
+        let mut min_reference_width = u32::MAX;
+        let mut max_reference_width = 0u32;
+        let mut min_speed_width = u32::MAX;
+        let mut max_speed_width = 0u32;
+        for (source_time, reference_frame_index, speed_frame_index) in frames {
+            let reference_frame = rgb_frame_from_mp4(&reference_mp4, reference_frame_index, 640, 360);
+            let speed_frame = rgb_frame_from_mp4(&sped_mp4, speed_frame_index, 640, 360);
+            let reference_box = green_bbox(&reference_frame, 640, 360)
+                .unwrap_or_else(|| panic!("reference frame {reference_frame_index} lost the green clip"));
+            let speed_box = green_bbox(&speed_frame, 640, 360)
+                .unwrap_or_else(|| panic!("speed frame {speed_frame_index} lost the green clip"));
+            let width = |b: (u32, u32, u32, u32)| (b.2 - b.0 + 1) as i64;
+            let height = |b: (u32, u32, u32, u32)| (b.3 - b.1 + 1) as i64;
+            let width_delta = (width(speed_box) - width(reference_box)).abs();
+            let height_delta = (height(speed_box) - height(reference_box)).abs();
+            max_width_delta = max_width_delta.max(width_delta);
+            max_height_delta = max_height_delta.max(height_delta);
+            min_reference_width = min_reference_width.min(width(reference_box) as u32);
+            max_reference_width = max_reference_width.max(width(reference_box) as u32);
+            min_speed_width = min_speed_width.min(width(speed_box) as u32);
+            max_speed_width = max_speed_width.max(width(speed_box) as u32);
+            rows.push(serde_json::json!({
+                "sourceTime": source_time,
+                "referenceFrame": reference_frame_index,
+                "speedFrame": speed_frame_index,
+                "referenceBbox": [reference_box.0, reference_box.1, reference_box.2, reference_box.3],
+                "referenceWidth": width(reference_box),
+                "speedBbox": [speed_box.0, speed_box.1, speed_box.2, speed_box.3],
+                "speedWidth": width(speed_box),
+                "widthDelta": width_delta,
+                "heightDelta": height_delta,
+            }));
+        }
+        let reference_width_span =
+            i64::from(max_reference_width) - i64::from(min_reference_width);
+        let speed_span = i64::from(max_speed_width) - i64::from(min_speed_width);
+
+        let reference_probe = ffprobe_info(&reference_mp4);
+        let sped_probe = ffprobe_info(&sped_mp4);
+        let reference_duration = ffprobe_video_stream(&reference_probe)["duration"]
+            .as_str()
+            .and_then(|raw| raw.parse::<f64>().ok())
+            .unwrap_or(0.0);
+        let sped_duration = ffprobe_video_stream(&sped_probe)["duration"]
+            .as_str()
+            .and_then(|raw| raw.parse::<f64>().ok())
+            .unwrap_or(0.0);
+        let durations_match = (reference_duration - 10.0).abs() <= 0.05
+            && (sped_duration - 5.0).abs() <= 0.05;
+
+        let pass = if phase == "pre-fix" {
+            max_width_delta >= 40
+                && speed_span <= 6
+                && reference_width_span >= 35
+                && durations_match
+        } else {
+            max_width_delta <= 6
+                && max_height_delta <= 6
+                && (speed_span - reference_width_span).abs() <= 8
+                && durations_match
+        };
+
+        let summary = serde_json::json!({
+            "at": now_iso(),
+            "phase": phase,
+            "purpose": "changeClipSpeed() remaps keyframes onto the new source timeline instead of clamping future keys onto the shortened end and flattening the curve",
+            "fixture": fixture.to_string_lossy(),
+            "canvas": [640, 360],
+            "fps": 30,
+            "referenceProject": evidence.join("reference.project.json").to_string_lossy(),
+            "speedProject": evidence.join(&phase).join("speed.project.json").to_string_lossy(),
+            "outputs": {
+                "reference": reference_mp4.to_string_lossy(),
+                "speed": sped_mp4.to_string_lossy(),
+                "referenceSizeBytes": reference_result.size_bytes,
+                "speedSizeBytes": sped_result.size_bytes,
+                "referenceDurationSec": reference_duration,
+                "speedDurationSec": sped_duration,
+            },
+            "measurement": {
+                "frames": rows,
+                "maxWidthDeltaPx": max_width_delta,
+                "maxHeightDeltaPx": max_height_delta,
+                "referenceWidthSpanPx": reference_width_span,
+                "speedWidthSpanPx": speed_span,
+            },
+            "tolerances": {
+                "postFixMaxWidthDeltaPx": 6,
+                "postFixMaxHeightDeltaPx": 6,
+                "preFixExpectedMinWidthDeltaPx": 40,
+                "durationToleranceSec": 0.05,
+            },
+            "renderLog": log,
+            "pass": pass,
+        });
+        std::fs::write(
+            out_dir.join("ffmpeg.json"),
+            serde_json::to_vec_pretty(&summary).unwrap(),
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(
+            pass,
+            "speed keyframe parity failed for phase {phase}: maxWidthDelta={max_width_delta}px, maxHeightDelta={max_height_delta}px, referenceWidthSpan={reference_width_span}, speedWidthSpan={speed_span}, durations=({reference_duration:.3},{sped_duration:.3})\n{}",
+            serde_json::to_string_pretty(&rows).unwrap()
+        );
+    }
+
+    /// Compare real render-plan PCM and render_core AAC against sample values
+    /// generated by model.ts/audioMixAt(), using synthetic calibration tones.
+    #[tokio::test]
+    #[ignore = "runs real FFmpeg renders and writes evidence"]
+    async fn audio_short_fade_parity_evidence() {
+        let phase =
+            std::env::var("FULLMOON_SHORT_FADE_PHASE").unwrap_or_else(|_| "post-fix".into());
+        assert!(phase == "pre-fix" || phase == "post-fix");
+        let evidence = evidence_dir().join("audio-short-fade");
+        let out = evidence.join(&phase);
+        let model: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(out.join("model.json")).expect("run make-evidence.mjs first"),
+        )
+        .unwrap();
+        let root = scratch_dir("audio-short-fade-evidence");
+        let assets = imported_assets(
+            &root,
+            &evidence.join("fixtures"),
+            &["tone-8000.wav", "tone-48000.wav", "tone-96000.wav"],
+        )
+        .await;
+        let mut rows = Vec::new();
+        let mut log = Vec::new();
+        for case in model["cases"].as_array().unwrap() {
+            let name = case["name"].as_str().unwrap();
+            let mut req: StudioRenderRequest = serde_json::from_slice(
+                &std::fs::read(out.join(format!("{name}.request.json"))).unwrap(),
+            )
+            .unwrap();
+            let filename = format!("tone-{}.wav", case["rate"].as_u64().unwrap());
+            let asset = asset_by_name(&assets, &filename).clone();
+            req.project.assets = vec![asset.clone()];
+            for track in &mut req.project.tracks {
+                for clip in &mut track.clips {
+                    clip.asset_id = Some(asset.id.clone());
+                }
+            }
+            normalize_project(&mut req.project);
+            let total = case["duration"].as_f64().unwrap();
+            let resolved = HashMap::from([(
+                asset.id.clone(),
+                ResolvedMedia {
+                    path: evidence.join("fixtures").join(&filename),
+                    kind: StudioAssetKind::Audio,
+                    fps: 0.0,
+                    duration_sec: 1.0,
+                    video_duration_sec: 0.0,
+                    has_audio: true,
+                    peak: 0.2,
+                },
+            )]);
+            let job = root.join(name);
+            std::fs::create_dir_all(&job).unwrap();
+            let plan = build_render_plan_with_audio(
+                &req.project,
+                &resolved,
+                &job,
+                640,
+                360,
+                30,
+                total,
+                true,
+                1.0,
+            )
+            .unwrap();
+            let filter = out.join(format!("{name}.pcm.filter.txt"));
+            std::fs::write(&filter, &plan.script).unwrap();
+            let pcm_path = out.join(format!("{name}.f32"));
+            let result = std::process::Command::new("ffmpeg")
+                .args([
+                    "-v",
+                    "error",
+                    "-nostdin",
+                    "-y",
+                    "-threads",
+                    "1",
+                    "-filter_threads",
+                    "1",
+                    "-filter_complex_threads",
+                    "1",
+                ])
+                .args(input_args(&plan.inputs, 30))
+                .arg("-filter_complex_script")
+                .arg(&filter)
+                .args([
+                    "-map",
+                    "[aout]",
+                    "-c:a",
+                    "pcm_f32le",
+                    "-f",
+                    "f32le",
+                    "-ar",
+                    "48000",
+                    "-ac",
+                    "2",
+                    "-t",
+                    &format!("{total:.6}"),
+                ])
+                .arg(&pcm_path)
+                .current_dir(&job)
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            let read_pcm = |path: &Path| -> Vec<f32> {
+                std::fs::read(path)
+                    .unwrap()
+                    .chunks_exact(4)
+                    .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+                    .collect()
+            };
+            let pcm = read_pcm(&pcm_path);
+            let expected = read_pcm(&out.join(format!("{name}.expected.f32")));
+            assert_eq!(pcm.len(), expected.len());
+            let rendered = run_evidence_render(&root, &out, name, &req, &mut log).await;
+            let aac = ffmpeg_decode_stereo_f32(&out.join(format!("{name}.mp4")));
+            assert!(aac.len() >= expected.len());
+            let mut windows = Vec::new();
+            let mut max_pcm_rmse = 0.0_f64;
+            let mut max_aac_rmse = 0.0_f64;
+            for bounds in case["windows"].as_array().unwrap() {
+                let start = (bounds[0].as_f64().unwrap() * 48_000.0).round() as usize;
+                let end = (bounds[1].as_f64().unwrap() * 48_000.0).round() as usize;
+                let rmse = |actual: &[f32]| -> f64 {
+                    ((start * 2..end * 2)
+                        .map(|i| (actual[i] as f64 - expected[i] as f64).powi(2))
+                        .sum::<f64>()
+                        / ((end - start) * 2) as f64)
+                        .sqrt()
+                };
+                let pcm_rmse = rmse(&pcm);
+                max_pcm_rmse = max_pcm_rmse.max(pcm_rmse);
+                let aac_rmse = rmse(&aac);
+                max_aac_rmse = max_aac_rmse.max(aac_rmse);
+                windows.push(serde_json::json!({
+                    "startSample": start, "endSampleExclusive": end,
+                    "pcmRmse": pcm_rmse, "aacRmse": aac_rmse,
+                    "expectedFirst": expected[start*2], "pcmFirst": pcm[start*2],
+                }));
+            }
+            // 8 kHz resampling contributes a small boundary interpolation error.
+            let pass = if phase == "pre-fix" && name != "control-50ms" {
+                max_pcm_rmse > 0.05
+            } else {
+                max_pcm_rmse < 0.006 && max_aac_rmse < 0.025
+            };
+            rows.push(serde_json::json!({
+                "case": name, "sourceRate": case["rate"], "windows": windows,
+                "maxPcmRmse": max_pcm_rmse, "maxAacRmse": max_aac_rmse,
+                "audioTrim": rendered.audio_trim,
+                "outputSize": rendered.size_bytes, "pass": pass,
+            }));
+        }
+        let pass = rows.iter().all(|row| row["pass"] == true);
+        let summary = serde_json::json!({
+            "phase": phase, "rows": rows, "renderLog": log, "pass": pass,
+            "oracle": "model.ts audioMixAt() sample-by-sample synthetic 1 kHz calibration signal",
+            "postFixMaxPcmRmse": 0.006, "postFixMaxAacRmse": 0.025,
+            "preFixMinShortFadeRmse": 0.05,
+        });
+        std::fs::write(
+            out.join("ffmpeg.json"),
+            serde_json::to_vec_pretty(&summary).unwrap(),
+        )
+        .unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+        assert!(pass, "{}", serde_json::to_string_pretty(&summary).unwrap());
+    }
+
+    /// Real FFmpeg evidence that audio ducking switches on the exact 48 kHz
+    /// sample grid the preview's `audioMixAt()` uses. The pre-fix graph applied
+    /// `volume=0.28:enable='gte(t,...)*lt(t,...)'`; FFmpeg evaluates that
+    /// timeline gate once per audio filter frame (1024-4096 samples here), so
+    /// the export stepped late by a whole frame. Post-fix `aeval` compares the
+    /// global sample index `n` against integer 48 kHz window bounds, putting
+    /// the 0.28 step on the exact sample where the preview switches.
+    #[tokio::test]
+    #[ignore = "runs real FFmpeg renders and writes evidence"]
+    async fn audio_ducking_boundary_parity_evidence() {
+        let evidence = evidence_dir().join("audio-ducking-boundary");
+        let phase =
+            std::env::var("FULLMOON_AUDIO_DUCK_PHASE").unwrap_or_else(|_| "post-fix".into());
+        assert!(
+            phase == "pre-fix" || phase == "post-fix",
+            "FULLMOON_AUDIO_DUCK_PHASE must be pre-fix or post-fix, got {phase}"
+        );
+        let out_dir = evidence.join(&phase);
+        let fixtures = evidence.join("fixtures");
+        let bed_fixture = fixtures.join("bed-440.wav");
+        let voice_fixture = fixtures.join("voice-2200.wav");
+        assert!(bed_fixture.is_file(), "missing fixture {}", bed_fixture.display());
+        assert!(voice_fixture.is_file(), "missing fixture {}", voice_fixture.display());
+        let model_json: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(out_dir.join("model.json")).unwrap_or_else(|error| {
+                panic!(
+                    "cannot read {}: {error}; run make-evidence.mjs {phase} first",
+                    out_dir.join("model.json").display()
+                )
+            }),
+        )
+        .expect("invalid model.json");
+        let request_value: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(out_dir.join("request.json")).unwrap_or_else(|error| {
+                panic!("cannot read request.json: {error}; run make-evidence.mjs {phase} first")
+            }),
+        )
+        .expect("invalid request.json");
+        let mut req: StudioRenderRequest =
+            serde_json::from_value(request_value).expect("invalid StudioRenderRequest");
+        let preview_checks = &model_json["preview"]["checks"];
+        let preview_exact = preview_checks["unduckedBeforeStart"].as_bool() == Some(true)
+            && preview_checks["duckedAtStart"].as_bool() == Some(true)
+            && preview_checks["duckedBeforeEnd"].as_bool() == Some(true)
+            && preview_checks["unduckedAtEnd"].as_bool() == Some(true);
+        let expected_start = model_json["timeline"]["expectedDuckStartSample"]
+            .as_u64()
+            .expect("timeline.expectedDuckStartSample") as usize;
+        let expected_end_exclusive = model_json["timeline"]["expectedDuckEndExclusiveSample"]
+            .as_u64()
+            .expect("timeline.expectedDuckEndExclusiveSample") as usize;
+        let expected_last = expected_end_exclusive - 1;
+
+        let root = scratch_dir("audio-duck-boundary-evidence");
+        let assets = imported_assets(&root, &fixtures, &["bed-440.wav", "voice-2200.wav"]).await;
+        let bed_asset = asset_by_name(&assets, "bed-440.wav").clone();
+        let voice_asset = asset_by_name(&assets, "voice-2200.wav").clone();
+        assert!(bed_asset.has_audio && voice_asset.has_audio);
+        req.project.assets = assets.clone();
+        for track in &mut req.project.tracks {
+            for clip in &mut track.clips {
+                match clip.id.as_str() {
+                    "bed" => clip.asset_id = Some(bed_asset.id.clone()),
+                    "voice" => clip.asset_id = Some(voice_asset.id.clone()),
+                    _ => {}
+                }
+            }
+        }
+
+        // The reference is the same project with the bed's ducking flag off.
+        // Subtracting it from the ducked render isolates the 0.28 step; the
+        // identical voice clip cancels in both the time and frequency domain.
+        let mut reference_req = req.clone();
+        for track in &mut reference_req.project.tracks {
+            for clip in &mut track.clips {
+                if clip.id == "bed" {
+                    clip.ducking = false;
+                }
+            }
+        }
+        let duck_name = format!("audio-duck-{phase}");
+        let reference_name = format!("audio-duck-{phase}-reference");
+        req.destination = Some(out_dir.join(format!("{duck_name}.mp4")).to_string_lossy().into_owned());
+        reference_req.destination =
+            Some(out_dir.join(format!("{reference_name}.mp4")).to_string_lossy().into_owned());
+
+        let mut log = Vec::new();
+        let duck_result =
+            run_evidence_render(&root, &out_dir, &duck_name, &req, &mut log).await;
+        let reference_result =
+            run_evidence_render(&root, &out_dir, &reference_name, &reference_req, &mut log).await;
+        assert_eq!((duck_result.width, duck_result.height), (640, 360));
+
+        let duck_samples = ffmpeg_decode_stereo_f32(&out_dir.join(format!("{duck_name}.mp4")));
+        let reference_samples =
+            ffmpeg_decode_stereo_f32(&out_dir.join(format!("{reference_name}.mp4")));
+        let frames = (duck_samples.len() / 2).min(reference_samples.len() / 2);
+        assert!(
+            frames >= expected_end_exclusive + 48_000,
+            "expected at least 4s of 48 kHz stereo PCM, got {frames} frames"
+        );
+
+        let diff_peak = |frame: usize| -> f64 {
+            let left = (duck_samples[frame * 2] as f64 - reference_samples[frame * 2] as f64).abs();
+            let right = (duck_samples[frame * 2 + 1] as f64
+                - reference_samples[frame * 2 + 1] as f64)
+                .abs();
+            left.max(right)
+        };
+        let first_ducked = (0..frames).find(|&frame| diff_peak(frame) > 0.05);
+        let last_ducked = (0..frames).rev().find(|&frame| diff_peak(frame) > 0.05);
+
+        // Least-squares attenuation of the 440 Hz bed in a window: 0 while
+        // unducked, 0.72 while the 0.28 ducking gain is active. The fixture
+        // bed is `0.25*cos(2*pi*440*t)`; the 2200 Hz voice is identical in both
+        // renders and drops out of the difference.
+        let attenuation = |start: f64, end: f64| -> f64 {
+            let first = (start * 48_000.0).round() as usize;
+            let last = (end * 48_000.0).round() as usize;
+            let mut num = 0.0_f64;
+            let mut den = 0.0_f64;
+            for frame in first.min(frames)..last.min(frames) {
+                let t = frame as f64 / 48_000.0;
+                let bed = 0.25 * (std::f64::consts::TAU * 440.0 * t).cos();
+                let delta = reference_samples[frame * 2] as f64 - duck_samples[frame * 2] as f64;
+                num += delta * bed;
+                den += bed * bed;
+            }
+            if den > 1e-9 { num / den } else { 0.0 }
+        };
+
+        let filter_graph = std::fs::read_to_string(out_dir.join(format!("{duck_name}.filter.txt")))
+            .expect("duck filter graph");
+        let has_sample_aeval =
+            filter_graph.contains("if(gte(n,48000)*lt(n,96000),0.2800,1)");
+        let has_frame_enable = filter_graph.contains("volume=0.2800:enable='");
+        let onset_error = first_ducked.map(|frame| frame as i64 - expected_start as i64);
+        let end_error = last_ducked.map(|frame| frame as i64 - expected_last as i64);
+        let attenuation_before = attenuation(0.95, 1.0);
+        let attenuation_after = attenuation(1.0, 1.05);
+        let attenuation_mid = attenuation(1.5, 1.6);
+        let attenuation_before_end = attenuation(1.95, 2.0);
+        let attenuation_after_end = attenuation(2.0, 2.05);
+        let expected_attenuation = 1.0 - AUDIO_DUCKING_GAIN;
+
+        let pass = if phase == "pre-fix" {
+            // The frame-quantized `enable` gate leaves the first 24 ms of the
+            // voice unducked (1.0..1.05s attenuation is only partial) and keeps
+            // the bed ducked 48 ms past the voice end (2.0..2.05s is still
+            // mostly attenuated). Both boundary errors are many samples wide.
+            preview_exact
+                && has_frame_enable
+                && !has_sample_aeval
+                && onset_error.is_some_and(|delta| delta > 64)
+                && end_error.is_some_and(|delta| delta > 64)
+                && attenuation_before.abs() < 0.05
+                && (0.2..0.6).contains(&attenuation_after)
+                && (attenuation_mid - expected_attenuation).abs() < 0.05
+                && attenuation_after_end > 0.2
+        } else {
+            preview_exact
+                && has_sample_aeval
+                && !has_frame_enable
+                && onset_error == Some(0)
+                && end_error == Some(0)
+                && attenuation_before.abs() < 0.05
+                && (attenuation_after - expected_attenuation).abs() < 0.05
+                && (attenuation_mid - expected_attenuation).abs() < 0.05
+                && (attenuation_before_end - expected_attenuation).abs() < 0.05
+                && attenuation_after_end.abs() < 0.05
+        };
+
+        let summary = serde_json::json!({
+            "at": now_iso(),
+            "phase": phase,
+            "purpose": "audio ducking must start at the first 48 kHz sample of the voice and stop at the first sample after it, matching preview audioMixAt()",
+            "fixture": {
+                "bed": bed_fixture.to_string_lossy(),
+                "voice": voice_fixture.to_string_lossy(),
+                "bedAmplitude": 0.25,
+                "bedFrequencyHz": 440,
+                "voiceAmplitude": 0.02,
+                "voiceFrequencyHz": 2200,
+            },
+            "timeline": {
+                "bed": {"start": 0.0, "duration": 4.0, "ducking": true},
+                "voice": {"start": 1.0, "duration": 1.0, "ducking": false},
+                "sampleRate": 48000,
+            },
+            "tsPreview": {
+                "checks": preview_checks,
+                "previewExactBoundaries": preview_exact,
+                "expectedFirstDuckedSample": expected_start,
+                "expectedLastDuckedSample": expected_last,
+            },
+            "export": {
+                "duck": out_dir.join(format!("{duck_name}.mp4")).to_string_lossy(),
+                "reference": out_dir.join(format!("{reference_name}.mp4")).to_string_lossy(),
+                "duckSizeBytes": duck_result.size_bytes,
+                "referenceSizeBytes": reference_result.size_bytes,
+                "decodedFrames": frames,
+                "firstDuckedSample": first_ducked,
+                "firstDuckedSec": first_ducked.map(|frame| frame as f64 / 48_000.0),
+                "lastDuckedSample": last_ducked,
+                "lastDuckedSec": last_ducked.map(|frame| frame as f64 / 48_000.0),
+                "onsetErrorSamples": onset_error,
+                "onsetErrorMs": onset_error.map(|samples| samples as f64 / 48.0),
+                "endErrorSamples": end_error,
+                "endErrorMs": end_error.map(|samples| samples as f64 / 48.0),
+                "attenuationBeforeBoundary": attenuation_before,
+                "attenuationAfterBoundary": attenuation_after,
+                "attenuationMid": attenuation_mid,
+                "attenuationBeforeEnd": attenuation_before_end,
+                "attenuationAfterEnd": attenuation_after_end,
+                "expectedAttenuation": expected_attenuation,
+                "duckGainDb": 20.0 * (1.0 - attenuation_mid).max(1e-9).log10(),
+                "hasSampleIndexedAeval": has_sample_aeval,
+                "hasFrameQuantizedEnable": has_frame_enable,
+                "filterGraph": filter_graph,
+            },
+            "checks": {
+                "previewExactBoundaries": preview_exact,
+                "onsetErrorSamples": onset_error,
+                "endErrorSamples": end_error,
+                "hasSampleIndexedAeval": has_sample_aeval,
+                "hasFrameQuantizedEnable": has_frame_enable,
+            },
+            "renderLog": log,
+            "pass": pass,
+        });
+        std::fs::write(
+            out_dir.join("ffmpeg.json"),
+            serde_json::to_vec_pretty(&summary).unwrap(),
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(
+            pass,
+            "audio ducking boundary evidence failed for phase {phase}: onset={onset_error:?} end={end_error:?} att=({attenuation_before:.3},{attenuation_after:.3},{attenuation_mid:.3}) aeval={has_sample_aeval} enable={has_frame_enable} preview={preview_exact}\n{}",
+            serde_json::to_string_pretty(&summary).unwrap()
+        );
+    }
+
+    fn preview_agrees_with_export_peak(export_peak: f64) -> bool {
+        // The preview plays the 0.3 tone bed at gain 1.0 (modulo the shared
+        // limiter, which does not engage below the 0.88 knee).
+        (export_peak - 0.3).abs() <= 0.02
+    }
+
+    /// Replay the actual command file at a frame PTS, including its initial gain.
+    fn scheduled_visual_fade_at(suffix: &str, job: &Path, time: f64) -> f64 {
+        let mut gain: f64 = suffix.rsplit("=aa=").next().unwrap().parse().unwrap();
+        let name = suffix
+            .split("sendcmd=f=")
+            .nth(1)
+            .unwrap()
+            .split(',')
+            .next()
+            .unwrap();
+        for line in std::fs::read_to_string(job.join(name)).unwrap().lines() {
+            let parts: Vec<&str> = line.trim_end_matches(';').split_whitespace().collect();
+            if parts[0].parse::<f64>().unwrap() <= time {
+                gain = parts[3].parse().unwrap();
+            }
+        }
+        gain
+    }
+
+    #[test]
+    fn positive_visual_fades_have_no_two_millisecond_dead_zone() {
+        let job = scratch_dir("positive-visual-fades");
+        let mut graph = RenderGraph::new(&job, 640, 360, 30, 1.0, false, 1.0);
+        for duration in [1e-9_f64, 0.00001, 0.001, 0.002, 0.05, 0.75] {
+            let mut clip = video_clip("faded", None, 0.2, 1.0);
+            clip.fade_in = duration;
+            clip.fade_out = duration;
+            let suffix = graph.fade_suffix(&clip, &[]).unwrap();
+            assert!(suffix.contains("sendcmd=f=fade"));
+            for frame in 6..=36 {
+                let time = frame as f64 / 30.0;
+                let local = time - clip.start;
+                let expected = (local / duration).clamp(0.0, 1.0)
+                    * ((clip.duration - local) / duration).clamp(0.0, 1.0);
+                let actual = scheduled_visual_fade_at(&suffix, &job, time);
+                assert!(
+                    (actual - expected).abs() < 0.000002,
+                    "duration={duration}, frame={frame}: {actual} != {expected}"
+                );
+            }
+        }
+        let mut outgoing = video_clip("a", None, 0.2, 0.301);
+        outgoing.crossfade = 0.001;
+        let incoming = video_clip("b", None, 0.5, 0.3);
+        let siblings = vec![outgoing.clone(), incoming.clone()];
+        let out = graph.fade_suffix(&outgoing, &siblings).unwrap();
+        let inc = graph.fade_suffix(&incoming, &siblings).unwrap();
+        assert!((scheduled_visual_fade_at(&out, &job, 0.5) - 1.0).abs() < 1e-6);
+        assert_eq!(scheduled_visual_fade_at(&inc, &job, 0.5), 0.0);
+        assert_eq!(scheduled_visual_fade_at(&inc, &job, 16.0 / 30.0), 1.0);
+        assert!(
+            graph.fade_suffix(&incoming, &[]).unwrap().is_empty(),
+            "zero fades stay hard edges"
+        );
+        std::fs::remove_dir_all(job).unwrap();
+    }
+
+    /// Compare real render_core() frames with the TS transformAt() oracle.
+    /// In pre-fix mode success means the missing <=2ms fades were reproduced.
+    #[tokio::test]
+    #[ignore = "runs real FFmpeg renders and writes evidence"]
+    async fn video_short_fade_parity_evidence() {
+        let phase =
+            std::env::var("FULLMOON_VIDEO_SHORT_FADE_PHASE").unwrap_or_else(|_| "post-fix".into());
+        assert!(phase == "pre-fix" || phase == "post-fix");
+        let evidence = evidence_dir().join("video-short-fade");
+        let out = evidence.join(&phase);
+        let model: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(out.join("model.json")).expect("run make-evidence.mjs first"),
+        )
+        .unwrap();
+        let root = scratch_dir("video-short-fade-evidence");
+        let assets = imported_assets(
+            &root,
+            &evidence.join("fixtures"),
+            &["green.mp4", "red.mp4", "canvas.mp4"],
+        )
+        .await;
+        let mut rows = Vec::new();
+        let mut log = Vec::new();
+        for case in model["cases"].as_array().unwrap() {
+            let name = case["name"].as_str().unwrap();
+            let mut req: StudioRenderRequest = serde_json::from_slice(
+                &std::fs::read(out.join(format!("{name}.request.json"))).unwrap(),
+            )
+            .unwrap();
+            let id_map: HashMap<String, String> = req
+                .project
+                .assets
+                .iter()
+                .map(|a| (a.id.clone(), asset_by_name(&assets, &a.name).id.clone()))
+                .collect();
+            for track in &mut req.project.tracks {
+                for clip in &mut track.clips {
+                    clip.asset_id = clip.asset_id.as_ref().map(|id| id_map[id].clone());
+                }
+            }
+            req.project.assets = assets.clone();
+            let rendered = run_evidence_render(&root, &out, name, &req, &mut log).await;
+            let mut samples = Vec::new();
+            let mut max_delta = 0.0_f64;
+            for sample in case["samples"].as_array().unwrap() {
+                let frame = sample["frame"].as_u64().unwrap() as u32;
+                let rgb = rgb_frame_from_mp4(&out.join(format!("{name}.mp4")), frame, 640, 360);
+                let actual = mean_rgb_in_region(&rgb, 640, 360, 0.4, 0.6, 0.4, 0.6);
+                let expected: [f64; 3] =
+                    std::array::from_fn(|i| sample["expectedRgb"][i].as_f64().unwrap());
+                let delta = (0..3)
+                    .map(|i| (actual[i] - expected[i]).abs())
+                    .fold(0.0_f64, f64::max);
+                max_delta = max_delta.max(delta);
+                samples.push(serde_json::json!({"frame": frame, "time": sample["time"],
+                    "layers": sample["layers"], "expectedRgb": expected, "actualRgb": actual, "maxChannelDelta": delta}));
+            }
+            let control = name.starts_with("control-");
+            let pass = if phase == "pre-fix" && !control {
+                max_delta > 80.0
+            } else {
+                max_delta <= 5.0
+            };
+            rows.push(serde_json::json!({"case": name, "samples": samples,
+                "maxChannelDelta": max_delta, "outputSize": rendered.size_bytes, "pass": pass}));
+        }
+        let pass = rows.iter().all(|row| row["pass"] == true);
+        let summary = serde_json::json!({"phase": phase, "rows": rows, "renderLog": log,
+            "oracle": "TS visualClipsAt() + transformAt() opacity, RGB alpha-over #070B1A", "maxAllowedChannelDelta": 5, "pass": pass});
+        std::fs::write(
+            out.join("ffmpeg.json"),
+            serde_json::to_vec_pretty(&summary).unwrap(),
+        )
+        .unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+        assert!(pass, "{}", serde_json::to_string_pretty(&summary).unwrap());
+    }
+
+    #[test]
+    fn visual_fades_sample_continuous_alpha_on_the_output_frame_grid() {
+        let job = scratch_dir("visual-fade-frame-grid");
+        for fps in [30, 60] {
+            for start in [0.2, 0.21] {
+                let mut project = base_project("fade-frame-grid", 640, 360, fps);
+                let mut clip = text_clip("fade", start, 0.4);
+                clip.fade_in = 0.05;
+                clip.fade_out = 0.05;
+                project.tracks.push(StudioTrack {
+                    id: "text".into(),
+                    kind: StudioTrackKind::Text,
+                    clips: vec![clip],
+                    ..StudioTrack::default()
+                });
+                let plan =
+                    build_render_plan(&project, &HashMap::new(), &job, 640, 360, fps, 1.0).unwrap();
+                assert!(
+                    plan.script.contains("sendcmd=f=fade"),
+                    "visual ramps must not round to frame counts: {}",
+                    plan.script
+                );
+                let suffix = plan.script.split("sendcmd=f=fade").nth(1).unwrap();
+                let name = format!("fade{}", suffix.split(',').next().unwrap());
+                let commands = std::fs::read_to_string(job.join(name)).unwrap();
+                let mut events: Vec<(f64, f64)> = commands
+                    .lines()
+                    .map(|line| {
+                        let parts: Vec<&str> =
+                            line.trim_end_matches(';').split_whitespace().collect();
+                        (parts[0].parse().unwrap(), parts[3].parse().unwrap())
+                    })
+                    .collect();
+                events.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+                for frame in
+                    (start * fps as f64).ceil() as u32..((start + 0.4) * fps as f64).ceil() as u32
+                {
+                    let time = frame as f64 / fps as f64;
+                    let local = time - start;
+                    let expected =
+                        (local / 0.05).clamp(0.0, 1.0) * ((0.4 - local) / 0.05).clamp(0.0, 1.0);
+                    let actual = events
+                        .iter()
+                        .filter(|(at, _)| *at <= time)
+                        .last()
+                        .map(|(_, v)| *v)
+                        .unwrap_or(0.0);
+                    assert!(
+                        (actual - expected).abs() < 0.000002,
+                        "fps={fps}, start={start}, frame={frame}: {actual} != {expected}"
+                    );
+                }
+                assert!(
+                    events.len() < 20,
+                    "only fading ranges need commands, not the whole clip"
+                );
+            }
+        }
+        std::fs::remove_dir_all(job).unwrap();
+    }
+
+    #[test]
+    fn visual_fade_commands_stay_bounded_and_report_write_errors() {
+        let job = scratch_dir("visual-fade-command-bounds");
+        let mut graph = RenderGraph::new(&job, 640, 360, 60, 36_000.0, false, 1.0);
+        let mut clip = video_clip("ten-hours", None, 1000.01, 36_000.0);
+        clip.fade_in = 5.0;
+        clip.fade_out = 5.0;
+        let suffix = graph.fade_suffix(&clip, &[]).unwrap();
+        let name = suffix
+            .split("sendcmd=f=")
+            .nth(1)
+            .unwrap()
+            .split(',')
+            .next()
+            .unwrap();
+        let commands = std::fs::read_to_string(job.join(name)).unwrap();
+        assert!(
+            commands.lines().count() <= 604,
+            "must not sample the full ten-hour clip"
+        );
+        assert!((scheduled_visual_fade_at(&suffix, &job, 2000.0) - 1.0).abs() < 1e-6);
+        let missing = job.join("missing");
+        let mut graph = RenderGraph::new(&missing, 640, 360, 60, 1.0, false, 1.0);
+        let err = graph.fade_suffix(&clip, &[]).unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("could not write visual fade curve"));
+        std::fs::remove_dir_all(job).unwrap();
+    }
+
+    /// Actual TS render requests and continuous-alpha oracle, real render_core()
+    /// MP4s. Pre-fix success means a fractional-frame fade mismatch is reproduced.
+    #[tokio::test]
+    #[ignore = "runs real FFmpeg renders and writes evidence"]
+    async fn visual_fade_frame_grid_parity_evidence() {
+        let phase =
+            std::env::var("FULLMOON_VISUAL_FADE_GRID_PHASE").unwrap_or_else(|_| "post-fix".into());
+        assert!(phase == "pre-fix" || phase == "post-fix");
+        let evidence = evidence_dir().join("visual-fade-frame-grid");
+        let out = evidence.join(&phase);
+        let model: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(out.join("model.json")).unwrap()).unwrap();
+        let root = scratch_dir("visual-fade-grid-evidence");
+        let assets = imported_assets(
+            &root,
+            &evidence.join("fixtures"),
+            &["green.mp4", "red.mp4", "green.png"],
+        )
+        .await;
+        let mut rows = Vec::new();
+        let mut log = Vec::new();
+        for case in model["cases"].as_array().unwrap() {
+            let name = case["name"].as_str().unwrap();
+            let mut req: StudioRenderRequest = serde_json::from_slice(
+                &std::fs::read(out.join(format!("{name}.request.json"))).unwrap(),
+            )
+            .unwrap();
+            let id_map: HashMap<String, String> = req
+                .project
+                .assets
+                .iter()
+                .map(|a| (a.id.clone(), asset_by_name(&assets, &a.name).id.clone()))
+                .collect();
+            for track in &mut req.project.tracks {
+                for clip in &mut track.clips {
+                    clip.asset_id = clip.asset_id.as_ref().map(|id| id_map[id].clone());
+                }
+            }
+            req.project.assets = assets.clone();
+            let rendered = run_evidence_render(&root, &out, name, &req, &mut log).await;
+            let command_out = out.join(format!("{name}.commands"));
+            std::fs::create_dir_all(&command_out).unwrap();
+            for entry in
+                std::fs::read_dir(Path::new(&rendered.filter_graph_path).parent().unwrap()).unwrap()
+            {
+                let path = entry.unwrap().path();
+                if path.extension().is_some_and(|e| e == "cmd") {
+                    std::fs::copy(&path, command_out.join(path.file_name().unwrap())).unwrap();
+                }
+            }
+            let decoded = std::process::Command::new("ffmpeg")
+                .args(["-v", "error", "-threads", "1", "-filter_threads", "1", "-i"])
+                .arg(out.join(format!("{name}.mp4")))
+                .args(["-map", "0:v", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
+                .output()
+                .unwrap();
+            assert!(
+                decoded.status.success(),
+                "{}",
+                String::from_utf8_lossy(&decoded.stderr)
+            );
+            let frame_bytes = 640 * 360 * 3;
+            assert_eq!(decoded.stdout.len() % frame_bytes, 0);
+            let mut samples = Vec::new();
+            let mut max_delta = 0.0_f64;
+            for sample in case["samples"].as_array().unwrap() {
+                let frame = sample["frame"].as_u64().unwrap() as usize;
+                assert!(
+                    (frame + 1) * frame_bytes <= decoded.stdout.len(),
+                    "missing frame {frame}: {name}"
+                );
+                let rgb = mean_rgb_in_region(
+                    &decoded.stdout[frame * frame_bytes..(frame + 1) * frame_bytes],
+                    640,
+                    360,
+                    0.48,
+                    0.52,
+                    0.48,
+                    0.52,
+                );
+                let expected: [f64; 3] =
+                    std::array::from_fn(|i| sample["expectedRgb"][i].as_f64().unwrap());
+                let delta = (0..3)
+                    .map(|i| (rgb[i] - expected[i]).abs())
+                    .fold(0.0_f64, f64::max);
+                max_delta = max_delta.max(delta);
+                samples.push(serde_json::json!({"frame":frame,"time":sample["time"],"layers":sample["layers"],"expectedRgb":expected,"actualRgb":rgb,"maxChannelDelta":delta}));
+            }
+            let control = case["control"].as_bool().unwrap();
+            let pass = if phase == "pre-fix" && !control {
+                max_delta > 10.0
+            } else {
+                max_delta <= 5.0
+            };
+            rows.push(serde_json::json!({"case":name,"fps":case["fps"],"control":control,"samples":samples,
+                "maxChannelDelta":max_delta,"decodedFrames":decoded.stdout.len()/frame_bytes,"outputSize":rendered.size_bytes,"pass":pass}));
+        }
+        let pass = rows.iter().all(|r| r["pass"] == true);
+        let summary = serde_json::json!({"phase":phase,"rows":rows,"renderLog":log,"pass":pass,
+            "oracle":"actual TS visualClipsAt()+transformAt()/transitionAlpha() at frame/fps, RGB-over #070B1A","maxAllowedChannelDelta":5});
+        std::fs::write(
+            out.join("ffmpeg.json"),
+            serde_json::to_vec_pretty(&summary).unwrap(),
+        )
+        .unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+        assert!(pass, "{}", serde_json::to_string_pretty(&summary).unwrap());
+    }
+
+    #[test]
+    fn source_eof_padding_precedes_fps_and_covers_the_clip() {
+        let job = scratch_dir("source-eof-order");
+        for fps in [24, 30, 60] {
+            for source_fps in [5.0, 30.0, 60.0] {
+                for speed in [0.25, 1.0, 2.0, 4.0] {
+                    let mut clip = video_clip("held", Some("vid"), 0.2, 0.05 / speed + 0.4);
+                    clip.source_span = 0.05;
+                    clip.speed = speed;
+                    clip.freeze = 0.4;
+                    let mut project = base_project("eof", 640, 360, fps);
+                    project.tracks.push(StudioTrack {
+                        id: "video".into(),
+                        kind: StudioTrackKind::Video,
+                        clips: vec![clip.clone()],
+                        ..StudioTrack::default()
+                    });
+                    let resolved = HashMap::from([(
+                        "vid".into(),
+                        ResolvedMedia {
+                            path: PathBuf::from("/tmp/eof.mp4"),
+                            kind: StudioAssetKind::Video,
+                            fps: source_fps,
+                            duration_sec: 2.0,
+                            video_duration_sec: 2.0,
+                            has_audio: false,
+                            peak: 0.0,
+                        },
+                    )]);
+                    let plan =
+                        build_render_plan(&project, &resolved, &job, 640, 360, fps, 1.0).unwrap();
+                    let source = plan
+                        .script
+                        .split(';')
+                        .find(|s| s.contains("[0:v]"))
+                        .unwrap();
+                    let pad = source
+                        .find("tpad=stop_mode=clone:")
+                        .expect("EOF must retain a frame");
+                    let resample = source.find(&format!("fps={fps}")).unwrap();
+                    let retime = source.find("setpts=(PTS-STARTPTS)").unwrap();
+                    assert!(pad < retime && retime < resample,
+                        "retain frame-rate metadata and a decoded picture before retiming/fps: {source}");
+                    assert!(
+                        source.contains(&format!("stop_duration={:.4}", clip.duration * speed)),
+                        "the downstream trim must bound a full-clip EOF safety pad: {source}"
+                    );
+                    assert!(source.contains(&format!(",trim=duration={:.4}", clip.duration)));
+                }
+            }
+        }
+        std::fs::remove_dir_all(job).unwrap();
+    }
+
+    /// Actual TS model requests, production render_core(), and decoded MP4 pixels.
+    #[tokio::test]
+    #[ignore = "runs real FFmpeg renders and writes evidence"]
+    async fn source_eof_frame_parity_evidence() {
+        let phase =
+            std::env::var("FULLMOON_SOURCE_EOF_PHASE").unwrap_or_else(|_| "post-fix".into());
+        assert!(phase == "pre-fix" || phase == "post-fix");
+        let evidence = evidence_dir().join("source-eof-frame");
+        let out = evidence.join(&phase);
+        let model: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(out.join("model.json")).unwrap()).unwrap();
+        let root = scratch_dir("source-eof-evidence");
+        let assets = imported_assets(
+            &root,
+            &evidence.join("fixtures"),
+            &["red-60.mp4", "red-30.mp4", "red-5.mp4"],
+        )
+        .await;
+        let mut rows = Vec::new();
+        let mut log = Vec::new();
+        for case in model["cases"].as_array().unwrap() {
+            let name = case["name"].as_str().unwrap();
+            let mut req: StudioRenderRequest = serde_json::from_slice(
+                &std::fs::read(out.join(format!("{name}.request.json"))).unwrap(),
+            )
+            .unwrap();
+            let id_map: HashMap<String, String> = req
+                .project
+                .assets
+                .iter()
+                .map(|a| (a.id.clone(), asset_by_name(&assets, &a.name).id.clone()))
+                .collect();
+            for track in &mut req.project.tracks {
+                for clip in &mut track.clips {
+                    clip.asset_id = clip.asset_id.as_ref().map(|id| id_map[id].clone());
+                }
+            }
+            req.project.assets = assets.clone();
+            let rendered = run_evidence_render(&root, &out, name, &req, &mut log).await;
+            let command_out = out.join(format!("{name}.commands"));
+            std::fs::create_dir_all(&command_out).unwrap();
+            for entry in
+                std::fs::read_dir(Path::new(&rendered.filter_graph_path).parent().unwrap()).unwrap()
+            {
+                let path = entry.unwrap().path();
+                if path.extension().is_some_and(|e| e == "cmd") {
+                    std::fs::copy(&path, command_out.join(path.file_name().unwrap())).unwrap();
+                }
+            }
+            let decoded = std::process::Command::new("ffmpeg")
+                .args(["-v", "error", "-threads", "1", "-filter_threads", "1", "-i"])
+                .arg(out.join(format!("{name}.mp4")))
+                .args(["-map", "0:v", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
+                .output()
+                .unwrap();
+            assert!(
+                decoded.status.success(),
+                "{}",
+                String::from_utf8_lossy(&decoded.stderr)
+            );
+            let frame_bytes = 640 * 360 * 3;
+            assert_eq!(decoded.stdout.len() % frame_bytes, 0);
+            let mut samples = Vec::new();
+            let mut max_delta = 0.0_f64;
+            for sample in case["samples"].as_array().unwrap() {
+                let frame = sample["frame"].as_u64().unwrap() as usize;
+                assert!(
+                    (frame + 1) * frame_bytes <= decoded.stdout.len(),
+                    "missing frame {frame}: {name}"
+                );
+                let rgb = mean_rgb_in_region(
+                    &decoded.stdout[frame * frame_bytes..(frame + 1) * frame_bytes],
+                    640,
+                    360,
+                    0.48,
+                    0.52,
+                    0.48,
+                    0.52,
+                );
+                let expected: [f64; 3] =
+                    std::array::from_fn(|i| sample["expectedRgb"][i].as_f64().unwrap());
+                let delta = (0..3)
+                    .map(|i| (rgb[i] - expected[i]).abs())
+                    .fold(0.0_f64, f64::max);
+                max_delta = max_delta.max(delta);
+                samples.push(serde_json::json!({"frame":frame,"time":sample["time"],
+                    "sourceTargets":sample["targets"],"expectedRgb":expected,"actualRgb":rgb,"maxChannelDelta":delta}));
+            }
+            rows.push(
+                serde_json::json!({"case":name,"control":case["control"] == true,
+                "samples":samples,"maxChannelDelta":max_delta,"matchesPreview":max_delta <= 5.0,
+                "decodedFrames":decoded.stdout.len()/frame_bytes,"outputSize":rendered.size_bytes}),
+            );
+        }
+        let controls_ok = rows
+            .iter()
+            .filter(|r| r["control"] == true)
+            .all(|r| r["matchesPreview"] == true);
+        let mismatch_reproduced = rows
+            .iter()
+            .any(|r| r["control"] == false && r["maxChannelDelta"].as_f64().unwrap() > 10.0);
+        let pass = controls_ok
+            && if phase == "pre-fix" {
+                mismatch_reproduced
+            } else {
+                rows.iter().all(|r| r["matchesPreview"] == true)
+            };
+        let summary = serde_json::json!({"phase":phase,"rows":rows,"renderLog":log,"pass":pass,
+            "oracle":"actual TS previewSourceTarget(), visualClipsAt(), transformAt()/transitionAlpha(); source red until 0.4s then green",
+            "maxAllowedChannelDelta":5});
+        std::fs::write(
+            out.join("ffmpeg.json"),
+            serde_json::to_vec_pretty(&summary).unwrap(),
+        )
+        .unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+        assert!(pass, "{}", serde_json::to_string_pretty(&summary).unwrap());
+    }
+
+
 }

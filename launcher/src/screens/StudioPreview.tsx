@@ -15,14 +15,18 @@ import { StudioTransformGizmo } from "./StudioTransformGizmo";
 import { studioPeakCache } from "../studio/cache.ts";
 import {
   COLOR_PRESETS,
+  applySilentAssetAudio,
   audioGainAt,
   audioMeterLevel,
   audioMixAt,
+  audioProbeHasStream,
   formatStudioTime,
   peakFromBuckets,
   previewAudioSignature,
   previewMediaRate,
   projectDuration,
+  previewSeekTime,
+  previewSourceTarget,
   projectHasAudio,
   STUDIO_LIMITER_OVERSAMPLE,
   stereoDownmixTaps,
@@ -203,11 +207,7 @@ const PreviewMedia = memo(function PreviewMedia({
   const tr = transformAt(clip, localTime, siblings);
   const base = baseDuration(clip);
   const frozen = clip.freeze > 0 && localTime >= base;
-  const sourceAt = Math.min(
-    Math.max(0, clip.sourceSpan - 0.04),
-    Math.max(0, Math.min(localTime, base) * clip.speed),
-  );
-  const target = clip.sourceStart + sourceAt;
+  const target = previewSourceTarget(clip, localTime, asset);
 
   const mediaRate = previewMediaRate(clip.speed, playbackRate);
   const reverse = playing && playbackRate < 0;
@@ -241,7 +241,10 @@ const PreviewMedia = memo(function PreviewMedia({
     });
     if (decision.seek) {
       try {
-        el.currentTime = decision.syncTarget;
+        // Aim just inside the frame: Chromium truncates currentTime to whole
+        // microseconds and shows the last frame at/before it, so an exact
+        // frame timestamp would present the previous frame.
+        el.currentTime = previewSeekTime(decision.syncTarget);
         lastVideoSeekAt.current.set(el, now);
       } catch {
         /* metadata still loading */
@@ -257,7 +260,9 @@ const PreviewMedia = memo(function PreviewMedia({
 
   /* Only the active clip range is decoded. The <video> elements mount/unmount
    * with the playhead, never one per timeline clip. The background copy mounts
-   * separately on 9:16, so it needs the same seek, rate and transport sync. */
+   * separately whenever `backgroundBlur` is set (any canvas aspect, matching
+   * Rust `build_media_layer()`), so it needs the same seek, rate and transport
+   * sync as the foreground element. */
   useEffect(() => {
     if (video.current) syncVideo(video.current);
     if (bgVideo.current) syncVideo(bgVideo.current);
@@ -353,7 +358,7 @@ const PreviewMedia = memo(function PreviewMedia({
   return (
     <>
       {chromaFilter && chromaMatrix && chromaRamp && <ChromaKeyFilter id={chromaFilter} matrix={chromaMatrix} ramp={chromaRamp} />}
-      {shorts && clip.backgroundBlur && (clip.kind === "media" || clip.kind === "image") && (
+      {clip.backgroundBlur && (clip.kind === "media" || clip.kind === "image") && (
         <div className="studio-layer-bg" aria-hidden style={{ opacity: bgOpacity }}>
           {url && clip.kind === "image" && <img src={url} alt="" />}
           {url && clip.kind === "media" && (
@@ -434,6 +439,10 @@ const previewPeakCache = new Map<string, number>();
  * studio_peaks reports it from the same probe/cache that produced the peak so
  * the preview still builds the explicit FFmpeg stereo downmix. */
 const previewChannelsCache = new Map<string, number>();
+/* Assets whose `studio_peaks` probe returned no audio stream (empty buckets,
+ * zero channels). Kept module-wide so a remounted preview that hits
+ * previewPeakCache(0) does not forget the silence verdict and duck again. */
+const previewSilenceCache = new Set<string>();
 const previewTrimCache = new Map<string, number>();
 let previewTrimInFlight = false;
 
@@ -479,6 +488,7 @@ function PreviewAudio({
   url,
   playing,
   playbackRate,
+  asset,
 }: {
   clip: StudioClip;
   localTime: number;
@@ -489,6 +499,8 @@ function PreviewAudio({
   url: string;
   playing: boolean;
   playbackRate: number;
+  /** asset metadata for the shared frame-grid in-point / EOF preview target */
+  asset?: Pick<StudioAsset, "kind" | "durationSec" | "fps">;
 }) {
   const audio = useRef<HTMLAudioElement>(null);
   const graph = useRef<PreviewAudioGraph | null>(null);
@@ -497,11 +509,10 @@ function PreviewAudio({
   gainRef.current = gain;
   const base = baseDuration(clip);
   const frozen = clip.freeze > 0 && localTime >= base;
-  const sourceAt = Math.min(
-    Math.max(0, clip.sourceSpan - 0.04),
-    Math.max(0, Math.min(localTime, base) * clip.speed),
-  );
-  const target = clip.sourceStart + sourceAt;
+  // Share previewSourceTarget() with the <video> layer so embedded clip audio
+  // also plays through the final 40 ms instead of freezing early while the
+  // FFmpeg export continues to `source_span`.
+  const target = previewSourceTarget(clip, localTime, asset);
   const mediaRate = previewMediaRate(clip.speed, playbackRate);
   const reverse = playing && playbackRate < 0;
   const signedMediaRate = reverse ? -mediaRate : mediaRate;
@@ -816,6 +827,7 @@ function PreviewStage({
               localTime={localTime}
               gain={gain}
               trim={trim}
+              asset={asset}
               channels={asset?.channels || assetChannels[clip.assetId ?? ""] || 0}
               url={url}
               playing={playing}
@@ -895,9 +907,19 @@ export function StudioPreview(props: StudioPreviewProps) {
   const { t } = useT();
   const [assetPeaks, setAssetPeaks] = useState<Record<string, number>>({});
   const [assetChannels, setAssetChannels] = useState<Record<string, number>>({});
+  const [silentAssets, setSilentAssets] = useState<Record<string, boolean>>({});
   const [previewTrim, setPreviewTrim] = useState(1);
   const audioSignature = useMemo(() => previewAudioSignature(project, capped), [project, capped]);
-  const hasAudio = useMemo(() => projectHasAudio(project, assets), [project, assets]);
+  /* Clip-library assets arrive with `hasAudio: true` because the saved-clip
+   * index stores no stream metadata. `studio_peaks` re-probes the file and
+   * reports `buckets: [], channels: 0` when there is no audio stream; overlay
+   * that result so the preview mix, meter and `<audio>` mount match the
+   * exporter (which never ducks for a silent recording). */
+  const effectiveAssets = useMemo(
+    () => applySilentAssetAudio(assets, silentAssets),
+    [assets, silentAssets],
+  );
+  const hasAudio = useMemo(() => projectHasAudio(project, effectiveAssets), [project, effectiveAssets]);
   useEffect(() => {
     let live = true;
     const audioAssets = project.assets.filter((asset) => asset.hasAudio);
@@ -908,12 +930,18 @@ export function StudioPreview(props: StudioPreviewProps) {
     const load = async () => {
       const next: Record<string, number> = {};
       const nextChannels: Record<string, number> = {};
+      const nextSilent: Record<string, boolean> = {};
       let changed = false;
       let channelsChanged = false;
+      let silentChanged = false;
       for (const asset of audioAssets) {
         if ((asset.channels ?? 0) === 0 && previewChannelsCache.has(asset.id)) {
           nextChannels[asset.id] = previewChannelsCache.get(asset.id) ?? 0;
           channelsChanged = true;
+        }
+        if (previewSilenceCache.has(asset.id)) {
+          nextSilent[asset.id] = true;
+          silentChanged = true;
         }
         let peak = previewPeakCache.get(asset.id);
         if (peak === undefined) {
@@ -931,6 +959,11 @@ export function StudioPreview(props: StudioPreviewProps) {
                 channelsChanged = true;
               }
             }
+            if (audioProbeHasStream(result) === false) {
+              previewSilenceCache.add(asset.id);
+              nextSilent[asset.id] = true;
+              silentChanged = true;
+            }
           } catch {
             /* no peak cache yet: normalize stays at unity until it loads */
           }
@@ -942,6 +975,7 @@ export function StudioPreview(props: StudioPreviewProps) {
       }
       if (live && changed) setAssetPeaks((prev) => ({ ...prev, ...next }));
       if (live && channelsChanged) setAssetChannels((prev) => ({ ...prev, ...nextChannels }));
+      if (live && silentChanged) setSilentAssets((prev) => ({ ...prev, ...nextSilent }));
     };
     void load();
     return () => {
@@ -1030,7 +1064,7 @@ export function StudioPreview(props: StudioPreviewProps) {
 
       <PreviewStage
         project={project}
-        assets={assets}
+        assets={effectiveAssets}
         assetUrls={assetUrls}
         assetPeaks={assetPeaks}
         assetChannels={assetChannels}
@@ -1085,7 +1119,7 @@ export function StudioPreview(props: StudioPreviewProps) {
           </button>
         </div>
       </div>
-      <AudioMeter project={project} assets={assets} assetPeaks={assetPeaks} clock={playheadClock} playing={playing} />
+      <AudioMeter project={project} assets={effectiveAssets} assetPeaks={assetPeaks} clock={playheadClock} playing={playing} />
     </section>
   );
 }

@@ -823,6 +823,174 @@ test("E1: .fmproj codec rejects corrupt/partial/future files and migrates legacy
   assert.match(mock, /studio project store is corrupt/);
 });
 
+test("E1: legacy clip effect enums normalize to preview/Rust defaults", () => {
+  // v0/legacy project JSON predates the universal effect fields. Rust's
+  // serde defaults fill absent keys (Normal/Contain/None/false); the TS
+  // loader must canonicalize the same values so the preview envelope never
+  // reads `undefined` as an active effect.
+  const LEGACY_EFFECT_KEYS = [
+    "blend",
+    "fit",
+    "colorPreset",
+    "transition",
+    "transitionDuration",
+    "backgroundBlur",
+    "normalize",
+    "ducking",
+  ] as const;
+  const makeProject = () => {
+    let project = model.createBlankProject("legacy-effects");
+    project.width = 640;
+    project.height = 360;
+    project.fps = 30;
+    project.aspect = "16:9";
+    project.autoCrossfade = false;
+    const track = project.tracks.find((item) => item.kind === "video")!;
+    project = model.addClip(project, track.id, model.blankClip({ id: "v1", start: 0, duration: 2 }));
+    project = model.addClip(project, track.id, model.blankClip({ id: "v2", start: 2, duration: 2 }));
+    return project;
+  };
+  const reference = makeProject();
+  const referenceSiblings = reference.tracks[0].clips;
+  const referenceClip = referenceSiblings.find((clip) => clip.id === "v1")!;
+
+  const raw = JSON.parse(JSON.stringify(reference)) as {
+    tracks: Array<{ clips: Array<Record<string, unknown>> }>;
+  };
+  for (const track of raw.tracks) {
+    for (const clip of track.clips) {
+      for (const key of LEGACY_EFFECT_KEYS) delete clip[key];
+    }
+  }
+  const decoded = projectFile.decodeProjectValue(raw);
+  if (!decoded.ok) assert.fail(`legacy decode failed: ${decoded.code}: ${decoded.message}`);
+  const legacyTrack = decoded.project.tracks[0];
+  const legacyClip = legacyTrack.clips.find((clip) => clip.id === "v1")!;
+  assert.equal(legacyClip.blend, "normal");
+  assert.equal(legacyClip.fit, "contain");
+  assert.equal(legacyClip.colorPreset, "none");
+  assert.equal(legacyClip.transition, "none");
+  assert.equal(legacyClip.transitionDuration, 0.35);
+  assert.equal(legacyClip.backgroundBlur, false);
+  assert.equal(legacyClip.normalize, false);
+  assert.equal(legacyClip.ducking, false);
+
+  // A missing transition used to trip `clip.transition !== "none"`, adding a
+  // 0.35 s fade-out to the preview opacity and audio gain of every non-final
+  // clip while Rust `clip_fades()` (Transition::None) exported no fade.
+  for (const time of [0, 0.4, 1.7, 1.8, 1.9, 1.9667]) {
+    const expected = model.transitionAlpha(referenceClip, referenceSiblings, time);
+    assert.equal(expected, 1, `reference clip must stay opaque at ${time}`);
+    assert.equal(model.transitionAlpha(legacyClip, legacyTrack.clips, time), expected, `legacy alpha at ${time}`);
+    assert.equal(model.transformAt(legacyClip, time, legacyTrack.clips).opacity, 1, `legacy opacity at ${time}`);
+    assert.equal(model.clipAudioGain(legacyClip, time, false, 0, legacyTrack.clips), 1, `legacy gain at ${time}`);
+  }
+
+  // Unknown enum strings survive the shape check too. Rust serde rejects the
+  // whole file (`unknown variant`), so a TS save/recovery of such a project
+  // must clamp them to the same defaults instead of echoing them back.
+  const invalidRaw = JSON.parse(JSON.stringify(reference)) as typeof raw;
+  for (const track of invalidRaw.tracks) {
+    for (const clip of track.clips) {
+      clip.blend = "sparkle";
+      clip.fit = "stretch";
+      clip.colorPreset = "neon";
+      clip.transition = "spin";
+      clip.backgroundBlur = "yes";
+      clip.normalize = 1;
+      clip.ducking = "true";
+    }
+  }
+  const invalid = projectFile.decodeProjectValue(invalidRaw);
+  if (!invalid.ok) assert.fail(`invalid enum decode failed: ${invalid.code}: ${invalid.message}`);
+  const invalidClip = invalid.project.tracks[0].clips.find((clip) => clip.id === "v1")!;
+  assert.equal(invalidClip.blend, "normal");
+  assert.equal(invalidClip.fit, "contain");
+  assert.equal(invalidClip.colorPreset, "none");
+  assert.equal(invalidClip.transition, "none");
+  assert.equal(invalidClip.backgroundBlur, false);
+  assert.equal(invalidClip.normalize, false);
+  assert.equal(invalidClip.ducking, false);
+  assert.equal(model.transitionAlpha(invalidClip, invalid.project.tracks[0].clips, 1.9), 1);
+
+  // Save -> reload keeps the canonical values in the .fmproj envelope.
+  const savedLegacy = projectFile.encodeProjectFile(decoded.project);
+  assert.match(savedLegacy, /"transition": "none"/);
+  assert.match(savedLegacy, /"fit": "contain"/);
+  const reloaded = projectFile.decodeProjectFile(savedLegacy);
+  if (!reloaded.ok) assert.fail(`legacy reload failed: ${reloaded.code}: ${reloaded.message}`);
+  const reloadedClip = reloaded.project.tracks[0].clips.find((clip) => clip.id === "v1")!;
+  assert.equal(reloadedClip.blend, "normal");
+  assert.equal(reloadedClip.fit, "contain");
+  assert.equal(reloadedClip.colorPreset, "none");
+  assert.equal(reloadedClip.transition, "none");
+  assert.equal(reloadedClip.backgroundBlur, false);
+  assert.equal(reloadedClip.normalize, false);
+  assert.equal(reloadedClip.ducking, false);
+  const savedInvalid = projectFile.encodeProjectFile(invalid.project);
+  for (const bad of ["sparkle", "stretch", "neon", "spin", '"backgroundBlur": "yes"', '"normalize": 1']) {
+    assert.equal(savedInvalid.includes(bad), false, `saved project echoed ${bad}`);
+  }
+
+  // The same missing `fit` mis-culled lower tracks in the preview: a 16:9
+  // mp4 on a 9:16 stage is contain-fitted (letterboxed), yet without `fit`
+  // coversPreviewStage() fell through to the cover path and dropped the
+  // track below it, while FFmpeg (StudioFit::Contain default) draws it.
+  let layered = model.createBlankProject("legacy-fit-occlusion");
+  layered.width = 640;
+  layered.height = 360;
+  layered.fps = 30;
+  layered.aspect = "9:16";
+  layered.autoCrossfade = false;
+  const mp4: StudioAsset = {
+    id: "asset-top-mp4", name: "top.mp4", kind: "video", path: "/media/top.mp4", url: "blob:top",
+    durationSec: 4, width: 1920, height: 1080, fps: 30, hasAudio: false, sizeBytes: 1,
+  };
+  const still: StudioAsset = {
+    id: "asset-lower-img", name: "lower.png", kind: "image", path: "/media/lower.png",
+    durationSec: 4, width: 320, height: 320, fps: 0, hasAudio: false, sizeBytes: 1,
+  };
+  layered.assets = [mp4, still];
+  const topTrack = layered.tracks[0];
+  layered = model.addClip(layered, topTrack.id, model.blankClip({
+    id: "clip-top", kind: "media", assetId: "asset-top-mp4", name: "top.mp4", start: 0, duration: 2, sourceSpan: 2, keyframes: [],
+  }));
+  layered = model.addTrack(layered, "video", "Lower");
+  const lowerTrack = layered.tracks.find((track) => track.name === "Lower")!;
+  layered = model.addClip(layered, lowerTrack.id, model.blankClip({
+    id: "clip-lower", kind: "image", assetId: "asset-lower-img", name: "lower.png", start: 0, duration: 2, sourceSpan: 0, keyframes: [],
+  }));
+  const layeredAssets = Object.fromEntries(layered.assets.map((asset) => [asset.id, asset]));
+  // Decoded projects drop transient asset.url handles; the preview resolves
+  // them through the session URL map (StudioPreview's assetUrls argument).
+  const previewUrls = { "asset-top-mp4": mp4.url! };
+  assert.deepEqual(
+    model.visiblePreviewClipsAt(layered, 1, layeredAssets, previewUrls).map((item) => item.clip.id),
+    ["clip-lower", "clip-top"],
+    "explicit contain keeps both layers",
+  );
+  const occludedRaw = JSON.parse(JSON.stringify(layered)) as typeof raw;
+  for (const track of occludedRaw.tracks) {
+    for (const clip of track.clips) delete clip.fit;
+  }
+  const occluded = projectFile.decodeProjectValue(occludedRaw);
+  if (!occluded.ok) assert.fail(`occlusion decode failed: ${occluded.code}: ${occluded.message}`);
+  assert.equal(occluded.project.tracks[0].clips[0].fit, "contain");
+  const occludedAssets = Object.fromEntries(occluded.project.assets.map((asset) => [asset.id, asset]));
+  assert.deepEqual(
+    model.visiblePreviewClipsAt(occluded.project, 1, occludedAssets, previewUrls).map((item) => item.clip.id),
+    ["clip-lower", "clip-top"],
+    "a legacy clip without fit must stay contain-fitted and keep the lower track",
+  );
+
+  // Rust mirrors the same serde defaults for the missing-key legacy shape.
+  const production = studioRs.slice(0, studioRs.indexOf("#[cfg(test)]"));
+  assert.ok(production.includes("pub blend: StudioBlend,"));
+  assert.ok(production.includes("pub fit: StudioFit,"));
+  assert.ok(production.includes("pub transition: StudioTransition,"));
+  assert.ok(production.includes("Self::Normal") && production.includes("Self::Contain"));
+});
+
 test("E1: native .fmproj persistence mirrors the TS envelope and keeps legacy JSON readable", () => {
   const production = studioRs.slice(0, studioRs.indexOf("#[cfg(test)]"));
 
@@ -1688,6 +1856,94 @@ test("E1: persisted keyframes are sanitized, clamped and sorted before transform
   assert.ok(Object.values(tr).every((value) => Number.isFinite(value)));
 });
 
+test("E3: editor enforces the exporter's 256-keyframe limit in preview and Inspector", () => {
+  const MAX_KEYFRAMES = 256;
+  assert.equal(model.MAX_KEYFRAMES_PER_CLIP, MAX_KEYFRAMES, "TS cap must match Rust normalize_project()");
+
+  // 256 linear opacity=1 keyframes over 0..0.6 s plus a 257th opacity=0 at
+  // 1.0 s, intentionally supplied in reverse order. Normalization must sort
+  // and dedupe first, then keep the 256 earliest chronological keyframes so
+  // the editor previews the same curve the FFmpeg expression builder exports.
+  const baseFrames = Array.from({ length: MAX_KEYFRAMES }, (_, index) => ({
+    ...model.makeKeyframe((index * 0.6) / (MAX_KEYFRAMES - 1), { opacity: 1 }),
+    id: `kf-${String(index).padStart(3, "0")}`,
+    easing: "linear" as const,
+  }));
+  const tail = { ...model.makeKeyframe(1, { opacity: 0 }), id: "kf-tail-over-cap", easing: "linear" as const };
+  let raw = model.createBlankProject("kf-limit");
+  raw.width = 640;
+  raw.height = 360;
+  raw.fps = 30;
+  const videoTrack = raw.tracks.find((track) => track.kind === "video")!;
+  videoTrack.clips = [
+    model.blankClip({
+      id: "limit-clip",
+      kind: "image",
+      start: 0,
+      duration: 1,
+      volume: 0,
+      opacity: 1,
+      keyframes: [tail, ...baseFrames].reverse(),
+    }),
+  ];
+  const clean = model.normalizeProject(raw);
+  const clip = model.locateClip(clean, "limit-clip")!.clip;
+  assert.equal(clip.keyframes.length, MAX_KEYFRAMES, "normalizeProject must cap persisted keyframes");
+  assert.ok(!clip.keyframes.some((keyframe) => keyframe.id === "kf-tail-over-cap"), "the 257th chronological keyframe is dropped");
+  assert.equal(clip.keyframes[0].at, 0);
+  assert.ok(clip.keyframes[MAX_KEYFRAMES - 1].at <= 0.600001, "sorting must happen before truncation");
+  assert.deepEqual(
+    clip.keyframes.map((keyframe) => keyframe.at),
+    [...clip.keyframes.map((keyframe) => keyframe.at)].sort((a, b) => a - b),
+    "the kept keyframes stay chronologically sorted",
+  );
+  assert.equal(model.transformAt(clip, 0.9).opacity, 1, "preview holds the capped curve instead of fading to zero");
+
+  // The Inspector's onAddKeyframe path must reject a 257th keyframe without
+  // creating an undo step or dirtying the project.
+  const atCap = structuredClone(clean);
+  const attempted = model.addKeyframeAt(atCap, "limit-clip", 0.8);
+  assert.equal(attempted.keyframeId, null, "addKeyframeAt must refuse a new keyframe at the cap");
+  assert.equal(attempted.project, atCap, "a refused add returns the original project object");
+  assert.equal(model.locateClip(attempted.project, "limit-clip")!.clip.keyframes.length, MAX_KEYFRAMES);
+  // Re-selecting an existing timestamp still returns its id, and freeing a
+  // slot by removing an interior keyframe allows one new keyframe.
+  const existingAtCap = model.addKeyframeAt(atCap, "limit-clip", baseFrames[MAX_KEYFRAMES - 1].at);
+  assert.ok(existingAtCap.project === atCap && existingAtCap.keyframeId, "an existing timestamp is not a new keyframe");
+  const freed = model.removeKeyframe(atCap, "limit-clip", existingAtCap.keyframeId!);
+  const readded = model.addKeyframeAt(freed, "limit-clip", 0.8);
+  assert.ok(readded.keyframeId, "adding must work again after a slot is freed");
+  assert.equal(model.locateClip(readded.project, "limit-clip")!.clip.keyframes.length, MAX_KEYFRAMES);
+
+  // Inspector disables the Add button at the cap instead of calling a no-op
+  // button and then hiding the hint behind an otherwise enabled control.
+  assert.match(inspector, /MAX_KEYFRAMES_PER_CLIP/);
+  assert.ok(
+    inspector.includes("disabled={clip.keyframes.length >= MAX_KEYFRAMES_PER_CLIP}"),
+    "Inspector Add keyframe button must disable at the cap",
+  );
+  assert.ok(
+    inspector.includes('t("studio.keyframeLimitReached")'),
+    "Inspector must explain why adding is disabled at the cap",
+  );
+  assert.ok(en["studio"].keyframeLimitReached?.trim(), "missing en studio.keyframeLimitReached");
+  assert.ok(ko["studio"].keyframeLimitReached?.trim(), "missing ko studio.keyframeLimitReached");
+  assert.ok(en["studio"].keyframeLimitHint?.trim(), "missing en studio.keyframeLimitHint");
+  assert.ok(ko["studio"].keyframeLimitHint?.trim(), "missing ko studio.keyframeLimitHint");
+
+  // Rust must apply the cap after clamp/sort/dedupe, matching TS normalization.
+  assert.ok(studioRs.includes("const MAX_KEYFRAMES_PER_CLIP: usize = 256;"));
+  const normalizeStart = studioRs.indexOf("fn normalize_project(");
+  const normalizeEnd = studioRs.indexOf("fn project_summary(", normalizeStart);
+  assert.ok(normalizeStart >= 0 && normalizeEnd > normalizeStart, "normalize_project() section missing");
+  const normalizeBody = studioRs.slice(normalizeStart, normalizeEnd);
+  assert.ok(!normalizeBody.includes("clip.keyframes.truncate(256);"), "legacy pre-sort truncate must be gone");
+  const dedupeIdx = normalizeBody.indexOf("clip.keyframes = deduped_keyframes;");
+  const capIdx = normalizeBody.indexOf("clip.keyframes.truncate(MAX_KEYFRAMES_PER_CLIP);");
+  assert.ok(dedupeIdx >= 0, "normalize_project dedupe marker missing");
+  assert.ok(capIdx > dedupeIdx, "Rust cap must run after sorting and dedupe");
+});
+
 test("E1: persisted text and sticker metadata are normalized before preview", () => {
   let raw = model.createBlankProject("graphic-normalize");
   raw = model.addTrack(raw, "text");
@@ -1909,6 +2165,173 @@ test("E3: split exactly on a keyframe keeps the boundary keyframe on both halves
   assert.equal(left.keyframes.length + right.keyframes.length, base.keyframes.length + 1);
 });
 
+test("E3: head trimming a keyframed clip keeps the animation anchored at the cut", () => {
+  let project = model.createBlankProject("kf-head-cut");
+  const trackId = project.tracks[0].id;
+  const base = model.blankClip({ id: "kf-cut", start: 0, duration: 4 });
+  base.keyframes = [
+    { ...model.makeKeyframe(0, { scale: 0.3 }), id: "k0", easing: "linear" },
+    { ...model.makeKeyframe(2, { scale: 0.9 }), id: "k1", easing: "linear" },
+    { ...model.makeKeyframe(4, { scale: 0.3 }), id: "k2", easing: "linear" },
+  ];
+  project = model.addClip(project, trackId, base);
+
+  // Head trim on a keyframe boundary must equal splitClipAt() + discard-left:
+  // the animation stays glued to the same timeline/source moments instead of
+  // sliding later, and keyframes past the new duration must not collapse onto
+  // the last frame (the pre-fix trim left [0,2,4] in place, so normalizeProject
+  // clamped the 4s keyframe onto 2s and flattened the whole curve to 0.3).
+  const trimmed = model.trimClip(project, "kf-cut", "start", 2);
+  const trimmedClip = model.locateClip(trimmed, "kf-cut")!.clip;
+  assert.equal(trimmedClip.start, 2);
+  assert.ok(Math.abs(trimmedClip.duration - 2) < 1e-9);
+  assert.deepEqual(trimmedClip.keyframes.map((k) => k.at), [0, 2]);
+  assert.deepEqual(trimmedClip.keyframes.map((k) => k.scale), [0.9, 0.3]);
+  assert.deepEqual(trimmedClip.keyframes.map((k) => k.id), ["k1", "k2"], "surviving keyframes keep their ids");
+  const split = model.splitClipAt(project, "kf-cut", 2);
+  const splitRight = model.locateClip(split.project, split.rightId!)!.clip;
+  assert.deepEqual(
+    trimmedClip.keyframes.map((k) => [k.at, k.scale]),
+    splitRight.keyframes.map((k) => [k.at, k.scale]),
+    "head trim must match the split right half",
+  );
+  for (const t of [2, 2.5, 3, 3.5]) {
+    assert.ok(
+      Math.abs(model.transformAt(trimmedClip, t - 2).scale - model.transformAt(base, t).scale) < 1e-9,
+      `trimmed animation drifted from the source at timeline ${t}`,
+    );
+  }
+
+  // Trimming between keyframes samples the in-point value so the first frame
+  // keeps what the clip showed there (pre-fix it snapped to the last keyframe).
+  const between = model.trimClip(project, "kf-cut", "start", 2.5);
+  const betweenClip = model.locateClip(between, "kf-cut")!.clip;
+  assert.deepEqual(betweenClip.keyframes.map((k) => k.at), [0, 1.5]);
+  assert.ok(Math.abs(betweenClip.keyframes[0].scale - 0.75) < 1e-9);
+  assert.ok(Math.abs(betweenClip.keyframes[1].scale - 0.3) < 1e-9);
+  assert.equal(betweenClip.keyframes[0].easing, "linear", "sampled in-point keeps the segment easing");
+  for (const t of [2.5, 3, 3.5]) {
+    assert.ok(
+      Math.abs(model.transformAt(betweenClip, t - 2.5).scale - model.transformAt(base, t).scale) < 1e-9,
+      `between-keyframe trim drifted at timeline ${t}`,
+    );
+  }
+  // The split right half of the same cut starts with the same sampled value.
+  const splitBetween = model.splitClipAt(project, "kf-cut", 2.5);
+  const splitBetweenRight = model.locateClip(splitBetween.project, splitBetween.rightId!)!.clip;
+  assert.ok(Math.abs(model.transformAt(splitBetweenRight, 0).scale - 0.75) < 1e-9);
+  assert.ok(Math.abs(model.transformAt(splitBetweenRight, 0.5).scale - 0.6) < 1e-9);
+
+  // Trimming past the last keyframe keeps the value at the new in-point and
+  // preserves the remaining half second of the original curve to the tail.
+  const tail = model.trimClip(project, "kf-cut", "start", 3.5);
+  const tailClip = model.locateClip(tail, "kf-cut")!.clip;
+  assert.deepEqual(tailClip.keyframes.map((k) => k.at), [0, 0.5]);
+  assert.ok(Math.abs(tailClip.keyframes[0].scale - model.transformAt(base, 3.5).scale) < 1e-9);
+  assert.ok(Math.abs(tailClip.keyframes[1].scale - 0.3) < 1e-9);
+
+  // Extending a non-media head back shifts the surviving keyframes later so
+  // they stay on the same timeline moments instead of jumping left.
+  const textBase = model.blankClip({ id: "kf-text", kind: "text", start: 0, duration: 4 });
+  textBase.keyframes = [
+    { ...model.makeKeyframe(0, { scale: 0.3 }), easing: "linear" },
+    { ...model.makeKeyframe(2, { scale: 0.9 }), easing: "linear" },
+    { ...model.makeKeyframe(4, { scale: 0.3 }), easing: "linear" },
+  ];
+  let textProject = model.addClip(project, trackId, textBase);
+  textProject = model.trimClip(textProject, "kf-text", "start", 2);
+  textProject = model.trimClip(textProject, "kf-text", "start", 1);
+  const extended = model.locateClip(textProject, "kf-text")!.clip;
+  assert.equal(extended.start, 1);
+  assert.ok(Math.abs(extended.duration - 3) < 1e-9);
+  assert.deepEqual(extended.keyframes.map((k) => k.at), [1, 3]);
+  assert.ok(Math.abs(model.transformAt(extended, 1).scale - 0.9) < 1e-9, "timeline 2 keeps the 0.9 keyframe");
+
+});
+
+test("E3: end trimming a keyframed clip preserves the curve and cut-frame value", () => {
+  let project = model.createBlankProject("kf-end-cut");
+  const trackId = project.tracks[0].id;
+  const base = model.blankClip({ id: "kf-end", start: 0, duration: 4 });
+  base.keyframes = [
+    { ...model.makeKeyframe(0, { scale: 0.3, posX: -0.2 }), id: "k0", easing: "linear" },
+    { ...model.makeKeyframe(2, { scale: 0.9, posX: 0.3 }), id: "k1", easing: "linear" },
+    { ...model.makeKeyframe(4, { scale: 0.3, posX: 0.0 }), id: "k2", easing: "linear" },
+  ];
+  project = model.addClip(project, trackId, base);
+
+  // Cutting the end between keyframes must sample the transform that was on
+  // screen at the new out-point and keep the exact same curve before it. The
+  // old trim left at=4 on a 3s clip, so normalizeProject clamped it to 3 and
+  // compressed 2..4 into 2..3, changing every frame from 2.0 through 3.0.
+  const trimmed = model.trimClip(project, "kf-end", "end", 3);
+  const clip = model.locateClip(trimmed, "kf-end")!.clip;
+  assert.deepEqual(clip.keyframes.map((k) => k.at), [0, 2, 3]);
+  assert.deepEqual(clip.keyframes.map((k) => k.scale), [0.3, 0.9, 0.6]);
+  assert.deepEqual(clip.keyframes.map((k) => k.id), ["k0", "k1", clip.keyframes[2].id]);
+  assert.equal(clip.keyframes[2].easing, "linear", "the cut keeps the segment's outgoing easing");
+  for (const t of [0, 0.5, 1, 1.5, 2, 2.1, 2.2, 2.5, 2.8, 2.9, 3]) {
+    const before = model.transformAt(base, t);
+    const after = model.transformAt(clip, t);
+    assert.ok(Math.abs(before.scale - after.scale) < 1e-9, `scale drifted at ${t}s`);
+    assert.ok(Math.abs(before.posX - after.posX) < 1e-9, `posX drifted at ${t}s`);
+  }
+
+  // Landing exactly on an existing keyframe keeps that keyframe's value and id
+  // on the new boundary instead of sampling the outgoing segment.
+  const exact = model.trimClip(project, "kf-end", "end", 2);
+  const exactClip = model.locateClip(exact, "kf-end")!.clip;
+  assert.deepEqual(exactClip.keyframes.map((k) => k.at), [0, 2]);
+  assert.deepEqual(exactClip.keyframes.map((k) => k.scale), [0.3, 0.9]);
+  assert.equal(exactClip.keyframes[1].id, "k1");
+  assert.equal(model.transformAt(exactClip, 2).scale, 0.9);
+
+  // Ease-in-out segments sample the exact cut-frame value (0.6 at the 2s..4s
+  // midpoint) instead of jumping to the future 0.3 endpoint, and keep the
+  // outgoing easing on the new boundary keyframe. A partial smoothstep is not
+  // representable by one keyframe pair, so the surviving span only matches the
+  // pre-trim curve at its two endpoints.
+  let easedProject = model.createBlankProject("kf-end-eased");
+  const easedBase = model.blankClip({ id: "kf-eased", start: 0, duration: 4 });
+  easedBase.keyframes = [
+    { ...model.makeKeyframe(0, { scale: 0.3 }), id: "e0", easing: "ease-in-out" },
+    { ...model.makeKeyframe(2, { scale: 0.9 }), id: "e1", easing: "ease-in-out" },
+    { ...model.makeKeyframe(4, { scale: 0.3 }), id: "e2", easing: "ease-in-out" },
+  ];
+  easedProject = model.addClip(easedProject, easedProject.tracks[0].id, easedBase);
+  const easedTrimmed = model.trimClip(easedProject, "kf-eased", "end", 3);
+  const easedClip = model.locateClip(easedTrimmed, "kf-eased")!.clip;
+  assert.ok(Math.abs(easedClip.keyframes[2].scale - 0.6) < 1e-9, "eased cut value must be sampled");
+  assert.equal(easedClip.keyframes[2].easing, "ease-in-out");
+  assert.ok(Math.abs(model.transformAt(easedClip, 2).scale - 0.9) < 1e-9);
+  assert.ok(Math.abs(model.transformAt(easedClip, 3).scale - model.transformAt(easedBase, 3).scale) < 1e-9);
+  assert.ok(
+    Math.abs(
+      model.transformAt(easedClip, 2.25).scale
+        - (0.9 + (0.6 - 0.9) * model.easingValue(0.25, "ease-in-out")),
+    ) < 1e-9,
+    "the sampled tail keeps the segment's ease-in-out shape",
+  );
+
+  // The inspector duration box is the same non-destructive out-point edit.
+  const inspector = model.updateClip(project, "kf-end", { duration: 3 });
+  const inspectorClip = model.locateClip(inspector, "kf-end")!.clip;
+  assert.deepEqual(inspectorClip.keyframes.map((k) => k.at), [0, 2, 3]);
+  assert.ok(Math.abs(inspectorClip.keyframes[2].scale - 0.6) < 1e-9);
+  assert.equal(
+    model.updateClip(trimmed, "kf-end", { duration: 3 }),
+    trimmed,
+    "re-applying the same duration must not bake a second boundary keyframe",
+  );
+
+  // Stretching the end back out does not pull a removed keyframe back from the
+  // dead: the visible curve is the trimmed one, and no keyframe is clamped.
+  const stretched = model.trimClip(trimmed, "kf-end", "end", 5);
+  const stretchedClip = model.locateClip(stretched, "kf-end")!.clip;
+  assert.deepEqual(stretchedClip.keyframes.map((k) => k.at), [0, 2, 3]);
+  assert.ok(Math.abs(model.transformAt(stretchedClip, 4).scale - 0.6) < 1e-9);
+});
+
 test("E3: adding a keyframe at an existing time reuses it instead of creating a duplicate", () => {
   let project = model.createBlankProject("dup-keyframes");
   const trackId = project.tracks[0].id;
@@ -1929,6 +2352,100 @@ test("E3: adding a keyframe at an existing time reuses it instead of creating a 
     3,
     "duplicate keyframe timestamp must not be appended",
   );
+});
+
+test("E3: adding a keyframe does not bake clip fades or transitions into its opacity", () => {
+  // Pre-fix addKeyframeAt() sampled transformAt(), which multiplies the
+  // clip's fade/transition envelope into opacity. The new keyframe therefore
+  // stored the faded value and transformAt() multiplied the same fade a
+  // second time, collapsing the whole opacity curve.
+  let project = model.createBlankProject("kf-add-fade");
+  const trackId = project.tracks[0].id;
+  const clip = model.blankClip({
+    id: "c1",
+    start: 0,
+    duration: 4,
+    opacity: 1,
+    fadeIn: 1,
+    fadeOut: 1,
+    transition: "none",
+    keyframes: [],
+  });
+  project = model.addClip(project, trackId, clip);
+  const times = [0, 0.25, 0.5, 0.75, 1, 2, 3, 3.5, 4];
+  const before = model.locateClip(project, "c1")!.clip;
+  const beforeAlpha = times.map((t) => model.transformAt(before, t).opacity);
+  const added = model.addKeyframeAt(project, "c1", 0.5);
+  assert.ok(added.keyframeId, "middle keyframe must be created");
+  const after = model.locateClip(added.project, "c1")!.clip;
+  assert.deepEqual(after.keyframes.map((k) => k.at), [0, 0.5, 4]);
+  assert.ok(
+    after.keyframes.every((k) => Math.abs(k.opacity - 1) < 1e-9),
+    "new keyframes must store the clip/keyframe opacity without the fade envelope",
+  );
+  for (const [index, t] of times.entries()) {
+    assert.ok(
+      Math.abs(model.transformAt(after, t).opacity - beforeAlpha[index]) < 1e-9,
+      `adding a keyframe changed the fade-in/out opacity at ${t}s`,
+    );
+  }
+
+  // Existing keyframe curve: the sampled middle keyframe must be fade-free and
+  // inherit the segment's outgoing easing so adding a key does not linearize
+  // or ease a segment that was linear.
+  let curved = model.createBlankProject("kf-add-fade-existing");
+  curved = model.addClip(curved, curved.tracks[0].id, model.blankClip({
+    id: "c1",
+    start: 0,
+    duration: 4,
+    opacity: 0.8,
+    fadeIn: 1,
+    fadeOut: 1,
+    transition: "none",
+    keyframes: [
+      { ...model.makeKeyframe(0, { opacity: 0.4 }), easing: "linear" },
+      { ...model.makeKeyframe(4, { opacity: 1 }), easing: "linear" },
+    ],
+  }));
+  const curvedBefore = model.locateClip(curved, "c1")!.clip;
+  const curvedBeforeAlpha = times.map((t) => model.transformAt(curvedBefore, t).opacity);
+  const curvedAdded = model.addKeyframeAt(curved, "c1", 0.5);
+  const curvedAfter = model.locateClip(curvedAdded.project, "c1")!.clip;
+  const middle = curvedAfter.keyframes.find((k) => Math.abs(k.at - 0.5) <= 1e-9)!;
+  assert.ok(middle, "existing-keyframe path must append the middle keyframe");
+  assert.ok(
+    Math.abs(middle.opacity - (0.4 + (1 - 0.4) * 0.125)) < 1e-9,
+    `middle keyframe opacity must follow the unfaded curve, got ${middle.opacity}`,
+  );
+  assert.equal(middle.easing, "linear", "new keyframe must keep the segment easing");
+  for (const [index, t] of times.entries()) {
+    assert.ok(
+      Math.abs(model.transformAt(curvedAfter, t).opacity - curvedBeforeAlpha[index]) < 1e-9,
+      `adding a keyframe changed the existing keyframe+fade opacity at ${t}s`,
+    );
+  }
+
+  // Transition/auto-crossfade fade: transitionAlpha() must never be baked in.
+  let mixed = model.createBlankProject("kf-add-fade-transition");
+  const videoTrack = mixed.tracks.find((track) => track.kind === "video")!.id;
+  mixed = model.addClip(mixed, videoTrack, model.blankClip({ id: "c1", start: 0, duration: 4, opacity: 0.8, fadeIn: 1, fadeOut: 0.5, crossfade: 1, transition: "fade", transitionDuration: 1.5 }));
+  mixed = model.addClip(mixed, videoTrack, model.blankClip({ id: "next", start: 3, duration: 2 }));
+  const mixedBefore = model.locateClip(mixed, "c1")!.clip;
+  const mixedSiblings = model.locateClip(mixed, "c1")!.track.clips;
+  const mixedBeforeAlpha = times.map((t) => model.transformAt(mixedBefore, t, mixedSiblings).opacity);
+  const mixedAdded = model.addKeyframeAt(mixed, "c1", 0.5);
+  const mixedAfter = model.locateClip(mixedAdded.project, "c1")!.clip;
+  const mixedSiblingsAfter = model.locateClip(mixedAdded.project, "c1")!.track.clips;
+  assert.ok(
+    mixedAfter.keyframes.every((k) => Math.abs(k.opacity - 0.8) < 1e-9),
+    "transition/envelope opacity must not be baked into new keyframes",
+  );
+  for (const [index, t] of times.entries()) {
+    assert.ok(
+      Math.abs(model.transformAt(mixedAfter, t, mixedSiblingsAfter).opacity - mixedBeforeAlpha[index]) < 1e-9,
+      `adding a keyframe changed the transition opacity at ${t}s`,
+    );
+  }
 });
 
 test("E3: persisted duplicate keyframe times are canonicalized before preview evaluation", () => {
@@ -2330,6 +2847,206 @@ test("E3: trimming the in-point into a tail freeze preserves the real source end
   assert.ok(Math.abs(clip.sourceStart - 10) < 1e-6);
   assert.ok(Math.abs(clip.sourceSpan) < 1e-6);
   assert.ok(Math.abs(clip.freeze - 1) < 1e-6);
+});
+
+test("E3: preview source target clamps freeze-only holds to the last source frame", () => {
+  const asset = {
+    id: "a-freeze-preview",
+    name: "freeze-preview.mp4",
+    kind: "video" as const,
+    path: "/freeze-preview.mp4",
+    durationSec: 2,
+    width: 640,
+    height: 360,
+    fps: 15,
+    hasAudio: false,
+    sizeBytes: 10,
+  };
+  let project = model.createBlankProject("freeze-preview");
+  project.assets = [asset];
+  const trackId = project.tracks[0].id;
+  project = model.addClip(project, trackId, model.mediaClipFromAsset(asset, "video", 0, "f1"));
+  project = model.setClipFreeze(project, "f1", 5);
+  // 2s source + 5s tail freeze = 7s; trimming 3.5s into the head leaves a
+  // freeze-only clip whose sourceStart sits at the exclusive source end.
+  project = model.trimClip(project, "f1", "start", 3.5);
+  const clip = model.locateClip(project, "f1")!.clip;
+  assert.ok(Math.abs(clip.sourceStart - 2) < 1e-6);
+  assert.ok(Math.abs(clip.sourceSpan) < 1e-6);
+  assert.ok(clip.freeze > 3);
+  const lastFrame = 29 / 15;
+  assert.ok(Math.abs(model.lastFrameTimestamp(2, 15) - lastFrame) < 1e-9);
+  const target = model.previewSourceTarget(clip, 0, asset);
+  assert.ok(
+    Math.abs(target - lastFrame) < 1e-9,
+    `freeze-only preview must stay on the last frame, got ${target}`,
+  );
+  // A freeze-only hold inside a longer source keeps its requested in-point.
+  const mid = { ...clip, sourceStart: 1.0 };
+  assert.equal(model.previewSourceTarget(mid, 0, asset), 1.0);
+  // Normal playback inside the source is unchanged.
+  const normal = { ...clip, sourceStart: 0, sourceSpan: 2, freeze: 0, duration: 2 };
+  assert.equal(model.previewSourceTarget(normal, 1.0, asset), 1.0);
+});
+
+test("E3: off-grid trim in-point aligns preview video/audio with the FFmpeg export frame grid", () => {
+  const asset = {
+    id: "a-offgrid",
+    name: "offgrid.mp4",
+    kind: "video" as const,
+    path: "/offgrid.mp4",
+    durationSec: 2,
+    width: 480,
+    height: 270,
+    fps: 30,
+    hasAudio: true,
+    channels: 2,
+    sizeBytes: 10,
+  };
+  let project = model.createBlankProject("offgrid-trim");
+  project.assets = [asset];
+  project.fps = 30;
+  const trackId = project.tracks[0].id;
+  project = model.addClip(project, trackId, model.mediaClipFromAsset(asset, "video", 0, "offgrid"));
+  // Inspector "원본 시작" step 0.05, or a split on an off-grid playhead:
+  // 0.05 s at 30 fps is not a frame boundary.
+  project = model.updateClip(project, "offgrid", { sourceStart: 0.05, duration: 1 });
+  const clip = model.locateClip(project, "offgrid")!.clip;
+  assert.equal(clip.sourceStart, 0.05);
+
+  assert.equal(
+    typeof model.alignSourceStartToFrame,
+    "function",
+    "preview must mirror the Rust align_source_start_to_frame() ceil grid",
+  );
+  assert.equal(typeof model.previewClipSourceStart, "function", "preview clip in-point helper missing");
+  assert.equal(typeof model.previewSeekTime, "function", "preview media seek aim helper missing");
+
+  // FFmpeg's accurate `-ss` keeps the first video frame whose PTS is at or
+  // after the requested time: frame 2 = 0.066667 s at 30 fps. Rust
+  // `align_source_start_to_frame()` snaps the input seek to that ceil grid.
+  const aligned = 2 / 30;
+  assert.ok(Math.abs(model.alignSourceStartToFrame(0.05, 30) - aligned) < 1e-9);
+  assert.ok(
+    Math.abs(model.previewClipSourceStart(clip, asset) - aligned) < 1e-9,
+    "paired preview audio must start on the exported frame grid too",
+  );
+  assert.ok(
+    Math.abs(model.previewSourceTarget(clip, 0, asset) - aligned) < 1e-9,
+    `paused preview at clip start must target the exported first frame, got ${model.previewSourceTarget(clip, 0, asset)}`,
+  );
+
+  // Chromium truncates currentTime to whole microseconds and presents the
+  // last video frame at or before it; 2/30 s = 66666.67 us would land on
+  // 66666 us (frame 1). The preview seek aim must land inside frame 2.
+  const seekTime = model.previewSeekTime(aligned);
+  assert.ok(seekTime > aligned, "seek aim must aim past the truncated microsecond");
+  assert.ok(seekTime < aligned + 1 / 30, "seek aim must stay inside the same frame");
+  assert.ok(Math.trunc(seekTime * 1e6) >= Math.round(aligned * 1e6));
+
+  // Frame-aligned in-points and normal playback keep their exact targets.
+  assert.equal(model.previewSourceTarget({ ...clip, sourceStart: 0.1 }, 0, asset), 0.1);
+  assert.equal(model.previewSourceTarget({ ...clip, sourceStart: 0 }, 0.5, asset), 0.5);
+  // Audio clips and images never snap to a video frame grid.
+  assert.equal(model.previewClipSourceStart({ ...clip, kind: "audio" as const }, asset), 0.05);
+  assert.equal(
+    model.previewClipSourceStart(clip, { kind: "image" as const, fps: 0 }),
+    0.05,
+  );
+
+  // NTSC rates must survive persistence normalization: rounding 29.97 to 30
+  // would move the ceil grid off the exported frame (10.0 s vs 300/29.97 s).
+  const ntsc = model.normalizeProject({ ...project, assets: [{ ...asset, fps: 29.97 }] });
+  assert.equal(ntsc.assets[0].fps, 29.97);
+  assert.ok(Math.abs(model.alignSourceStartToFrame(10, 29.97) - 300 / 29.97) < 1e-6);
+});
+
+test("E3: preview keeps the exporter's final 40 ms instead of clamping at sourceSpan - 0.04", () => {
+  const asset = {
+    id: "a-tail-clamp",
+    name: "tail-frame-60.mp4",
+    kind: "video" as const,
+    path: "/tail-frame-60.mp4",
+    durationSec: 2,
+    width: 480,
+    height: 270,
+    fps: 60,
+    hasAudio: true,
+    channels: 1,
+    sizeBytes: 10,
+  };
+  let project = model.createBlankProject("tail-source-clamp");
+  project.assets = [asset];
+  project.fps = 60;
+  const trackId = project.tracks[0].id;
+  project = model.addClip(project, trackId, model.mediaClipFromAsset(asset, "video", 0, "tail"));
+  const clip = model.locateClip(project, "tail")!.clip;
+  assert.equal(clip.sourceStart, 0);
+  assert.equal(clip.sourceSpan, 2);
+  assert.equal(clip.speed, 1);
+
+  // Rust/FFmpeg trims `start=0:duration=source_span`, so the export keeps the
+  // final 40 ms. The preview used to clamp source time at sourceSpan - 0.04
+  // (1.96 s), freezing picture and embedded audio two 60 fps frames early:
+  // frames 118 (1.9667 s) and 119 (1.9833 s) never showed in the preview.
+  assert.equal(typeof model.PREVIEW_SOURCE_END_EPSILON, "number");
+  assert.equal(model.PREVIEW_SOURCE_END_EPSILON, 0.0001);
+  const lastFrameTime = 119 / 60;
+  const tailTarget = model.previewSourceTarget(clip, lastFrameTime, asset);
+  assert.ok(
+    Math.abs(tailTarget - lastFrameTime) < 1e-9,
+    `preview must follow the full source span, got ${tailTarget}`,
+  );
+  assert.ok(tailTarget > 1.96, "preview must not clamp at the old 40 ms tail guard");
+  assert.equal(
+    Math.floor(model.previewSeekTime(tailTarget) * 60 + 1e-9),
+    119,
+    "preview seek must present the exporter's final 60 fps frame",
+  );
+  assert.ok(
+    Math.abs(model.previewSourceTarget(clip, 1.97, asset) - 1.97) < 1e-9,
+    "playback inside the final 40 ms must track the timeline",
+  );
+
+  // At the exact clip end only the sub-frame EOF guard remains: the target
+  // stops 0.1 ms short of EOF (never seeking at/past the media duration) and
+  // still lands inside frame 119.
+  const endTarget = model.previewSourceTarget(clip, clip.duration, asset);
+  assert.ok(
+    Math.abs(endTarget - (clip.sourceSpan - model.PREVIEW_SOURCE_END_EPSILON)) < 1e-9,
+    `clip-end preview target should be sourceSpan - epsilon, got ${endTarget}`,
+  );
+  assert.equal(
+    Math.floor(model.previewSeekTime(endTarget) * 60 + 1e-9),
+    119,
+    "clip-end preview must still present the last exported frame",
+  );
+
+  // The explicit freeze-only EOF clamp is preserved.
+  const freezeOnly = { ...clip, sourceStart: 2, sourceSpan: 0, freeze: 1, duration: 1 };
+  assert.ok(
+    Math.abs(model.previewSourceTarget(freezeOnly, 0.5, asset) - model.lastFrameTimestamp(2, 60)) < 1e-9,
+    "freeze-only clip at the source end must hold the last decodable frame",
+  );
+
+  // The embedded-audio layer must share previewSourceTarget() with the video
+  // layer instead of re-implementing its own 0.04 s tail clamp.
+  const audioStart = preview.indexOf("function PreviewAudio");
+  const audioEnd = preview.indexOf("function ActiveClipsBadge", audioStart);
+  assert.ok(audioStart > 0 && audioEnd > audioStart, "PreviewAudio component missing");
+  const audioPreview = preview.slice(audioStart, audioEnd);
+  assert.ok(
+    audioPreview.includes("const target = previewSourceTarget(clip, localTime, asset);"),
+    "PreviewAudio must seek through the shared previewSourceTarget() helper",
+  );
+  assert.ok(
+    !audioPreview.includes("clip.sourceSpan - 0.04"),
+    "PreviewAudio must not re-introduce the 40 ms tail clamp",
+  );
+  assert.ok(
+    audioPreview.includes('asset?: Pick<StudioAsset, "kind" | "durationSec" | "fps">'),
+    "PreviewAudio needs durationSec for the freeze-only EOF clamp",
+  );
 });
 
 test("E3: inspector duration edits keep source span and freeze consistent", () => {
@@ -2822,7 +3539,7 @@ test("E3: persisted chroma-key settings are normalized before the preview filter
   assert.deepEqual(normalized.chromaKey, {
     enabled: true,
     color: "#00FF00",
-    similarity: 0.28,
+    similarity: 0.25,
     blend: 1,
   });
   const ramp = chroma.chromaKeyRamp(normalized.chromaKey.similarity, normalized.chromaKey.blend);
@@ -2833,7 +3550,7 @@ test("E3: persisted chroma-key settings are normalized before the preview filter
   const dirtyClip = model.locateClip(dirty, "keyed")!.clip;
   delete (dirtyClip as unknown as Record<string, unknown>).chromaKey;
   const repaired = model.locateClip(model.normalizeProject(dirty), "keyed")!.clip;
-  assert.deepEqual(repaired.chromaKey, { enabled: false, color: "#00FF00", similarity: 0.28, blend: 0.08 });
+  assert.deepEqual(repaired.chromaKey, { enabled: false, color: "#00FF00", similarity: 0.25, blend: 0.12 });
   const outOfRange = model.normalizeProject({
     ...dirty,
     tracks: dirty.tracks.map((t) => ({
@@ -2853,12 +3570,69 @@ test("E3: persisted chroma-key settings are normalized before the preview filter
 
   // The key math itself never emits NaN into SVG feComponentTransfer attributes,
   // and CSS shorthand keys expand to the 6-digit hex both renderers expect.
-  assert.deepEqual(chroma.chromaKeyRamp(Number.NaN, Number.NaN), { slope: "12.5000000", intercept: "-3.5000000" });
+  assert.deepEqual(chroma.chromaKeyRamp(Number.NaN, Number.NaN), { slope: "8.3333333", intercept: "-2.0833333" });
   assert.deepEqual(chroma.chromaKeyRamp(Number.POSITIVE_INFINITY, 0), { slope: "10000.0000000", intercept: "-8000.0000000" });
   assert.deepEqual(chroma.ffmpegChromaKeyUV("#0f0"), chroma.ffmpegChromaKeyUV("#00FF00"));
   assert.equal(chroma.normalizeChromaColor("#0f0"), "#00FF00");
   assert.equal(chroma.normalizeChromaColor("#abc"), "#AABBCC");
   assert.equal(chroma.normalizeChromaColor("bogus"), "#00FF00");
+});
+
+test("E3: legacy partial chroma-key blocks adopt the native FFmpeg defaults", () => {
+  // Rust's StudioChromaKey::default() fills absent similarity/blend with
+  // 0.25/0.12. The TS decoder must produce the same pair for a legacy file
+  // that only persisted enabled/color, otherwise the same document previews
+  // and exports a different keyed alpha depending on which core decoded it.
+  const base = model.createBlankProject("chroma-legacy-defaults");
+  const clip = model.blankClip({
+    id: "legacy-chroma",
+    kind: "image",
+    start: 0,
+    duration: 1,
+    chromaKey: { enabled: true, color: "#00FF00", similarity: 0.25, blend: 0.12 },
+  });
+  const withClip = model.addClip(base, base.tracks[0].id, clip);
+  const raw = model.cloneProject(withClip) as unknown as {
+    tracks: Array<{ clips: Array<Record<string, unknown>> }>;
+  };
+  const rawKey = raw.tracks[0].clips[0].chromaKey as Record<string, unknown>;
+  delete rawKey.similarity;
+  delete rawKey.blend;
+  const decoded = projectFile.decodeProjectValue(raw);
+  assert.equal(decoded.ok, true);
+  if (!decoded.ok) return;
+  assert.deepEqual(decoded.project.tracks[0].clips[0].chromaKey, {
+    enabled: true,
+    color: "#00FF00",
+    similarity: 0.25,
+    blend: 0.12,
+  });
+
+  const missing = model.cloneProject(withClip) as unknown as {
+    tracks: Array<{ clips: Array<Record<string, unknown>> }>;
+  };
+  delete missing.tracks[0].clips[0].chromaKey;
+  const missingDecoded = projectFile.decodeProjectValue(missing);
+  assert.equal(missingDecoded.ok, true);
+  if (!missingDecoded.ok) return;
+  assert.deepEqual(missingDecoded.project.tracks[0].clips[0].chromaKey, {
+    enabled: false,
+    color: "#00FF00",
+    similarity: 0.25,
+    blend: 0.12,
+  });
+
+  // New clips and the SVG math fallback share the canonical pair too.
+  assert.deepEqual(model.blankClip().chromaKey, {
+    enabled: false,
+    color: "#00FF00",
+    similarity: 0.25,
+    blend: 0.12,
+  });
+  assert.deepEqual(
+    chroma.chromaKeyRamp(Number.NaN, Number.NaN),
+    chroma.chromaKeyRamp(0.25, 0.12),
+  );
 });
 
 test("E3: shorts background blur mirrors media transport and clip fades", () => {
@@ -2895,7 +3669,7 @@ test("E3: shorts background blur mirrors media transport and clip fades", () => 
   assert.ok(studioRs.includes("self.width.min(self.height) as f64"));
   assert.ok(!studioRs.includes("eq=brightness=-0.10:saturation=1.06"));
 
-  // The background <video> mounts later on 9:16, so the effect must retrigger
+  // The background <video> mounts after the clip, so the effect must retrigger
   // and seek/rate-sync it alongside the foreground media element.
   assert.ok(preview.includes("[clip.backgroundBlur, clip.kind, mediaRate, reverse, shouldPlay, shorts, target, url]"));
   assert.ok(preview.includes("if (bgVideo.current) syncVideo(bgVideo.current);"));
@@ -2906,6 +3680,41 @@ test("E3: shorts background blur mirrors media transport and clip fades", () => 
   assert.equal(previewSync.PREVIEW_PAUSED_SYNC_TOLERANCE, 0.002);
   assert.ok(preview.includes("previewVideoSyncDecision({"));
   assert.ok(!preview.includes("muted loop playsInline"));
+});
+
+test("E3: background blur preview layer follows clip.backgroundBlur on 16:9 too", () => {
+  // Rust `build_media_layer()` applies `clip.background_blur` on every canvas,
+  // not only 9:16: `background_blur_normalizes_zoom_and_radius_to_canvas`
+  // locks the 16:9 1280x720 case and `presetToRenderRequest()` keeps an
+  // explicit blur when exporting with a 16:9 preset. The preview wrapped
+  // `.studio-layer-bg` in `shorts &&`, so a 16:9 project showed the BLUR badge
+  // and sharp pillarbox bars while FFmpeg exported blurred bars.
+  const lines = preview.split("\n");
+  const layerLine = lines.findIndex((line) => line.includes('className="studio-layer-bg"'));
+  assert.ok(layerLine > 0, "preview must render .studio-layer-bg");
+  const layerCondition = lines.slice(Math.max(0, layerLine - 3), layerLine).join("\n");
+  assert.ok(layerCondition.includes("clip.backgroundBlur"), "the blur layer must key off clip.backgroundBlur");
+  assert.ok(!/\bshorts\b/.test(layerCondition), "the blur layer must not be gated on the 9:16 aspect");
+  assert.ok(!preview.includes("shorts && clip.backgroundBlur"));
+  // The preview geometry is already canvas-relative at both aspects: the CSS
+  // normalizes the radius to the stage short side via --stage-ratio.
+  assert.ok(studioCss.includes("var(--stage-ratio, 1.7777778)"));
+  assert.ok(studioCss.includes("0.0185185 * min(100cqw"));
+  assert.ok(preview.includes('"--stage-ratio": shorts ? "0.5625" : "1.7777778"'));
+  // Export contract the preview has to mirror.
+  assert.ok(studioRs.includes("let raw_label = if clip.background_blur {"));
+  assert.ok(studioRs.includes("(1280, 720, 16, 1485, 835)"));
+  let project = model.createProjectFromClip({ id: "clip", path: "/media/clip.mp4", durationSec: 10 });
+  const clipId = project.tracks.flatMap((track) => track.clips)[0].id;
+  project = model.updateClip(project, clipId, { backgroundBlur: true });
+  const req = model.presetToRenderRequest(project, "youtube-1080p60");
+  assert.equal(req.project.aspect, "16:9");
+  assert.deepEqual([req.width, req.height], [1920, 1080]);
+  assert.equal(
+    req.project.tracks.flatMap((track) => track.clips).filter((clip) => clip.backgroundBlur).length,
+    1,
+    "a 16:9 preset render copy keeps the clip's explicit background blur",
+  );
 });
 
 test("E3: fade controls are available for every visual clip kind", () => {
@@ -3270,11 +4079,13 @@ test("E3: audio mix parity contract is shared by the preview and the Rust render
   for (const banned of ["sidechaincompress=", "dynaudnorm=", "alimiter="]) {
     assert.ok(!studioProd.includes(banned), `content-dependent ${banned} must be gone`);
   }
-  assert.ok(studioRs.includes("volume={AUDIO_DUCKING_GAIN:.4}:enable='{}'[{}]"));
+  assert.ok(studioRs.includes("aeval=exprs='{}':c=stereo,aformat=sample_fmts=fltp:channel_layouts=stereo[{}]"));
+  assert.ok(studioRs.includes("audio_duck_exprs(&windows)"));
   assert.ok(studioRs.includes("let mut gain = clip.volume;"));
   assert.ok(studioRs.includes("fn merge_audio_windows("));
   assert.ok(studioRs.includes("fn intersect_audio_windows("));
-  assert.ok(studioRs.includes("fn audio_duck_enable("));
+  assert.ok(studioRs.includes("fn audio_duck_sample("));
+  assert.ok(studioRs.includes("fn audio_duck_exprs("));
 
   let project = model.createBlankProject("audio-contract-parity");
   project = { ...project, autoCrossfade: false };
@@ -3317,6 +4128,53 @@ test("E3: audio mix parity contract is shared by the preview and the Rust render
     model.audioMixAt(silent, 2.5, {}, peaks).map((item) => [item.clip.id, item.gain]),
   );
   assert.ok(Math.abs(silentMix.bed - 0.5 * 3.52) < 1e-9, "clips at/below 0.0001 are dropped like Rust build_audio_node");
+});
+
+test("E3: ducking boundaries match the preview sample grid instead of FFmpeg's frame gate", () => {
+  // Preview ducking is an exact timeline predicate: a ducking clip drops to
+  // 0.28 at the first instant where an audible non-ducking voice overlaps,
+  // and returns to unity at the exact instant the voice ends. The export
+  // used `volume=0.28:enable='gte(t,...)*lt(t,...)'`, which FFmpeg evaluates
+  // once per audio filter frame (1024-4096 samples), so its 0.28 step arrived
+  // up to a whole frame late. Rust now emits a sample-indexed `aeval` gate;
+  // this test pins the preview half of that contract at 48 kHz neighbors.
+  let project = model.createBlankProject("duck-boundary");
+  project = { ...project, autoCrossfade: false };
+  const audioTrack = project.tracks.find((track) => track.kind === "audio")!;
+  project = model.addClip(project, audioTrack.id, {
+    ...model.blankClip({ id: "bed", start: 0, duration: 4 }),
+    kind: "audio",
+    assetId: "asset-bed",
+    sourceSpan: 4,
+    volume: 1,
+    ducking: true,
+  });
+  project = model.addClip(project, audioTrack.id, {
+    ...model.blankClip({ id: "voice", start: 1, duration: 1 }),
+    kind: "audio",
+    assetId: "asset-voice",
+    sourceSpan: 1,
+    volume: 1,
+  });
+  const bedGainAt = (time: number): number =>
+    model.audioMixAt(project, time).find((item) => item.clip.id === "bed")?.gain ?? Number.NaN;
+  const sample = 1 / 48000;
+  assert.ok(Math.abs(bedGainAt(1 - sample) - 1) < 1e-9, "bed must be unducked on the sample before the voice starts");
+  assert.ok(Math.abs(bedGainAt(1) - 0.28) < 1e-9, "bed must duck on the voice's first 48 kHz sample");
+  assert.ok(Math.abs(bedGainAt(1 + sample) - 0.28) < 1e-9);
+  assert.ok(Math.abs(bedGainAt(2 - sample) - 0.28) < 1e-9, "bed must stay ducked through the voice's last sample");
+  assert.ok(Math.abs(bedGainAt(2) - 1) < 1e-9, "bed must be unducked on the voice's first sample after its end");
+  assert.ok(Math.abs(bedGainAt(2 + sample) - 1) < 1e-9);
+
+  // Rust must derive the same 48 kHz sample indices (inclusive start,
+  // exclusive end) and feed them to `aeval`'s global sample counter, not to
+  // FFmpeg's per-frame `volume` enable timeline gate.
+  assert.ok(studioRs.includes("let first = audio_duck_sample(*start);"));
+  assert.ok(studioRs.includes("let after_last = audio_duck_sample(*end);"));
+  assert.ok(studioRs.includes("format!(\"gte(n,{first})*lt(n,{after_last})\")"));
+  assert.ok(studioRs.includes("(seconds.max(0.0) * 48_000.0 - 1e-6).ceil() as u64"));
+  assert.ok(!studioRs.includes("volume={AUDIO_DUCKING_GAIN:.4}:enable='"));
+  assert.ok(!studioRs.includes(`fn audio_duck_enable(`));
 });
 
 test("E3: preview AAC trim probe is keyed by the audio mix and delivery tier", () => {
@@ -4303,6 +5161,44 @@ test("E4: universal export presets — YouTube 1080p/4K60, Shorts 9:16, Discord 
   for (const codec of ["h264", "hevc", "av1"]) assert.ok(clipStudio.includes(`value="${codec}"`));
 });
 
+test("E4: local export preset inherits the live project resolution, fps and aspect", () => {
+  const vertical = model.createBlankProject("vertical-local");
+  vertical.width = 1080;
+  vertical.height = 1920;
+  vertical.fps = 30;
+  vertical.aspect = "9:16";
+
+  const resolved = model.resolveExportPreset(vertical, "local");
+  assert.deepEqual(
+    [resolved.id, resolved.width, resolved.height, resolved.fps, resolved.aspect],
+    ["local", 1080, 1920, 30, "9:16"],
+  );
+  const req = model.presetToRenderRequest(vertical, "local");
+  assert.deepEqual([req.width, req.height, req.fps, req.preset], [1080, 1920, 30, "local"]);
+  assert.deepEqual(
+    [req.project.width, req.project.height, req.project.fps, req.project.aspect],
+    [1080, 1920, 30, "9:16"],
+  );
+  assert.equal(req.capMb, null);
+  assert.equal(req.bitrateKbps, 12_000);
+  // Preset conversion still works on a clone and never mutates the live project.
+  assert.deepEqual(
+    [vertical.width, vertical.height, vertical.fps, vertical.aspect],
+    [1080, 1920, 30, "9:16"],
+  );
+  // Explicit platform presets keep their fixed delivery geometry even when the
+  // project is vertical; only the local preset promises the live project settings.
+  const yt = model.presetToRenderRequest(vertical, "youtube-1080p60");
+  assert.deepEqual([yt.width, yt.height, yt.fps, yt.project.aspect], [1920, 1080, 60, "16:9"]);
+  const shorts = model.presetToRenderRequest(vertical, "shorts-9x16");
+  assert.deepEqual([shorts.width, shorts.height, shorts.fps, shorts.project.aspect], [1080, 1920, 60, "9:16"]);
+  const discord = model.presetToRenderRequest(vertical, "discord-8mb");
+  assert.deepEqual([discord.width, discord.height, discord.fps], [1280, 720, 30]);
+  // The export dialog must display the same effective geometry it will send.
+  assert.ok(clipStudio.includes("const preset = resolveExportPreset(project, presetId);"));
+  assert.ok(clipStudio.includes("import {\n  EXPORT_PRESETS,") && clipStudio.includes("resolveExportPreset"));
+});
+
 /* ───────────────────────── Rust render contract ───────────────────────── */
 
 test("E4: in-flight export can be cancelled and discard partial scratch artifacts", () => {
@@ -4379,7 +5275,8 @@ test("Rust render: every universal effect has a real FFmpeg filter path", () => 
     "AUDIO_LIMITER_OVERSAMPLE_RATE",
     "aresample={AUDIO_LIMITER_OVERSAMPLE_RATE},aeval=exprs=",
     "aeval=exprs=",
-    "volume={AUDIO_DUCKING_GAIN:.4}:enable='",
+    "audio_duck_exprs(",
+    "if(gte(n,",
     "volume={gain:.4}",
     "atempo=",
     "afade=t=in",
@@ -4457,6 +5354,25 @@ test("theme: studio.css carries explicit dark and light token sets", () => {
   assert.match(timeline, /const ROW_H = 48/);
   assert.match(timeline, /index \* ROW_H/);
   assert.match(studioCss, /\.studio-lane/);
+});
+
+test("E3: preview stage void matches the exporter canvas color in both themes", () => {
+  // FFmpeg letterboxes contain-fit clips onto a fixed #070B1A canvas. The
+  // stage behind the preview layer is the same letterbox surface, so its CSS
+  // token must resolve to the Rust graph's canvas colour in both themes.
+  const canvas = studioRs.match(/color=c=0x([0-9a-fA-F]{6}):s=\{\}x\{\}/);
+  assert.ok(canvas, "FFmpeg render graph must declare its canvas colour");
+  const expected = `#${canvas[1].toLowerCase()}`;
+  const stageRule = studioCss.match(/\.studio-stage\s*\{([\s\S]*?)\}/);
+  assert.ok(stageRule, ".studio-stage rule missing");
+  assert.match(stageRule[1], /background:\s*var\(--studio-stage-void\)/);
+  const darkStart = studioCss.indexOf('[data-theme="dark"] .studio-shell');
+  assert.ok(darkStart > 0, "dark studio token block missing");
+  const lightBlock = studioCss.slice(studioCss.indexOf(".studio-shell {"), darkStart);
+  const darkBlock = studioCss.slice(darkStart);
+  const token = (block: string) => block.match(/--studio-stage-void:\s*(#[0-9a-fA-F]{6})\s*;/)?.[1]?.toLowerCase();
+  assert.equal(token(lightBlock), expected, `light stage void must match ${expected}`);
+  assert.equal(token(darkBlock), expected, `dark stage void must match ${expected}`);
 });
 
 test("E3: WebKitGTK preview audio stays on the native element clock", () => {
@@ -4720,4 +5636,275 @@ test("E3: quad/5.1/7.1 stereo downmix matches FFmpeg before the shared limiter",
   assert.ok(preview.includes("data-audio-downmix={stereoDownmixTaps(channels) ? channels : 0}"));
   assert.ok(mediaTs.includes("async function browserMediaChannels("));
   assert.ok(mediaTs.includes("channels = await browserMediaChannels(url)"));
+});
+
+test("E3: silent clip-library source does not duck the preview mix after studio_peaks", () => {
+  const project = model.createProjectFromClip({
+    id: "silent-clip",
+    path: "/media/silent-clip.mp4",
+    durationSec: 2,
+    sizeBytes: 1,
+  });
+  const source = project.assets[0];
+  // Clip has no stream metadata, so the initial project deliberately assumes
+  // audio until the native probe answers.
+  assert.equal(source.hasAudio, true);
+
+  const bedAsset: StudioAsset = {
+    id: "asset-tone-bed",
+    name: "tone-bed.wav",
+    kind: "audio",
+    path: "/media/tone-bed.wav",
+    durationSec: 2,
+    width: 0,
+    height: 0,
+    fps: 0,
+    hasAudio: true,
+    channels: 2,
+    sizeBytes: 1,
+  };
+  let edited = { ...project, assets: [...project.assets, bedAsset] };
+  const audioTrack = edited.tracks.find((track) => track.kind === "audio");
+  assert.ok(audioTrack);
+  let bed = model.mediaClipFromAsset(bedAsset, "audio", 0, "bed");
+  bed = { ...bed, duration: 2, sourceSpan: 2, volume: 1, normalize: false, ducking: true };
+  edited = model.addClip(edited, audioTrack.id, bed);
+  edited = model.updateClip(edited, "bed", { ducking: true, normalize: false });
+
+  const rawAssets = Object.fromEntries(edited.assets.map((asset) => [asset.id, asset])) as Record<string, StudioAsset>;
+  const rawMix = model.audioMixAt(edited, 0.5, rawAssets);
+  assert.equal(rawMix.find((item) => item.clip.id === "bed")?.gain, model.STUDIO_DUCKING_GAIN);
+  assert.ok(rawMix.some((item) => item.clip.assetId === source.id));
+
+  // Native `peaks_for()` returns `buckets: []` and `channels: 0` only when
+  // ffprobe found no audio stream. Placeholder/legacy payloads stay unknown.
+  assert.equal(model.audioProbeHasStream(null), null);
+  assert.equal(model.audioProbeHasStream(undefined), null);
+  assert.equal(model.audioProbeHasStream({ buckets: [], channels: 0 }), false);
+  assert.equal(model.audioProbeHasStream({ buckets: [0.2], channels: 0 }), null);
+  assert.equal(model.audioProbeHasStream({ buckets: [], channels: 2 }), true);
+  assert.equal(model.audioProbeHasStream({ buckets: [0.2], channels: 2 }), true);
+
+  const silent = { [source.id]: true };
+  const effective = model.applySilentAssetAudio(rawAssets, silent);
+  assert.equal(effective[source.id].hasAudio, false, "probe-confirmed silence removes the phantom voice");
+  assert.equal(effective[source.id].channels, 0);
+  assert.equal(effective[bedAsset.id].hasAudio, true, "other assets keep their declared audio");
+  assert.equal(rawAssets[source.id].hasAudio, true, "the saved project asset is not mutated by the preview overlay");
+
+  const effectiveMix = model.audioMixAt(edited, 0.5, effective);
+  assert.equal(effectiveMix.find((item) => item.clip.id === "bed")?.gain, 1, "silent source must not duck the bed");
+  assert.ok(!effectiveMix.some((item) => item.clip.assetId === source.id), "silent source is excluded like FFmpeg");
+
+  // A real audio stream keeps the declared ducking behaviour.
+  const audible = model.applySilentAssetAudio(rawAssets, {});
+  assert.equal(model.audioMixAt(edited, 0.5, audible).find((item) => item.clip.id === "bed")?.gain, 0.28);
+
+  // A project that only holds the silent source no longer triggers the audio
+  // trim probe once studio_peaks has answered.
+  const sourceOnly = Object.fromEntries(
+    project.assets.map((asset) => [asset.id, asset]),
+  ) as Record<string, StudioAsset>;
+  assert.equal(model.projectHasAudio(project, sourceOnly), true);
+  assert.equal(
+    model.projectHasAudio(project, model.applySilentAssetAudio(sourceOnly, { [source.id]: true })),
+    false,
+  );
+
+  // UI wiring: StudioPreview consumes the probe verdict for every audio path.
+  assert.ok(preview.includes("const [silentAssets, setSilentAssets]"));
+  assert.ok(preview.includes("applySilentAssetAudio(assets, silentAssets)"));
+  assert.ok(preview.includes("projectHasAudio(project, effectiveAssets)"));
+  assert.ok(preview.includes("if (audioProbeHasStream(result) === false)"));
+  assert.ok(preview.includes("previewSilenceCache.add(asset.id)"));
+  assert.ok(preview.includes("if (previewSilenceCache.has(asset.id))"));
+  assert.ok(preview.includes("setSilentAssets((prev) => ({ ...prev, ...nextSilent }))"));
+  assert.ok(preview.includes("assets={effectiveAssets}"));
+  assert.ok(preview.includes("<AudioMeter project={project} assets={effectiveAssets}"));
+
+  // Rust remains the probe source of truth: no audio stream returns empty
+  // buckets and zero channels, which the exporter excludes from its mix.
+  assert.ok(studioRs.includes("if !probe.has_audio {"));
+  assert.ok(studioRs.includes("buckets: vec![],\n            peak: Some(0.0),\n            channels: probe.channels,"));
+});
+
+test("E3: changing clip speed remaps keyframes to the new clip timeline instead of flattening them", () => {
+  const asset: StudioAsset = {
+    id: "asset-speed-kf",
+    name: "speed-kf.mp4",
+    kind: "video",
+    path: "/speed-kf.mp4",
+    durationSec: 10,
+    width: 640,
+    height: 360,
+    fps: 30,
+    hasAudio: false,
+    sizeBytes: 10,
+  };
+  let project = model.createBlankProject("speed-keyframes");
+  project = model.addClip(
+    project,
+    project.tracks[0].id,
+    model.mediaClipFromAsset(asset, "video", 0, "speed-kf"),
+  );
+  let clip = model.locateClip(project, "speed-kf")!.clip;
+  clip.keyframes = [
+    { ...model.makeKeyframe(0, { scale: 0.3 }), id: "k0", easing: "linear" },
+    { ...model.makeKeyframe(5, { scale: 0.9 }), id: "k1", easing: "linear" },
+    { ...model.makeKeyframe(10, { scale: 0.3 }), id: "k2", easing: "linear" },
+  ];
+  project = model.normalizeProject(project);
+
+  // 1x -> 2x shortens the 10s source timeline to 5s. Keyframes must stay on
+  // the same source moments (0/2.5/5s); the old code left 5s/10s in place,
+  // normalizeProject() clamped 10s onto 5s, and dedupe kept the endpoint 0.3
+  // over the interior peak 0.9, flattening the animation to a constant 0.3.
+  const fast = model.changeClipSpeed(project, "speed-kf", 2);
+  clip = model.locateClip(fast, "speed-kf")!.clip;
+  assert.equal(clip.duration, 5);
+  assert.deepEqual(
+    clip.keyframes.map((keyframe) => [keyframe.id, keyframe.at, keyframe.scale, keyframe.easing]),
+    [
+      ["k0", 0, 0.3, "linear"],
+      ["k1", 2.5, 0.9, "linear"],
+      ["k2", 5, 0.3, "linear"],
+    ],
+  );
+  assert.deepEqual(
+    [0, 1.25, 2.5, 3.75, 5].map((time) => Number(model.transformAt(clip, time).scale.toFixed(6))),
+    [0.3, 0.6, 0.9, 0.6, 0.3],
+  );
+
+  // 2x -> 0.5x stretches the source timeline to 20s. Using the prior
+  // remapped curve, the same source anchors land at 0/10/20s instead of
+  // ending the animation at 5s and holding the last value for 15s.
+  const slow = model.changeClipSpeed(fast, "speed-kf", 0.5);
+  clip = model.locateClip(slow, "speed-kf")!.clip;
+  assert.equal(clip.duration, 20);
+  assert.deepEqual(
+    clip.keyframes.map((keyframe) => [keyframe.id, keyframe.at, keyframe.scale]),
+    [
+      ["k0", 0, 0.3],
+      ["k1", 10, 0.9],
+      ["k2", 20, 0.3],
+    ],
+  );
+  assert.deepEqual(
+    [0, 5, 10, 15, 20].map((time) => Number(model.transformAt(clip, time).scale.toFixed(6))),
+    [0.3, 0.6, 0.9, 0.6, 0.3],
+  );
+
+  // A freeze hold is real-time still footage, so source keyframes scale with
+  // sourceSpan/speed while keyframes inside the hold keep their offset from
+  // the source end (and the clip still ends at 5s + 2s = 7s).
+  let frozen = model.cloneProject(project);
+  frozen = model.setClipFreeze(frozen, "speed-kf", 2);
+  clip = model.locateClip(frozen, "speed-kf")!.clip;
+  clip.keyframes = [
+    { ...model.makeKeyframe(0, { scale: 0.3 }), id: "k0", easing: "linear" },
+    { ...model.makeKeyframe(5, { scale: 0.9 }), id: "k1", easing: "linear" },
+    { ...model.makeKeyframe(10, { scale: 0.3 }), id: "k2", easing: "linear" },
+    { ...model.makeKeyframe(12, { scale: 0.1 }), id: "k3", easing: "linear" },
+  ];
+  frozen = model.normalizeProject(frozen);
+  const frozenFast = model.changeClipSpeed(frozen, "speed-kf", 2);
+  clip = model.locateClip(frozenFast, "speed-kf")!.clip;
+  assert.equal(clip.duration, 7);
+  assert.deepEqual(
+    clip.keyframes.map((keyframe) => [keyframe.at, keyframe.scale]),
+    [
+      [0, 0.3],
+      [2.5, 0.9],
+      [5, 0.3],
+      [7, 0.1],
+    ],
+  );
+});
+
+test("E3: positive sub-2ms audio fades and auto-crossfades have no export dead zone", () => {
+  for (const duration of [1 / 96000, 1 / 48000, 0.001, 0.002, 0.05]) {
+    const clip = {
+      ...model.blankClip({ id: "faded", start: 0.25, duration: 1 }),
+      kind: "audio" as const, sourceSpan: 1, volume: 1,
+      fadeIn: duration, fadeOut: duration,
+    };
+    assert.equal(model.clipAudioGain(clip, 0, false), 0);
+    assert.ok(Math.abs(model.clipAudioGain(clip, duration / 2, false) - 0.5) < 1e-9);
+    assert.equal(model.clipAudioGain(clip, 0.5, false), 1);
+    assert.ok(Math.abs(model.clipAudioGain(clip, 1 - duration / 2, false) - 0.5) < 1e-9);
+    assert.equal(model.clipAudioGain(clip, 1, false), 0);
+  }
+  const zero = { ...model.blankClip({ id: "zero", duration: 1 }), volume: 1 };
+  assert.equal(model.clipAudioGain(zero, 0, false), 1, "zero remains a hard edge");
+  let project = model.createBlankProject("tiny-audio-overlap");
+  project.autoCrossfade = true;
+  const track = project.tracks.find((t) => t.kind === "audio")!;
+  for (const [id, start] of [["a", 0.25], ["b", 1.249]] as const) {
+    project = model.addClip(project, track.id, {
+      ...model.blankClip({ id, start, duration: 1 }), kind: "audio", sourceSpan: 1, volume: 1,
+    });
+  }
+  const mix = model.audioMixAt(project, 1.2495);
+  assert.equal(mix.length, 2);
+  for (const { gain } of mix) assert.ok(Math.abs(gain - 0.5) < 1e-9);
+  assert.ok(Math.abs(mix.reduce((sum, item) => sum + item.gain, 0) - 1) < 1e-9);
+  const start = studioRs.indexOf("fn build_audio_node(");
+  const end = studioRs.indexOf("fn overlay_layer(", start);
+  const chain = studioRs.slice(start, end);
+  assert.ok(!chain.includes("fade_in > 0.002") && !chain.includes("fade_out > 0.002"),
+    "export must not drop positive fades at or below 2ms");
+  assert.ok(chain.includes("if fade_in > 0.0") && chain.includes("if fade_out > 0.0"));
+  assert.ok(chain.includes("afade=t=in:ss=0:ns={}"));
+  assert.ok(chain.includes("afade=t=out:ss={}:ns={}"));
+  assert.ok(chain.indexOf("aresample=48000,aformat=") < chain.indexOf("afade=t=in"),
+    "sample-count fades must follow conversion to the fixed 48kHz mix rate");
+});
+
+test("E3: positive sub-2ms visual fades preserve first-frame opacity and short overlaps", () => {
+  for (const duration of [1e-9, 0.00001, 0.001, 0.002, 0.05]) {
+    const clip = { ...model.blankClip({ id: "short-visual", start: 0.2, duration: 0.301 }),
+      fadeIn: duration, fadeOut: duration };
+    assert.equal(model.transformAt(clip, 0).opacity, 0);
+    assert.ok(Math.abs(model.transformAt(clip, duration / 2).opacity - 0.5) < 1e-9);
+    assert.equal(model.transformAt(clip, 0.1).opacity, 1);
+  }
+  const outgoing = { ...model.blankClip({ id: "a", start: 0.2, duration: 0.301 }), crossfade: 0.001 };
+  const incoming = model.blankClip({ id: "b", start: 0.5, duration: 0.3 });
+  assert.equal(model.transformAt(incoming, 0, [outgoing, incoming]).opacity, 0);
+  assert.ok(Math.abs(model.transformAt(incoming, 0.0005, [outgoing, incoming]).opacity - 0.5) < 1e-9);
+  const clip = { ...outgoing, crossfade: 0, fadeOut: 0.002 };
+  assert.ok(Math.abs(model.transformAt(clip, 0.3).opacity - 0.5) < 1e-9);
+  const start = studioRs.indexOf("fn fade_suffix(");
+  const suffix = studioRs.slice(start, studioRs.indexOf("fn build_audio_node(", start));
+  assert.ok(!suffix.includes("fade_in > 0.002") && !suffix.includes("fade_out > 0.002"),
+    "a positive visual fade must not become an opaque first frame or a hard overlap cut");
+  assert.ok(suffix.includes("if fade_in > 0.0") && suffix.includes("if fade_out > 0.0"));
+  assert.match(suffix, /sendcmd=f=/, "even sub-microsecond fades must sample their first-frame alpha");
+});
+
+test("E3: 50ms visual fades sample continuous alpha at each actual output frame", () => {
+  const clip = { ...model.blankClip({ id: "fractional-frame-fade", start: 0.2, duration: 0.4 }),
+    fadeIn: 0.05, fadeOut: 0.05 };
+  assert.ok(Math.abs(model.transformAt(clip, 1 / 30).opacity - 2 / 3) < 1e-9);
+  assert.ok(Math.abs(model.transformAt(clip, 11 / 30).opacity - 2 / 3) < 1e-9);
+  const start = studioRs.indexOf("fn fade_suffix(");
+  const suffix = studioRs.slice(start, studioRs.indexOf("fn build_audio_node(", start));
+  assert.ok(!suffix.includes("fade=t=in:") && !suffix.includes("fade=t=out:"),
+    "FFmpeg fade rounds 50ms to frame counts instead of sampling the preview envelope");
+  assert.match(suffix, /sendcmd=f=/);
+  assert.match(suffix, /colorchannelmixer@/);
+});
+
+test("E3: short retimed source EOF stays visible throughout a tail freeze", () => {
+  const clip = { ...model.blankClip({ id: "eof", start: 0.2, duration: 0.4125 }),
+    sourceSpan: 0.05, speed: 4, freeze: 0.4 };
+  for (const local of [0, 1 / 30, 0.2, 0.4]) {
+    assert.ok(Math.abs(model.previewSourceTarget(clip, local) - Math.min(local * 4, 0.0499)) < 1e-9);
+    assert.equal(model.transformAt(clip, local).opacity, 1);
+  }
+  const start = studioRs.indexOf("fn build_media_layer(");
+  const end = studioRs.indexOf("let base_label", start);
+  const video = studioRs.slice(studioRs.indexOf("let source_span = timing.source_span", start), end);
+  assert.match(video, /tpad=stop_mode=clone:stop_duration=\{source_pad:\.4\},setpts=\(PTS-STARTPTS\)\/\{speed:\.4\},fps=/,
+    "retain the decoded source frame before fps EOF rounding can erase the stream; trim bounds the safety pad");
 });

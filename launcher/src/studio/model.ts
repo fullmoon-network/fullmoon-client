@@ -12,9 +12,11 @@ import type {
   StudioEffect,
   StudioExportPreset,
   StudioExportPresetId,
+  StudioFit,
   StudioHistory,
   StudioKeyframe,
   StudioMarker,
+  StudioPeaks,
   StudioProject,
   StudioRenderRequest,
   StudioSticker,
@@ -22,8 +24,13 @@ import type {
   StudioTrack,
   StudioTrackKind,
   StudioTransform,
+  StudioTransition,
 } from "./types.ts";
-import { normalizeChromaColor } from "./chroma.ts";
+import {
+  CHROMA_KEY_DEFAULT_BLEND,
+  CHROMA_KEY_DEFAULT_SIMILARITY,
+  normalizeChromaColor,
+} from "./chroma.ts";
 
 export const MIN_CLIP_SEC = 0.1;
 export const MIN_SPEED = 0.25;
@@ -35,6 +42,10 @@ export const PROJECT_VERSION = 1 as const;
 /** Keyframes closer than 1 ms are the same edit point. Keeping two would make
  *  the preview pick one and the FFmpeg expression builder collapse the span. */
 export const KEYFRAME_TIME_EPSILON = 0.001;
+/** Shared with Rust `MAX_KEYFRAMES_PER_CLIP`. Both the editor preview and the
+ *  FFmpeg exporter keep the same first 256 chronological keyframes after
+ *  sorting and dedupe; the Inspector disables adding a 257th keyframe. */
+export const MAX_KEYFRAMES_PER_CLIP = 256;
 /** Shared with Rust `MAX_AUTO_CROSSFADE`: overlap crossfades never exceed this. */
 export const MAX_AUTO_CROSSFADE = 2;
 
@@ -47,6 +58,12 @@ export const TRACK_KINDS: StudioTrackKind[] = [
 ];
 
 export const SPEED_PRESETS = [0.25, 0.5, 1, 1.5, 2, 4] as const;
+
+/** Enum vocabulary mirrored by Rust `StudioBlend` / `StudioTransition` (serde
+ *  `lowercase`) and the Inspector dropdowns. `normalizeProject()` clamps legacy
+ *  or hand-edited values onto these lists so preview and FFmpeg never disagree. */
+export const STUDIO_BLENDS: StudioBlend[] = ["normal", "screen", "multiply", "overlay", "lighten"];
+export const STUDIO_TRANSITIONS: StudioTransition[] = ["none", "fade", "dissolve", "slide", "zoom", "wipe"];
 
 export const COLOR_PRESETS: Array<{
   id: StudioColorPreset;
@@ -228,7 +245,12 @@ export function blankClip(patch: Partial<StudioClip> = {}): StudioClip {
     posY: 0,
     opacity: 1,
     keyframes: [],
-    chromaKey: { enabled: false, color: "#00FF00", similarity: 0.28, blend: 0.08 },
+    chromaKey: {
+      enabled: false,
+      color: "#00FF00",
+      similarity: CHROMA_KEY_DEFAULT_SIMILARITY,
+      blend: CHROMA_KEY_DEFAULT_BLEND,
+    },
     blend: "normal",
     fit: "contain",
     colorPreset: "none",
@@ -861,17 +883,28 @@ export function updateClip(
   const found = locateClip(next, clipId);
   if (!found || found.track.locked) return project;
   const delta = typeof patch === "function" ? patch(found.clip) : patch;
+  const previousDuration = found.clip.duration;
+  const previousKeyframes = found.clip.keyframes;
   Object.assign(found.clip, delta);
   // The inspector edits `duration` directly. Apply the same source-span/freeze
   // reconciliation as an out-point trim so shortening a clip cannot leave a
   // longer source span behind (and clearing freeze cannot jump its duration
   // back out to that stale span).
   if (delta && typeof delta === "object" && Object.prototype.hasOwnProperty.call(delta, "duration")) {
+    const keyframesPatched = Object.prototype.hasOwnProperty.call(delta, "keyframes");
     found.clip.duration = Math.max(
       MIN_CLIP_SEC,
       Number.isFinite(found.clip.duration) ? found.clip.duration : MIN_CLIP_SEC,
     );
     syncClipSpanToDuration(found.clip);
+    // The inspector duration box is the same non-destructive out-point edit as
+    // trimClip(). Patch callers that also replace keyframes explicitly keep
+    // ownership of the new list; otherwise preserve the cut curve. A patch
+    // that leaves the effective duration unchanged (including a sync clamp)
+    // must not rewrite the curve.
+    if (!keyframesPatched && Math.abs(found.clip.duration - previousDuration) > 1e-12) {
+      found.clip.keyframes = remapEndKeyframes(previousKeyframes, found.clip.duration);
+    }
   }
   next.updatedAt = nowIso();
   const normalized = normalizeProject(next);
@@ -961,6 +994,217 @@ function baseDuration(clip: StudioClip): number {
   return Math.max(0, clip.duration - clip.freeze);
 }
 
+/** Last decodable frame timestamp for a constant-frame-rate asset. Mirrors
+ *  Rust `last_video_frame_time()` so preview and export hold the same frame
+ *  after a head trim has consumed the whole source (freeze-only clip). */
+export function lastFrameTimestamp(durationSec: number, fps: number): number {
+  if (!Number.isFinite(durationSec) || durationSec <= 0) return 0;
+  if (Number.isFinite(fps) && fps > 0) {
+    const frames = Math.max(1, Math.floor(durationSec * fps + 1e-3));
+    return Math.max(0, (frames - 1) / fps);
+  }
+  return Math.max(0, durationSec - 0.1);
+}
+
+/** Mirror of Rust `align_source_start_to_frame()` without its 0.1 ms FFmpeg
+ *  `-ss` guard: FFmpeg's accurate input seek keeps the first video frame whose
+ *  PTS is at or after the requested time, so Rust snaps a video media clip's
+ *  in-point up to the next frame boundary before export. A non-frame-aligned
+ *  `sourceStart` (an Inspector "원본 시작" step of 0.05 s, or a split on an
+ *  off-grid playhead) therefore exports from that ceil frame, while the
+ *  preview `<video>` shows the last frame at or before `currentTime` and the
+ *  paired `<audio>` started at the raw in-point. Snap the preview to the same
+ *  grid so both renderers start on the same frame and audio instant. */
+export function alignSourceStartToFrame(start: number, fps: number): number {
+  if (!Number.isFinite(start) || start <= 0 || !Number.isFinite(fps) || fps <= 0) {
+    return Number.isFinite(start) ? Math.max(0, start) : 0;
+  }
+  return Math.max(0, Math.ceil(start * fps - 1e-6)) / fps;
+}
+
+/** Preview in-point for a clip: the same video-frame-grid snap Rust applies
+ *  to media clips backed by a video stream with a known frame rate. Audio
+ *  clips, image clips and non-video assets keep their exact sourceStart. */
+export function previewClipSourceStart(
+  clip: StudioClip,
+  asset?: Pick<StudioAsset, "kind" | "fps">,
+): number {
+  const start = Math.max(0, Number.isFinite(clip.sourceStart) ? clip.sourceStart : 0);
+  if (clip.kind === "media" && asset?.kind === "video" && Number.isFinite(asset.fps) && asset.fps > 0) {
+    return alignSourceStartToFrame(start, asset.fps);
+  }
+  return start;
+}
+
+/** Chromium truncates a media element's `currentTime` to whole microseconds
+ *  and presents the last video frame whose PTS is at or before it. Seeking to
+ *  an exact frame timestamp (2/30 s = 66666.67 us) therefore lands on 66666 us
+ *  and shows frame 1. Aim a hair inside the requested frame so paused scrubs
+ *  and frame steps present the frame the timeline time names; 1.5 us is four
+ *  orders of magnitude below one frame at 60 fps. */
+export const PREVIEW_SEEK_AIM_EPSILON = 1.5e-6;
+export function previewSeekTime(target: number): number {
+  if (!Number.isFinite(target)) return 0;
+  return Math.max(0, target) + PREVIEW_SEEK_AIM_EPSILON;
+}
+
+/** Guard against seeking a media element at exact EOF. 0.1 ms is far below
+ *  one video frame at every supported rate and inaudible at 48 kHz, so it
+ *  keeps the preview on the exporter's final frame/samples without shortening
+ *  the clip by a visible amount. Mirrors Rust's 0.1 ms accurate-seek guard. */
+export const PREVIEW_SOURCE_END_EPSILON = 0.0001;
+
+/** Source seek target for preview media elements. A freeze-only clip whose
+ *  in-point was trimmed through the source end must stay on the last decodable
+ *  frame instead of seeking at/past EOF, matching Rust `clip_source_timing()`.
+ *  Media clips backed by a timed video stream start on the same ceil frame
+ *  grid the exporter uses (`previewClipSourceStart`). */
+export function previewSourceTarget(
+  clip: StudioClip,
+  localTime: number,
+  asset?: Pick<StudioAsset, "kind" | "durationSec" | "fps">,
+): number {
+  const base = baseDuration(clip);
+  // Preview follows the exporter's full source span. The old 40 ms tail
+  // guard froze preview picture AND audio at sourceSpan - 0.04 even though
+  // Rust/FFmpeg trims `start=0:duration=source_span`, so the final 40 ms
+  // visibly diverged (e.g. a 60 fps clip's last two frames never previewed).
+  // Keep only a sub-frame EOF guard; `previewSeekTime()` lands inside the
+  // last frame and the freeze-only EOF case is handled explicitly below.
+  const sourceAt = Math.min(
+    Math.max(0, clip.sourceSpan - PREVIEW_SOURCE_END_EPSILON),
+    Math.max(0, Math.min(localTime, base) * clip.speed),
+  );
+  let start = previewClipSourceStart(clip, asset);
+  if (clip.sourceSpan <= 0.0001 && clip.freeze > 0.002 && asset && asset.durationSec > 0) {
+    start = Math.min(start, lastFrameTimestamp(asset.durationSec, asset.fps));
+  }
+  return start + sourceAt;
+}
+
+type KeyframeSample = StudioTransform & { easing: StudioEasing };
+
+/** Exact keyframe match at `at`, using the same 1 ms edit-point tolerance as
+ *  normalizeProject() so remapped keyframes cannot collide with a sampled one. */
+function findKeyframeAt(keyframes: StudioKeyframe[], at: number): StudioKeyframe | null {
+  let match: StudioKeyframe | null = null;
+  let best = Infinity;
+  for (const keyframe of keyframes) {
+    const distance = Math.abs(keyframe.at - at);
+    if (distance <= KEYFRAME_TIME_EPSILON && distance < best) {
+      match = keyframe;
+      best = distance;
+    }
+  }
+  return match;
+}
+
+/** Transform + outgoing easing of the keyframe curve at `at`, without the
+ *  clip-level fades/transitions that transformAt() multiplies in. */
+function sampleKeyframeAt(keyframes: StudioKeyframe[], at: number): KeyframeSample | null {
+  if (keyframes.length === 0) return null;
+  const sorted = [...keyframes].sort((a, b) => a.at - b.at);
+  const first = sorted[0];
+  const last = sorted[sorted.length - 1];
+  if (sorted.length === 1 || at <= first.at) {
+    return {
+      posX: first.posX,
+      posY: first.posY,
+      scale: first.scale,
+      rotation: first.rotation,
+      opacity: first.opacity,
+      easing: first.easing,
+    };
+  }
+  if (at >= last.at) {
+    return {
+      posX: last.posX,
+      posY: last.posY,
+      scale: last.scale,
+      rotation: last.rotation,
+      opacity: last.opacity,
+      easing: last.easing,
+    };
+  }
+  let i = 0;
+  while (i + 1 < sorted.length && sorted[i + 1].at < at) i++;
+  const a = sorted[i];
+  const b = sorted[i + 1];
+  const span = Math.max(1e-6, b.at - a.at);
+  const eased = easingValue(clamp((at - a.at) / span, 0, 1), a.easing);
+  const mix = (x: number, y: number) => x + (y - x) * eased;
+  return {
+    posX: mix(a.posX, b.posX),
+    posY: mix(a.posY, b.posY),
+    scale: mix(a.scale, b.scale),
+    rotation: mix(a.rotation, b.rotation),
+    opacity: mix(a.opacity, b.opacity),
+    easing: a.easing,
+  };
+}
+
+/** Re-anchor clip-local keyframes after a start trim. `delta` is the signed
+ *  local shift (positive trims in, negative reveals/pads the head). Surviving
+ *  keyframes keep their ids; a cut between keyframes gets a fresh sampled
+ *  boundary keyframe at local 0 so the animation never jumps or flattens. */
+function remapHeadKeyframes(
+  keyframes: StudioKeyframe[],
+  delta: number,
+  duration: number,
+): StudioKeyframe[] {
+  if (keyframes.length === 0 || Math.abs(delta) <= 1e-12) return keyframes;
+  if (delta < 0) {
+    const shift = -delta;
+    return keyframes
+      .map((keyframe) => ({ ...keyframe, at: clamp(keyframe.at + shift, 0, duration) }))
+      .sort((a, b) => a.at - b.at);
+  }
+  const boundary = findKeyframeAt(keyframes, delta);
+  const sample = boundary ?? sampleKeyframeAt(keyframes, delta);
+  const remapped: StudioKeyframe[] = [];
+  if (boundary) {
+    remapped.push({ ...boundary, at: 0 });
+  } else if (sample) {
+    remapped.push({ id: uid("kf"), at: 0, ...sample });
+  }
+  for (const keyframe of keyframes) {
+    if (keyframe.at > delta + KEYFRAME_TIME_EPSILON) {
+      remapped.push({ ...keyframe, at: clamp(keyframe.at - delta, 0, duration) });
+    }
+  }
+  return remapped.sort((a, b) => a.at - b.at);
+}
+
+/** Re-anchor clip-local keyframes after an out-point trim. Everything up to
+ *  the new end keeps its exact timestamps and ids. A cut between keyframes
+ *  samples the curve at the new end (preserving that segment's outgoing
+ *  easing) and drops the future keyframes; without the sampled boundary
+ *  normalizeProject clamped the old tail onto the new end, compressing the
+ *  surviving span and changing every frame before the cut. Widening the clip
+ *  leaves the curve untouched instead of resurrecting keyframes that were
+ *  already discarded. */
+function remapEndKeyframes(keyframes: StudioKeyframe[], duration: number): StudioKeyframe[] {
+  if (keyframes.length === 0) return keyframes;
+  const boundary = findKeyframeAt(keyframes, duration);
+  if (boundary) {
+    const kept = keyframes
+      .filter((keyframe) => keyframe.at < duration - KEYFRAME_TIME_EPSILON)
+      .map((keyframe) => ({ ...keyframe, at: clamp(keyframe.at, 0, duration) }));
+    kept.push({ ...boundary, at: duration });
+    return kept.sort((a, b) => a.at - b.at);
+  }
+  const lastAt = keyframes.reduce((latest, keyframe) => Math.max(latest, keyframe.at), 0);
+  // Widening an out-point reveals no hidden keyframes: the curve already holds
+  // its last value, so leave the list alone instead of appending a dead key.
+  if (duration >= lastAt) return keyframes;
+  const sample = sampleKeyframeAt(keyframes, duration);
+  const kept = keyframes
+    .filter((keyframe) => keyframe.at < duration - KEYFRAME_TIME_EPSILON)
+    .map((keyframe) => ({ ...keyframe, at: clamp(keyframe.at, 0, duration) }));
+  if (sample) kept.push({ id: uid("kf"), at: duration, ...sample });
+  return kept.sort((a, b) => a.at - b.at);
+}
+
 export function splitClipAt(
   project: StudioProject,
   clipId: string,
@@ -983,10 +1227,13 @@ export function splitClipAt(
     // inventing a second zero-length source range.
     return { project, rightId: null };
   }
-  // Keyframes sitting exactly on the cut belong to both halves: the left keeps
-  // the value at its final frame and the right starts with a fresh copy at 0.
-  // Previously both filters were strict (< / >) and silently dropped them.
-  const boundaryKeys = clip.keyframes.filter((k) => Math.abs(k.at - local) <= eps);
+  // The cut is an animation boundary for BOTH halves. A keyframe sitting on
+  // the cut is duplicated with a fresh id on the right; a cut between
+  // keyframes samples the exact transform that was on screen there. Without
+  // the sampled boundary the right half held the *next* keyframe's value from
+  // frame 0 and the left half held the previous one at its final frame.
+  const boundaryKey = findKeyframeAt(clip.keyframes, local);
+  const cutter = boundaryKey ?? sampleKeyframeAt(clip.keyframes, local);
   const right = JSON.parse(JSON.stringify(clip)) as StudioClip;
   right.id = uid("clip");
   right.start = at;
@@ -998,9 +1245,15 @@ export function splitClipAt(
   // seam introduced a dip to zero opacity/gain at every split.
   right.fadeIn = 0;
   right.keyframes = clip.keyframes
-    .filter((k) => k.at > local + eps)
+    .filter((k) => k.at > local + KEYFRAME_TIME_EPSILON)
     .map((k) => ({ ...k, id: uid("kf"), at: clamp(k.at - local, 0, right.duration) }));
-  for (const k of boundaryKeys) right.keyframes.push({ ...k, id: uid("kf"), at: 0 });
+  if (cutter) {
+    right.keyframes.push(
+      boundaryKey
+        ? { ...boundaryKey, id: uid("kf"), at: 0 }
+        : { ...cutter, id: uid("kf"), at: 0 },
+    );
+  }
   right.keyframes.sort((a, b) => a.at - b.at);
 
   clip.duration = local;
@@ -1008,9 +1261,15 @@ export function splitClipAt(
   clip.fadeOut = 0;
   clip.transition = "none";
   clip.keyframes = clip.keyframes
-    .filter((k) => k.at < local - eps)
+    .filter((k) => k.at < local - KEYFRAME_TIME_EPSILON)
     .map((k) => ({ ...k, at: clamp(k.at, 0, local) }));
-  for (const k of boundaryKeys) clip.keyframes.push({ ...k, at: local });
+  if (cutter) {
+    clip.keyframes.push(
+      boundaryKey
+        ? { ...boundaryKey, at: local }
+        : { id: uid("kf"), at: local, ...cutter },
+    );
+  }
   clip.keyframes.sort((a, b) => a.at - b.at);
 
   if (clip.kind === "media" || clip.kind === "audio") {
@@ -1072,6 +1331,11 @@ export function trimClip(
     }
     clip.start = start;
     clip.duration = nextDuration;
+    // Keyframe times are clip-local, so trimming the head must remap the
+    // animation instead of leaving every keyframe on its old local time.
+    // Without this, normalizeProject clamped the old tail onto the new end
+    // and flattened the curve, while the frame on screen at the cut changed.
+    clip.keyframes = remapHeadKeyframes(clip.keyframes, delta, nextDuration);
   } else {
     const maxDuration =
       clip.kind === "media" || clip.kind === "audio"
@@ -1083,9 +1347,44 @@ export function trimClip(
     // discarding source frames; shortening through the source removes the
     // tail freeze entirely.
     syncClipSpanToDuration(clip);
+    // Keyframes are clip-local too: sample the cut frame and drop the tail so
+    // normalizeProject() below cannot clamp future keyframes onto the end.
+    clip.keyframes = remapEndKeyframes(clip.keyframes, clip.duration);
   }
   next.updatedAt = nowIso();
   return normalizeProject(next);
+}
+
+/** Re-anchor clip-local keyframes when playback speed changes. Keyframes
+ *  inside the source span keep the same source moment (`at * newBase / oldBase`)
+ *  and keyframes inside the freeze hold keep their offset from the source end,
+ *  because speed changes the source timeline while `freeze` stays real-time.
+ *  Without this, normalizeProject() clamped future keyframes onto the shorter
+ *  duration and dedupe let the endpoint overwrite the interior curve: 1x -> 2x
+ *  flattened a 10s 0.3/0.9/0.3 animation to a constant 0.3. */
+function remapKeyframesForSpeed(
+  keyframes: StudioKeyframe[],
+  oldBase: number,
+  newBase: number,
+  newDuration: number,
+): StudioKeyframe[] {
+  if (!keyframes.length) return keyframes;
+  if (!(oldBase > 1e-6) || !(newBase > 1e-6) || Math.abs(newBase - oldBase) <= 1e-12) {
+    return keyframes;
+  }
+  const ratio = newBase / oldBase;
+  return keyframes
+    .map((keyframe) => ({
+      ...keyframe,
+      at: clamp(
+        keyframe.at <= oldBase
+          ? keyframe.at * ratio
+          : newBase + (keyframe.at - oldBase),
+        0,
+        newDuration,
+      ),
+    }))
+    .sort((a, b) => a.at - b.at);
 }
 
 export function changeClipSpeed(project: StudioProject, clipId: string, speed: number): StudioProject {
@@ -1099,12 +1398,15 @@ export function changeClipSpeed(project: StudioProject, clipId: string, speed: n
   // Re-selecting the active preset is not an edit: returning the same project
   // keeps a dead undo step (and the wiped Redo future) out of the history.
   if (nextSpeed === clip.speed) return project;
+  const oldBase = clip.sourceSpan / clamp(clip.speed, MIN_SPEED, MAX_SPEED);
   // Keep the same source range on screen: timeline length is
   // sourceSpan / speed + freeze (same base as setClipFreeze and
   // syncClipSpanToDuration). Dividing by the old and the new speed compounded
   // the change, so 2x -> 4x halved the clip twice and 4x -> 1x never came back.
   clip.speed = nextSpeed;
-  clip.duration = Math.max(MIN_CLIP_SEC, clip.sourceSpan / clip.speed + clip.freeze);
+  const newBase = clip.sourceSpan / clip.speed;
+  clip.duration = Math.max(MIN_CLIP_SEC, newBase + clip.freeze);
+  clip.keyframes = remapKeyframesForSpeed(clip.keyframes, oldBase, newBase, clip.duration);
   next.updatedAt = nowIso();
   return normalizeProject(next);
 }
@@ -1277,7 +1579,9 @@ export function normalizeProject(project: StudioProject): StudioProject {
         durationSec: clamp(Number.isFinite(asset.durationSec) ? asset.durationSec : 0, 0, 86_400),
         width: Math.max(0, Math.round(Number.isFinite(asset.width) ? asset.width : 0)),
         height: Math.max(0, Math.round(Number.isFinite(asset.height) ? asset.height : 0)),
-        fps: Math.max(0, Math.round(Number.isFinite(asset.fps) ? asset.fps : 0)),
+        // Keep fractional frame rates (29.97/23.976) so the preview frame
+        // grid mirrors the probe fps Rust `clip_source_timing()` aligns to.
+        fps: Math.max(0, Number.isFinite(asset.fps) ? asset.fps : 0),
         hasAudio: asset.hasAudio === true,
         sizeBytes: Math.max(0, Math.round(Number.isFinite(asset.sizeBytes) ? asset.sizeBytes : 0)),
       };
@@ -1322,9 +1626,28 @@ export function normalizeProject(project: StudioProject): StudioProject {
       );
       clip.fadeIn = clamp(Number.isFinite(clip.fadeIn) ? clip.fadeIn : 0, 0, 5);
       clip.fadeOut = clamp(Number.isFinite(clip.fadeOut) ? clip.fadeOut : 0, 0, 5);
+      // Legacy/imported clips predate the universal effect fields (or carry
+      // hand-edited strings). Rust serde fills absent keys with
+      // Normal/Contain/None/false, and `transitionAlpha()` treats anything
+      // other than "none" as an active transition, so an absent legacy
+      // `transition` added a ghost 0.35 s fade-out to preview opacity and
+      // audio gain that the FFmpeg export never applied. Clamp every
+      // enum/boolean to the same defaults the renderer uses (and so a
+      // save/recovery round-trip writes values the native decoder accepts).
+      clip.blend = STUDIO_BLENDS.includes(clip.blend) ? clip.blend : "normal";
+      clip.fit = clip.fit === "cover" ? "cover" : "contain";
+      clip.colorPreset = COLOR_PRESETS.some((preset) => preset.id === clip.colorPreset)
+        ? clip.colorPreset
+        : "none";
+      clip.transition = STUDIO_TRANSITIONS.includes(clip.transition) ? clip.transition : "none";
+      clip.backgroundBlur = clip.backgroundBlur === true;
+      clip.normalize = clip.normalize === true;
+      clip.ducking = clip.ducking === true;
       // Chroma-key settings are persisted too: a missing block crashed the
       // preview (`clip.chromaKey.enabled`), and null/NaN reads from imported
       // JSON wrote "NaN" into the SVG filter ramp and keyed the wrong hue.
+      // Missing similarity/blend fall back to Rust `StudioChromaKey::default()`
+      // (0.25/0.12) so the same legacy file keys identically in both decoders.
       const rawChroma = (clip.chromaKey && typeof clip.chromaKey === "object"
         ? clip.chromaKey
         : {}) as Partial<StudioChromaKey>;
@@ -1334,12 +1657,14 @@ export function normalizeProject(project: StudioProject): StudioProject {
         similarity: clamp(
           typeof rawChroma.similarity === "number" && !Number.isNaN(rawChroma.similarity)
             ? rawChroma.similarity
-            : 0.28,
+            : CHROMA_KEY_DEFAULT_SIMILARITY,
           0.01,
           0.8,
         ),
         blend: clamp(
-          typeof rawChroma.blend === "number" && !Number.isNaN(rawChroma.blend) ? rawChroma.blend : 0.08,
+          typeof rawChroma.blend === "number" && !Number.isNaN(rawChroma.blend)
+            ? rawChroma.blend
+            : CHROMA_KEY_DEFAULT_BLEND,
           0,
           1,
         ),
@@ -1372,7 +1697,7 @@ export function normalizeProject(project: StudioProject): StudioProject {
           dedupedKeyframes.push(keyframe);
         }
       }
-      clip.keyframes = dedupedKeyframes;
+      clip.keyframes = dedupedKeyframes.slice(0, MAX_KEYFRAMES_PER_CLIP);
       // Caption/sticker metadata also round-trips through saved JSON. A
       // missing block or non-string content used to reach wrapCaptionText()
       // and `.slice()` during preview/timeline render and throw.
@@ -1761,10 +2086,55 @@ export function clipAudioGain(
 ): number {
   // Share the visual fade envelope with Rust `clip_fades()` so explicit
   // fades, one-click transitions and overlap-derived auto-crossfades ramp
-  // the preview audio and the FFmpeg audio chain identically.
+  // the preview audio and the FFmpeg audio chain identically. Every positive
+  // duration counts, including <=2ms auto-overlaps; native audio quantizes
+  // fades to the nearest 48kHz sample (at least one for a positive duration).
   let g = clip.volume * transitionAlpha(clip, siblings, localTime);
   if (clip.ducking && hasVoice) g *= STUDIO_DUCKING_GAIN;
   return g * (clip.normalize ? normalizeGainForPeak(assetPeak) : 1);
+}
+
+/** Result of the native `studio_peaks` probe for a file with no audio stream:
+ * `peaks_for()` returns `buckets: []` and `channels: 0` before writing either
+ * the waveform or the peak cache. A clip-library source asset is stamped
+ * `hasAudio: true` from `Clip` metadata (the library index does not store
+ * ffprobe streams), so without this check the preview treats a silent
+ * recording as a ducking voice while the exporter re-probes the file and
+ * never ducks. Unknown/incomplete hosts return null and keep the declared
+ * flag so MockCore placeholders and legacy peak caches stay conservative. */
+export function audioProbeHasStream(
+  result: Pick<StudioPeaks, "buckets" | "channels"> | null | undefined,
+): boolean | null {
+  if (!result) return null;
+  if (typeof result.channels === "number" && result.channels > 0) return true;
+  if (
+    result.channels === 0 &&
+    Array.isArray(result.buckets) &&
+    result.buckets.length === 0
+  ) {
+    return false;
+  }
+  return null;
+}
+
+/** Overlay `studio_peaks`-confirmed silence onto the preview asset map.
+ * `audioMixAt()`, `projectHasAudio()` and PreviewStage's `<audio>` mount all
+ * consume this map, so the preview agrees with `resolve_project_media()`'s
+ * re-probe without mutating the saved project (which may still be opened by
+ * an older build that learns audio from the same probe). */
+export function applySilentAssetAudio(
+  assets: Record<string, StudioAsset>,
+  silent: Record<string, boolean>,
+): Record<string, StudioAsset> {
+  let next: Record<string, StudioAsset> | null = null;
+  for (const [id, confirmedSilent] of Object.entries(silent)) {
+    if (!confirmedSilent) continue;
+    const asset = assets[id];
+    if (!asset || !asset.hasAudio) continue;
+    if (!next) next = { ...assets };
+    next[id] = { ...asset, hasAudio: false, channels: 0 };
+  }
+  return next ?? assets;
 }
 
 /** Active audible clips with the per-clip gain used by the preview elements.
@@ -1899,26 +2269,38 @@ export function addKeyframeAt(
     // the same time made the preview and FFmpeg graph evaluate different spans.
     return { project, keyframeId: existing.id };
   }
+  if (clip.keyframes.length >= MAX_KEYFRAMES_PER_CLIP) {
+    // Rust normalize_project() stops at the same cap before exporting. A 257th
+    // editor keyframe would animate the preview but be dropped from the graph.
+    return { project, keyframeId: null };
+  }
+  // Sample the transform without the clip-level fade/transition envelope.
+  // `transformAt()` multiplies `transitionAlpha()` into opacity, so storing
+  // its value here baked the fade into the keyframe and then multiplied it a
+  // second time during preview/evaluation (and in FFmpeg export). The
+  // keyframe curve itself is sampled by `sampleKeyframeAt()`, which also
+  // carries the outgoing segment easing so inserting a key in a linear span
+  // keeps that span linear.
+  const baseTransform: StudioTransform = {
+    posX: clip.posX,
+    posY: clip.posY,
+    scale: clip.scale,
+    rotation: clip.rotation,
+    opacity: clip.opacity,
+  };
   if (clip.keyframes.length === 0) {
-    const first = makeKeyframe(0, {
-      posX: clip.posX,
-      posY: clip.posY,
-      scale: clip.scale,
-      rotation: clip.rotation,
-      opacity: clip.opacity,
-    });
+    const first = makeKeyframe(0, baseTransform);
     first.easing = "ease-in-out";
-    const last = makeKeyframe(clip.duration, {
-      posX: clip.posX,
-      posY: clip.posY,
-      scale: clip.scale,
-      rotation: clip.rotation,
-      opacity: clip.opacity,
-    });
+    const last = makeKeyframe(clip.duration, baseTransform);
     last.easing = "ease-in-out";
-    clip.keyframes = local > 0.05 && local < clip.duration - 0.05 ? [first, makeKeyframe(local, { ...transformAt(clip, local) }), last] : [first, last];
+    clip.keyframes = local > 0.05 && local < clip.duration - 0.05
+      ? [first, makeKeyframe(local, baseTransform), last]
+      : [first, last];
   } else {
-    clip.keyframes.push(makeKeyframe(local, { ...transformAt(clip, local) }));
+    const sample = sampleKeyframeAt(clip.keyframes, local);
+    const keyframe = makeKeyframe(local, sample ?? baseTransform);
+    if (sample) keyframe.easing = sample.easing;
+    clip.keyframes.push(keyframe);
     clip.keyframes.sort((a, b) => a.at - b.at);
   }
   const match = clip.keyframes.reduce((best, k) =>
@@ -2013,13 +2395,38 @@ export function applyOneClickEffect(
   }
 }
 
+/**
+ * Resolve an export preset against the live project.
+ *
+ * Platform presets pin their delivery geometry (YouTube 1080p60 is always
+ * 1920×1080/60fps, even for a vertical project). The `local` preset instead
+ * promises "the current project settings", so it inherits the project's own
+ * width/height/fps/aspect instead of force-converting the render to 1080p60
+ * 16:9. Non-local presets return their fixed table entry unchanged, and the
+ * table itself is never mutated.
+ */
+export function resolveExportPreset(
+  project: Pick<StudioProject, "width" | "height" | "fps" | "aspect">,
+  presetId: StudioExportPresetId,
+): StudioExportPreset {
+  const preset = EXPORT_PRESETS.find((p) => p.id === presetId) ?? EXPORT_PRESETS[0];
+  if (preset.id !== "local") return preset;
+  return {
+    ...preset,
+    width: project.width,
+    height: project.height,
+    fps: project.fps,
+    aspect: project.aspect,
+  };
+}
+
 export function presetToRenderRequest(
   project: StudioProject,
   presetId: StudioExportPresetId,
   codecOverride?: StudioCodec,
   destination: string | null = null,
 ): StudioRenderRequest {
-  const preset = EXPORT_PRESETS.find((p) => p.id === presetId) ?? EXPORT_PRESETS[0];
+  const preset = resolveExportPreset(project, presetId);
   const renderProject = cloneProject(project);
   renderProject.width = preset.width;
   renderProject.height = preset.height;

@@ -59,6 +59,7 @@ import {
   removeKeyframe,
   removeTrack,
   resetTransform,
+  resolveExportPreset,
   rippleDeleteClip,
   setClipFreeze,
   snapTime,
@@ -466,7 +467,7 @@ function ExportDialog({
   const [result, setResult] = useState<StudioRenderResult | null>(null);
   const [error, setError] = useState<string | null>(null);
   const cancelRequested = useRef(false);
-  const preset = EXPORT_PRESETS.find((p) => p.id === presetId) ?? EXPORT_PRESETS[0];
+  const preset = resolveExportPreset(project, presetId);
 
   useEffect(() => {
     if (!open) return;

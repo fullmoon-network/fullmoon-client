@@ -33,7 +33,7 @@
   --studio-hover: rgb(0 0 0 / 0.05);
   --studio-active: rgb(0 0 0 / 0.075);
   --studio-stage-bg: #1C1C1E;       /* dark monitor surround, even in light mode */
-  --studio-stage-void: #080808;
+  --studio-stage-void: #070B1A; /* Match the FFmpeg canvas in studio.rs. */
   --studio-grid-line: rgb(0 0 0 / 0.06);
   --studio-track: rgb(0 0 0 / 0.17);
   --studio-select: #18181A;
@@ -143,7 +143,7 @@
   --studio-hover: rgb(255 255 255 / 0.06);
   --studio-active: rgb(255 255 255 / 0.10);
   --studio-stage-bg: #101011;
-  --studio-stage-void: #050505;
+  --studio-stage-void: #070B1A; /* Match the FFmpeg canvas in studio.rs. */
   --studio-grid-line: rgb(255 255 255 / 0.05);
   --studio-track: rgb(255 255 255 / 0.20);
   --studio-select: #FFFFFF;

@@ -15,6 +15,12 @@
  */
 export type ChromaKeyRamp = { slope: string; intercept: string };
 
+/** Mirrors Rust `StudioChromaKey::default()`. Legacy project JSON may omit
+ *  either field; preview math and project normalization must fill the same
+ *  pair the native decoder/FFmpeg uses instead of inventing another look. */
+export const CHROMA_KEY_DEFAULT_SIMILARITY = 0.25;
+export const CHROMA_KEY_DEFAULT_BLEND = 0.12;
+
 const U_COEFF = [-0.1482234, -0.2909925, 0.4392157] as const;
 const V_COEFF = [0.4392157, -0.3677882, -0.0714275] as const;
 
@@ -76,8 +82,8 @@ export const CHROMA_SQUARE_TABLE = Array.from({ length: 129 }, (_, i) => {
 export function chromaKeyRamp(similarity: number, blend: number): ChromaKeyRamp {
   // Imported JSON turns NaN into null; a NaN reaching `slope`/`intercept`
   // writes "NaN" into the SVG feComponentTransfer and breaks the whole key.
-  const threshold = clamp(typeof similarity === "number" && !Number.isNaN(similarity) ? similarity : 0.28, 0.01, 0.8);
-  const feather = Math.max(0.0001, clamp(typeof blend === "number" && !Number.isNaN(blend) ? blend : 0.08, 0, 1));
+  const threshold = clamp(typeof similarity === "number" && !Number.isNaN(similarity) ? similarity : CHROMA_KEY_DEFAULT_SIMILARITY, 0.01, 0.8);
+  const feather = Math.max(0.0001, clamp(typeof blend === "number" && !Number.isNaN(blend) ? blend : CHROMA_KEY_DEFAULT_BLEND, 0, 1));
   return {
     slope: (1 / feather).toFixed(7),
     intercept: (-threshold / feather).toFixed(7),
