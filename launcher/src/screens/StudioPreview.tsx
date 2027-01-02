@@ -119,7 +119,6 @@ interface PreviewMediaProps {
   playing: boolean;
   playbackRate: number;
   muted: boolean;
-  shorts: boolean;
   onSelectClip?: (clipId: string) => void;
 }
 
@@ -156,8 +155,7 @@ function previewMediaEqual(prev: PreviewMediaProps, next: PreviewMediaProps): bo
     prev.url !== next.url ||
     prev.playing !== next.playing ||
     prev.playbackRate !== next.playbackRate ||
-    prev.muted !== next.muted ||
-    prev.shorts !== next.shorts
+    prev.muted !== next.muted
   ) {
     return false;
   }
@@ -197,7 +195,6 @@ const PreviewMedia = memo(function PreviewMedia({
   playing,
   playbackRate,
   muted,
-  shorts,
   onSelectClip,
 }: PreviewMediaProps) {
   const video = useRef<HTMLVideoElement>(null);
@@ -259,14 +256,13 @@ const PreviewMedia = memo(function PreviewMedia({
   };
 
   /* Only the active clip range is decoded. The <video> elements mount/unmount
-   * with the playhead, never one per timeline clip. The background copy mounts
-   * separately whenever `backgroundBlur` is set (any canvas aspect, matching
-   * Rust `build_media_layer()`), so it needs the same seek, rate and transport
-   * sync as the foreground element. */
+   * with the playhead, never one per timeline clip. The blurred background copy
+   * mounts independently for any enabled clip/aspect, so it needs the same seek,
+   * rate and transport sync as the foreground video. */
   useEffect(() => {
     if (video.current) syncVideo(video.current);
     if (bgVideo.current) syncVideo(bgVideo.current);
-  }, [clip.backgroundBlur, clip.kind, mediaRate, reverse, shouldPlay, shorts, target, url]);
+  }, [clip.backgroundBlur, clip.kind, mediaRate, reverse, shouldPlay, target, url]);
 
   const transform = {
     left: `${50 + tr.posX * 43}%`,
@@ -853,7 +849,6 @@ function PreviewStage({
               playing={playing}
               playbackRate={playbackRate}
               muted
-              shorts={shorts}
               onSelectClip={onSelectClip}
             />
           ))

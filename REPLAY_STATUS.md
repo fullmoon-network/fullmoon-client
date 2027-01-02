@@ -1,6 +1,6 @@
 # Replay Studio Status
 
-- 기준일: 2026-12-31
+- 기준일: 2027-01-02
 - 레인: `/mnt/ssd240/lane-fullmoon-replay`
 - 브랜치: `feat/clips-replaymod-studio`
 - 릴리즈 격리: **12/31 릴리즈(`release/client-1231-rc`)와 완전 별개.** 메인 저장소, Oracle, 타 레인 수정 없음.
@@ -20,6 +20,12 @@
 | **R8** | ReplayMod 다중 동시 인계 시 Studio 미디어 레지스트리 유실 경합 보호 | **구현·검증 완료** |
 | **R9** | Studio drawtext 폰트 경로 FFmpeg 2단계 이스케이핑(한글·공백·특수문자·백슬래시) 안정화 | **구현·검증 완료** |
 | **R10** | `.mcpr` `markers.json` 개별 손상/필드 누락 항목 복구와 무손실 보존, Studio 인계·실제 FFmpeg 멀티캠 검증 | **구현·검증 완료** |
+| **R11** | Studio 이미지 입력의 FFmpeg `image2` 패턴 오인식(한글·공백·대괄호·특수문자 경로) 수정, 가져오기·프레임·프록시·자막·출력 실측 | **구현·검증 완료** |
+| **R12** | ReplayMod 멀티캠/키프레임 타임라인 편집의 0초 미만·클립 길이 초과 타임스탬프와 역순 구간(start ≥ end)이 렌더 크래시·빈 출력으로 이어지던 zoompan pre-fit/pad 결함 수정, 실제 FFmpeg/ffprobe 검증 | **구현·검증 완료** |
+| **R13** | Studio 타임라인에서 원본보다 길게 늘린 미디어 클립의 후반부가 내보내기에서 캔버스 배경으로 사라지던 freeze/tpad 불일치 수정, 실제 FFmpeg/ffprobe 검증 | **구현·검증 완료** |
+| **R14** | Studio 자동 크로스페이드가 2초 초과 겹침에서도 프리뷰는 2초·내보내기는 겹침 전체(최대 5초)로 렌더되던 프리뷰/내보내기 페이드 불일치 수정, 실제 FFmpeg/ffprobe·픽셀 검증 | **구현·검증 완료** |
+| **R15** | Studio 16:9 프로젝트에서도 배경 블러 토글이 내보내기에는 적용되지만 프리뷰에서 9:16으로 제한되어 누락되던 프리뷰/내보내기 불일치 수정, 실제 StudioPreview 렌더·FFmpeg/ffprobe·픽셀 검증 | **구현·검증 완료** |
+| **R16** | ZIP 구조만 정상인 손상 백업을 원본 복원 시 현재 정상 리플레이에 덮어쓴 뒤 오류를 반환하던 데이터 손실 수정, 교체 전 리플레이 읽기 검증·6종 백업 거부·바이트/SHA-256 보존·정상 재시도 검증 | **구현·검증 완료** |
 
 ## R1 완료 범위
 
@@ -203,6 +209,72 @@
 - [x] 검증: replaymod 25개, R4 멀티캠·R7 프록시·렌더 취소·Studio 배치 가져오기·R9 폰트 회귀, `npm test` 297개, `npx tsc --noEmit`, `npm run build`
 - [x] R10 증거: `/mnt/ssd120/evidence/fullmoon-replay/` (`R10_GATE.md`, `R10_pre-fix-fail.log`, `R10_post-fix-pass.log`, `r10-artifacts/`, `R10_SHA256SUMS`)
 
+## R11 안정화 완료 범위
+
+- [x] Studio FFmpeg 리터럴 이미지 경로 처리 안정화
+  - 한글·공백·어포스트로피·대괄호(`[1]`)·`%`·`:;,&=#$!` 등이 포함된 실제 PNG 경로를 FFmpeg `image2`가 파일명 시퀀스 패턴으로 오인해 `ffprobe` 가져오기가 `Unreadable`로 거부되고 프레임 추출·렌더 입력도 열리지 않던 문제
+  - PNG/JPEG/WebP/BMP는 확장자별 image-pipe demuxer, GIF는 `gif` demuxer를 명시해 패턴 해석을 차단하고, GIF는 generic `-stream_loop -1`로 클립 길이까지 유지
+  - 가져오기(`probe_media_inner`)·프레임 캐시(`frame_for`)·렌더 입력(`input_args`)에 같은 literal demuxer 계약 적용
+  - 동일 극단 경로에서 이미지 등록 → 프레임 data URL → 영상 프록시(H.264/AAC) → 이미지+영상 PIP+한글/기호 자막(keyframe opacity·drawtext) → 한글/기호 목적지 MP4 → 실제 `ffprobe`(H.264 640×360, 2초, 60프레임)·전체 디코드 exit 0까지 검증
+  - `.mcpr` 경로는 R10/replaymod 회귀, drawtext 폰트 경로 이스케이핑은 R9 회귀, 필터 스크립트·`-passlogfile`·프록시·출력은 argv 경로로 재검증. Studio 멀티트랙 합성은 별도 concat 필터 없이 단일 `filter_complex_script` 그래프로 수행하며, 극단 경로에서 `scale=`·`overlay=`·`drawtext=` 그래프 생성과 렌더가 통과
+  - fix-first: 패치 전 같은 테스트 exit 101(이미지 `Unreadable`, `[image2] Could find no file with path ...`), 패치 후 exit 0
+- [x] 검증: replaymod 25개, R11 극단 경로, FFmpeg 인자 단위, R4 멀티캠·R7 프록시·렌더 취소·Studio 배치 가져오기·R9 폰트 회귀, `npm test` 297개, `npx tsc --noEmit`, `npm run build`
+- [x] R11 증거: `/mnt/ssd120/evidence/fullmoon-replay/` (`R11_GATE.md`, `R11_SUMMARY.md`, `R11_pre-fix-fail.log`, `R11_post-fix-pass.log`, `r11-artifacts/`, `R11_SHA256SUMS`)
+
+## R12 안정화 완료 범위
+
+- [x] ReplayMod 멀티캠·키프레임 타임라인 편집의 잘못된 시간 범위 입력이 Studio FFmpeg 렌더 크래시(`exit 234`)·빈 출력으로 이어지던 결함 수정
+  - 멀티캠 3인칭 캠·키프레임 타임라인에서 키프레임 스케일이 모두 100%를 초과(예: 1.2x→2.0x)하면, 렌더 그래프가 소스를 `round_even(canvas × 최소 키프레임 스케일)`로 pre-fit한 뒤 `pad=canvas`를 붙였다. `scale` 출력(예: 768×432)이 캔버스(640×360)보다 커져 FFmpeg `pad`가 `Padded dimensions cannot be smaller than input dimensions`로 실패(`-22`→exit 234)하고 `Nothing was written into output file`로 0바이트 파일만 남겼다.
+  - 0초 미만·클립 길이 초과 키프레임 타임스탬프는 `normalize_project`에서 `[0, clip.duration]`으로 클램프·중복 제거되고, 역순 구간(`start >= end`, 즉 `duration ≤ 0`)은 최소 길이 0.05초로 정규화되는데, 이 값이 위 all-zoom-in 키프레임 형태(예: 0초·0.05초에 1.2x→2.0x)를 그대로 만들어 실제 렌더가 실패했다.
+  - `RenderGraph::build_media_layer`의 키프레임 스케일 pre-fit을 `prefit_scale = min(최소 키프레임 스케일, 1.0)`으로 고정해 pre-fit 박스가 캔버스를 넘지 않게 하고, `zoompan` z를 `scale / prefit_scale`(항상 ≥ 1)로 계산하도록 수정했다. 100% 이하 스케일 클립의 기존 pre-fit/zoom 동작은 그대로 유지된다.
+  - 회귀: 멀티캠(1인칭 캠 + 3인칭 캠 overlay) 프로젝트에 키프레임 타임스탬프 `-1.5s`/`99s`, 역순 구간(`start 2.0s`, `duration -3.0s`→0.05s)과 `-10s`/`100s` 키프레임, 역순 구간 자막을 넣어 실제 `render_core`로 렌더 → `ffprobe` H.264 640×360·30fps·75프레임·2.5초·AAC 48kHz stereo, 전체 디코드 exit 0, 필터그래프 `scale=w=640:h=360`+`zoompan=z='...'/1.000000` 확인
+  - fix-first: 패치 전 같은 테스트 exit 101(FFmpeg exit 234, `Padded dimensions cannot be smaller than input dimensions`, 0바이트 출력·빈 파일), 패치 후 exit 0
+- [x] 검증: replaymod 26개, R12 키프레임/멀티캠 2개, R11 극단 경로, FFmpeg 인자 단위, 그래프·키프레임·중복 키프레임·색 프리셋 단위, R4 멀티캠·R7 프록시·렌더 취소·Studio 배치 가져오기·R9 폰트 회귀, `npm test` 297개, `npx tsc --noEmit`, `npm run build`
+- [x] R12 증거: `/mnt/ssd120/evidence/fullmoon-replay/` (`R12_GATE.md`, `R12_SUMMARY.md`, `R12_pre-fix-fail.log`, `R12_post-fix-pass.log`, `r12-artifacts/`, `R12_SHA256SUMS`)
+
+## R13 안정화 완료 범위
+
+- [x] ReplayMod/Studio 타임라인에서 미디어 클립을 원본보다 길게 늘린 뒤 내보내면 클립 후반부에서 영상 레이어가 사라지고 캔버스 배경이 나오던 프리뷰/내보내기 불일치 수정
+  - Studio 프리뷰는 `baseDuration() = sourceSpan / speed` 이후 클립 아웃포인트까지 마지막 프레임을 유지한다. 하지만 프런트엔드 `updateClip(duration)`/`trimClip`은 `sourceSpan/speed`를 넘는 길이를 `freeze`로 저장하고, `normalizeProject`가 `freeze`를 10초로 클램프하면서 `duration`은 그대로 둔다.
+  - `RenderGraph::build_media_layer`는 `tpad`를 `clip.freeze`(최대 10초)만큼만 붙여, 2초 원본·15초 클립에서 2+10=12초에 영상 레이어가 EOF(`eof_action=pass`)로 끝나 12~15초가 `0x070B1A` 캔버스 배경으로 내보내졌다.
+  - `tpad` 길이를 실제 타임라인 잔여분 `max(0, clip_duration - source_span / speed)`으로 계산하도록 수정해 프리뷰와 동일하게 클립 끝까지 마지막 프레임을 유지한다. 정상 프로젝트(`duration = base + freeze`)의 기존 동작은 동일하다.
+  - 회귀: 2초 빨간 원본을 15초로 늘린(정규화 freeze 10초) 클립을 실제 `render_core`로 640×360·15fps·15초 렌더 → `ffprobe` H.264 640×360·15fps·15.000초, 전체 디코드 exit 0, 0.5/11.5/12.5/14.5초 픽셀 모두 `[252,0,0]`, 필터그래프 `tpad=stop_mode=clone:stop_duration=13.0000` 확인
+  - fix-first: 패치 전 같은 테스트 exit 101(12.5·14.5초 픽셀 `[6,10,25]` 캔버스 배경, `tpad...10.0000`), 패치 후 exit 0
+- [x] 검증: replaymod 26개, R13 확장 클립 2개, R12 키프레임/멀티캠 2개, R4 멀티캠·R7 프록시·렌더 취소·Studio 배치 가져오기·R9 폰트·R11 극단 경로 회귀, FFmpeg 인자·그래프·키프레임·중복 키프레임·색 프리셋·자막 줄바꿈·오디오 계약 단위, `npm test` 298개, `npx tsc --noEmit`, `npm run build`
+- [x] R13 증거: `/mnt/ssd120/evidence/fullmoon-replay/` (`R13_GATE.md`, `R13_SUMMARY.md`, `R13_pre-fix-fail.log`, `R13_post-fix-pass.log`, `r13-artifacts/`, `R13_SHA256SUMS`)
+
+## R14 안정화 완료 범위
+
+- [x] Studio 자동 크로스페이드가 2초를 넘는 겹침에서 프리뷰와 내보내기의 페이드 길이가 달라지던 불일치 수정
+  - 프런트엔드 `normalizeProject()`는 클립 `crossfade`를 모두 0으로 초기화한 뒤 인접 겹침에서 `min(overlap, a.duration, b.duration, 2)`로 자동 크로스페이드를 계산한다. 실제로 두 6초 클립을 4초 겹치게 놓으면 프리뷰는 2초 페이드(`blue` 알파 3초 0.5·5초 1.0)를 쓴다.
+  - 내보내기 `render_core()`는 요청 프로젝트를 Rust `normalize_project()`로 다시 정규화하는데, 이 함수는 `crossfade`를 `0..5`로 클램프만 하고 겹침에서 `.min(5.0)`으로 다시 계산했다. 그 결과 같은 프로젝트가 프리뷰 2초·내보내기 4초 페이드로 렌더돼, 타임라인 미리보기와 최종 출력이 서로 다른 전환이 나왔다.
+  - `normalize_project()`가 프리뷰와 동일하게 모든 클립 `crossfade`를 0으로 초기화한 뒤 겹침 자동 크로스페이드를 `AUTO_CROSSFADE_MAX_SEC = 2.0`으로 제한하도록 수정했고, `auto_crossfade`가 꺼진 프로젝트에서는 후행 클립의 잔여 `crossfade`도 남지 않는다. 프런트엔드 `normalizeProject()`와 인스펙터의 2초 전환 상한을 단일 계약으로 맞췄다.
+  - 회귀: 두 6초 클립을 4초 겹치게 한 프로젝트를 실제 `render_core()`로 640×360·15fps·8초 렌더 → `ffprobe` H.264 640×360·15fps·120프레임·yuv420p·8.000초·오디오 존재, 전체 디코드 exit 0. 필터그래프 `fade=t=out:st=4.0000:d=2.0000`·`fade=t=in:st=2.0000:d=2.0000` 확인, 픽셀 1.0초 `[252,0,0]`·3.0초 `[127,0,126]`(프리뷰 50/50 기대 `[126,0,126]`)·5.0초 `[0,0,252]`·7.0초 `[0,0,252]`
+  - fix-first: 패치 전 같은 테스트 exit 101(내보내기 정규화 `crossfade=4.0`, 필터그래프 `d=4.0000`, 3.0초 픽셀 `[141,0,69]`·5.0초 `[15,0,194]`), 패치 후 exit 0. 프런트엔드 계약 테스트도 패치 전 exit 1, 패치 후 exit 0
+- [x] 검증: replaymod 26개, R14 자동 크로스페이드 2개, R13 확장 클립 2개, R12 키프레임/멀티캠 2개, R11 극단 경로·R4 멀티캠·R7 프록시·렌더 취소·Studio 배치 가져오기·R9 폰트 회귀, FFmpeg 인자·그래프·키프레임·중복 키프레임·색 프리셋·자막 줄바꿈·오디오 계약 단위, `npm test` 299개, `npx tsc --noEmit`, `npm run build`
+- [x] R14 증거: `/mnt/ssd240/evidence/fullmoon-replay/` (`R14_GATE.md`, `R14_SUMMARY.md`, `R14_pre-fix-fail.log`, `R14_post-fix-pass.log`, `R14_ts-contract-pre-fix-fail.log`, `R14_ts-contract-post-fix-pass.log`, `r14-artifacts/`, `R14_SHA256SUMS`)
+
+## R15 안정화 완료 범위
+
+- [x] Studio 16:9 타임라인에서 배경 블러가 프리뷰에만 빠지고 내보내기에는 적용되던 불일치 수정
+  - 인스펙터의 배경 블러 토글과 라이브러리 원클릭 효과는 프로젝트 비율과 무관하게 `clip.backgroundBlur`를 켜고, 타임라인 `BLUR` 배지와 Rust `RenderGraph::build_media_layer` 내보내기도 비율과 무관하게 1.16× cover + `boxblur` 배경 레이어를 렌더한다. `StudioPreview`는 `shorts && clip.backgroundBlur` 조건 때문에 9:16에서만 `.studio-layer-bg`를 마운트해, 16:9 프로젝트(또는 9:16에서 16:9로 되돌린 프로젝트)의 미리보기와 최종 출력이 서로 달랐다.
+  - 배경 레이어의 `shorts` 게이트를 제거하고 `PreviewMedia` 메모 비교·비디오 동기화 의존성에서 불필요한 `shorts`를 제거해, `backgroundBlur=true`인 media/image 클립은 모든 비율에서 export와 같은 배경 레이어(`0.82 × transitionAlpha`, CSS blur)를 마운트하고 배경 `<video>`도 같은 seek/rate/transport sync를 받는다.
+  - fix-first: 실제 `StudioPreview` 컴포넌트를 SSR 렌더한 계약 테스트가 패치 전 16:9(`aspect=16:9`, `backgroundBlur=true`)에서 `.studio-layer-bg` 누락으로 exit 1, 패치 후 같은 테스트 exit 0. 같은 시나리오의 실제 640×360·15fps 16:9 FFmpeg 렌더는 패치 전후 모두 `scale=742:418:force_original_aspect_ratio=increase,crop=640:360,boxblur=8:2,eq=saturation=1.15,format=rgba,colorchannelmixer=aa=0.8200`과 corner pixel `[211,1,4]`(blur on) / `[6,10,25]`(blur off control)를 보여, 패치 전에는 내보내기만 배경을 칠하던 불일치가 패치 후 프리뷰 마운트와 일치함을 확인했다. 9:16 blur와 blur-off 제어군, foreground center `[253,0,0]`, ffprobe 640×360 H.264 2.000초, 전체 디코드 exit 0도 함께 검증했다.
+- [x] 검증: replaymod 26개, R15 16:9 background blur export 1개, R14 자동 크로스페이드 2개, R13 확장 클립 2개, R12 키프레임/멀티캠 2개, R11 극단 경로·R4 멀티캠·R7 프록시·렌더 취소·Studio 배치 가져오기·R9 폰트 회귀, background blur plan 1개, FFmpeg 인자·그래프·키프레임·중복 키프레임·색 프리셋·자막 줄바꿈·오디오 계약 단위, `npm test` 300개, `npx tsc --noEmit`, `npm run build`
+- [x] R15 증거: `/mnt/ssd240/evidence/fullmoon-replay/` (`R15_GATE.md`, `R15_SUMMARY.md`, `R15_ts-contract-pre-fix-fail.log`, `R15_ts-contract-post-fix-pass.log`, `R15_pre-fix-export.log`, `R15_post-fix-pass.log`, `R15_ts-blur-contract.log`, `r15-artifacts/`, `R15_SHA256SUMS`)
+
+## R16 안정화 완료 범위
+
+- [x] 원본 복원에서 손상 백업을 정상 리플레이에 먼저 덮어쓰던 데이터 손실 결함 1건 수정
+  - 기존 `restore_camera_in()`은 임시 백업의 ZIP 구조와 `recording.tmcpr` 존재만 확인한 뒤 `atomic::replace_prepared()`로 교체하고, 교체 후에야 `snapshot_recording_sync()`로 메타데이터·마커·카메라 정보를 읽었다. ZIP 구조가 정상이지만 이 정보가 손상된 백업이면 복원 오류를 반환하면서 현재 정상 `.mcpr`까지 손상 상태로 바뀌었다.
+  - 임시 파일을 같은 `snapshot_recording_sync()`로 **교체 전에** 읽어 검증하고, 검증에서 얻은 카메라 수를 성공 응답에 재사용한다. 파싱 실패 시 임시 파일만 지우고 현재 파일과 백업은 바이트 그대로 보존한다. 원자적 교체 이후 실패할 수 있던 중복 파싱은 제거했다. UI·IPC 계약이나 사용자 문구는 바꾸지 않아 내부 형식·파서 오류가 새로 노출되지 않는다.
+  - 회귀: 한글·공백 경로에서 실제 카메라 프리셋을 적용한 후, ZIP 안전 검사를 통과하지만 읽기는 실패하는 백업 6종(메타데이터 누락·JSON 절단·배열형 메타데이터·잘못된 재생 길이·절단 마커 JSON·배열형 카메라 정보)을 각각 복원한다. 오류 반환, 현재 파일·백업 불변, 후속 `inspect_in()` 성공, 임시 파일 없음, 정상 백업으로 재시도 시 최초 원본 바이트/SHA-256 일치 및 카메라 수 3을 모두 검증한다.
+  - fix-first: 동일 테스트가 패치 전 exit 101이며 6종 모두 `currentPreserved=false`, `readableAfterRejection=false`로 재현된다. 패치 후 exit 0이며 6종 모두 보존·재검사·정상 재시도가 통과한다. 독립 Python 감사가 전/후/전체 테스트 18개 사례의 실제 ZIP CRC·`recording.tmcpr` 바이트·관측 SHA-256과 파일의 일치를 확인한다.
+- [x] 필수 검증: `npm test` **300 passed**, `npx --no-install tsc --noEmit` exit 0, `npm run build` exit 0, **필터 없는** `cargo test --offline -j 2` **374 passed / 0 failed / 67 ignored**(기존 실환경·수동 증거 테스트), `git diff --check` exit 0
+  - 전체 Rust 테스트에 4종 카메라·마커 주입·최초 백업/원본 SHA-256 왕복·R5 복구·동시 영상 인계·R10 마커 복구/멀티캠·R11–R15 회귀가 포함된다. R4의 실제 1·3인칭 멀티캠은 H.264 1280×720·30fps·2.5초·75프레임, 마커 2개·동시 시작 트랙 2개를 유지한다.
+- [x] 증거: `/mnt/ssd240/evidence/fullmoon-replay/` (`R16_GATE.md`, `R16_SUMMARY.md`, `R16_pre-fix-fail.log`, `R16_post-fix-pass.log`, `R16_cargo-test.log`, `R16_binary-audit.json`, `r16-artifacts/`, `R16_SHA256SUMS`)
+- [x] `feat/clips-replaymod-studio`에서 기준 `b49cc17` 이후 R16 로컬 커밋 1건. `release/client-1231-rc`는 `d5495a15f93718896fb76d0906112365c840ef1c`로 유지하며 push·병합·Opus 사용 없음.
+
 ## R2 공개 계약
 
 R2에서 기존 6개 ReplayMod IPC에 아래 2개를 추가했다.
@@ -258,6 +330,12 @@ npm run build
 - R8 안정화 증거: `/mnt/ssd120/evidence/fullmoon-replay/` (동시 리플레이 인계 레지스트리 경합 fix-first 실패·통과 로그, 한글 경로 MP4 FFmpeg/ffprobe 실측, 전체 게이트 로그, R8_SHA256SUMS)
 - R9 안정화 증거: `/mnt/ssd120/evidence/fullmoon-replay/` (drawtext 폰트 경로 이스케이핑 fix-first 실패·통과 로그, 실제 FFmpeg drawtext 렌더·ffprobe·픽셀 대조 실측, 전체 게이트 로그, R9_SHA256SUMS)
 - R10 안정화 증거: `/mnt/ssd120/evidence/fullmoon-replay/` (개별 마커 항목 복구 fix-first 실패·통과 로그, 한글·공백 `.mcpr` 무손실 편집·복원, Studio 멀티캠 실제 FFmpeg 렌더·ffprobe 실측, 전체 게이트 로그, R10_SHA256SUMS)
+- R11 안정화 증거: `/mnt/ssd120/evidence/fullmoon-replay/` (Studio 이미지 `image2` 패턴 오인식 fix-first 실패·통과 로그, 극단 경로 프레임·프록시·자막·출력 실제 FFmpeg/ffprobe·전체 디코드 실측, 전체 게이트 로그, R11_SHA256SUMS)
+- R12 안정화 증거: `/mnt/ssd120/evidence/fullmoon-replay/` (멀티캠/키프레임 범위·zoompan pre-fit fix-first 실패·통과 로그, 실제 멀티캠 FFmpeg 렌더·ffprobe·전체 디코드 실측, 전체 게이트 로그, R12_SHA256SUMS)
+- R13 안정화 증거: `/mnt/ssd120/evidence/fullmoon-replay/` (확장 클립 freeze/tpad fix-first 실패·통과 로그, 실제 FFmpeg 렌더·ffprobe·픽셀·전체 디코드 실측, 전체 게이트 로그, R13_SHA256SUMS)
+- R14 안정화 증거: `/mnt/ssd240/evidence/fullmoon-replay/` (자동 크로스페이드 2초 상한 fix-first 실패·통과 로그, 실제 FFmpeg 렌더·ffprobe·필터그래프·픽셀·전체 디코드 실측, 전체 게이트 로그, R14_SHA256SUMS)
+- R15 안정화 증거: `/mnt/ssd240/evidence/fullmoon-replay/` (16:9 배경 블러 프리뷰 누락 fix-first 실패·통과 로그, 실제 StudioPreview 렌더·FFmpeg 렌더·ffprobe·필터그래프·픽셀·전체 디코드 실측, 전체 게이트 로그, R15_SHA256SUMS)
+- R16 안정화 증거: `/mnt/ssd240/evidence/fullmoon-replay/` (손상 백업 사전 검증 fix-first 실패·통과, 6종 백업 거부·원본/백업 바이트·SHA-256 보존·정상 복원 재시도, 독립 ZIP/바이트 감사, 필터 없는 전체 Rust 테스트·프런트엔드 게이트 로그, R16_SHA256SUMS)
 - R4 통합 검증 증거: `/mnt/ssd240/evidence/fullmoon-replay/r4/` (R4_GATE, 브리지 UI 캡처, `.mcpr` SHA-256 왕복 실측, 멀티캠 FFmpeg 렌더·ffprobe, 전체 명령 로그)
 - R3 브리지 검증 증거: `/mnt/ssd240/evidence/fullmoon-replay/r3/` (Java 테스트·모드 빌드, Rust replaymod 테스트, TS 계약, 의존성 스캔)
 - R2 스크린샷·브라우저 검증 증거: `/mnt/ssd240/evidence/fullmoon-replay/r2-ui/`

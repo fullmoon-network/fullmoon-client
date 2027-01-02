@@ -3669,9 +3669,10 @@ test("E3: shorts background blur mirrors media transport and clip fades", () => 
   assert.ok(studioRs.includes("self.width.min(self.height) as f64"));
   assert.ok(!studioRs.includes("eq=brightness=-0.10:saturation=1.06"));
 
-  // The background <video> mounts after the clip, so the effect must retrigger
-  // and seek/rate-sync it alongside the foreground media element.
-  assert.ok(preview.includes("[clip.backgroundBlur, clip.kind, mediaRate, reverse, shouldPlay, shorts, target, url]"));
+  // The background <video> mounts independently of aspect whenever blur is on,
+  // so the effect must retrigger and seek/rate-sync it alongside foreground.
+  assert.ok(preview.includes("[clip.backgroundBlur, clip.kind, mediaRate, reverse, shouldPlay, target, url]"));
+  assert.doesNotMatch(preview, /shorts\s*&&\s*clip\.backgroundBlur/);
   assert.ok(preview.includes("if (bgVideo.current) syncVideo(bgVideo.current);"));
   assert.ok(preview.includes("onLoadedMetadata={(event) => syncVideo(event.currentTarget)}"));
   assert.match(preview, /el\.playbackRate = decision\.playbackRate/);
@@ -5907,4 +5908,176 @@ test("E3: short retimed source EOF stays visible throughout a tail freeze", () =
   const video = studioRs.slice(studioRs.indexOf("let source_span = timing.source_span", start), end);
   assert.match(video, /tpad=stop_mode=clone:stop_duration=\{source_pad:\.4\},setpts=\(PTS-STARTPTS\)\/\{speed:\.4\},fps=/,
     "retain the decoded source frame before fps EOF rounding can erase the stream; trim bounds the safety pad");
+});
+
+
+test("R13: an extended media clip keeps its out-point while freeze clamps to 10 s", () => {
+  const asset: StudioAsset = {
+    id: "a-r13-extend",
+    name: "replay-cam.mp4",
+    kind: "video",
+    path: "/replay-cam.mp4",
+    durationSec: 2,
+    width: 1920,
+    height: 1080,
+    fps: 30,
+    hasAudio: false,
+    sizeBytes: 12,
+  };
+  let project = model.createBlankProject("r13-extend");
+  project = model.addClip(
+    project,
+    project.tracks[0].id,
+    model.mediaClipFromAsset(asset, "video", 0, "r13-clip"),
+  );
+  // Inspector duration edit: syncClipSpanToDuration would write freeze = 13,
+  // but normalizeProject clamps the stored freeze to the 10 s limit. The
+  // timeline out-point stays at 15 s and the preview holds the last frame.
+  project = model.updateClip(project, "r13-clip", { duration: 15 });
+  const clip = model.locateClip(project, "r13-clip")!.clip;
+  assert.equal(clip.duration, 15);
+  assert.equal(clip.sourceSpan, 2);
+  assert.equal(clip.freeze, 10);
+  assert.equal(model.projectDuration(project), 15);
+  assert.ok(
+    model.visiblePreviewClipsAt(project, 12.5, { [asset.id]: asset }).some(
+      (item) => item.clip.id === "r13-clip",
+    ),
+    "preview keeps the extended clip mounted past source + clamped freeze",
+  );
+  assert.equal(model.transformAt(clip, 12.5, []).opacity, 1);
+});
+
+test("R14: auto crossfade caps long overlaps at 2 s like the Rust normalizer", () => {
+  let project = model.createBlankProject("r14-crossfade");
+  const trackId = project.tracks[0].id;
+  project = model.addClip(project, trackId, model.blankClip({ id: "r14-red", start: 0, duration: 6 }));
+  project = model.addClip(project, trackId, model.blankClip({ id: "r14-blue", start: 2, duration: 6 }));
+  const track = project.tracks[0];
+  assert.equal(track.clips.length, 2);
+  // 4 s of overlap: preview normalization caps the auto crossfade at 2 s.
+  assert.equal(track.clips[0].crossfade, 2);
+  assert.equal(track.clips[1].crossfade, 0);
+  // Preview alpha at t=3 s: first shot fully opaque, second at 50%.
+  assert.equal(model.transitionAlpha(track.clips[0], track.clips, 3), 1);
+  assert.ok(Math.abs(model.transitionAlpha(track.clips[1], track.clips, 1) - 0.5) < 1e-9);
+  // Preview alpha at t=5 s: first shot half faded, second fully opaque.
+  assert.ok(Math.abs(model.transitionAlpha(track.clips[0], track.clips, 5) - 0.5) < 1e-9);
+  assert.equal(model.transitionAlpha(track.clips[1], track.clips, 3), 1);
+  // Rust normalize_project recomputes the same field for the export request;
+  // it must use the identical 2 s ceiling and reset the trailing clip.
+  assert.ok(studioRs.includes("const MAX_AUTO_CROSSFADE: f64 = 2.0;"));
+  assert.ok(studioRs.includes(".min(MAX_AUTO_CROSSFADE)"));
+  assert.ok(studioRs.includes("clip.crossfade = 0.0;"));
+});
+
+function r15PreviewProject(aspect: "16:9" | "9:16", backgroundBlur: boolean) {
+  const asset: StudioAsset = {
+    id: "asset-r15-preview",
+    name: "r15-red.mp4",
+    kind: "video",
+    path: "/mock/r15-red.mp4",
+    durationSec: 2,
+    width: 640,
+    height: 360,
+    fps: 30,
+    hasAudio: false,
+    sizeBytes: 1024,
+  };
+  let project = model.createBlankProject(`r15-preview-${aspect}`);
+  project.aspect = aspect;
+  project.width = aspect === "9:16" ? 360 : 640;
+  project.height = aspect === "9:16" ? 640 : 360;
+  project.assets = [asset];
+  const track = project.tracks.find((candidate) => candidate.kind === "video")!;
+  const clip = model.mediaClipFromAsset(asset, "video", 0, "r15-preview-clip");
+  clip.duration = 2;
+  clip.sourceSpan = 2;
+  clip.scale = 0.5;
+  clip.backgroundBlur = backgroundBlur;
+  project = model.addClip(project, track.id, clip);
+  return { project: model.normalizeProject(project), asset };
+}
+
+test("R15: wide Studio preview mounts the background blur layer that export renders", async () => {
+  // Render the real StudioPreview component (not a source-string proxy). The
+  // 16:9 UI exposes the per-clip background blur toggle and Rust export honors
+  // it at every aspect; the preview must therefore mount the same bg layer.
+  const { createServer } = await import("vite");
+  const React = await import("react");
+  const { renderToStaticMarkup } = await import("react-dom/server");
+  const { mkdirSync, writeFileSync } = await import("node:fs");
+  const { join } = await import("node:path");
+  const server = await createServer({
+    root: new URL("../", import.meta.url).pathname,
+    appType: "custom",
+    logLevel: "error",
+    server: { middlewareMode: true, hmr: false, watch: null },
+  });
+  try {
+    const { StudioPreview } = await server.ssrLoadModule("/src/screens/StudioPreview.tsx");
+    const render = (aspect: "16:9" | "9:16", backgroundBlur: boolean) => {
+      const { project, asset } = r15PreviewProject(aspect, backgroundBlur);
+      const html = renderToStaticMarkup(
+        React.createElement(StudioPreview, {
+          project,
+          assets: { [asset.id]: asset },
+          assetUrls: { [asset.id]: "blob:r15-red" },
+          playheadClock: createPlayheadClock(0),
+          playing: false,
+          shuttleRate: 0,
+          previewScale: 1,
+          proxyLabel: "none",
+          onSeek: () => {},
+          onTogglePlay: () => {},
+          onStop: () => {},
+          onShuttle: () => {},
+          onStep: () => {},
+          onSplit: () => {},
+          onToggleSnap: () => {},
+          onToggleCrossfade: () => {},
+          onAddCaption: () => {},
+          onAddSticker: () => {},
+        }),
+      );
+      return { project, html };
+    };
+
+    const wideBlur = render("16:9", true);
+    const wideControl = render("16:9", false);
+    const tallBlur = render("9:16", true);
+    const observed = {
+      test: "R15 preview/export background blur parity",
+      projectAspect: wideBlur.project.aspect,
+      clipBackgroundBlur: true,
+      wideBlurLayerBgPresent: wideBlur.html.includes('class="studio-layer-bg"'),
+      wideControlLayerBgPresent: wideControl.html.includes('class="studio-layer-bg"'),
+      tallBlurLayerBgPresent: tallBlur.html.includes('class="studio-layer-bg"'),
+      wideStageIsShorts: wideBlur.html.includes("studio-stage-scroll is-shorts"),
+      tallStageIsShorts: tallBlur.html.includes("studio-stage-scroll is-shorts"),
+      wideBgBeforeForeground:
+        wideBlur.html.indexOf('class="studio-layer-bg"') >= 0 &&
+        wideBlur.html.indexOf('class="studio-layer-bg"') <
+          wideBlur.html.indexOf('class="studio-preview-layer'),
+    };
+    const evidenceDir = process.env.FULLMOON_R15_EVIDENCE;
+    if (evidenceDir) {
+      mkdirSync(evidenceDir, { recursive: true });
+      writeFileSync(join(evidenceDir, "r15-preview-16x9.html"), wideBlur.html);
+      writeFileSync(join(evidenceDir, "r15-preview-observed.json"), JSON.stringify(observed, null, 2));
+    }
+
+    assert.equal(observed.wideStageIsShorts, false, "primary reproduction must remain a 16:9 project");
+    assert.equal(
+      observed.wideBlurLayerBgPresent,
+      true,
+      "16:9 preview must mount the blurred background layer when backgroundBlur is enabled, matching Rust export",
+    );
+    assert.equal(observed.wideControlLayerBgPresent, false, "backgroundBlur=false must not mount a bg layer");
+    assert.equal(observed.tallStageIsShorts, true, "9:16 stage styling must remain intact");
+    assert.equal(observed.tallBlurLayerBgPresent, true, "9:16 background blur must remain intact");
+    assert.equal(observed.wideBgBeforeForeground, true, "bg layer must paint directly below its foreground");
+  } finally {
+    await server.close();
+  }
 });

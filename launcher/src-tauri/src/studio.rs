@@ -880,7 +880,8 @@ fn normalize_project(project: &mut StudioProject) {
             clip.pos_y = clamp(clip.pos_y, -4.0, 4.0);
             clip.opacity = clamp(clip.opacity, 0.0, 1.0);
             clip.transition_duration = clamp(clip.transition_duration, 0.0, 5.0);
-            clip.crossfade = clamp(clip.crossfade, 0.0, MAX_AUTO_CROSSFADE);
+            // Reset stale trailing fades before recomputing adjacent overlaps.
+            clip.crossfade = 0.0;
             for kf in &mut clip.keyframes {
                 kf.at = clamp(kf.at, 0.0, clip.duration);
                 kf.pos_x = clamp(kf.pos_x, -4.0, 4.0);
@@ -1475,6 +1476,25 @@ const VIDEO_EXTENSIONS: &[&str] = &["mp4", "mov", "mkv", "webm", "m4v", "avi", "
 const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp", "bmp", "gif"];
 const AUDIO_EXTENSIONS: &[&str] = &["mp3", "wav", "ogg", "oga", "m4a", "aac", "flac"];
 
+/// Pick the literal, non-sequence demuxer for a Studio image asset.
+///
+/// FFmpeg's generic `image2` demuxer interprets `[1]`/`[...]` and `%d` tokens
+/// in image paths as sequence patterns. A legitimate filename such as
+/// `클립 [1].png` then fails to open even though the file exists. Image-pipe
+/// demuxers read one literal path and keep their loop/framerate options, while
+/// the GIF demuxer keeps animated GIFs readable.
+fn image_demuxer(path: &Path) -> Option<&'static str> {
+    let extension = path.extension()?.to_str()?.to_ascii_lowercase();
+    match extension.as_str() {
+        "png" => Some("png_pipe"),
+        "jpg" | "jpeg" => Some("jpeg_pipe"),
+        "webp" => Some("webp_pipe"),
+        "bmp" => Some("bmp_pipe"),
+        "gif" => Some("gif"),
+        _ => None,
+    }
+}
+
 fn extension_kind(path: &Path) -> Option<(String, StudioAssetKind)> {
     let ext = path
         .extension()
@@ -1588,6 +1608,11 @@ async fn probe_media_inner(
     ]);
     if verify_packets {
         command.arg("-count_packets");
+    }
+    if kind == StudioAssetKind::Image {
+        if let Some(demuxer) = image_demuxer(path) {
+            command.args(["-f", demuxer]);
+        }
     }
     command.arg(path);
     let timeout = if verify_packets {
@@ -2440,7 +2465,12 @@ async fn frame_for(root: &Path, asset: &StudioAsset, at_sec: f64, width: u32) ->
         "-threads".into(),
         "1".into(),
     ];
-    if asset.kind != StudioAssetKind::Image {
+    if asset.kind == StudioAssetKind::Image {
+        if let Some(demuxer) = image_demuxer(&source) {
+            args.push("-f".into());
+            args.push(demuxer.into());
+        }
+    } else {
         args.push("-ss".into());
         args.push(format!("{at:.3}").into());
     }
@@ -4036,6 +4066,19 @@ impl<'a> RenderGraph<'a> {
                     self.fps
                 )
             };
+            // Preview `baseDuration()` plays the trimmed source for
+            // `source_span / speed` seconds and then holds its final frame
+            // until the clip's out-point. Frontend-saved projects clamp
+            // `freeze` to 10 s while leaving an extended `duration` intact, so
+            // padding only `freeze` ended the layer early and exposed the
+            // canvas for the rest of the clip. Pad the actual timeline
+            // remainder (bounded by the clip duration) instead.
+            let tail_hold = (clip_duration - source_span / speed).max(0.0);
+            if tail_hold > 0.002 {
+                chain.push_str(&format!(
+                    ",tpad=stop_mode=clone:stop_duration={tail_hold:.4}"
+                ));
+            }
             chain.push_str(&format!(
                 ",trim=duration={clip_duration:.4},setpts=PTS-STARTPTS,format=rgba"
             ));
@@ -4118,8 +4161,16 @@ impl<'a> RenderGraph<'a> {
 
         if scale_animated {
             let min_scale = clip_min_scale(clip);
-            let min_w = round_even(self.width as f64 * min_scale).max(2);
-            let min_h = round_even(self.height as f64 * min_scale).max(2);
+            // zoompan can only zoom in (z >= 1) and `pad` rejects an input
+            // larger than the canvas. Pre-fit down to the smallest keyframe
+            // scale only when it shrinks the layer; an all-zoom-in curve
+            // (min > 1, e.g. 1.2x..2.0x, also what out-of-range keyframe
+            // timestamps clamped into the clip produce) must pre-fit at 100%
+            // of the canvas, otherwise scale=768x432 + pad=640:360 makes
+            // FFmpeg fail with EINVAL and write an empty file.
+            let prefit_scale = min_scale.min(1.0);
+            let min_w = round_even(self.width as f64 * prefit_scale).max(2);
+            let min_h = round_even(self.height as f64 * prefit_scale).max(2);
             match clip.fit {
                 StudioFit::Contain => push(format!(
                     "scale=w={min_w}:h={min_h}:force_original_aspect_ratio=decrease:force_divisible_by=2"
@@ -4136,8 +4187,8 @@ impl<'a> RenderGraph<'a> {
                 self.width, self.height
             ));
             // zoompan is the only FFmpeg filter that scales continuously with
-            // stable output dimensions. We pre-fit to the smallest keyframe
-            // scale and zoom by scale/min_scale, which is always >= 1.
+            // stable output dimensions. Pre-fit at prefit_scale and zoom by
+            // scale/prefit_scale, which is always >= 1.
             let scale_expr = keyframe_value_expr_with_var(
                 &clip.keyframes,
                 |keyframe| keyframe.scale,
@@ -4146,7 +4197,7 @@ impl<'a> RenderGraph<'a> {
                 "in_time",
             );
             push(format!(
-                "zoompan=z='({scale_expr})/{min_scale:.6}':x='(iw-iw/zoom)/2':y='(ih-ih/zoom)/2':d=1:s={}x{}:fps={}",
+                "zoompan=z='({scale_expr})/{prefit_scale:.6}':x='(iw-iw/zoom)/2':y='(ih-ih/zoom)/2':d=1:s={}x{}:fps={}",
                 self.width, self.height, self.fps
             ));
             layer_w = self.width;
@@ -4960,14 +5011,35 @@ fn input_args(inputs: &[RenderInput], fps: u32) -> Vec<OsString> {
     let mut args = Vec::new();
     for input in inputs {
         if input.image {
-            args.extend([
-                "-loop".into(),
-                "1".into(),
-                "-framerate".into(),
-                OsString::from(fps.to_string()),
-                "-t".into(),
-                OsString::from(format!("{:.3}", input.image_duration + 1.0)),
-            ]);
+            if let Some(demuxer) = image_demuxer(&input.path) {
+                args.push("-f".into());
+                args.push(demuxer.into());
+                if demuxer == "gif" {
+                    // `gif` has no image2 `loop`/`framerate` options. The
+                    // generic input loop keeps a GIF alive for the full clip.
+                    args.extend(["-stream_loop".into(), "-1".into()]);
+                } else {
+                    args.extend([
+                        "-loop".into(),
+                        "1".into(),
+                        "-framerate".into(),
+                        OsString::from(fps.to_string()),
+                    ]);
+                }
+                args.extend([
+                    "-t".into(),
+                    OsString::from(format!("{:.3}", input.image_duration + 1.0)),
+                ]);
+            } else {
+                args.extend([
+                    "-loop".into(),
+                    "1".into(),
+                    "-framerate".into(),
+                    OsString::from(fps.to_string()),
+                    "-t".into(),
+                    OsString::from(format!("{:.3}", input.image_duration + 1.0)),
+                ]);
+            }
         } else if let Some(start) = input.start_sec {
             if start > 0.0005 {
                 args.extend([OsString::from("-ss"), OsString::from(format!("{start:.6}"))]);
@@ -7234,6 +7306,41 @@ mod tests {
         assert_eq!(args[1], "1.500000");
         assert!(args.contains(&"-loop".to_string()));
         assert_eq!(args[args.len() - 1], "/tmp/a.png");
+        let demuxer_index = args
+            .iter()
+            .position(|arg| arg == "-f")
+            .expect("image input must pin a literal demuxer");
+        assert_eq!(args[demuxer_index + 1], "png_pipe");
+        assert!(!args.iter().any(|arg| arg == "-pattern_type"));
+
+        for (name, expected) in [
+            ("a.png", "png_pipe"),
+            ("a.JPG", "jpeg_pipe"),
+            ("a.jpeg", "jpeg_pipe"),
+            ("a.webp", "webp_pipe"),
+            ("a.bmp", "bmp_pipe"),
+            ("a.gif", "gif"),
+        ] {
+            assert_eq!(image_demuxer(Path::new(name)), Some(expected), "{name}");
+        }
+        assert_eq!(image_demuxer(Path::new("a.mp4")), None);
+        let gif = input_args(
+            &[RenderInput {
+                path: PathBuf::from("/tmp/한글 '자막' [1].gif"),
+                image: true,
+                start_sec: None,
+                image_duration: 2.0,
+            }],
+            30,
+        )
+        .into_iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
+        assert!(gif.windows(2).any(|pair| pair[0] == "-f" && pair[1] == "gif"));
+        assert!(gif
+            .windows(2)
+            .any(|pair| pair[0] == "-stream_loop" && pair[1] == "-1"));
+        assert!(!gif.iter().any(|arg| arg == "-pattern_type"));
     }
 
     #[test]
@@ -19926,5 +20033,1461 @@ mod tests {
         assert!(pass, "{}", serde_json::to_string_pretty(&summary).unwrap());
     }
 
+
+
+    #[tokio::test]
+    async fn r11_studio_image_probe_frame_proxy_and_render_handle_unicode_metacharacter_paths() {
+        let root = scratch_dir("r11-studio-paths");
+        let tricky = root.join("한글 공백 '어포' [1],:;%&=$#!\\\" (){} @+~ 폴더");
+        let fixtures = tricky.join("재료 '폴더' [1],:;%&=$#!\\\"");
+        std::fs::create_dir_all(&fixtures).unwrap();
+        let image = fixtures.join("이미지 '로고' [1],:;%&=$#!\\\" (1).png");
+        let video = fixtures.join("클립 '영상' [1],:;%&=$#!\\\" (1).mp4");
+        let destination = tricky.join("출력 '최종' [1],:;%&=$#!\\\" (1).mp4");
+
+        let png_status = std::process::Command::new("ffmpeg")
+            .args([
+                "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i",
+                "color=c=0x336699:s=640x360,format=rgb24", "-frames:v", "1",
+            ])
+            .arg(&image)
+            .status()
+            .expect("ffmpeg tricky image fixture failed to start");
+        assert!(png_status.success(), "tricky PNG fixture failed");
+
+        let video_status = std::process::Command::new("ffmpeg")
+            .args([
+                "-hide_banner", "-loglevel", "error", "-y",
+                "-f", "lavfi", "-i", "testsrc2=s=640x360:r=30:d=1.2",
+                "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=1.2",
+                "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-b:a", "64k", "-shortest", "-movflags", "+faststart",
+            ])
+            .arg(&video)
+            .status()
+            .expect("ffmpeg tricky video fixture failed to start");
+        assert!(video_status.success(), "tricky MP4 fixture failed");
+
+        let evidence = evidence_dir();
+        std::fs::create_dir_all(&evidence).unwrap();
+        let phase = std::env::var("FULLMOON_R11_PHASE").unwrap_or_else(|_| "unspecified".into());
+
+        // Snapshot the unmodified ffprobe invocation as well: before the fix,
+        // image2 mistakes the literal "[1]" path component for a sequence token.
+        let raw_probe = std::process::Command::new("ffprobe")
+            .args([
+                "-v", "error", "-print_format", "json", "-show_format", "-show_streams",
+            ])
+            .arg(&image)
+            .output()
+            .expect("raw image ffprobe failed to start");
+        let raw_probe_stderr = String::from_utf8_lossy(&raw_probe.stderr).into_owned();
+        std::fs::write(
+            evidence.join("image-ffprobe-raw.log"),
+            format!(
+                "path={}\nexit={:?}\nstdout={}\nstderr={}\n",
+                image.display(),
+                raw_probe.status.code(),
+                String::from_utf8_lossy(&raw_probe.stdout),
+                raw_probe_stderr,
+            ),
+        )
+        .unwrap();
+
+        let raw_paths = vec![
+            image.to_string_lossy().into_owned(),
+            video.to_string_lossy().into_owned(),
+        ];
+        let import = match import_media_in(&tricky, &raw_paths).await {
+            Ok(result) => result,
+            Err(error) => {
+                let observed = serde_json::json!({
+                    "phase": phase,
+                    "root": tricky.to_string_lossy(),
+                    "image": image.to_string_lossy(),
+                    "video": video.to_string_lossy(),
+                    "destination": destination.to_string_lossy(),
+                    "rawImageFfprobeExit": raw_probe.status.code(),
+                    "rawImageFfprobeStderr": raw_probe_stderr,
+                    "importError": error.to_string(),
+                });
+                std::fs::write(
+                    evidence.join("r11-studio-path-observed.json"),
+                    serde_json::to_vec_pretty(&observed).unwrap(),
+                )
+                .unwrap();
+                let _ = std::fs::remove_dir_all(&root);
+                panic!("Studio import failed for tricky paths: {error}");
+            }
+        };
+        let image_asset = import
+            .assets
+            .iter()
+            .find(|asset| asset.kind == StudioAssetKind::Image)
+            .cloned();
+        let video_asset = import
+            .assets
+            .iter()
+            .find(|asset| asset.kind == StudioAssetKind::Video)
+            .cloned();
+        let rejected: Vec<String> = import
+            .rejected
+            .iter()
+            .map(|item| format!("{}:{:?}", item.name, item.reason))
+            .collect();
+        let imported: Vec<String> = import
+            .assets
+            .iter()
+            .map(|asset| format!("{}:{:?}", asset.name, asset.kind))
+            .collect();
+
+        let mut observed = serde_json::json!({
+            "phase": phase,
+            "root": tricky.to_string_lossy(),
+            "image": image.to_string_lossy(),
+            "video": video.to_string_lossy(),
+            "destination": destination.to_string_lossy(),
+            "rawImageFfprobeExit": raw_probe.status.code(),
+            "rawImageFfprobeStderr": raw_probe_stderr,
+            "import": {
+                "assets": imported,
+                "rejected": rejected,
+            },
+        });
+        let (Some(image_asset), Some(video_asset)) = (image_asset, video_asset) else {
+            std::fs::write(
+                evidence.join("r11-studio-path-observed.json"),
+                serde_json::to_vec_pretty(&observed).unwrap(),
+            )
+            .unwrap();
+            let _ = std::fs::remove_dir_all(&root);
+            panic!(
+                "tricky Studio image import was rejected: assets={imported:?} rejected={rejected:?} raw_ffprobe={raw_probe_stderr}"
+            );
+        };
+
+        let frame = match frame_for(&tricky, &image_asset, 0.0, 160).await {
+            Ok(Some(url)) => {
+                observed["imageFrame"] = serde_json::json!({
+                    "ok": true,
+                    "dataUrlBytes": url.len(),
+                    "prefix": url.chars().take(32).collect::<String>(),
+                });
+                true
+            }
+            other => {
+                observed["imageFrame"] = serde_json::json!({
+                    "ok": false,
+                    "result": format!("{other:?}"),
+                });
+                false
+            }
+        };
+
+        let (proxy_path, proxy_cached, proxy_probe) = match proxy_for(&tricky, &video_asset, 480).await {
+            Ok((path, cached)) => {
+                let probe = ffprobe_json(&path);
+                observed["proxy"] = serde_json::json!({
+                    "path": path.to_string_lossy(),
+                    "cached": cached,
+                    "probe": probe,
+                });
+                std::fs::write(
+                    evidence.join("r11-proxy.ffprobe.json"),
+                    serde_json::to_vec_pretty(&probe).unwrap(),
+                )
+                .unwrap();
+                (Some(path), Some(cached), Some(probe))
+            }
+            Err(error) => {
+                observed["proxy"] = serde_json::json!({
+                    "ok": false,
+                    "error": error.to_string(),
+                });
+                (None, None, None)
+            }
+        };
+
+        let mut image_layers = image_clip("image-base", &image_asset.id, 0.0, 2.0);
+        image_layers.fit = StudioFit::Cover;
+
+        let mut video_layer = video_clip("video-pip", Some(&video_asset.id), 0.2, 1.2);
+        video_layer.source_span = 1.2;
+        video_layer.fit = StudioFit::Cover;
+        video_layer.scale = 0.36;
+        video_layer.pos_x = 0.60;
+        video_layer.pos_y = -0.55;
+        video_layer.opacity = 0.95;
+        video_layer.keyframes = vec![
+            keyframe("video-k1", 0.0, 0.60, -0.55, 0.36, 0.0, 0.95, StudioEasing::EaseInOut),
+            keyframe("video-k2", 1.2, 0.55, -0.50, 0.42, 0.0, 0.90, StudioEasing::Linear),
+        ];
+
+        let mut caption = text_clip("caption", 0.1, 1.8);
+        caption.text.as_mut().unwrap().content =
+            "한글 자막 '따옴표' [1],:;%&=$#!\\\nSecond line".into();
+        caption.keyframes = vec![
+            keyframe("caption-k1", 0.0, 0.0, 0.72, 1.0, 0.0, 0.2, StudioEasing::EaseInOut),
+            keyframe("caption-k2", 1.8, 0.0, 0.72, 1.0, 0.0, 1.0, StudioEasing::Linear),
+        ];
+
+        let mut project = base_project("r11-studio-paths", 640, 360, 30);
+        project.assets = import.assets.clone();
+        project.tracks = vec![
+            StudioTrack {
+                id: "t-overlay".into(),
+                kind: StudioTrackKind::Overlay,
+                name: "영상 PIP".into(),
+                clips: vec![video_layer],
+                ..StudioTrack::default()
+            },
+            StudioTrack {
+                id: "t-text".into(),
+                kind: StudioTrackKind::Text,
+                name: "자막".into(),
+                clips: vec![caption],
+                ..StudioTrack::default()
+            },
+            StudioTrack {
+                id: "t-image".into(),
+                kind: StudioTrackKind::Video,
+                name: "이미지".into(),
+                clips: vec![image_layers],
+                ..StudioTrack::default()
+            },
+        ];
+        normalize_project(&mut project);
+
+        let req = StudioRenderRequest {
+            project,
+            preset: "local".into(),
+            codec: StudioCodec::H264,
+            width: 640,
+            height: 360,
+            fps: 30,
+            cap_mb: None,
+            bitrate_kbps: 2500,
+            destination: Some(destination.to_string_lossy().into_owned()),
+        };
+        let rendered = match render_core(&req, &tricky, |_| {}).await {
+            Ok(result) => result,
+            Err(error) => {
+                observed["render"] = serde_json::json!({
+                    "ok": false,
+                    "error": error.to_string(),
+                });
+                std::fs::write(
+                    evidence.join("r11-studio-path-observed.json"),
+                    serde_json::to_vec_pretty(&observed).unwrap(),
+                )
+                .unwrap();
+                let _ = std::fs::remove_dir_all(&root);
+                panic!("tricky-path Studio render failed: {error}");
+            }
+        };
+
+        let graph = std::fs::read_to_string(&rendered.filter_graph_path)
+            .unwrap_or_else(|error| format!("<filter graph unavailable: {error}>"));
+        let _ = std::fs::copy(&rendered.filter_graph_path, evidence.join("r11-studio-path.filter.txt"));
+        let _ = std::fs::copy(&destination, evidence.join("r11-studio-path.mp4"));
+
+        let output_probe = std::process::Command::new("ffprobe")
+            .args([
+                "-v", "error", "-print_format", "json", "-show_format", "-show_streams",
+            ])
+            .arg(&destination)
+            .output()
+            .expect("output ffprobe failed to start");
+        let output_probe_json: serde_json::Value =
+            serde_json::from_slice(&output_probe.stdout).unwrap_or(serde_json::Value::Null);
+        std::fs::write(evidence.join("r11-studio-path.ffprobe.json"), &output_probe.stdout).unwrap();
+        std::fs::write(
+            evidence.join("r11-studio-path.ffprobe.exit"),
+            format!("{:?}\n", output_probe.status.code()),
+        )
+        .unwrap();
+
+        let decode = std::process::Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-i"])
+            .arg(&destination)
+            .args(["-f", "null", "-"])
+            .output()
+            .expect("output full decode failed to start");
+        std::fs::write(
+            evidence.join("r11-studio-path.decode.log"),
+            format!(
+                "exit={:?}\nstdout={}\nstderr={}\n",
+                decode.status.code(),
+                String::from_utf8_lossy(&decode.stdout),
+                String::from_utf8_lossy(&decode.stderr),
+            ),
+        )
+        .unwrap();
+
+        let output_sha256 = destination
+            .is_file()
+            .then(|| sha256_file(&destination))
+            .unwrap_or_default();
+        observed["render"] = serde_json::json!({
+            "ok": true,
+            "output": destination.to_string_lossy(),
+            "sizeBytes": rendered.size_bytes,
+            "durationSec": rendered.duration_sec,
+            "encoder": rendered.encoder,
+            "passes": rendered.passes,
+            "filterGraph": {
+                "hasImageScale": graph.contains("scale="),
+                "hasOverlay": graph.contains("overlay="),
+                "hasDrawtext": graph.contains("drawtext="),
+            },
+            "ffprobe": output_probe_json,
+            "decodeExit": decode.status.code(),
+            "sha256": output_sha256,
+        });
+        let proxy_ready = proxy_path.as_ref().is_some_and(|path| path.is_file());
+        let output_ready = destination.is_file();
+        observed["imageImport"] = serde_json::json!({
+            "id": image_asset.id,
+            "path": image_asset.path,
+            "kind": image_asset.kind,
+        });
+        observed["frameGenerated"] = serde_json::Value::Bool(frame);
+        observed["proxyReady"] = serde_json::Value::Bool(proxy_ready);
+        observed["proxyCachedFirstCall"] = proxy_cached.into();
+        observed["proxyProbeOk"] = serde_json::Value::Bool(proxy_probe.is_some());
+        observed["outputReady"] = serde_json::Value::Bool(output_ready);
+
+        std::fs::write(
+            evidence.join("r11-studio-path-observed.json"),
+            serde_json::to_vec_pretty(&observed).unwrap(),
+        )
+        .unwrap();
+
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert!(frame, "tricky image frame preview did not render");
+        let proxy_path = proxy_path.expect("tricky video proxy did not render");
+        assert!(proxy_ready, "proxy missing: {}", proxy_path.display());
+        let proxy_probe = proxy_probe.expect("proxy ffprobe unavailable");
+        let proxy_video = proxy_probe["streams"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|stream| stream["codec_type"] == "video")
+            .expect("proxy video stream missing");
+        assert_eq!(proxy_video["codec_name"], "h264");
+        assert!(graph.contains("drawtext="), "filter graph lost drawtext");
+        assert!(graph.contains("overlay="), "filter graph lost overlay");
+        assert!(graph.contains("scale="), "filter graph lost scale");
+        assert!(output_ready, "tricky destination was not written");
+        assert!(output_probe.status.success(), "output ffprobe failed");
+        let video_stream = output_probe_json["streams"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|stream| stream["codec_type"] == "video")
+            .expect("output video stream missing");
+        assert_eq!(video_stream["codec_name"], "h264");
+        assert_eq!(video_stream["width"].as_u64(), Some(640));
+        assert_eq!(video_stream["height"].as_u64(), Some(360));
+        assert!(decode.status.success(), "full output decode failed");
+        assert!(rendered.size_bytes > 0);
+    }
+
+    /// R12: a keyframed clip whose smallest scale is above 100% (zoom-in
+    /// keyframes) must never ask FFmpeg's `pad` to shrink a pre-fit frame that
+    /// is larger than the canvas. Out-of-range keyframe timestamps are clamped
+    /// into the clip before the graph is built, so they can produce exactly
+    /// this shape (e.g. -1.5 s / 99 s on a 2.5 s clip).
+    #[test]
+    fn r12_zoom_in_keyframe_prefit_stays_within_canvas() {
+        let job = scratch_dir("r12-graph");
+        let mut cam = video_clip("cam-3p", Some("cam"), 0.0, 2.5);
+        cam.source_span = 2.5;
+        cam.fit = StudioFit::Cover;
+        cam.keyframes = vec![
+            keyframe("kf-before-zero", -1.5, 0.0, 0.0, 1.2, 0.0, 1.0, StudioEasing::Linear),
+            keyframe("kf-past-end", 99.0, 0.0, 0.0, 2.0, 0.0, 1.0, StudioEasing::Linear),
+        ];
+        let mut project = base_project("r12-graph", 640, 360, 30);
+        project.tracks = vec![StudioTrack {
+            id: "t-video".into(),
+            kind: StudioTrackKind::Video,
+            name: "3인칭 캠".into(),
+            clips: vec![cam],
+            ..StudioTrack::default()
+        }];
+        normalize_project(&mut project);
+        let clip = &project.tracks[0].clips[0];
+        assert_eq!(clip.keyframes[0].at, 0.0, "negative keyframe time is clamped to 0");
+        assert_eq!(clip.keyframes[1].at, 2.5, "over-length keyframe time is clamped to clip length");
+        assert_eq!(clip.keyframes[0].scale, 1.2);
+        assert_eq!(clip.keyframes[1].scale, 2.0);
+
+        let mut resolved = HashMap::new();
+        resolved.insert(
+            "cam".into(),
+            ResolvedMedia {
+                path: PathBuf::from("/tmp/cam.mp4"),
+                kind: StudioAssetKind::Video,
+                duration_sec: 2.5,
+                has_audio: false,
+                peak: 0.0,
+            },
+        );
+        let plan = build_render_plan(&project, &resolved, &job, 640, 360, 30, 2.5).unwrap();
+        let script = &plan.script;
+
+        // Every pre-fit box must stay inside the canvas; `pad=640:360` cannot
+        // accept a larger input. Before R12 the zoom-in keyframes produced
+        // scale=w=768:h=432, which FFmpeg rejects with EINVAL.
+        let mut saw_prefit = false;
+        let mut rest = script.as_str();
+        while let Some(index) = rest.find("scale=w=") {
+            let tail = &rest[index + "scale=w=".len()..];
+            let w: u32 = tail
+                .split(':')
+                .next()
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(0);
+            let h: u32 = tail
+                .split(":h=")
+                .nth(1)
+                .and_then(|value| value.split(':').next())
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(0);
+            assert!(
+                w <= 640 && h <= 360,
+                "pre-fit scale {w}x{h} exceeds the 640x360 canvas: {script}"
+            );
+            saw_prefit = true;
+            rest = &tail[1..];
+        }
+        assert!(saw_prefit, "expected a pre-fit scale filter: {script}");
+        assert!(script.contains("pad=640:360"), "zoompan layer must pad to the canvas: {script}");
+        // The smallest keyframe scale is 1.2 (> 100%), so the pre-fit stays at
+        // the canvas and zoompan zooms from 1.0x up to 2.0/1.0x.
+        assert!(
+            script.contains("zoompan=z='(") && script.contains(")/1.000000"),
+            "zoompan divisor must clamp to 1.0 for all-zoom-in keyframes: {script}"
+        );
+        let _ = std::fs::remove_dir_all(&job);
+    }
+
+    #[tokio::test]
+    async fn r12_replay_multicam_keyframe_zoom_render_survives_out_of_range_inputs() {
+        let root = scratch_dir("r12-replay-multicam-range-zoom");
+        let fixtures = root.join("fixtures");
+        std::fs::create_dir_all(&fixtures).unwrap();
+        let first = fixtures.join("first-person.mp4");
+        let third = fixtures.join("third-person.mp4");
+        for (path, source) in [
+            (&first, "testsrc2=s=640x360:r=30:d=2.5"),
+            (&third, "smptebars=s=640x360:r=30:d=2.5"),
+        ] {
+            let status = std::process::Command::new("ffmpeg")
+                .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i"])
+                .arg(source)
+                .args([
+                    "-an", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "30",
+                    "-pix_fmt", "yuv420p",
+                ])
+                .arg(path)
+                .status()
+                .expect("ffmpeg multicam fixture generation failed to start");
+            assert!(status.success(), "multicam fixture generation failed");
+        }
+        let imported = import_media_in(
+            &root,
+            &[
+                first.to_string_lossy().into_owned(),
+                third.to_string_lossy().into_owned(),
+            ],
+        )
+        .await
+        .unwrap()
+        .assets;
+        assert_eq!(imported.len(), 2);
+        let first_asset = asset_by_name(&imported, "first-person.mp4");
+        let third_asset = asset_by_name(&imported, "third-person.mp4");
+
+        let mut first_person = video_clip("cam-1p", Some(&first_asset.id), 0.0, 2.5);
+        first_person.name = "1인칭 캠".into();
+        first_person.source_span = 2.5;
+        first_person.fit = StudioFit::Cover;
+
+        // 3p cam: zoom-in keyframes stamped before 0 s and past the clip end.
+        // normalize_project clamps them to 0 and 2.5 s; the smallest scale is
+        // 1.2, which used to pre-fit the source at 768x432 and fail pad=640:360.
+        let mut third_person = video_clip("cam-3p", Some(&third_asset.id), 0.0, 2.5);
+        third_person.name = "3인칭 캠".into();
+        third_person.source_span = 2.5;
+        third_person.fit = StudioFit::Cover;
+        third_person.pos_x = 0.64;
+        third_person.pos_y = -0.64;
+        third_person.keyframes = vec![
+            keyframe("kf-before-zero", -1.5, 0.64, -0.64, 1.2, -360.0, 1.0, StudioEasing::Linear),
+            keyframe("kf-past-end", 99.0, 0.64, -0.64, 2.0, 360.0, 1.0, StudioEasing::Linear),
+        ];
+
+        // Reversed range: a clip whose start >= end (duration -3 s) collapses
+        // to the 0.05 s minimum; its keyframes at -10 s / 100 s clamp into it.
+        let mut reversed = video_clip("cam-reversed", Some(&third_asset.id), 2.0, -3.0);
+        reversed.name = "역순 구간 캠".into();
+        reversed.source_span = -4.0;
+        reversed.fit = StudioFit::Cover;
+        reversed.keyframes = vec![
+            keyframe("kf-rev-before-zero", -10.0, 0.0, 0.0, 1.2, 0.0, 1.0, StudioEasing::Linear),
+            keyframe("kf-rev-past-end", 100.0, 0.0, 0.0, 2.0, 0.0, 1.0, StudioEasing::Linear),
+        ];
+
+        let mut caption = text_clip("caption", 2.0, -3.0);
+        caption.keyframes = vec![
+            keyframe("cap-before-zero", -10.0, 0.0, 0.72, 1.0, 0.0, 0.2, StudioEasing::EaseInOut),
+            keyframe("cap-past-end", 100.0, 0.0, 0.72, 1.0, 0.0, 1.0, StudioEasing::Linear),
+        ];
+
+        let mut project = base_project("r12-replay-multicam", 640, 360, 30);
+        project.name = "R12 멀티캠 키프레임 범위".into();
+        project.assets = imported.clone();
+        project.tracks = vec![
+            StudioTrack {
+                id: "t-text".into(),
+                kind: StudioTrackKind::Text,
+                name: "자막".into(),
+                clips: vec![caption],
+                ..StudioTrack::default()
+            },
+            StudioTrack {
+                id: "t-reversed".into(),
+                kind: StudioTrackKind::Overlay,
+                name: "역순 구간".into(),
+                clips: vec![reversed],
+                ..StudioTrack::default()
+            },
+            StudioTrack {
+                id: "t-third".into(),
+                kind: StudioTrackKind::Overlay,
+                name: "3인칭 캠".into(),
+                clips: vec![third_person],
+                ..StudioTrack::default()
+            },
+            StudioTrack {
+                id: "t-first".into(),
+                kind: StudioTrackKind::Video,
+                name: "1인칭 캠".into(),
+                clips: vec![first_person],
+                ..StudioTrack::default()
+            },
+        ];
+        project.markers = vec![
+            StudioMarker { id: "r12-m1".into(), time: 0.8, label: "보스 처치".into(), kind: "kill".into() },
+            StudioMarker { id: "r12-m2".into(), time: 1.9, label: "마지막 클러치".into(), kind: "clutch".into() },
+        ];
+        normalize_project(&mut project);
+        // The bad inputs must be normalized before rendering, not crash it.
+        let third_clip = project.tracks.iter().flat_map(|t| t.clips.iter()).find(|c| c.id == "cam-3p").unwrap();
+        assert_eq!(third_clip.keyframes[0].at, 0.0);
+        assert_eq!(third_clip.keyframes[1].at, 2.5);
+        let reversed_clip = project.tracks.iter().flat_map(|t| t.clips.iter()).find(|c| c.id == "cam-reversed").unwrap();
+        assert_eq!(reversed_clip.start, 2.0);
+        assert_eq!(reversed_clip.duration, 0.05);
+        assert_eq!(reversed_clip.keyframes[0].at, 0.0);
+        assert_eq!(reversed_clip.keyframes[1].at, 0.05);
+
+        let evidence = std::env::var_os("FULLMOON_R12_EVIDENCE").map(PathBuf::from);
+        // Keep the render destination out of the evidence directory so the
+        // evidence copy below never copies a file onto itself.
+        let output_dir = root.join("output");
+        std::fs::create_dir_all(&output_dir).unwrap();
+        let destination = output_dir.join("r12-multicam-keyframe-zoom.mp4");
+        let _ = std::fs::remove_file(&destination);
+
+        let req = StudioRenderRequest {
+            project: project.clone(),
+            preset: "local".into(),
+            codec: StudioCodec::H264,
+            width: 640,
+            height: 360,
+            fps: 30,
+            cap_mb: None,
+            bitrate_kbps: 2000,
+            destination: Some(destination.to_string_lossy().into_owned()),
+        };
+        let result = match render_core(&req, &root, |_| {}).await {
+            Ok(result) => result,
+            Err(error) => {
+                if let Some(dir) = &evidence {
+                    std::fs::write(
+                        dir.join("r12-multicam-observed.json"),
+                        serde_json::to_vec_pretty(&serde_json::json!({
+                            "projectId": project.id,
+                            "renderOk": false,
+                            "error": error.to_string(),
+                            "outputExists": destination.is_file(),
+                            "outputSize": std::fs::metadata(&destination).map(|m| m.len()).unwrap_or(0),
+                            "keyframes": project.tracks.iter().flat_map(|t| t.clips.iter()).map(|c| serde_json::json!({
+                                "id": c.id,
+                                "start": c.start,
+                                "duration": c.duration,
+                                "keyframes": c.keyframes.iter().map(|k| serde_json::json!({
+                                    "id": k.id, "at": k.at, "scale": k.scale, "rotation": k.rotation
+                                })).collect::<Vec<_>>(),
+                            })).collect::<Vec<_>>(),
+                        }))
+                        .unwrap(),
+                    )
+                    .unwrap();
+                }
+                let _ = std::fs::remove_dir_all(&root);
+                panic!("R12 multicam keyframe render failed: {error}");
+            }
+        };
+        assert!(destination.is_file(), "R12 output was not written");
+        assert!(result.size_bytes > 10_000, "R12 output is empty: {}", result.size_bytes);
+
+        let graph = std::fs::read_to_string(&result.filter_graph_path).unwrap();
+        assert!(graph.contains("zoompan=z='("), "zoompan missing: {graph}");
+        assert!(
+            graph.contains("scale=w=640:h=360"),
+            "zoom-in pre-fit must stay at the canvas: {graph}"
+        );
+        assert!(
+            !graph.contains("scale=w=768"),
+            "pre-fit grew past the canvas (pad would fail): {graph}"
+        );
+
+        let probe = ffprobe_info(&destination);
+        let video = probe["streams"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|stream| stream["codec_type"] == "video")
+            .expect("rendered mp4 has no video stream");
+        assert_eq!(video["codec_name"], "h264");
+        assert_eq!(video["width"], 640);
+        assert_eq!(video["height"], 360);
+        let duration: f64 = video["duration"].as_str().unwrap().parse().unwrap();
+        assert!((duration - 2.5).abs() < 0.25, "unexpected render duration {duration}");
+        let frames: u64 = video["nb_frames"].as_str().unwrap().parse().unwrap();
+        assert!(frames >= 70, "expected at least 70 rendered frames, got {frames}");
+
+        let decode = std::process::Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-i"])
+            .arg(&destination)
+            .args(["-f", "null", "-"])
+            .output()
+            .expect("output full decode failed to start");
+        assert!(
+            decode.status.success(),
+            "full decode failed: {}",
+            String::from_utf8_lossy(&decode.stderr)
+        );
+
+        if let Some(dir) = &evidence {
+            std::fs::write(
+                dir.join("r12-multicam-project.json"),
+                serde_json::to_vec_pretty(&project).unwrap(),
+            )
+            .unwrap();
+            std::fs::write(
+                dir.join("r12-multicam-ffprobe.json"),
+                serde_json::to_vec_pretty(&probe).unwrap(),
+            )
+            .unwrap();
+            std::fs::write(
+                dir.join("r12-multicam-observed.json"),
+                serde_json::to_vec_pretty(&serde_json::json!({
+                    "projectId": result.project_id,
+                    "renderOk": true,
+                    "outputPath": result.output_path,
+                    "width": result.width,
+                    "height": result.height,
+                    "fps": result.fps,
+                    "sizeBytes": result.size_bytes,
+                    "durationSec": result.duration_sec,
+                    "encoder": result.encoder,
+                    "gpu": result.gpu,
+                    "passes": result.passes,
+                    "tracks": project.tracks.iter().map(|track| serde_json::json!({
+                        "name": track.name,
+                        "kind": format!("{:?}", track.kind).to_lowercase(),
+                        "clips": track.clips.len(),
+                    })).collect::<Vec<_>>(),
+                    "markers": project.markers.len(),
+                    "ffprobe": probe,
+                    "decodeExit": decode.status.code(),
+                    "outputSha256": sha256_file(&destination),
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            std::fs::copy(
+                &result.filter_graph_path,
+                dir.join("r12-multicam-filter.txt"),
+            )
+            .unwrap();
+            std::fs::copy(&destination, dir.join("r12-multicam-keyframe-zoom.mp4")).unwrap();
+            std::fs::write(
+                dir.join("r12-multicam-decode.log"),
+                format!(
+                    "exit={:?}\nstdout={}\nstderr={}\n",
+                    decode.status.code(),
+                    String::from_utf8_lossy(&decode.stdout),
+                    String::from_utf8_lossy(&decode.stderr),
+                ),
+            )
+            .unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// R13: Studio preview holds the final media frame for the whole clip
+    /// duration (`baseDuration() = sourceSpan / speed`, then frozen). When a
+    /// ReplayMod/Studio clip is extended past its source, `updateClip()` writes
+    /// freeze = duration - base and `normalizeProject()` clamps it to 10 s
+    /// while leaving `duration` longer. The exporter must still cover the full
+    /// clip: before R13 it padded only `freeze` seconds and let the canvas show
+    /// through the rest of the clip.
+    #[test]
+    fn r13_extended_media_clip_tpad_covers_full_duration() {
+        let job = scratch_dir("r13-graph");
+        let mut clip = video_clip("extended", Some("cam"), 0.0, 15.0);
+        clip.source_span = 2.0;
+        // Frontend-normalized project: 2 s source, 15 s clip, freeze clamped
+        // to 10 s (13 s would have been the unclamped hold).
+        clip.freeze = 10.0;
+        clip.fit = StudioFit::Cover;
+        let mut project = base_project("r13-graph", 640, 360, 30);
+        project.tracks = vec![StudioTrack {
+            id: "t-video".into(),
+            kind: StudioTrackKind::Video,
+            name: "1인칭 캠".into(),
+            clips: vec![clip],
+            ..StudioTrack::default()
+        }];
+        normalize_project(&mut project);
+        let clip = &project.tracks[0].clips[0];
+        assert_eq!(clip.duration, 15.0);
+        assert_eq!(clip.freeze, 10.0, "frontend freeze clamp is preserved");
+        assert_eq!(clip.source_span, 2.0);
+
+        let mut resolved = HashMap::new();
+        resolved.insert(
+            "cam".into(),
+            ResolvedMedia {
+                path: PathBuf::from("/tmp/cam.mp4"),
+                kind: StudioAssetKind::Video,
+                duration_sec: 2.0,
+                has_audio: false,
+                peak: 0.0,
+            },
+        );
+        let plan = build_render_plan(&project, &resolved, &job, 640, 360, 30, 15.0).unwrap();
+        let script = &plan.script;
+        assert!(
+            script.contains("tpad=stop_mode=clone:stop_duration=13.0000"),
+            "tail hold must cover 15 s - 2 s source, not only the clamped 10 s freeze: {script}"
+        );
+        assert!(
+            script.contains("trim=duration=15.0000"),
+            "clip duration trim missing: {script}"
+        );
+        let _ = std::fs::remove_dir_all(&job);
+    }
+
+    #[tokio::test]
+    async fn r13_extended_replay_clip_holds_frozen_frame_through_export() {
+        let root = scratch_dir("r13-extended-freeze");
+        let fixtures = root.join("fixtures");
+        std::fs::create_dir_all(&fixtures).unwrap();
+        let red = fixtures.join("red.mp4");
+        let status = std::process::Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i"])
+            .arg("color=c=0xFF0000:s=640x360:r=30:d=2")
+            .args([
+                "-an", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "18",
+                "-pix_fmt", "yuv420p",
+            ])
+            .arg(&red)
+            .status()
+            .expect("ffmpeg fixture generation failed to start");
+        assert!(status.success(), "red fixture generation failed");
+        let imported = import_media_in(&root, &[red.to_string_lossy().into_owned()])
+            .await
+            .unwrap()
+            .assets;
+        let asset = asset_by_name(&imported, "red.mp4");
+
+        // Frontend `updateClip(duration: 15)` on a 2 s ReplayMod capture:
+        // syncClipSpanToDuration writes freeze=13, normalizeProject clamps
+        // freeze to 10 while duration stays 15. Preview holds the final frame
+        // for the whole 15 s clip; before R13 the render stopped after
+        // 2 s source + 10 s tpad = 12 s and painted the canvas background.
+        let mut clip = video_clip("extended-cam", Some(&asset.id), 0.0, 15.0);
+        clip.name = "확장 클립".into();
+        clip.source_span = 2.0;
+        clip.freeze = 10.0;
+        clip.fit = StudioFit::Cover;
+        let mut project = base_project("r13-extended-freeze", 640, 360, 15);
+        project.name = "R13 확장 클립 프리즈".into();
+        project.assets = imported.clone();
+        project.tracks = vec![StudioTrack {
+            id: "t-video".into(),
+            kind: StudioTrackKind::Video,
+            name: "1인칭 캠".into(),
+            clips: vec![clip],
+            ..StudioTrack::default()
+        }];
+        normalize_project(&mut project);
+        let clip = &project.tracks[0].clips[0];
+        assert_eq!(clip.duration, 15.0);
+        assert_eq!(clip.freeze, 10.0);
+        assert_eq!(clip.source_span, 2.0);
+
+        let evidence = std::env::var_os("FULLMOON_R13_EVIDENCE").map(PathBuf::from);
+        let output_dir = root.join("output");
+        std::fs::create_dir_all(&output_dir).unwrap();
+        let destination = output_dir.join("r13-extended-freeze.mp4");
+        let req = StudioRenderRequest {
+            project: project.clone(),
+            preset: "local".into(),
+            codec: StudioCodec::H264,
+            width: 640,
+            height: 360,
+            fps: 15,
+            cap_mb: None,
+            bitrate_kbps: 2000,
+            destination: Some(destination.to_string_lossy().into_owned()),
+        };
+        let result = match render_core(&req, &root, |_| {}).await {
+            Ok(result) => result,
+            Err(error) => {
+                if let Some(dir) = &evidence {
+                    std::fs::write(
+                        dir.join("r13-extended-observed.json"),
+                        serde_json::to_vec_pretty(&serde_json::json!({
+                            "renderOk": false,
+                            "error": error.to_string(),
+                            "outputExists": destination.is_file(),
+                            "outputSize": std::fs::metadata(&destination).map(|m| m.len()).unwrap_or(0),
+                        }))
+                        .unwrap(),
+                    )
+                    .unwrap();
+                }
+                let _ = std::fs::remove_dir_all(&root);
+                panic!("R13 extended clip render failed: {error}");
+            }
+        };
+        assert!(destination.is_file(), "R13 output was not written");
+        assert!(result.size_bytes > 10_000, "R13 output is empty: {}", result.size_bytes);
+        assert!(
+            (result.duration_sec - 15.0).abs() < 0.35,
+            "unexpected duration {}",
+            result.duration_sec
+        );
+
+        let probe = ffprobe_info(&destination);
+        let video = probe["streams"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|stream| stream["codec_type"] == "video")
+            .expect("rendered mp4 has no video stream");
+        assert_eq!(video["codec_name"], "h264");
+        assert_eq!(video["width"], 640);
+        assert_eq!(video["height"], 360);
+        let duration: f64 = video["duration"].as_str().unwrap().parse().unwrap();
+        assert!((duration - 15.0).abs() < 0.35, "ffprobe duration {duration}");
+
+        // Sample before and after the old 12 s layer cutoff (2 s source +
+        // 10 s clamped freeze). Preview freezes at the last frame for all of
+        // them; the pre-R13 export turned the 12-15 s range into canvas blue.
+        let mut samples = Vec::new();
+        for at in ["0.5", "11.5", "12.5", "14.5"] {
+            let rgb = rgb_at_from_mp4(&destination, at, 320, 180);
+            samples.push((at.to_string(), rgb));
+        }
+        let observed = serde_json::json!({
+            "durationSec": result.duration_sec,
+            "ffprobeDuration": duration,
+            "samples": samples.iter().map(|(at, rgb)| serde_json::json!({
+                "at": at,
+                "rgb": rgb,
+                "red": rgb[0] > 200 && rgb[1] < 80 && rgb[2] < 80,
+            })).collect::<Vec<_>>(),
+        });
+        println!("R13 OBSERVED {}", observed);
+        for (at, rgb) in &samples {
+            assert!(
+                rgb[0] > 200 && rgb[1] < 80 && rgb[2] < 80,
+                "expected frozen red frame at t={at}s, got {rgb:?} (clamped-freeze tail dropped)"
+            );
+        }
+
+        let graph = std::fs::read_to_string(&result.filter_graph_path).unwrap();
+        assert!(
+            graph.contains("tpad=stop_mode=clone:stop_duration=13.0000"),
+            "exporter dropped part of the clamped-freeze tail: {graph}"
+        );
+
+        let decode = std::process::Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-i"])
+            .arg(&destination)
+            .args(["-f", "null", "-"])
+            .output()
+            .expect("output full decode failed to start");
+        assert!(
+            decode.status.success(),
+            "full decode failed: {}",
+            String::from_utf8_lossy(&decode.stderr)
+        );
+
+        if let Some(dir) = &evidence {
+            std::fs::write(
+                dir.join("r13-extended-project.json"),
+                serde_json::to_vec_pretty(&project).unwrap(),
+            )
+            .unwrap();
+            std::fs::write(
+                dir.join("r13-extended-observed.json"),
+                serde_json::to_vec_pretty(&observed).unwrap(),
+            )
+            .unwrap();
+            std::fs::write(
+                dir.join("r13-extended-ffprobe.json"),
+                serde_json::to_vec_pretty(&probe).unwrap(),
+            )
+            .unwrap();
+            std::fs::copy(&result.filter_graph_path, dir.join("r13-extended-filter.txt")).unwrap();
+            std::fs::write(
+                dir.join("r13-extended-decode.log"),
+                format!(
+                    "exit={:?}\nstdout={}\nstderr={}\n",
+                    decode.status.code(),
+                    String::from_utf8_lossy(&decode.stdout),
+                    String::from_utf8_lossy(&decode.stderr),
+                ),
+            )
+            .unwrap();
+            std::fs::copy(&destination, dir.join("r13-extended-freeze.mp4")).unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn r14_auto_crossfade_cap_matches_preview_normalization() {
+        let job = scratch_dir("r14-plan");
+        let mut first = video_clip("first", Some("cam"), 0.0, 6.0);
+        first.crossfade = 99.0;
+        let mut second = video_clip("second", Some("cam"), 2.0, 6.0);
+        second.crossfade = 99.0;
+        let mut trailing = video_clip("trailing", Some("cam"), 20.0, 2.0);
+        trailing.crossfade = 3.0;
+        let mut project = base_project("r14-plan", 640, 360, 30);
+        project.auto_crossfade = true;
+        project.tracks = vec![StudioTrack {
+            id: "t-video".into(),
+            kind: StudioTrackKind::Video,
+            name: "Video 1".into(),
+            clips: vec![trailing, second, first],
+            ..StudioTrack::default()
+        }];
+        normalize_project(&mut project);
+        let clips = &project.tracks[0].clips;
+        assert_eq!(clips[0].id, "first");
+        assert_eq!(clips[1].id, "second");
+        assert_eq!(clips[2].id, "trailing");
+        let crossfades: Vec<f64> = clips.iter().map(|clip| clip.crossfade).collect();
+        assert_eq!(
+            crossfades,
+            vec![2.0, 0.0, 0.0],
+            "4 s overlap must cap at the preview's 2 s auto-crossfade ceiling; a stale trailing crossfade must be reset"
+        );
+
+        let mut resolved = HashMap::new();
+        resolved.insert(
+            "cam".into(),
+            ResolvedMedia {
+                path: PathBuf::from("/tmp/cam.mp4"),
+                kind: StudioAssetKind::Video,
+                duration_sec: 6.0,
+                has_audio: false,
+                peak: 0.0,
+            },
+        );
+        let plan = build_render_plan(&project, &resolved, &job, 640, 360, 30, 22.0).unwrap();
+        let script = &plan.script;
+        assert!(
+            script.contains("fade=t=out:st=4.0000:d=2.0000:alpha=1"),
+            "first clip fade-out must match the preview's 2 s ramp: {script}"
+        );
+        assert!(
+            script.contains("fade=t=in:st=2.0000:d=2.0000:alpha=1"),
+            "second clip fade-in must match the preview's 2 s ramp: {script}"
+        );
+        assert!(
+            !script.contains("d=4.0000"),
+            "export used the unclamped 4 s overlap: {script}"
+        );
+
+        let mut off = project.clone();
+        off.auto_crossfade = false;
+        normalize_project(&mut off);
+        assert!(
+            off.tracks[0].clips.iter().all(|clip| clip.crossfade == 0.0),
+            "auto crossfade off must clear every crossfade"
+        );
+        let _ = std::fs::remove_dir_all(&job);
+    }
+
+    #[tokio::test]
+    async fn r14_auto_crossfade_long_overlap_matches_preview_alpha() {
+        let root = scratch_dir("r14-crossfade");
+        let fixtures = root.join("fixtures");
+        std::fs::create_dir_all(&fixtures).unwrap();
+        for (name, color) in [("red.mp4", "0xFF0000"), ("blue.mp4", "0x0000FF")] {
+            let path = fixtures.join(name);
+            let status = std::process::Command::new("ffmpeg")
+                .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i"])
+                .arg(format!("color=c={color}:s=640x360:r=30:d=6"))
+                .args([
+                    "-an",
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "ultrafast",
+                    "-crf",
+                    "18",
+                    "-pix_fmt",
+                    "yuv420p",
+                ])
+                .arg(&path)
+                .status()
+                .expect("ffmpeg fixture generation failed to start");
+            assert!(status.success(), "fixture generation failed for {name}");
+        }
+        let imported = import_media_in(
+            &root,
+            &[
+                fixtures.join("red.mp4").to_string_lossy().into_owned(),
+                fixtures.join("blue.mp4").to_string_lossy().into_owned(),
+            ],
+        )
+        .await
+        .unwrap()
+        .assets;
+        let red = asset_by_name(&imported, "red.mp4");
+        let blue = asset_by_name(&imported, "blue.mp4");
+
+        // Two 6 s shots on one track with 4 s of overlap and auto-crossfade on:
+        // the exact state normalizeProject() produces when a clip is dragged to
+        // overlap by more than the editor's 2 s transition ceiling.
+        let mut first = video_clip("r14-red", Some(&red.id), 0.0, 6.0);
+        first.fit = StudioFit::Cover;
+        let mut second = video_clip("r14-blue", Some(&blue.id), 2.0, 6.0);
+        second.fit = StudioFit::Cover;
+        let mut project = base_project("r14-crossfade", 640, 360, 15);
+        project.name = "R14 자동 크로스페이드".into();
+        project.auto_crossfade = true;
+        project.assets = imported.clone();
+        project.tracks = vec![StudioTrack {
+            id: "t-video".into(),
+            kind: StudioTrackKind::Video,
+            name: "Video 1".into(),
+            clips: vec![first, second],
+            ..StudioTrack::default()
+        }];
+        normalize_project(&mut project);
+        let crossfade = project.tracks[0].clips[0].crossfade;
+
+        let evidence = std::env::var_os("FULLMOON_R14_EVIDENCE").map(PathBuf::from);
+        let output_dir = root.join("output");
+        std::fs::create_dir_all(&output_dir).unwrap();
+        let destination = output_dir.join("r14-crossfade.mp4");
+        let req = StudioRenderRequest {
+            project: project.clone(),
+            preset: "local".into(),
+            codec: StudioCodec::H264,
+            width: 640,
+            height: 360,
+            fps: 15,
+            cap_mb: None,
+            bitrate_kbps: 2000,
+            destination: Some(destination.to_string_lossy().into_owned()),
+        };
+        let result = match render_core(&req, &root, |_| {}).await {
+            Ok(result) => result,
+            Err(error) => {
+                if let Some(dir) = &evidence {
+                    std::fs::create_dir_all(dir).unwrap();
+                    std::fs::write(
+                        dir.join("r14-crossfade-observed.json"),
+                        serde_json::to_vec_pretty(&serde_json::json!({
+                            "renderOk": false,
+                            "error": error.to_string(),
+                            "outputExists": destination.is_file(),
+                        }))
+                        .unwrap(),
+                    )
+                    .unwrap();
+                }
+                let _ = std::fs::remove_dir_all(&root);
+                panic!("R14 crossfade render failed: {error}");
+            }
+        };
+        assert!(destination.is_file(), "R14 output was not written");
+        assert!(
+            result.size_bytes > 10_000,
+            "R14 output is empty: {}",
+            result.size_bytes
+        );
+        let probe = ffprobe_info(&destination);
+        let duration: f64 = probe["format"]["duration"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let sample = |at: &str| rgb_at_from_mp4(&destination, at, 320, 180);
+        let red_only = sample("1.0");
+        let mid = sample("3.0");
+        let late = sample("5.0");
+        let blue_only = sample("7.0");
+        let expected_mid = [
+            ((u16::from(red_only[0]) + u16::from(blue_only[0])) / 2) as i32,
+            ((u16::from(red_only[1]) + u16::from(blue_only[1])) / 2) as i32,
+            ((u16::from(red_only[2]) + u16::from(blue_only[2])) / 2) as i32,
+        ];
+        let decode_ok = std::process::Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-i"])
+            .arg(&destination)
+            .args(["-f", "null", "-"])
+            .output()
+            .map(|output| output.status.success())
+            .unwrap_or(false);
+        let graph = std::fs::read_to_string(&result.filter_graph_path).unwrap_or_default();
+        let observed = serde_json::json!({
+            "renderOk": true,
+            "crossfade": crossfade,
+            "durationSec": result.duration_sec,
+            "ffprobeDuration": duration,
+            "graphHas2sFadeOut": graph.contains("fade=t=out:st=4.0000:d=2.0000"),
+            "graphHas2sFadeIn": graph.contains("fade=t=in:st=2.0000:d=2.0000"),
+            "previewAlpha": {
+                "redAt3": 1.0,
+                "blueAt3": 0.5,
+                "redAt5": 0.5,
+                "blueAt5": 1.0
+            },
+            "samples": [
+                {"at": "1.0", "role": "red-only", "rgb": red_only},
+                {"at": "3.0", "role": "mid-overlap", "rgb": mid},
+                {"at": "5.0", "role": "late-overlap", "rgb": late},
+                {"at": "7.0", "role": "blue-only", "rgb": blue_only}
+            ],
+            "expectedMid": expected_mid,
+            "decodeOk": decode_ok
+        });
+        println!("R14 OBSERVED {observed}");
+        if let Some(dir) = &evidence {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(
+                dir.join("r14-crossfade-project.json"),
+                serde_json::to_vec_pretty(&project).unwrap(),
+            )
+            .unwrap();
+            std::fs::write(
+                dir.join("r14-crossfade-observed.json"),
+                serde_json::to_vec_pretty(&observed).unwrap(),
+            )
+            .unwrap();
+            std::fs::write(
+                dir.join("r14-crossfade-ffprobe.json"),
+                serde_json::to_vec_pretty(&probe).unwrap(),
+            )
+            .unwrap();
+            std::fs::write(dir.join("r14-crossfade-filter.txt"), &graph).unwrap();
+            let _ = std::fs::copy(&destination, dir.join("r14-crossfade.mp4"));
+            std::fs::write(
+                dir.join("r14-crossfade-decode.log"),
+                format!("decodeOk={decode_ok}\n"),
+            )
+            .unwrap();
+        }
+
+        assert_eq!(
+            crossfade, 2.0,
+            "export normalization must cap the 4 s overlap at the preview's 2 s crossfade"
+        );
+        assert!(
+            graph.contains("fade=t=out:st=4.0000:d=2.0000"),
+            "export fade-out is not the preview's 2 s ramp:\n{graph}"
+        );
+        assert!(
+            graph.contains("fade=t=in:st=2.0000:d=2.0000"),
+            "export fade-in is not the preview's 2 s ramp:\n{graph}"
+        );
+        assert!(
+            red_only[0] > 200 && red_only[2] < 60,
+            "t=1.0 should be the red shot only, got {red_only:?}"
+        );
+        assert!(
+            blue_only[2] > 200 && blue_only[0] < 60,
+            "t=7.0 should be the blue shot only, got {blue_only:?}"
+        );
+        for (channel, expected) in expected_mid.iter().enumerate() {
+            assert!(
+                (i32::from(mid[channel]) - expected).abs() <= 30,
+                "t=3.0 must be the preview's 50/50 mix {expected_mid:?}, got {mid:?}"
+            );
+        }
+        for (channel, expected) in blue_only.iter().enumerate() {
+            assert!(
+                (i32::from(late[channel]) - i32::from(*expected)).abs() <= 25,
+                "t=5.0 must show the fully opaque second shot {blue_only:?}, got {late:?}"
+            );
+        }
+        assert!(decode_ok, "full decode of the R14 output failed");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn r15_wide_background_blur_export_evidence() {
+        let root = scratch_dir("r15-wide-blur");
+        let fixtures = root.join("fixtures");
+        std::fs::create_dir_all(&fixtures).unwrap();
+        let red_png = fixtures.join("r15-red.png");
+        ensure_solid_png(&red_png, "0xFF0000", 640, 360);
+        let imported = import_media_in(
+            &root,
+            &[red_png.to_string_lossy().into_owned()],
+        )
+        .await
+        .unwrap()
+        .assets;
+        let red = asset_by_name(&imported, "r15-red.png");
+
+        // R15: a 16:9 project with the per-clip blur toggle enabled and a
+        // half-scale foreground. The editor preview must show the 0.82-alpha
+        // blurred backdrop here, exactly as the exporter does; the control with
+        // the flag off exposes the dark canvas instead.
+        let mut blurred_project = base_project("r15-wide-blur", 640, 360, 15);
+        blurred_project.assets = imported.clone();
+        let mut clip = image_clip("r15-wide", &red.id, 0.0, 2.0);
+        clip.scale = 0.5;
+        clip.fit = StudioFit::Contain;
+        clip.background_blur = true;
+        blurred_project.tracks = vec![StudioTrack {
+            id: "t-video".into(),
+            kind: StudioTrackKind::Video,
+            name: "Video 1".into(),
+            clips: vec![clip],
+            ..StudioTrack::default()
+        }];
+        normalize_project(&mut blurred_project);
+        let mut control_project = blurred_project.clone();
+        control_project.tracks[0].clips[0].background_blur = false;
+
+        let evidence = std::env::var_os("FULLMOON_R15_EVIDENCE").map(PathBuf::from);
+        let output_dir = root.join("output");
+        std::fs::create_dir_all(&output_dir).unwrap();
+
+        let render_one = |project: &StudioProject, name: &str| {
+            let destination = output_dir.join(format!("r15-{name}.mp4"));
+            let _ = std::fs::remove_file(&destination);
+            let req = StudioRenderRequest {
+                project: project.clone(),
+                preset: "local".into(),
+                codec: StudioCodec::H264,
+                width: 640,
+                height: 360,
+                fps: 15,
+                cap_mb: None,
+                bitrate_kbps: 2000,
+                destination: Some(destination.to_string_lossy().into_owned()),
+            };
+            (req, destination)
+        };
+
+        let (blur_req, blur_destination) = render_one(&blurred_project, "wide-blur");
+        let blurred = match render_core(&blur_req, &root, |_| {}).await {
+            Ok(result) => result,
+            Err(error) => {
+                if let Some(dir) = &evidence {
+                    std::fs::create_dir_all(dir).unwrap();
+                    std::fs::write(
+                        dir.join("r15-export-observed.json"),
+                        serde_json::to_vec_pretty(&serde_json::json!({
+                            "renderOk": false,
+                            "error": error.to_string(),
+                            "outputExists": blur_destination.is_file(),
+                        }))
+                        .unwrap(),
+                    )
+                    .unwrap();
+                }
+                let _ = std::fs::remove_dir_all(&root);
+                panic!("R15 wide blur render failed: {error}");
+            }
+        };
+        assert!(blur_destination.is_file(), "R15 wide blur output was not written");
+        assert!(blurred.size_bytes > 1_000, "R15 wide blur output is empty");
+
+        let (control_req, control_destination) = render_one(&control_project, "wide-control");
+        let control = render_core(&control_req, &root, |_| {})
+            .await
+            .expect("R15 wide control render failed");
+        assert!(control_destination.is_file(), "R15 wide control output was not written");
+
+        let blur_probe = ffprobe_info(&blur_destination);
+        let control_probe = ffprobe_info(&control_destination);
+        let blur_video = blur_probe["streams"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|stream| stream["codec_type"] == "video")
+            .expect("blur output has no video stream");
+        assert_eq!(blur_video["codec_name"], "h264");
+        assert_eq!(blur_video["width"], 640);
+        assert_eq!(blur_video["height"], 360);
+        let blur_duration: f64 = blur_probe["format"]["duration"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(
+            (blur_duration - 2.0).abs() < 0.3,
+            "unexpected R15 blur duration {blur_duration}"
+        );
+        assert_eq!(control_probe["streams"][0]["width"], 640);
+
+        let blur_graph = std::fs::read_to_string(&blurred.filter_graph_path).unwrap_or_default();
+        let control_graph = std::fs::read_to_string(&control.filter_graph_path).unwrap_or_default();
+        let blur_chain = "scale=742:418:force_original_aspect_ratio=increase,crop=640:360,boxblur=8:2,eq=saturation=1.15,format=rgba,colorchannelmixer=aa=0.8200";
+        assert!(
+            blur_graph.contains(blur_chain),
+            "16:9 export must use the same blurred backdrop as preview:\n{blur_graph}"
+        );
+        assert!(
+            !control_graph.contains("boxblur="),
+            "backgroundBlur=false control must not emit a blur layer:\n{control_graph}"
+        );
+
+        let sample = |path: &Path, x: u32, y: u32| rgb_at_from_mp4(path, "0.8", x, y);
+        let blur_corner = sample(&blur_destination, 8, 8);
+        let blur_center = sample(&blur_destination, 320, 180);
+        let control_corner = sample(&control_destination, 8, 8);
+        let control_center = sample(&control_destination, 320, 180);
+
+        let blur_decode = std::process::Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-i"])
+            .arg(&blur_destination)
+            .args(["-f", "null", "-"])
+            .output()
+            .expect("R15 blur full decode failed to start");
+        let control_decode = std::process::Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-i"])
+            .arg(&control_destination)
+            .args(["-f", "null", "-"])
+            .output()
+            .expect("R15 control full decode failed to start");
+
+        let observed = serde_json::json!({
+            "test": "R15 16:9 widget background blur export evidence",
+            "aspect": blurred_project.aspect,
+            "canvas": "640x360",
+            "backgroundBlur": blurred_project.tracks[0].clips[0].background_blur,
+            "controlBackgroundBlur": control_project.tracks[0].clips[0].background_blur,
+            "blurGraphHasBoxblur": blur_graph.contains("boxblur=8:2"),
+            "blurGraphHasFullChain": blur_graph.contains(blur_chain),
+            "controlGraphHasBoxblur": control_graph.contains("boxblur="),
+            "blurCornerRgb": blur_corner,
+            "blurCenterRgb": blur_center,
+            "controlCornerRgb": control_corner,
+            "controlCenterRgb": control_center,
+            "blurDecodeOk": blur_decode.status.success(),
+            "controlDecodeOk": control_decode.status.success(),
+            "durationSec": blurred.duration_sec,
+            "ffprobeDuration": blur_duration,
+            "blurOutputSha256": sha256_file(&blur_destination),
+            "controlOutputSha256": sha256_file(&control_destination),
+        });
+        println!("R15 OBSERVED {observed}");
+
+        if let Some(dir) = &evidence {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(
+                dir.join("r15-wide-blur-project.json"),
+                serde_json::to_vec_pretty(&blurred_project).unwrap(),
+            )
+            .unwrap();
+            std::fs::write(
+                dir.join("r15-wide-control-project.json"),
+                serde_json::to_vec_pretty(&control_project).unwrap(),
+            )
+            .unwrap();
+            std::fs::write(
+                dir.join("r15-export-observed.json"),
+                serde_json::to_vec_pretty(&observed).unwrap(),
+            )
+            .unwrap();
+            std::fs::write(
+                dir.join("r15-wide-blur-ffprobe.json"),
+                serde_json::to_vec_pretty(&blur_probe).unwrap(),
+            )
+            .unwrap();
+            std::fs::write(dir.join("r15-wide-blur-filter.txt"), &blur_graph).unwrap();
+            std::fs::write(dir.join("r15-wide-control-filter.txt"), &control_graph).unwrap();
+            let _ = std::fs::copy(&blur_destination, dir.join("r15-wide-blur.mp4"));
+            let _ = std::fs::copy(&control_destination, dir.join("r15-wide-control.mp4"));
+            std::fs::write(
+                dir.join("r15-wide-blur-decode.log"),
+                format!(
+                    "exit={:?}\nstderr={}\n",
+                    blur_decode.status.code(),
+                    String::from_utf8_lossy(&blur_decode.stderr),
+                ),
+            )
+            .unwrap();
+            std::fs::write(
+                dir.join("r15-wide-control-decode.log"),
+                format!(
+                    "exit={:?}\nstderr={}\n",
+                    control_decode.status.code(),
+                    String::from_utf8_lossy(&control_decode.stderr),
+                ),
+            )
+            .unwrap();
+        }
+
+        assert!(
+            blur_decode.status.success(),
+            "full decode of the R15 blur output failed: {}",
+            String::from_utf8_lossy(&blur_decode.stderr)
+        );
+        assert!(
+            control_decode.status.success(),
+            "full decode of the R15 control output failed: {}",
+            String::from_utf8_lossy(&control_decode.stderr)
+        );
+        assert!(
+            blur_corner[0] > 180 && blur_corner[1] < 50 && blur_corner[2] < 50,
+            "wide blur export must paint the red 0.82-alpha backdrop at the corner, got {blur_corner:?}"
+        );
+        assert!(
+            blur_center[0] > 220,
+            "foreground red must remain opaque at center, got {blur_center:?}"
+        );
+        assert!(
+            control_corner.iter().all(|channel| *channel < 50),
+            "backgroundBlur=false control must expose the dark canvas at the corner, got {control_corner:?}"
+        );
+        assert!(
+            control_center[0] > 220,
+            "control foreground red must remain opaque at center, got {control_center:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
 }
